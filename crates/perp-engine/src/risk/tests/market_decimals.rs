@@ -12,8 +12,8 @@
 
 use super::*;
 use crate::interface::IPerpDex::{
-    addMarketCall, setMarginTypeCall, updateMarketCall, FundingSettled, Liquidation,
-    PositionChanged, Trade,
+    addMarketCall, liquidateCall, setMarginTypeCall, updateMarketCall, Adl, FundingSettled,
+    InsuranceFundDepleted, Liquidation, PositionChanged, Trade,
 };
 use crate::InMemoryHost;
 use crate::math::MAX_MARKET_DECIMALS_SUM;
@@ -484,6 +484,145 @@ fn probe_c_at_18_the_sweep_fills_a_maker_to_the_q7_edge_and_completes() {
         assert_eq!((pos.amount, pos.v_quote_balance as i128), (m.a_max, -v_quote), "{m:?}");
         if m.bd == 18 {
             assert_eq!(v_quote, 8_212_822_503_008_819_151, "{m:?}");
+        }
+    }
+}
+
+// ── Review 2026-11-21: an ISOLATED long whose credit is past `i64` ───────────────────────────────
+//
+// Not a `10^sum` window: the same at every decimals sum (the sum-6 market below is the control).
+// A long bought at `maxPrice` to the Q7 edge has `|vQuote| ≈ i64::MAX`; a funding DEBT then
+// takes its margin below zero, so `|vQuote + margin| > i64::MAX` while every valuation of the
+// position (at most its value at `maxPrice`) stays inside `i64`. Its bankruptcy price is therefore
+// past every price whose value `i64` holds, and `calc_bankruptcy_price` used to refuse it at its
+// equity re-check ("math: signed value exceeds i64") — after the liquidation's funding settlement
+// had been written: in the oracle's sweep the isolated-liquidation `panic!`, in `liquidate()` a
+// commit-only #23 write-then-revert. Now it answers `u64::MAX` for such a long, and ADL holds that
+// at `maxPrice` under `LoserOnly` (`risk::adl::isolated_adl_price`), the shortfall booked as bad
+// debt like any capped long's.
+
+/// Markets at the Q7 edge whose `(bd, pd)` need not sum to 18: `(6, 0)`, 9.223372 tokens at
+/// $10^12 (9,223,372·10^12 µUSDC, the largest amount whose value `i64` holds), then the three
+/// splits of 18.
+const CREDIT_PAST_I64: [AtTheBound; 4] = [
+    AtTheBound { bd: 6, pd: 0, max_price: 1_000_000_000_000, a_max: 9_223_372 },
+    AT_THE_BOUND[0],
+    AT_THE_BOUND[1],
+    AT_THE_BOUND[2],
+];
+
+/// `calc_value` at any decimals sum, in plain `i128`.
+fn value_at(m: &AtTheBound, price: u64, qty: i64) -> i128 {
+    price as i128 * qty.unsigned_abs() as i128 * 1_000_000 / 10i128.pow(m.bd + m.pd)
+}
+
+/// One run of the review's `E100-1`, on `m`. ALICE (ISOLATED, 3x) buys `a_max` at `maxPrice` from
+/// BOB (3x, ISOLATED or CROSSED per `bob_isolated`), on an empty book otherwise. A funding index
+/// that makes her owe her whole silo plus 1% of the cost is stored; then `trigger` liquidates her —
+/// the oracle's sweep (an update at `maxPrice`) or a keeper's `liquidate()`. Returns nothing: every
+/// check is an assertion.
+fn credit_past_i64_is_adld_at_max_price(m: AtTheBound, bob_isolated: bool, sweep: bool) {
+    let what = format!("{m:?} bob_isolated {bob_isolated} sweep {sweep}");
+    let mut h = InMemoryHost::new(T0);
+    m.list(&mut h, m.max_price);
+    let cost = value_at(&m, m.max_price, m.a_max);
+    fund(&mut h, ALICE, (cost / 3 + 1) as u64);
+    fund(&mut h, BOB, 5_000_000_000_000_000_000);
+    for u in [ALICE, BOB] {
+        leverage_3(&mut h, u);
+    }
+    let isolated = setMarginTypeCall { marketId: PROBE, marginType: 1 }.abi_encode();
+    ok_call(&mut h, ALICE, isolated.clone(), "ALICE goes isolated");
+    if bob_isolated {
+        ok_call(&mut h, BOB, isolated, "BOB goes isolated");
+    }
+    limit(&mut h, BOB, 1, m.max_price, m.a_max, "BOB rests the short");
+    limit(&mut h, ALICE, 0, m.max_price, m.a_max, "ALICE takes the long");
+    let opened = storage::load_position(&mut h, ALICE, PROBE).unwrap();
+    assert_eq!((opened.amount, opened.v_quote_balance as i128), (m.a_max, -cost), "{what}");
+    let m0 = opened.margin as i128;
+    let sum = |h: &mut InMemoryHost| -> i128 {
+        let mut s = storage::load_insurance_fund(h).unwrap() as i128;
+        for u in [ALICE, BOB] {
+            let a = storage::load_account(h, u).unwrap();
+            let p = storage::load_position(h, u, PROBE).unwrap();
+            s += a.perp_wallet_balance as i128 + p.margin as i128 + p.v_quote_balance as i128;
+        }
+        s
+    };
+    let before = sum(&mut h);
+
+    // `Δ = ⌈(m0 + cost/100) · 10^sum / a_max⌉`: ALICE owes at least her silo plus 1% of the cost.
+    let owe = m0 + cost / 100;
+    let scale = 10i128.pow(m.bd + m.pd);
+    let delta = (owe * scale + m.a_max as i128 - 1) / m.a_max as i128;
+    let state = FundingState {
+        last_funding_rate: 100,
+        next_funding_ts: 0,
+        cumulative_funding_index: delta,
+    };
+    storage::save_funding_state(&mut h, PROBE, &state).unwrap();
+
+    let logs = if sweep {
+        h.now = T0 + 30;
+        let tick =
+            updateIndexPriceCall { marketId: PROBE, indexPrice: m.max_price, timestamp: T0 + 30 };
+        ok_call(&mut h, ADMIN, tick.abi_encode(), "the oracle's sweep")
+    } else {
+        let liquidate = liquidateCall { user: ALICE, marketId: PROBE }.abi_encode();
+        ok_call(&mut h, CAROL, liquidate, "a keeper's liquidate()")
+    };
+    let settled = decode_events::<FundingSettled>(&logs);
+    let paid = |u: Address| -> i128 {
+        let rows: Vec<_> = settled.iter().filter(|e| e.user == u).collect();
+        assert_eq!(rows.len(), 1, "{what}: {u}'s funding settles once");
+        rows[0].amount as i128
+    };
+    let (pay, gets) = (paid(ALICE), paid(BOB));
+    assert!(pay <= -owe, "{what}: ALICE owes her silo and 1% more");
+    // The state that used to fail: valued inside `i64`, credit past it.
+    let credit = -cost + m0 + pay;
+    assert!(credit < -(i64::MAX as i128), "{what}: credit {credit}");
+    assert!(cost <= i64::MAX as i128, "{what}");
+
+    let liq = decode_events::<Liquidation>(&logs);
+    assert_eq!(liq.len(), 1, "{what}");
+    assert_eq!((liq[0].user, liq[0].amount), (ALICE, m.a_max), "{what}");
+    let adls: Vec<_> =
+        decode_events::<Adl>(&logs).iter().map(|a| (a.adlUser, a.qty, a.price)).collect();
+    assert_eq!(adls, vec![(BOB, m.a_max as u64, m.max_price)], "{what}: ADL held at maxPrice");
+    for u in [ALICE, BOB] {
+        assert_eq!(storage::load_position(&mut h, u, PROBE).unwrap().amount, 0, "{what}: {u}");
+    }
+    // Sold at her own entry: no PnL, so her shortfall is exactly the debt past her silo — bad debt,
+    // with no fund to cover it (`InsuranceFundDepleted`). BOB is paid in full.
+    let shortfall = -(m0 + pay);
+    let depleted: Vec<i128> =
+        decode_events::<InsuranceFundDepleted>(&logs).iter().map(|e| e.badDebt as i128).collect();
+    assert_eq!(depleted, vec![shortfall], "{what}");
+    assert_eq!(storage::load_insurance_fund(&mut h).unwrap(), 0, "{what}");
+    let moved = pay + gets + shortfall;
+    assert_eq!(sum(&mut h), before + moved, "{what}: only the funding and the bad debt move it");
+}
+
+/// **The oracle's sweep** used to `panic!` here ("an isolated liquidation failed … signed value
+/// exceeds i64"). Every market, with BOB's position ISOLATED and CROSSED.
+#[test]
+fn an_isolated_long_whose_credit_is_past_i64_is_adld_at_max_price_in_the_sweep() {
+    for m in CREDIT_PAST_I64 {
+        for bob_isolated in [true, false] {
+            credit_past_i64_is_adld_at_max_price(m, bob_isolated, true);
+        }
+    }
+}
+
+/// **A keeper's `liquidate()`** used to revert after the funding settlement's perp writes (commit-
+/// only #23; in a debug build the call shell's tripwire panics). Same cases.
+#[test]
+fn an_isolated_long_whose_credit_is_past_i64_is_adld_at_max_price_on_liquidate() {
+    for m in CREDIT_PAST_I64 {
+        for bob_isolated in [true, false] {
+            credit_past_i64_is_adld_at_max_price(m, bob_isolated, false);
         }
     }
 }
