@@ -57,11 +57,10 @@ pub const DEFAULT_PRICE_BAND_BPS: u32 = 1_000;
 /// independent review reproduced, on an accepted sum-26 market, a funding settlement stuck after
 /// one epoch, a commit-only #23 write-then-revert leak and the liquidation sweep's panic.
 ///
-/// Five functions here scale a product by `10^sum`. At a sum of 18 four of them fit their integer
-/// for EVERY value of the operands they are built from, or overflow only where the function's own
-/// narrowing refuses the result anyway — the `10^sum` scale is never the FIRST thing to fail (the
-/// compile-time block below pins each row). The fifth, [`calc_funding_payment`], still carries a
-/// `10^6` in its numerator that its denominator cancels, which overflows first:
+/// Five functions here scale a product by `10^sum`. At a sum of 18 each product fits its integer
+/// for EVERY value of the operands it is built from, or overflows only where the function's own
+/// narrowing refuses the result anyway — no `10^sum` scale is ever the FIRST thing to fail (the
+/// compile-time block below pins each row):
 ///
 /// | path | the scaled product | at a sum of 18 | limit | first sum it breaks |
 /// |---|---|---|---|---|
@@ -69,16 +68,17 @@ pub const DEFAULT_PRICE_BAND_BPS: u32 = 1_000;
 /// | [`calc_entry_price`] | `−vQuote · 10^sum`: at most `2^63 · 10^sum` | `≤ 9.22·10^36` | `i128::MAX` (×18.4) | 20 |
 /// | [`calc_value_i64`] (mark valuation, uPnL, maintenance) | `price · abs(qty) · 10^6`: past `i128` means `abs(value) > i128::MAX / 10^sum` | `> 1.70·10^20`: past `i64` anyway | `i64::MAX ≈ 9.22·10^18` (×18.4) | 20 |
 /// | [`calc_value`] (fills, `addMarket`'s order-value check, the Q7 bound) | `price · qty · 10^6`: past `u128` means `value > u128::MAX / 10^sum` | `> 3.40·10^20`: past `u64` anyway | `u64::MAX ≈ 1.84·10^19` (×18.4) | 20 |
-/// | [`calc_funding_payment`] | `amount · Δindex · 10^6` | overflows once the EXACT payment passes `i128::MAX / 10^24` quote units (≈ $170M), before its `i64` check | `i128::MAX` | 14 |
-/// | the denominators | `10^sum` (`calc_value*`), `10^sum · 10^6` (funding) | `10^24` | `i128::MAX` | 33 |
+/// | [`calc_funding_payment`] (its `10^6` pair cancelled) | `amount · Δindex`: past `i128` means `abs(payment) > i128::MAX / 10^sum` | `> 1.70·10^20`: past `i64` anyway | `i64::MAX` (×18.4) | 20 |
+/// | the denominators | `10^sum` | `10^18` | `i128::MAX` | 39 |
 ///
 /// 18 is the bankruptcy row: the only product sized by TWO `i64` operands. At 19 its overflow
 /// becomes reachable — but only on a credit `|vQuote + margin| > i128::MAX / 10^19 ≈ 1.7·10^19`,
 /// already past `i64`, which the function's own equity re-check ([`calc_value_i64`] at the price
 /// it found, narrowed to `i64`) refuses at 18 as well; so 19 would only change which error is
 /// reported. From 20 the entry price and both valuations overflow on positions the Q7 bound
-/// ([`position_fits_market`]) admits, and perp-engine computes the first two in `PositionChanged`
-/// AFTER perp writes of the emitting path — the leak and the sweep panic above.
+/// ([`position_fits_market`]) admits — perp-engine computes the first two in `PositionChanged`
+/// AFTER perp writes of the emitting path: the leak and the sweep panic above — and the funding
+/// numerator on payments inside `i64`.
 pub const MAX_MARKET_DECIMALS_SUM: u32 = 18;
 
 // The table above, at `MAX_MARKET_DECIMALS_SUM`. Each row is the inequality that keeps its
@@ -99,9 +99,10 @@ const _: () = {
     assert!(!one_more_fits, "the bound is the bankruptcy-price numerator's i128 edge");
     // calc_entry_price: `|vQuote| <= 2^63`.
     assert!((1i128 << 63).checked_mul(scale).is_some(), "entry-price numerator at the bound");
-    // calc_value_i64: an i128 numerator overflow means `|value| >= i128::MAX / 10^sum`, which must
-    // be past i64 on both sides (`i64::MIN` is one unit wider than `i64::MAX`).
-    assert!(i128::MAX / scale > i64::MAX as i128 + 1, "calc_value_i64: overflow is past i64");
+    // calc_value_i64 and calc_funding_payment: an i128 numerator overflow means a result of at
+    // least `i128::MAX / 10^sum` in magnitude, which must be past i64 on both sides (`i64::MIN` is
+    // one unit wider than `i64::MAX`).
+    assert!(i128::MAX / scale > i64::MAX as i128 + 1, "an i128 numerator overflow is past i64");
     // calc_value: a u128 numerator overflow means `value > u128::MAX / 10^sum`, past u64.
     assert!(u128::MAX / (scale as u128) > u64::MAX as u128, "calc_value: overflow is past u64");
 };
@@ -403,11 +404,9 @@ pub fn position_value_fits_i64(
 /// verdict sums it in `i128`, [`is_above_maintenance_margin`]); its ENTRY BASIS after a lowering —
 /// a position opened at the old ceiling keeps its `vQuote`, and a later opening fill can push that
 /// past `i64` (refused like a K9 maker, or the taker's revert); and funding — a payment past `i64`
-/// needs more than 100% of the notional accrued unsettled, but from a decimals sum of 14 the `i128`
-/// numerator `amount · Δindex · 10^6` of [`calc_funding_payment`] overflows first, once the EXACT
-/// payment passes `i128::MAX / 10^(sum + 6)` quote units (sum 17: ≈ $1.7B; sum 26: ≈ $1.70, which
-/// one 100 ppm epoch reaches on a ≈ $17k position) — either way passed over, never settled,
-/// wherever another user's call reaches it.
+/// needs more than 100% of the notional accrued unsettled (on a listable market the `i128`
+/// numerator of [`calc_funding_payment`] cannot overflow first: [`MAX_MARKET_DECIMALS_SUM`]) —
+/// passed over, never settled, wherever another user's call reaches it.
 #[inline]
 pub fn position_fits_market(market: &Market, mark_price: u64, amount: i64) -> bool {
     position_value_fits_i64(
@@ -1465,11 +1464,27 @@ pub fn calc_estimated_settle_price(mark_price: u64, funding_rate: i64) -> u64 {
 /// ```text
 /// payment = floor( -(amount * index_delta * 10^QUOTE_DECIMALS)
 ///                  / (10^price_decimals * 10^base_decimals * FUNDING_RATE_ONE) )
+///         = floor( -(amount * index_delta) / (10^price_decimals * 10^base_decimals) )
 /// ```
 ///
 /// A long (`amount > 0`) pays when the rate is positive (longs pay shorts); the
 /// scaling matches `calc_value` so the payment is in 6-decimal quote units like
 /// every other balance in the engine.
+///
+/// # Computed in the second form: the `10^6` pair is cancelled
+///
+/// `10^QUOTE_DECIMALS` (quote units) and `FUNDING_RATE_ONE` (the rate scale `index_delta` carries)
+/// are both `10^6` (asserted at compile time below), so they cancel exactly, and the payment is
+/// computed without them (owner decision 2026-11-20). Bit-identical on every input the first form
+/// returned `Ok` for — `floor(−a·Δ·10^6 / (D·10^6)) == floor(−a·Δ / D)` — including the Q5 floor
+/// below; the cancellation only removes the overflow of a numerator six decimals wider than the
+/// payment it divides into (from a decimals sum of 14 that came BEFORE the payment passed `i64`:
+/// at 18 a ≈ $170M settlement, at 26 a ≈ $1.70 one). Now, on any market `addMarket` admits
+/// ([`MAX_MARKET_DECIMALS_SUM`] = 18), an `i128` overflow of `amount · index_delta` means
+/// `|payment| ≥ 2^127 / 10^18 ≈ 1.7·10^20`, past `i64` anyway: no settlement is refused that the
+/// `i64` check would not refuse.
+/// `funding_payment_tests::cancelling_the_10e6_pair_is_bit_identical_wherever_the_old_form_was_ok`
+/// pins the identity against a copy of the first form.
 ///
 /// # Rounding: toward −∞, so funding can only BURN dust, never mint it
 ///
@@ -1496,18 +1511,17 @@ pub fn calc_funding_payment(
 ) -> Result<i64, PerpError> {
     let numerator = (amount as i128)
         .checked_mul(index_delta)
-        .and_then(|v| v.checked_mul(pow10_i128(QUOTE_DECIMALS).ok()?))
         .ok_or_else(|| perp_err("math: funding payment numerator overflow"))?;
     let denominator = pow10_i128(price_decimals)?
         .checked_mul(pow10_i128(base_decimals)?)
-        .and_then(|v| v.checked_mul(FUNDING_RATE_ONE as i128))
         .ok_or_else(|| perp_err("math: funding payment denominator overflow"))?;
     // `floor(−numerator / denominator)`. `div_euclid` is the floor ONLY for a positive divisor —
     // a negative one would round the other way without failing (`checked_div_euclid` refuses only
-    // a zero divisor and `MIN / −1`) — so the sign is checked explicitly. The denominator is a checked product of
-    // powers of ten and `FUNDING_RATE_ONE`, hence positive: the guard is unreachable, and with it
-    // in place the division cannot fail. The negation cannot overflow either (`i128::MIN` is not
-    // a multiple of `10^QUOTE_DECIMALS`), but stays checked under the numerator's own error.
+    // a zero divisor and `MIN / −1`) — so the sign is checked explicitly. The denominator is a
+    // checked product of powers of ten, hence positive: the guard is unreachable, and with it in
+    // place the division cannot fail. The negation overflows only on `amount · Δ == i128::MIN`,
+    // refused as the numerator's overflow (its payment, `2^127 / 10^sum`, is past `i64` on any
+    // listable market).
     if denominator <= 0 {
         return Err(perp_invariant_err("math: funding payment denominator is not positive"));
     }
@@ -1517,6 +1531,13 @@ pub fn calc_funding_payment(
         .div_euclid(denominator);
     i64::try_from(payment).map_err(|_| perp_err("math: funding payment exceeds i64"))
 }
+
+// `calc_funding_payment` cancels `10^QUOTE_DECIMALS` (numerator) against `FUNDING_RATE_ONE`
+// (denominator): the two must stay equal, or the payment changes scale silently.
+const _: () = assert!(
+    10i128.pow(QUOTE_DECIMALS) == FUNDING_RATE_ONE as i128,
+    "calc_funding_payment cancels 10^QUOTE_DECIMALS against FUNDING_RATE_ONE"
+);
 
 // ── Per-side resting-order aggregates (Binance `Bid` / `Ask`) ───────────────────────────────
 //
@@ -2069,6 +2090,131 @@ mod funding_payment_tests {
         assert!(payer_rounded > 10_000, "payer: {payer_rounded}");
         assert!(receiver_rounded > 10_000, "receiver: {receiver_rounded}");
         assert!(refused > 100, "refused: {refused}");
+    }
+
+    /// The formula before the `10^6` pair was cancelled (owner decision 2026-11-20), verbatim: the
+    /// reference [`calc_funding_payment`] must equal wherever this returns `Ok`.
+    fn old_calc_funding_payment(
+        amount: i64,
+        index_delta: i128,
+        base_decimals: u32,
+        price_decimals: u32,
+    ) -> Result<i64, PerpError> {
+        let numerator = (amount as i128)
+            .checked_mul(index_delta)
+            .and_then(|v| v.checked_mul(pow10_i128(QUOTE_DECIMALS).ok()?))
+            .ok_or_else(|| perp_err("math: funding payment numerator overflow"))?;
+        let denominator = pow10_i128(price_decimals)?
+            .checked_mul(pow10_i128(base_decimals)?)
+            .and_then(|v| v.checked_mul(FUNDING_RATE_ONE as i128))
+            .ok_or_else(|| perp_err("math: funding payment denominator overflow"))?;
+        if denominator <= 0 {
+            return Err(perp_invariant_err("math: funding payment denominator is not positive"));
+        }
+        let payment = numerator
+            .checked_neg()
+            .ok_or_else(|| perp_err("math: funding payment numerator overflow"))?
+            .div_euclid(denominator);
+        i64::try_from(payment).map_err(|_| perp_err("math: funding payment exceeds i64"))
+    }
+
+    /// `floor(−amount · Δ / 10^sum)` from the MAGNITUDE `|amount| · |Δ|` in `u128` (`None` past it):
+    /// a third, independent derivation, for the inputs where the old form overflowed.
+    fn wide_floor(amount: i64, delta: i128, sum: u32) -> Option<i128> {
+        let m = (amount.unsigned_abs() as u128).checked_mul(delta.unsigned_abs())?;
+        let d = 10u128.pow(sum);
+        let negative = (amount < 0) != (delta < 0) && m != 0;
+        // −amount·Δ is ≤ 0 when amount·Δ ≥ 0: floor(−m / d) = −ceil(m / d).
+        let v = if negative { (m / d) as i128 } else { -(m.div_ceil(d) as i128) };
+        Some(v)
+    }
+
+    /// Cancelling the `10^6` pair changes no result the old form produced. Over every split of every
+    /// decimals sum `0..=32` (the listable `0..=18` and the old `19..=32`) and a grid of amounts and
+    /// index moves — both signs, every magnitude from 0 to the type's edge, fixed and xorshift-drawn
+    /// — wherever the old form returned `Ok` the new one returns the SAME value. Where the old one
+    /// overflowed its numerator and the new one does not, the new value is the floor the wide `u128`
+    /// reference derives. And at a listable sum, a refusal by the new form is never its numerator's
+    /// alone: the exact payment is past `i64`.
+    #[test]
+    fn cancelling_the_10e6_pair_is_bit_identical_wherever_the_old_form_was_ok() {
+        let mut amounts: Vec<i64> = vec![0, i64::MIN, i64::MIN + 1, i64::MAX, i64::MAX - 1];
+        let mut deltas: Vec<i128> = vec![0, i128::MIN, i128::MIN + 1, i128::MAX, i128::MAX - 1];
+        for k in 0..=18 {
+            let t = 10i64.pow(k);
+            amounts.extend([t, -t, t + 1, -(t + 1), t - 1, -(t - 1), 3 * (t / 2) + 7, -(3 * (t / 2) + 7)]);
+        }
+        for k in 0..=38 {
+            let t = 10i128.pow(k);
+            deltas.extend([t, -t, t + 1, -(t + 1), t - 1, -(t - 1), t / 3 + 1, -(t / 3 + 1)]);
+        }
+        let mut s = 0xD1B5_4A32_D192_ED03u64;
+        for _ in 0..100 {
+            let bits = (next(&mut s) % 64) as u32;
+            let a = (next(&mut s) >> (63 - bits.min(62))) as i64;
+            amounts.push(if next(&mut s) & 1 == 0 { a } else { -a });
+            let bits = (next(&mut s) % 127) as u32;
+            let hi = next(&mut s) as u128;
+            let lo = next(&mut s) as u128;
+            let d = (((hi << 64) | lo) >> (127 - bits)) as i128;
+            deltas.push(if next(&mut s) & 1 == 0 { d } else { -d });
+        }
+        let (mut same, mut same_past_18, mut window, mut refused_past_i64) = (0u64, 0u64, 0u64, 0u64);
+        for sum in 0..=32u32 {
+            // The formula sees `10^pd · 10^bd` only: the full grid on one split, a sample on the others.
+            for (n, (bd, pd)) in crate::math::decimals_sum_bound_tests::splits(sum).into_iter().enumerate() {
+                for (i, &a) in amounts.iter().enumerate() {
+                    for (j, &d) in deltas.iter().enumerate() {
+                        if n > 0 && (i + j) % 16 != 0 {
+                            continue;
+                        }
+                        let new = calc_funding_payment(a, d, bd, pd);
+                        match old_calc_funding_payment(a, d, bd, pd) {
+                            Ok(old) => {
+                                assert_eq!(new.as_ref().ok(), Some(&old), "({a}, {d}, {bd}, {pd})");
+                                same += 1;
+                                same_past_18 += (sum > MAX_MARKET_DECIMALS_SUM) as u64;
+                            }
+                            Err(old) => {
+                                let old = old.to_string();
+                                if let Ok(p) = new {
+                                    // Only the old form's own overflows can have hidden a value.
+                                    assert!(
+                                        old.contains("numerator overflow") || old.contains("denominator overflow"),
+                                        "({a}, {d}, {bd}, {pd}): old {old}, new {p}"
+                                    );
+                                    if let Some(w) = wide_floor(a, d, sum) {
+                                        assert_eq!(p as i128, w, "({a}, {d}, {bd}, {pd})");
+                                    }
+                                    window += (sum <= MAX_MARKET_DECIMALS_SUM) as u64;
+                                }
+                            }
+                        }
+                        if sum <= MAX_MARKET_DECIMALS_SUM {
+                            if let Err(e) = calc_funding_payment(a, d, bd, pd) {
+                                // Past i64 either way: an i128 overflow of `a · Δ` (or its negation)
+                                // is |a · Δ| ≥ 2^127, ≥ 1.7·10^20 µUSDC after `10^sum` — or the
+                                // payment itself, which the reference confirms when it fits.
+                                let e = e.to_string();
+                                let overflowed = (a as i128).checked_mul(d).and_then(i128::checked_neg).is_none();
+                                assert!(
+                                    (e.contains("numerator overflow") && overflowed)
+                                        || (e.contains("exceeds i64")
+                                            && wide_floor(a, d, sum).is_none_or(|w| i64::try_from(w).is_err())),
+                                    "({a}, {d}, {bd}, {pd}): {e}"
+                                );
+                                refused_past_i64 += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Non-vacuous: millions of equal results, half a million at sums only the old bound listed;
+        // the window the cancellation opens is real at a listable sum; refusals occur.
+        assert!(same > 1_000_000 && same_past_18 > 500_000, "{same} / {same_past_18}");
+        assert!(window > 10_000, "window: {window}");
+        assert!(refused_past_i64 > 10_000, "refused: {refused_past_i64}");
     }
 }
 
