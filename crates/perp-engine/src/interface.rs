@@ -3128,11 +3128,16 @@ sol! {
         // `InsuranceFundDepleted`) appear on ORDINARY calls — a user's own close, a maker fill, a
         // fired stop, any call that closes an account's last position below zero — not only on
         // liquidations; each comes with the account's `AccountBalanceChanged` reason 7.
+        // An absorption of more than 2^63 (the bad debt of an ISOLATED close whose credit is past
+        // int64) is published as TWO rows, `delta = type(int64).min` and then the rest, each with
+        // the balance after it — sum the deltas, never assume one row per absorption.
         event InsuranceFundChanged(int64 delta, uint64 newBalance);
         // Emitted when the insurance fund cannot fully cover a deficit.
         // badDebt = the uncovered amount absorbed by the protocol. For a negative-wallet clearance
         // `marketId` is the market whose close left the account flat. ⚠️ ABI CHANGE (cross P3): see
-        // `InsuranceFundChanged` — it can appear on an ordinary call.
+        // `InsuranceFundChanged` — it can appear on an ordinary call. An ADL whose shortfalls
+        // together pass uint64 absorbs them in pieces of at most uint64 max, each with its own
+        // `InsuranceFundChanged` / `InsuranceFundDepleted` rows.
         event InsuranceFundDepleted(uint64 indexed marketId, uint64 badDebt);
 
         // Feeds: role address changes
