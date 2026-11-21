@@ -1158,3 +1158,90 @@ fn an_adl_whose_shortfalls_pass_u64_absorbs_them_in_pieces() {
         }
     }
 }
+
+// ── Review 2026-11-21, round 3: an ADL winner whose account header would pass `i64` ──────────────
+//
+// Not about funding or the credit past `i64`, and older than both: the ADL fill loop publishes the
+// winner's `AccountBalanceChanged` after its writes, and `cw + Σ pos.margin` past `i64` refused
+// there ("AccountBalanceChanged: total wallet balance exceeds i64") — the sweep's `panic!`, a
+// `liquidate()` write-then-revert. `adl_fill` now holds both headers on its trial, like the maker
+// fill's, and such a winner is passed over.
+
+/// BOB (ISOLATED 3x) shorts `a_max` at `maxPrice` with `4.7·10^18` in his wallet beside the silo;
+/// ALICE (ISOLATED 3x) and CAROL (CROSSED 3x) buy half each. At 60% of `maxPrice` ALICE is
+/// insolvent with an empty book, and BOB — the only short — would take back his silo for her
+/// half plus her loss as profit: his wallet stays inside `i64`, but beside the silo he still holds
+/// for CAROL's half the header does not. Through the oracle's sweep or a keeper's `liquidate()`.
+fn adl_winner_header_past_i64(m: AtTheBound, sweep: bool) {
+    let what = format!("{m:?} sweep {sweep}");
+    let mut h = InMemoryHost::new(T0);
+    m.list(&mut h, m.max_price);
+    let cost = value_at(&m, m.max_price, m.a_max);
+    fund(&mut h, ALICE, (cost / 3 + 1) as u64);
+    fund(&mut h, CAROL, (cost / 3 + 1) as u64);
+    fund(&mut h, BOB, (cost / 3 + 1) as u64 + 4_700_000_000_000_000_000);
+    for u in [ALICE, BOB, CAROL] {
+        leverage_3(&mut h, u);
+    }
+    let isolated = setMarginTypeCall { marketId: PROBE, marginType: 1 }.abi_encode();
+    for u in [ALICE, BOB] {
+        ok_call(&mut h, u, isolated.clone(), "isolated");
+    }
+    limit(&mut h, BOB, 1, m.max_price, m.a_max, "BOB rests the short");
+    let half = m.a_max / 2;
+    limit(&mut h, ALICE, 0, m.max_price, half, "ALICE buys half");
+    limit(&mut h, CAROL, 0, m.max_price, m.a_max - half, "CAROL buys the rest");
+    // Each one's position and balances (her liquidation's internal close order takes ALICE's
+    // order nonce, whatever it fills).
+    let held = |h: &mut InMemoryHost| {
+        [ALICE, BOB, CAROL].map(|u| {
+            let a = storage::load_account(h, u).unwrap();
+            let balances = (a.perp_wallet_balance, a.total_position_margin);
+            (storage::load_position(h, u, PROBE).unwrap(), balances)
+        })
+    };
+    let before = held(&mut h);
+    let (bob, (bob_wallet, _)) = &before[1];
+    let bob_wallet = *bob_wallet as i128;
+    assert!(bob_wallet + bob.margin as i128 <= i64::MAX as i128, "{what}: BOB's header fits");
+
+    let mark = m.max_price / 10 * 6;
+    let logs = if sweep {
+        h.now = T0 + 30;
+        let tick = updateIndexPriceCall { marketId: PROBE, indexPrice: mark, timestamp: T0 + 30 };
+        ok_call(&mut h, ADMIN, tick.abi_encode(), "the oracle's sweep")
+    } else {
+        storage::save_mark_price(&mut h, PROBE, mark).unwrap();
+        let liquidate = liquidateCall { user: ALICE, marketId: PROBE }.abi_encode();
+        ok_call(&mut h, DAVE, liquidate, "a keeper's liquidate()")
+    };
+    let liq: Vec<_> =
+        decode_events::<Liquidation>(&logs).iter().map(|l| (l.user, l.amount)).collect();
+    assert_eq!(liq, vec![(ALICE, half)], "{what}: hers, of her whole position");
+    assert!(decode_events::<Adl>(&logs).is_empty(), "{what}: BOB is passed over");
+    assert!(decode_events::<Trade>(&logs).is_empty(), "{what}");
+    // Nobody moved: the header trial refused BOB's fill before anything was written.
+    assert_eq!(held(&mut h), before, "{what}");
+    // What the fill would have published: his wallet plus her half's credit at her bankruptcy
+    // price, beside the silo for CAROL's half — past `i64`, though the wallet alone is not.
+    let alice = &before[0].0;
+    let p_b = (-(alice.v_quote_balance as i128 + alice.margin as i128) * 10i128.pow(m.bd + m.pd)
+        / (half as i128 * 1_000_000)) as u64;
+    let credit =
+        bob.margin as i128 / 2 + bob.v_quote_balance as i128 / 2 - value_at(&m, p_b, half);
+    let wallet = bob_wallet + credit;
+    assert!(wallet <= i64::MAX as i128, "{what}: {wallet}");
+    assert!(wallet + bob.margin as i128 / 2 > i64::MAX as i128, "{what}");
+}
+
+/// **The sweep** `panic!`ked ("an isolated liquidation failed … AccountBalanceChanged: total wallet
+/// balance exceeds i64") and **`liquidate()`** reverted after its writes; now BOB is passed over
+/// and ALICE's position stays open for a later counterparty. Every market of the family.
+#[test]
+fn an_adl_winner_whose_account_header_would_pass_i64_is_passed_over() {
+    for m in CREDIT_PAST_I64 {
+        for sweep in [true, false] {
+            adl_winner_header_past_i64(m, sweep);
+        }
+    }
+}
