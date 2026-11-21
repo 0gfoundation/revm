@@ -1083,11 +1083,16 @@ pub fn calc_entry_price(
 /// `amount == 0`.
 ///
 /// **TOTAL on a listable market** (`base_decimals + price_decimals ≤`
-/// [`MAX_MARKET_DECIMALS_SUM`]) **for every position that can be insolvent at some price the
-/// engine can value it at** — the only `Err` left there is a SHORT whose zero-equity price, or its
-/// value, is past the representable range: solvent at every such price, so never an ADL loser (the
-/// cross MM-share price falls back to the mark on it). 0 is also the answer whenever no positive
-/// bankruptcy price exists. With `credit = vQuote + margin`, two states have none:
+/// [`MAX_MARKET_DECIMALS_SUM`]) **for every position the engine holds that can be insolvent at
+/// some price the engine can value it at** — the only `Err` left there is a SHORT whose zero-equity
+/// price, or its value, is past the representable range: solvent at every such price, so never an
+/// ADL loser (the cross MM-share price falls back to the mark on it). "Holds": its `vQuote` has
+/// the sign of its entry, `≤ 0` for a long and `≥ 0` for a short. Off that shape the `i64` equity
+/// re-check can still refuse a long — `(1, i64::MAX, i64::MIN, 0, 0)` is "math: bankruptcy equity
+/// overflow" — and no caller passes one: ADL passes positions, and the cross MM-share price passes
+/// `margin = 0`, where a long's `vQuote > 0` is `credit > 0`, answered 0 first (review 2026-11-21,
+/// round 2). 0 is also the answer whenever no positive bankruptcy price exists. With
+/// `credit = vQuote + margin`, two states have none:
 ///
 /// * a SHORT with `credit < 0` — its equity `credit − |notional(P)|` falls with `P`, so it is
 ///   underwater at every price. Only a funding DEBT gets it there: `margin` must have gone
