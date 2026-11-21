@@ -2107,6 +2107,43 @@ mod funding_payment_tests {
         }
     }
 
+    /// Which refusal each overflow reports, in the function's order — pinned here because the
+    /// harness mirror (perpdex-perf `margin_math.calcFundingPayment`) copies it and its test claims
+    /// every string as perp-core's own (review 2026-11-21):
+    ///
+    /// * the product `amount · Δ` first: past `i128` on either side it is the numerator's, even
+    ///   with a field past 38 (`decimal exponent overflow` otherwise) or a denominator past `i128`;
+    /// * then the fields (38 is the last `10^n` that fits `i128`), then the denominator;
+    /// * then the negation, reachable only since the `10^6` pair was cancelled (a product of
+    ///   exactly `i128::MIN`, `2 · −2^126`, was never a multiple of `10^6`): the numerator's — and
+    ///   the denominator's when both apply, the denominator being checked first.
+    #[test]
+    fn the_overflow_refusals_in_order() {
+        let says = |r: Result<i64, PerpError>, what: &str| {
+            let err = r.unwrap_err();
+            assert!(err.to_string().contains(what), "{what}: {err}");
+            assert!(!err.to_string().contains("[INVARIANT]"), "{err}");
+        };
+        const NUM: &str = "math: funding payment numerator overflow";
+        const DEN: &str = "math: funding payment denominator overflow";
+        // The product, before the fields and the denominator.
+        says(calc_funding_payment(i64::MAX, i128::MAX, 0, 39), NUM);
+        says(calc_funding_payment(1 << 62, 1 << 66, 0, 39), NUM);
+        says(calc_funding_payment(1 << 62, 1 << 66, 20, 20), NUM);
+        // Its negative side: `−2^62 · 2^66 = −2^128`.
+        says(calc_funding_payment(-(1 << 62), 1 << 66, 3, 2), NUM);
+        // The fields: 38 fits, 39 does not.
+        assert_eq!(calc_funding_payment(1, 1, 0, 38).unwrap(), -1);
+        assert_eq!(calc_funding_payment(1, 1, 38, 0).unwrap(), -1);
+        says(calc_funding_payment(1, 1, 0, 39), "math: decimal exponent overflow");
+        // The negation of `i128::MIN`: after the denominator, as the numerator's.
+        says(calc_funding_payment(2, -(1 << 126), 20, 20), DEN);
+        says(calc_funding_payment(2, -(1 << 126), 3, 2), NUM);
+        says(calc_funding_payment(-2, 1 << 126, 3, 2), NUM);
+        // One unit inside it, the payment's own refusal: `2^127 − 2` over `10^5` is past `i64`.
+        says(calc_funding_payment(2, -(1 << 126) + 1, 3, 2), "math: funding payment exceeds i64");
+    }
+
     /// Deterministic xorshift (no rng dependency in this crate).
     fn next(s: &mut u64) -> u64 {
         *s ^= *s << 13;
