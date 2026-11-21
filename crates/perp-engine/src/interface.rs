@@ -711,12 +711,15 @@ sol! {
         /// `priceUpdateInterval` (> 0) and `fundingInterval` (0 = funding off, else a multiple of
         /// `priceUpdateInterval`) are each at most one year, 31,536,000 s; `updateMarket` too.
         ///
-        /// `baseDecimals` and `priceDecimals` are each at most 18, and together at most 32 —
-        /// reverts `addMarket: baseDecimals + priceDecimals must be <= 32`, nothing written. Every
-        /// funding payment is divided by `10^(baseDecimals + priceDecimals + 6)` in int128, which a
-        /// sum of 33 overflows: every settlement on such a market would revert once its funding
-        /// index moved, and fills, margin changes and liquidations all settle funding first. Both
-        /// are fixed for the market's lifetime.
+        /// `baseDecimals` and `priceDecimals` are each at most 18, and together at most 18 —
+        /// reverts `addMarket: baseDecimals + priceDecimals must be <= 18`, nothing written (an
+        /// 18-decimal base takes integer prices, `priceDecimals = 0`; an 8-decimal one up to 10).
+        /// Entry and bankruptcy prices, position values and funding payments are computed in
+        /// int128 / uint128 scaled by `10^(baseDecimals + priceDecimals)`; at 18 none of those can
+        /// overflow before its result leaves int64 / uint64, while from 20 they overflow on
+        /// positions the size bound admits — after the call's writes, as a reverted call that
+        /// changed state, or as a halt of the oracle's liquidation sweep. Both are fixed for the
+        /// market's lifetime.
         function addMarket(uint64 marketId, uint32 baseDecimals, uint32 priceDecimals, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps, uint64 initialMarkPrice, uint32 priceBandBps) external;
         /// Update mutable market parameters (tick/step/quantity/price limits, active flag, and funding config).
         /// `active = false` refuses every new order; conditional orders then neither fire nor

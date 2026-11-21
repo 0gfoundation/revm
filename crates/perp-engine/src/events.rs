@@ -93,10 +93,14 @@ pub(crate) fn emit_position_changed<H: PerpHost>(
 /// Both fields are checked `i128` arithmetic, and nearly every emit site runs after perp writes of
 /// its own path: the taker's row follows the wallet debit, the match flush interleaves the makers'
 /// rows with their order saves and deletes, the margin paths' and ADL's rows follow their position
-/// saves. An `Err` there is a commit-only #23 write-then-revert leak in a user's call, and the
-/// liquidation sweep's mid-apply panic inside an oracle update. Unreachable on a market whose
-/// decimals sum is 19 or less; reachable from 20 on large positions
-/// (`math::MAX_MARKET_DECIMALS_SUM`; known, not fixed).
+/// saves. An `Err` there would be a commit-only #23 write-then-revert leak in a user's call, and
+/// the liquidation sweep's mid-apply panic inside an oracle update. The `10^sum`-scaled numerators
+/// cannot be what fails: `addMarket` bounds the decimals sum at 18
+/// (`math::MAX_MARKET_DECIMALS_SUM`), where the entry-price numerator fits for every `i64`
+/// `vQuote` and the mark valuation's overflows only past `i64`, which the Q7 size bound keeps a
+/// position's notional inside. (From a sum of 20 both were reachable on large positions; the review
+/// reproduced the leak and the panic at 26. `market_decimals`'s `probe_b` / `probe_c` pin them shut
+/// at 18.)
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_position_changed_at_mark<H: PerpHost>(
     context: &mut H,
