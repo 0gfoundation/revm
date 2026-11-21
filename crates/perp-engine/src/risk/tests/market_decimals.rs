@@ -1025,3 +1025,136 @@ fn an_isolated_long_whose_credit_is_past_i64_closes_outside_her_liquidation() {
         }
     }
 }
+
+// ── Review 2026-11-21, round 3: an ADL whose two shortfalls together pass `u64` ──────────────────
+//
+// `run_adl` summed the fills' bad debt in a saturating `u64`. Since an ISOLATED insolvent close's
+// credit is summed in `i128` (4e784e7a) an ISOLATED fallback-tier winner may bring more than
+// `i64::MAX` of its own, and with a loser's near `i64::MAX` the sum passed `u64::MAX`: the excess
+// was never recorded (`InsuranceFundDepleted.badDebt = u64::MAX`), the custody sum short of the
+// funding plus the published bad debt. It is summed in `u128` and absorbed in `u64` pieces.
+
+/// EVE (ISOLATED 3x) shorts `a_max` to CAROL (ISOLATED) at 1/1000 of `maxPrice`; ALICE holds the
+/// review's credit-past-`i64` long. EVE owes `i64::MAX − silo + 10` in funding (her anchor is set
+/// above the index), so she has no bankruptcy price and is ADL'd at one price unit, `LoserOnly`;
+/// CAROL's funding would take her silo past `i64::MIN` (her anchor far below), so she is passed
+/// over; ALICE, unvaluable at the mark, is the fallback tier's winner under `BothSides`. The
+/// oracle's update at the same mark liquidates EVE against a fund of `fund_if`.
+fn an_adl_past_u64(m: AtTheBound, fund_if: u64) {
+    let what = format!("{m:?} fund {fund_if}");
+    let mut h = InMemoryHost::new(T0);
+    m.list(&mut h, m.max_price);
+    let cost = value_at(&m, m.max_price, m.a_max);
+    fund(&mut h, ALICE, (cost / 3 + 1) as u64);
+    fund(&mut h, BOB, 5_000_000_000_000_000_000);
+    for u in [CAROL, EVE] {
+        fund(&mut h, u, 1_000_000_000_000_000_000);
+    }
+    for u in [ALICE, BOB, CAROL, EVE] {
+        leverage_3(&mut h, u);
+    }
+    let isolated = setMarginTypeCall { marketId: PROBE, marginType: 1 }.abi_encode();
+    for u in [ALICE, BOB, CAROL, EVE] {
+        ok_call(&mut h, u, isolated.clone(), "isolated");
+    }
+    limit(&mut h, BOB, 1, m.max_price, m.a_max, "BOB rests the short");
+    limit(&mut h, ALICE, 0, m.max_price, m.a_max, "ALICE takes the long");
+    let m0 = storage::load_position(&mut h, ALICE, PROBE).unwrap().margin as i128;
+    let low = m.max_price / 1_000;
+    storage::save_mark_price(&mut h, PROBE, low).unwrap();
+    limit(&mut h, CAROL, 0, low, m.a_max, "CAROL bids");
+    let sell = placeOrderCall {
+        marketId: PROBE,
+        side: 1,
+        price: low,
+        quantity: m.a_max as u64,
+        orderType: 0,
+        tif: 1,
+        clientOrderId: Default::default(),
+        flags: 0,
+    };
+    ok_call(&mut h, EVE, sell.abi_encode(), "EVE sells to CAROL");
+
+    let (a, scale) = (m.a_max as i128, 10i128.pow(m.bd + m.pd));
+    let delta = ((m0 + cost / 100) * scale + a - 1) / a;
+    let state = FundingState {
+        last_funding_rate: 100,
+        next_funding_ts: 0,
+        cumulative_funding_index: delta,
+    };
+    storage::save_funding_state(&mut h, PROBE, &state).unwrap();
+    let mut eve = storage::load_position(&mut h, EVE, PROBE).unwrap();
+    assert_eq!(eve.amount, -m.a_max, "{what}");
+    let owes = i64::MAX as i128 - eve.margin as i128 + 10;
+    eve.last_funding_index = delta + (owes * scale + a - 1) / a;
+    storage::save_position(&mut h, EVE, PROBE, &eve, AccountUpdateReason::Adjustment).unwrap();
+    let mut carol = storage::load_position(&mut h, CAROL, PROBE).unwrap();
+    let past = i64::MAX as i128 + carol.margin as i128 + 10;
+    carol.last_funding_index = delta - (past * scale + a - 1) / a;
+    storage::save_position(&mut h, CAROL, PROBE, &carol, AccountUpdateReason::Adjustment).unwrap();
+    storage::save_insurance_fund(&mut h, fund_if).unwrap();
+    let users = [ALICE, BOB, CAROL, EVE, ADMIN];
+    let sum = |h: &mut InMemoryHost| -> i128 {
+        let mut s = storage::load_insurance_fund(h).unwrap() as i128;
+        for u in users {
+            let a = storage::load_account(h, u).unwrap();
+            let p = storage::load_position(h, u, PROBE).unwrap();
+            s += a.perp_wallet_balance as i128 + p.margin as i128 + p.v_quote_balance as i128;
+        }
+        s
+    };
+    let before = sum(&mut h);
+
+    h.now = T0 + 30;
+    let tick = updateIndexPriceCall { marketId: PROBE, indexPrice: low, timestamp: T0 + 30 };
+    let logs = ok_call(&mut h, ADMIN, tick.abi_encode(), "the oracle's sweep");
+    let liq: Vec<_> = decode_events::<Liquidation>(&logs).iter().map(|l| l.user).collect();
+    assert_eq!(liq, vec![EVE], "{what}");
+    let adls: Vec<_> = decode_events::<Adl>(&logs)
+        .iter()
+        .map(|a| (a.liquidatedUser, a.adlUser, a.qty, a.price))
+        .collect();
+    assert_eq!(adls, vec![(EVE, ALICE, m.a_max as u64, 1)], "{what}");
+    let paid = |u: Address| -> Vec<i128> {
+        let settled = decode_events::<FundingSettled>(&logs);
+        settled.iter().filter(|e| e.user == u).map(|e| e.amount as i128).collect()
+    };
+    let (pay_a, pay_e) = (paid(ALICE), paid(EVE));
+    assert_eq!(paid(CAROL), vec![], "{what}: CAROL is passed over");
+    assert_eq!(storage::load_position(&mut h, CAROL, PROBE).unwrap(), carol, "{what}");
+    assert_eq!((pay_a.len(), pay_e.len()), (1, 1), "{what}");
+    assert!(pay_e[0] <= -owes, "{what}");
+    for u in [ALICE, EVE] {
+        assert_eq!(storage::load_position(&mut h, u, PROBE).unwrap().amount, 0, "{what}: {u}");
+    }
+    // Both legs close at one price unit: each one's credit there, negated, is its shortfall.
+    let one = value_at(&m, 1, m.a_max);
+    let alice_short = -(m0 + pay_a[0] - cost + one);
+    let eve_short = -(eve.margin as i128 + pay_e[0] + eve.v_quote_balance as i128 - one);
+    assert!(alice_short > i64::MAX as i128 && eve_short > 0, "{what}");
+    let total = alice_short + eve_short;
+    assert!(total > u64::MAX as i128, "{what}: past u64 ({total})");
+    // `u64::MAX` first, against the fund; the rest against what is left of it (nothing).
+    let (changed, mut depleted) = absorbed_rows(fund_if, u64::MAX as i128);
+    let left = fund_if as i128 - (u64::MAX as i128).min(fund_if as i128);
+    let (more_changed, more_depleted) = absorbed_rows(left as u64, total - u64::MAX as i128);
+    assert!(more_changed.is_empty(), "{what}");
+    depleted.extend(more_depleted);
+    assert_eq!(fund_rows(&logs), (changed, depleted.clone()), "{what}");
+    assert_eq!(storage::load_insurance_fund(&mut h).unwrap(), 0, "{what}");
+    let moved = pay_a[0] + pay_e[0] + depleted.iter().sum::<i128>();
+    assert_eq!(sum(&mut h), before + moved, "{what}: only the funding and the bad debt move it");
+}
+
+/// **The sum is `u128`, absorbed in `u64` pieces**: on every market, against an empty fund (two
+/// `InsuranceFundDepleted` — `u64::MAX` and the rest), one of `2^63` and $1 and one of `u64::MAX`.
+/// On 23f200d6 the empty fund's run published `u64::MAX` alone and the custody sum moved 76.86e15
+/// µUSDC more than the funding and the bad debt on (6, 0).
+#[test]
+fn an_adl_whose_shortfalls_pass_u64_absorbs_them_in_pieces() {
+    for m in CREDIT_PAST_I64 {
+        for fund_if in [0, (1 << 63) + 1_000_000, u64::MAX] {
+            an_adl_past_u64(m, fund_if);
+        }
+    }
+}
