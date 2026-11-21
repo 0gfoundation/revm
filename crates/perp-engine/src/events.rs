@@ -87,6 +87,16 @@ pub(crate) fn emit_position_changed<H: PerpHost>(
 ///   (`amount > 0`) with `mark` above entry has `signedNotional > |vQuoteBalance|` and reports
 ///   positive; a short (`amount < 0`) has a negative `signedNotional` shrinking in magnitude as
 ///   the mark falls, so a falling mark reports positive there too.
+///
+/// # ⚠️ It can fail, and nearly every caller has already written
+///
+/// Both fields are checked `i128` arithmetic, and nearly every emit site runs after perp writes of
+/// its own path: the taker's row follows the wallet debit, the match flush interleaves the makers'
+/// rows with their order saves and deletes, the margin paths' and ADL's rows follow their position
+/// saves. An `Err` there is a commit-only #23 write-then-revert leak in a user's call, and the
+/// liquidation sweep's mid-apply panic inside an oracle update. Unreachable on a market whose
+/// decimals sum is 19 or less; reachable from 20 on large positions
+/// (`math::MAX_MARKET_DECIMALS_SUM`; known, not fixed).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_position_changed_at_mark<H: PerpHost>(
     context: &mut H,

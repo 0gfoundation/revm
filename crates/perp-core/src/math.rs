@@ -65,6 +65,16 @@ pub const DEFAULT_PRICE_BAND_BPS: u32 = 1_000;
 /// It bounds the DENOMINATOR only. The products that carry a `10^sum`-scaled value in `i128` (the
 /// funding numerator `amount · Δindex · 10^6`, the entry / bankruptcy price numerators
 /// `vQuote · 10^sum`) still overflow on large enough magnitudes, and the larger the sum, the sooner.
+///
+/// ⚠️ From a sum of 20, two of them are reachable on a position the Q7 size bound admits
+/// ([`position_fits_market`] values it in `u128`, twice the `i128` range): the entry-price
+/// numerator once `|vQuote| > i128::MAX / 10^sum`, and [`calc_value_i64`]'s `price · |amount| ·
+/// 10^6` at the mark. Both are computed by perp-engine's `PositionChanged` emit, which nearly
+/// every caller reaches AFTER perp writes of its own, so the `Err` is not a clean reject: in a
+/// user's call it is a commit-only #23 write-then-revert leak, and inside an oracle update's
+/// liquidation sweep it is the sweep's mid-apply panic (both reproduced 2026-11-21 at bd 18 +
+/// pd 8). At a sum of 19 or less neither is reachable. Known, not fixed: this bound is the owner's
+/// (2026-11-20).
 pub const MAX_MARKET_DECIMALS_SUM: u32 = 32;
 
 // `10^MAX_MARKET_DECIMALS_SUM · FUNDING_RATE_ONE` fits `i128`; one more decimal does not.
