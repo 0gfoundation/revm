@@ -559,8 +559,11 @@ fn run_adl_fills<H: PerpHost>(
     // regime) or when `maxPrice` held a long's price below its own (`isolated_adl_price`), and a
     // fallback-tier winner's under `BothSides`. Zero on every ordinary fill.
     // Absorbed once after the loop rather than per fill, so the fund takes one write and one event
-    // for the whole ADL.
-    let mut bad_debt: u64 = 0;
+    // for the whole ADL. Summed in `u128`: each shortfall is a `u64`, their sum need not be — a
+    // loser's and an ISOLATED fallback winner's can each pass `i64::MAX` since an insolvent close's
+    // credit is summed in `i128` (`apply_position_fill`). A saturating `u64` sum dropped the excess
+    // unrecorded (review 2026-11-21, round 3).
+    let mut bad_debt: u128 = 0;
 
     // Clean candidates first, then — only if the residual outlives them — the already-bankrupt
     // fallback tier. One loop, so the budget, the cancels and the event shape are shared; the only
@@ -775,9 +778,8 @@ fn run_adl_fills<H: PerpHost>(
             fill.quantity,
         )?;
         remaining -= fill.quantity;
-        bad_debt = bad_debt
-            .saturating_add(fill.loser_bad_debt)
-            .saturating_add(fill.winner_bad_debt);
+        // Two `u64`s per fill, at most `u32::MAX` fills (`budget`): far inside `u128`.
+        bad_debt += fill.loser_bad_debt as u128 + fill.winner_bad_debt as u128;
         *budget -= 1;
         did_any = true;
     }
@@ -805,13 +807,19 @@ fn run_adl_fills<H: PerpHost>(
 
     // The `LoserOnly` loser shortfall (`p_b == 0`, or a long's price held at `maxPrice`) and any
     // fallback-tier winner shortfall, absorbed ONCE for the whole ADL rather than per fill, so the
-    // fund takes one write and emits one row. Zero on every
+    // fund takes one write and one set of rows (one row up to `2^63`). Zero on every
     // fill accepted under `Forbid` (`adl_fill` reports bad debt only where `BadDebtPolicy` allows
     // it), and this is a QUOTE claim only: the position itself went to the winner, so Σ amount is
     // untouched. It is routed AFTER the loser's `clear_account_snapshot_mark` above on purpose — it
     // moves no wallet, so it cannot re-mark the loser, and the row reads as the fund absorbing, not
-    // as a balance change.
-    crate::risk::absorb_bad_debt_into_insurance_fund(context, market.market_id, bad_debt)?;
+    // as a balance change. In `u64` pieces (`InsuranceFundDepleted.badDebt` is one): a single
+    // absorption whenever the total fits, as always; past `u64::MAX`, one per piece.
+    let mut left = bad_debt;
+    while left > 0 {
+        let piece = left.min(u64::MAX as u128) as u64;
+        left -= piece as u128;
+        crate::risk::absorb_bad_debt_into_insurance_fund(context, market.market_id, piece)?;
+    }
 
     // ── reduce-only: ADL shrank (or flipped) the loser's position ────────────────────────────
     //
