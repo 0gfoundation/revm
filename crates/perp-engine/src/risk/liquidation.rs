@@ -32,9 +32,12 @@ pub(crate) enum LiquidationOutcome {
 /// becomes a skip instead of an `Err` the sweep would halt on.
 ///
 /// The equity itself must be representable too. `is_above_maintenance_margin` sums it in `i128`
-/// (so a MAKER's K9 check cannot fault on it), but the close that follows a `Some(false)` computes
-/// a liquidated position's parts in `i64`; a position whose equity leaves `i64` either way stays
-/// `Faulted` here, exactly as before that change.
+/// (so a MAKER's K9 check cannot fault on it), but the close that follows a `Some(false)` values
+/// a liquidated position in `i64` — the ADL price's residual equity at the mark
+/// (`risk::adl::isolated_adl_price`) — so a position whose equity leaves `i64` either way stays
+/// `Faulted` here, exactly as before that change. (The book leg's close credit no longer needs
+/// it: an ISOLATED insolvent close sums it in `i128`, `trading::settlement::apply_position_fill`,
+/// review 2026-11-21 round 2. Removing this gate needs that residual equity in `i128` as well.)
 fn isolated_maintenance_verdict(
     market: &Market,
     mark_price: u64,
