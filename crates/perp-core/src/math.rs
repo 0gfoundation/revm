@@ -377,8 +377,11 @@ pub fn position_value_fits_i64(
 /// verdict sums it in `i128`, [`is_above_maintenance_margin`]); its ENTRY BASIS after a lowering —
 /// a position opened at the old ceiling keeps its `vQuote`, and a later opening fill can push that
 /// past `i64` (refused like a K9 maker, or the taker's revert); and funding — a payment past `i64`
-/// needs more than 100% of the notional accrued unsettled (passed over, never settled, wherever
-/// another user's call reaches it).
+/// needs more than 100% of the notional accrued unsettled, but from a decimals sum of 14 the `i128`
+/// numerator `amount · Δindex · 10^6` of [`calc_funding_payment`] overflows first, once the EXACT
+/// payment passes `i128::MAX / 10^(sum + 6)` quote units (sum 17: ≈ $1.7B; sum 26: ≈ $1.70, which
+/// one 100 ppm epoch reaches on a ≈ $17k position) — either way passed over, never settled,
+/// wherever another user's call reaches it.
 #[inline]
 pub fn position_fits_market(market: &Market, mark_price: u64, amount: i64) -> bool {
     position_value_fits_i64(
