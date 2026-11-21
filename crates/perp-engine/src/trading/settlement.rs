@@ -3235,9 +3235,21 @@ pub(crate) fn apply_position_fill(
             .cumulative_realized_pnl
             .checked_add(realized_pnl)
             .ok_or_else(|| perp_err("settlement: cumulative realized PnL overflow"))?;
-        let settlement_credit = margin_release
-            .checked_add(realized_pnl)
-            .ok_or_else(|| perp_err("settlement: close credit overflow"))?;
+        // In `i128`: each term is an `i64`, their sum need not be. A credit the WALLET takes — any
+        // CROSSED close, a solvent ISOLATED one — must fit the `i64` wallet, and is refused here
+        // as it always was. An ISOLATED insolvent close never touches the wallet: its deficit
+        // `−credit` is drawn from the remaining margin, then bad debt — a `u64`, which holds it
+        // unless both terms are `i64::MIN` — so it settles past `i64` too. It gets there on an
+        // ISOLATED long at the Q7 edge whose funding debt took `|vQuote + margin|` past `i64`,
+        // closed through the book at a price worth less than `|credit| − 2^63`: the liquidation's
+        // book leg just above the maintenance verdict's own `i64` gate. Refusing it there, after
+        // the funding settlement and the cancels were written, was the oracle sweep's `panic!`
+        // and a `liquidate()` write-then-revert (review 2026-11-21, round 2).
+        let settlement_credit = margin_release as i128 + realized_pnl as i128;
+        let wallet_credit = || {
+            i64::try_from(settlement_credit)
+                .map_err(|_| perp_err("settlement: close credit overflow"))
+        };
         // Release the closed slice's margin out of the position regardless of PnL;
         // `pos.margin` now holds only the remaining (un-closed) margin.
         pos.margin = pos
@@ -3259,12 +3271,12 @@ pub(crate) fn apply_position_fill(
             //
             // Checked, not saturating: a saturated wallet would mint or burn silently.
             *wallet = wallet
-                .checked_add(settlement_credit)
+                .checked_add(wallet_credit()?)
                 .ok_or_else(|| perp_err("settlement: cross wallet overflow"))?;
         } else if settlement_credit >= 0 {
             // Solvent close: the closed slice's leftover collateral + profit
             // returns to the wallet.
-            *wallet = wallet.saturating_add(settlement_credit);
+            *wallet = wallet.saturating_add(wallet_credit()?);
         } else {
             // Insolvent close: the loss exceeds the closed slice's collateral.
             // ISOLATED MARGIN — do NOT touch the wallet. Draw the deficit from the
@@ -3277,7 +3289,8 @@ pub(crate) fn apply_position_fill(
             // debt has no collateral to draw, and the deficit is bad debt now — exactly what a full
             // close at this price would make it. Deepening the remainder's debt instead would hide
             // the shortfall from `adl_fill`'s bad-debt-free trial.
-            let deficit = settlement_credit.unsigned_abs();
+            let deficit = u64::try_from(-settlement_credit)
+                .map_err(|_| perp_err("settlement: close credit overflow"))?;
             let remaining_margin = pos.margin.max(0) as u64;
             let from_margin = deficit.min(remaining_margin);
             pos.margin = pos
@@ -3716,6 +3729,55 @@ mod isolated_margin_tests {
             check(abs, vq, m, close, closing_value);
         }
         assert!(in_debt > 100_000, "the debt domain must dominate: {in_debt}");
+    }
+
+    /// **An ISOLATED insolvent close settles a credit past `i64`** (review 2026-11-21, round 2).
+    /// The credit `margin_release + realized_pnl` is summed in `i128`; its deficit is drawn from
+    /// the remaining margin, then bad debt — a `u64`, here past `i64::MAX`. The shape is the
+    /// review's: a long bought for `i64::MAX` whose funding debt is 1% of that, sold for almost
+    /// nothing. A credit the WALLET would take is still refused past `i64` (a solvent close here;
+    /// a CROSSED close's is its realized PnL alone, an `i64` already).
+    #[test]
+    fn an_isolated_insolvent_close_credit_past_i64_is_bad_debt() {
+        let overflow = crate::errors::perp_err("settlement: close credit overflow");
+        // `(bad debt, realized PnL)` of closing `qty` of `p` for `value` (a SELL if `p` is long),
+        // with the position and wallet it leaves.
+        let close = |mut p: PerpPosition, qty: u64, value: u64| {
+            let mut wallet = 500i64;
+            let is_buy = p.amount < 0;
+            let req = OpeningMarginFunding::Requirement;
+            let outcome = apply_position_fill(&mut p, &mut wallet, qty, value, 0, 0, is_buy, req);
+            (outcome.map(|o| (o.bad_debt, o.realized_pnl)), p, wallet)
+        };
+        let debt = -(i64::MAX / 100);
+        let held = long(1_000, -i64::MAX, debt);
+        // The edge: sold for `v0` the credit is exactly `i64::MIN`, as `i64` always held it.
+        let v0 = (-1 - debt) as u64;
+        for (value, bad_debt) in [(v0, 1u64 << 63), (v0 - 1, (1u64 << 63) + 1)] {
+            let (outcome, p, wallet) = close(held.clone(), 1_000, value);
+            let realized = value as i64 - i64::MAX;
+            assert_eq!(outcome, Ok((bad_debt, realized)), "sold for {value}");
+            assert_eq!((p.amount, p.margin, p.v_quote_balance), (0, 0, 0));
+            assert_eq!(wallet, 500, "an isolated loss never reaches the wallet");
+        }
+        // Sold for 1: the whole credit, `−(i64::MAX + i64::MAX / 100 − 1)`.
+        let (outcome, _, _) = close(held.clone(), 1_000, 1);
+        assert_eq!(outcome, Ok((9_315_605_757_223_323_564, 1 - i64::MAX)));
+        // A partial close: the remainder keeps its own share of the debt (nothing to draw).
+        let (outcome, p, wallet) = close(held, 999, 1);
+        assert_eq!(outcome.map(|o| o.0), Ok(9_306_290_151_466_100_242));
+        assert_eq!((p.amount, p.margin, p.v_quote_balance), (1, debt / 1_000, -i64::MAX / 1_000));
+        assert_eq!(wallet, 500);
+        // The `u64` edge: both terms at `i64::MIN` is a deficit of `2^64`; one unit less fits.
+        let (outcome, _, _) = close(long(1, i64::MIN, i64::MIN + 1), 1, 0);
+        assert_eq!(outcome.map(|o| o.0), Ok(u64::MAX));
+        let (outcome, _, _) = close(long(1, i64::MIN, i64::MIN), 1, 0);
+        assert_eq!(outcome, Err(overflow.clone()));
+
+        // A SOLVENT close whose credit is past `i64::MAX` still refuses: the wallet would take it.
+        let short = PerpPosition { amount: -1_000, v_quote_balance: i64::MAX, ..long(0, 0, 0) };
+        let (outcome, _, _) = close(PerpPosition { margin: i64::MAX / 2, ..short }, 1_000, 1);
+        assert_eq!(outcome, Err(overflow));
     }
 }
 
