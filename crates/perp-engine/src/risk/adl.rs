@@ -301,7 +301,12 @@ fn isolated_adl_price(
     //
     //   * an insolvent LONG — its `p_b` sits ABOVE the mark, and above `maxPrice` once it is past
     //     it: a long whose entry basis sits above a `maxPrice` an `updateMarket` lowered since, or
-    //     one whose funding debt (a negative `margin`) lifted `p_b` past an entry near `maxPrice`;
+    //     one whose funding debt (a negative `margin`) lifted `p_b` past an entry near `maxPrice` —
+    //     on a position at the Q7 edge, past every price its value can be computed at once that
+    //     debt takes `|vQuote + margin|` past `i64`: `calc_bankruptcy_price` answers `u64::MAX`
+    //     (review 2026-11-21; its `Err` was the sweep's panic and a `liquidate()` write-then-
+    //     revert), always above `maxPrice` — the Q7 bound holds every open position's value there
+    //     in `i64`;
     //   * ANY residual, long or short, while the stored mark sits above a `maxPrice` an
     //     `updateMarket` has just lowered (the mark moves only on the next `updateIndexPrice`;
     //     `liquidate()` and `drainDeferredWork` run on the stored mark in between): a solvent one

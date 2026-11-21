@@ -533,8 +533,10 @@ fn charge_fee_and_check<H: PerpHost>(
 /// positive price exists (a long may then sell at any price; a short can buy back at none).
 ///
 /// TOTAL: an `i128` product that would overflow falls back to dividing first; a target outside
-/// `i64` saturates to the price bound it points at; an arithmetic failure returns the mark (the
-/// band clamp follows). A leg missing from `legs` — faulted — returns the mark too.
+/// `i64` saturates to the price bound it points at — and so does a long's target inside it whose
+/// price is past every one its value can be computed at (`calc_bankruptcy_price`'s `u64::MAX`,
+/// review 2026-11-21; it was the mark); an arithmetic failure returns the mark (the band clamp
+/// follows). A leg missing from `legs` — faulted — returns the mark too.
 fn mm_share_bankruptcy_price(
     market: &Market,
     pos: &PerpPosition,
