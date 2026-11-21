@@ -77,14 +77,16 @@ pub const DEFAULT_PRICE_BAND_BPS: u32 = 1_000;
 ///   `|payment| > i128::MAX / 10^sum = 1.70·10^20`, past `i64` anyway (×18.4). Breaks at 20.
 /// * The denominators `10^sum`: `10^18`. Break at 39.
 ///
-/// 18 is set by the bankruptcy row, the only product sized by TWO `i64` operands. At 19 its
-/// overflow becomes reachable — but only on a credit `|vQuote + margin| > i128::MAX / 10^19 ≈
-/// 1.7·10^19`, already past `i64`, which the function's own equity re-check ([`calc_value_i64`] at
-/// the price it found, narrowed to `i64`) refuses at 18 as well; so 19 would only change which
-/// error is reported. From 20 the entry price and both valuations overflow on positions the Q7
-/// bound ([`position_fits_market`]) admits — perp-engine computes the first two in
-/// `PositionChanged` AFTER perp writes of the emitting path: the leak and the sweep panic above —
-/// and the funding numerator on payments inside `i64`.
+/// 18 is set by the bankruptcy row, the only product sized by TWO `i64` operands: up to 18 its
+/// numerator fits every credit, so the function decides every position itself. That includes a
+/// LONG whose credit is past `i64` — a funding debt on a position at the Q7 edge, reachable at any
+/// sum (review 2026-11-21) — which gets `u64::MAX`, underwater at every price its value can be
+/// computed at, and which ADL holds at `maxPrice`. Were the bound 19, such a credit past
+/// `i128::MAX / 10^19 ≈ 1.7·10^19` would overflow the numerator FIRST: an `Err` where 18 answers —
+/// on the liquidation path, the oracle sweep's panic. From 20 the entry price and both valuations
+/// overflow on positions the Q7 bound ([`position_fits_market`]) admits — perp-engine computes the
+/// first two in `PositionChanged` AFTER perp writes of the emitting path: the leak and the sweep
+/// panic above — and the funding numerator on payments inside `i64`.
 pub const MAX_MARKET_DECIMALS_SUM: u32 = 18;
 
 // The list above, at `MAX_MARKET_DECIMALS_SUM`. Each row is the inequality that keeps its
@@ -1080,8 +1082,12 @@ pub fn calc_entry_price(
 /// maintenance-margin adjustment (equity == 0, not equity == maintenance). Returns 0 if
 /// `amount == 0`.
 ///
-/// **TOTAL: it never errors on a representable position, and 0 is also the answer whenever no
-/// positive bankruptcy price exists.** With `credit = vQuote + margin`, two states have none:
+/// **TOTAL on a listable market** (`base_decimals + price_decimals ≤`
+/// [`MAX_MARKET_DECIMALS_SUM`]) **for every position that can be insolvent at some price the
+/// engine can value it at** — the only `Err` left there is a SHORT whose zero-equity price, or its
+/// value, is past the representable range: solvent at every such price, so never an ADL loser (the
+/// cross MM-share price falls back to the mark on it). 0 is also the answer whenever no positive
+/// bankruptcy price exists. With `credit = vQuote + margin`, two states have none:
 ///
 /// * a SHORT with `credit < 0` — its equity `credit − |notional(P)|` falls with `P`, so it is
 ///   underwater at every price. Only a funding DEBT gets it there: `margin` must have gone
@@ -1090,10 +1096,26 @@ pub fn calc_entry_price(
 /// * a LONG with `credit > 0` — fully funded beyond its entry cost, solvent at every price
 ///   (equity `credit + notional(P) > 0` already at `P = 0`).
 ///
-/// Both used to fall through to a negative price and a `u64` conversion `Err`. Totality matters
-/// because the callers sit on the liquidation path, where an `Err` is a stuck position at best and,
-/// inside the oracle's sweep, a panic. (ADL only ever reaches the short case: on its insolvent
-/// branch a long's credit is below `−notional(mark) ≤ 0`.)
+/// Both used to fall through to a negative price and a `u64` conversion `Err`.
+///
+/// **`u64::MAX` is the answer for a LONG whose zero-equity price is past every price its value can
+/// be computed at**: its `P_b` is past `u64`, or `calc_value_i64(P_b, amount)` is past `i64` (at a
+/// listable pair the only way that call fails — the compile-time block at
+/// [`MAX_MARKET_DECIMALS_SUM`]). `P_b` is the SMALLEST price whose notional reaches `−credit`, so
+/// every lower price leaves the long underwater and no higher one has a representable value: it is
+/// underwater at every price the engine can value it at. A funding DEBT gets it there, on a
+/// position within that debt of the Q7 bound: bought at `maxPrice` to `|notional| ≈ i64::MAX`, a
+/// negative `margin` takes `|credit|` past `i64` (review 2026-11-21: this used to be the equity
+/// re-check's `Err` — at ADL the oracle sweep's panic, in `liquidate()` a commit-only #23 leak).
+/// The bound [`position_fits_market`] holds the value at `maxPrice` inside `i64`, so such a `P_b`
+/// is above `maxPrice`, where ADL holds every fill anyway (`perp_engine::risk::adl`).
+///
+/// Totality matters because the callers sit on the liquidation path, where an `Err` is a stuck
+/// position at best and, inside the oracle's sweep, a panic. ADL reaches the short's 0 and the
+/// long's `u64::MAX` (on its insolvent branch a long's credit is below `−notional(mark) ≤ 0`, so
+/// never the long's 0); the cross MM-share price takes the `u64::MAX` as the bound a long's target
+/// points at, as it does a target past `i64`. Past the listable sums nothing saturates: the
+/// numerator, `−credit · 10^sum`, overflows from 19 on a credit past `i128::MAX / 10^19`.
 ///
 /// Used by ADL to close a liquidated residual against opposite-side holders as a
 /// forced trade at `P_b`. Rounding is chosen so the LIQUIDATED position's equity at
@@ -1146,9 +1168,24 @@ pub fn calc_bankruptcy_price(
     // `−credit` is an integer, so a long's `notional(P_b) ≥ −credit` survives the floor and a
     // short's floored `|notional(P_b)|` stays `≤ credit`. So the first check below never nudges;
     // the nudge (long: price up, short: price down) is a defensive guard. Bounded, deterministic.
+    //
+    // A LONG's price only rises from here, so a price past `u64`, or one whose value is past `i64`,
+    // means no price with a representable value brings its equity to zero: `u64::MAX` (see the
+    // doc). Only at a listable pair, where `calc_value_i64` fails on nothing else.
+    let long_saturates = amount > 0
+        && base_decimals.saturating_add(price_decimals) <= MAX_MARKET_DECIMALS_SUM;
     for _ in 0..2 {
-        let p = u64::try_from(price).map_err(|_| perp_err("math: bankruptcy price exceeds u64"))?;
-        let eq = calc_value_i64(p, amount, base_decimals, price_decimals)?
+        let p = match u64::try_from(price) {
+            Ok(p) => p,
+            Err(_) if long_saturates => return Ok(u64::MAX),
+            Err(_) => return Err(perp_err("math: bankruptcy price exceeds u64")),
+        };
+        let notional = match calc_value_i64(p, amount, base_decimals, price_decimals) {
+            Ok(v) => v,
+            Err(_) if long_saturates => return Ok(u64::MAX),
+            Err(e) => return Err(e),
+        };
+        let eq = notional
             .checked_add(v_quote_balance)
             .and_then(|v| v.checked_add(margin))
             .ok_or_else(|| perp_err("math: bankruptcy equity overflow"))?;
@@ -1696,6 +1733,67 @@ mod bankruptcy_price_tests {
         assert_eq!(p_b, 10_500);
         assert_eq!(calc_position_equity(p_b, amount, vq, -50_000_000, 0, 2).unwrap(), 0);
         assert!(calc_position_equity(p_b - 1, amount, vq, -50_000_000, 0, 2).unwrap() < 0);
+    }
+
+    /// **A LONG whose zero-equity price is past every price its value can be computed at gets
+    /// `u64::MAX`** (review 2026-11-21) — not the equity re-check's
+    /// `Err("math: signed value exceeds i64")`, on the liquidation path the oracle sweep's panic.
+    ///
+    /// * The review's three positions: the largest the Q7 bound admits, bought at `maxPrice` (so
+    ///   its value there is at most `i64::MAX`), with a funding debt of 1% of the cost past its
+    ///   silo. Valued at `maxPrice` it is `Ok` and underwater; its credit is past `i64`.
+    /// * The rounding edge, `(6, 0)`, 9,223,372 units: the largest price whose value fits is
+    ///   1,000,000,003,995 (value 9,223,372,036,847,371,140). A credit of exactly minus that value
+    ///   is bankrupt there; one unit more needs 1,000,000,003,996, worth
+    ///   9,223,372,036,856,594,512 — past `i64` although the credit itself is not: `u64::MAX`.
+    /// * Past `u64`, `(18, 0)`, one base unit: a credit of −18,446,744 is bankrupt at
+    ///   18,446,744·10^12; −18,446,745 would need a price past `u64::MAX`: `u64::MAX`.
+    /// * Unchanged: a SHORT is never saturated (its unrepresentable price is a SOLVENT one), and
+    ///   past a listable decimals sum nothing is — `(10, 9)` refuses the review's first long.
+    #[test]
+    fn a_long_whose_credit_is_past_every_representable_value_gets_u64_max() {
+        for (amount, vq, margin, bd, pd, max_price) in [
+            (i64::MAX, -i64::MAX, -92_233_720_368_547_765i64, 18u32, 0u32, 1_000_000_000_000u64),
+            (
+                9_223_372,
+                -9_223_372_000_000_000_000,
+                -92_233_720_000_000_007,
+                6,
+                0,
+                1_000_000_000_000,
+            ),
+            (
+                9_223_372_036_854,
+                -9_223_372_036_854_000_000,
+                -92_233_720_368_540_001,
+                9,
+                9,
+                1_000_000_000_000_000_000,
+            ),
+        ] {
+            let at_max = calc_position_equity(max_price, amount, vq, margin, bd, pd).unwrap();
+            assert!(at_max < 0, "({bd}, {pd}): underwater at maxPrice");
+            assert!(vq as i128 + (margin as i128) < i64::MIN as i128, "({bd}, {pd})");
+            let p_b = calc_bankruptcy_price(amount, vq, margin, bd, pd);
+            assert_eq!(p_b.ok(), Some(u64::MAX), "({bd}, {pd})");
+        }
+
+        let a = 9_223_372i64;
+        let fits = 9_223_372_036_847_371_140i64;
+        assert_eq!(calc_value_i64(1_000_000_003_995, a, 6, 0).unwrap(), fits);
+        assert!(calc_value_i64(1_000_000_003_996, a, 6, 0).is_err());
+        assert_eq!(calc_bankruptcy_price(a, -fits, 0, 6, 0).unwrap(), 1_000_000_003_995);
+        assert_eq!(calc_bankruptcy_price(a, -fits, -1, 6, 0).unwrap(), u64::MAX);
+        assert_eq!(calc_bankruptcy_price(a, -i64::MAX, 0, 6, 0).unwrap(), u64::MAX);
+
+        let p = 18_446_744_000_000_000_000u64;
+        assert_eq!(calc_bankruptcy_price(1, -18_446_744, 0, 18, 0).unwrap(), p);
+        assert_eq!(calc_bankruptcy_price(1, -18_446_745, 0, 18, 0).unwrap(), u64::MAX);
+
+        let short = calc_bankruptcy_price(-1, i64::MAX, 0, 18, 0).unwrap_err();
+        assert!(short.to_string().contains("math: bankruptcy price exceeds u64"), "{short}");
+        let past = calc_bankruptcy_price(i64::MAX, -i64::MAX, -92_233_720_368_547_765, 10, 9);
+        assert!(past.is_err(), "{past:?}");
     }
 
     /// The property, over random positions carrying a random funding debt, both sides, many
@@ -2266,11 +2364,13 @@ mod decimals_sum_bound_tests {
     /// The bankruptcy price's numerator `−(vQuote + margin) · 10^sum` is the only scaled product
     /// sized by TWO `i64`s (`|credit| <= 2^64`), and the bound is where it stops being total. At
     /// every pair up to 18 even the widest credits — a long's `i64::MIN + i64::MIN`, a short's
-    /// `i64::MAX + i64::MAX` — get past it; they are refused LATER (the price's `u64`, or the
-    /// equity re-check's `i64` narrowing: such a credit is past `i64` itself). At every pair
-    /// summing to 19 the same inputs are the numerator's own overflow. And the largest position the
-    /// Q7 bound admits, bought at the market's ceiling with no margin, is bankrupt exactly at that
-    /// ceiling.
+    /// `i64::MAX + i64::MAX` — get past it, and the function decides them itself: such a credit is
+    /// past `i64`, so the LONG is underwater at every price its value can be computed at and gets
+    /// `u64::MAX` (review 2026-11-21), the SHORT (solvent below a price past `u64`, never insolvent
+    /// at a mark ADL could see) is refused by the price's `u64` or the equity re-check's `i64`. At
+    /// every pair summing to 19 the same inputs are the numerator's own overflow — for the long an
+    /// `Err` where 18 answers. And the largest position the Q7 bound admits, bought at the market's
+    /// ceiling with no margin, is bankrupt exactly at that ceiling.
     #[test]
     fn the_bound_is_the_bankruptcy_price_numerators_i128_edge() {
         assert_eq!(MAX_MARKET_DECIMALS_SUM, 18);
@@ -2285,7 +2385,11 @@ mod decimals_sum_bound_tests {
             for (bd, pd) in splits(sum) {
                 for (a, vq, m) in widest {
                     let r = calc_bankruptcy_price(a, vq, m, bd, pd);
-                    assert!(r.is_err() && !says(&r, OVERFLOW), "({bd}, {pd}) a {a}: {r:?}");
+                    if a > 0 {
+                        assert_eq!(r.as_ref().ok(), Some(&u64::MAX), "({bd}, {pd}) a {a}");
+                    } else {
+                        assert!(r.is_err() && !says(&r, OVERFLOW), "({bd}, {pd}) a {a}: {r:?}");
+                    }
                 }
             }
         }
