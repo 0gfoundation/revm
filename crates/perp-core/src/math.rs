@@ -2041,6 +2041,55 @@ mod funding_payment_tests {
         assert!(receiver_rounded > 10_000, "receiver: {receiver_rounded}");
         assert!(refused > 100, "refused: {refused}");
     }
+
+    /// [`MAX_MARKET_DECIMALS_SUM`] (32, owner decision 2026-11-20) is the denominator's `i128`
+    /// edge, pinned from both sides. Every pair summing to 32 settles: a 1.0-base-unit long at a $1
+    /// mark (`10^bd` base units, `10^pd` price units) over one epoch at 1 ppm (`Δ = mark · rate =
+    /// 10^pd`) owes exactly 1 µUSDC; at 1.5 ppm it owes 1.5 and pays 2, the short receives 1 (Q5).
+    /// Every pair past 32 refuses even a one-unit move of a one-unit position.
+    #[test]
+    fn the_decimals_sum_bound_is_the_denominators_i128_edge() {
+        assert_eq!(MAX_MARKET_DECIMALS_SUM, 32);
+        for (bd, pd) in [(16, 16), (18, 14), (14, 18)] {
+            assert_eq!(bd + pd, MAX_MARKET_DECIMALS_SUM);
+            let one_base = 10i64.pow(bd);
+            let one_ppm_at_1_usd = 10i128.pow(pd);
+            let pay = |amount: i64, delta: i128| calc_funding_payment(amount, delta, bd, pd);
+            assert_eq!(pay(one_base, one_ppm_at_1_usd).unwrap(), -1, "({bd}, {pd})");
+            assert_eq!(pay(-one_base, one_ppm_at_1_usd).unwrap(), 1, "({bd}, {pd})");
+            assert_eq!(pay(one_base, one_ppm_at_1_usd * 3 / 2).unwrap(), -2, "({bd}, {pd})");
+            assert_eq!(pay(-one_base, one_ppm_at_1_usd * 3 / 2).unwrap(), 1, "({bd}, {pd})");
+            assert_eq!(pay(one_base, 0).unwrap(), 0, "({bd}, {pd})");
+        }
+        for (bd, pd) in [(18, 15), (15, 18), (17, 16), (16, 17), (18, 18)] {
+            assert!(bd + pd > MAX_MARKET_DECIMALS_SUM);
+            let err = calc_funding_payment(1, 1, bd, pd).unwrap_err();
+            assert!(
+                err.to_string().contains("math: funding payment denominator overflow"),
+                "({bd}, {pd}): {err}"
+            );
+        }
+    }
+
+    /// ⚠️ At a sum of 32 the NUMERATOR is the narrow side: `amount · Δ · 10^6` must fit `i128`, so
+    /// `|amount · Δ| <= ⌊i128::MAX / 10^6⌋ ≈ 1.7·10^32` — a payment of at most about 1.7 µUSDC
+    /// (`|amount · Δ| / 10^32`) per settlement. The 1.0-base-unit long at a $1 mark above settles up
+    /// to `Δ = ⌊i128::MAX / 10^22⌋` (≈ 1.7 ppm, paying 2) and is refused one unit later, as a
+    /// numerator overflow. Pinned as found (2026-11-20), not as a design: each decimal below the
+    /// bound widens this tenfold (≈ $1.70 a settlement at a sum of 26, ≈ $1.7B at 17).
+    #[test]
+    fn at_the_decimals_sum_bound_the_numerator_caps_a_payment_near_two_micro_usdc() {
+        let (bd, pd) = (16, 16);
+        let one_base = 10i64.pow(bd);
+        let edge = i128::MAX / (one_base as i128 * 1_000_000);
+        assert_eq!(edge, 17_014_118_346_046_923);
+        assert_eq!(calc_funding_payment(one_base, edge, bd, pd).unwrap(), -2);
+        assert_eq!(calc_funding_payment(-one_base, edge, bd, pd).unwrap(), 1);
+        for (a, d) in [(one_base, edge + 1), (-one_base, edge + 1), (one_base, -(edge + 1))] {
+            let err = calc_funding_payment(a, d, bd, pd).unwrap_err();
+            assert!(err.to_string().contains("math: funding payment numerator overflow"), "{err}");
+        }
+    }
 }
 
 #[cfg(test)]
