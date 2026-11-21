@@ -115,7 +115,8 @@ fn store_market(ctx: &mut TestCtx, id: u64, bd: u32, pd: u32, mark: u64) {
 fn add_market_refuses_a_decimals_sum_past_18_and_writes_nothing() {
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
-    let past = [(10, 9), (9, 10), (18, 1), (1, 18), (18, 15), (15, 18), (17, 16), (16, 17), (18, 18)];
+    let past =
+        [(10, 9), (9, 10), (18, 1), (1, 18), (18, 15), (15, 18), (17, 16), (16, 17), (18, 18)];
     for (id, (bd, pd)) in past.into_iter().enumerate() {
         assert!(bd + pd > MAX_MARKET_DECIMALS_SUM);
         let id = 100 + id as u64;
@@ -142,8 +143,10 @@ fn add_market_accepts_a_decimals_sum_of_18_and_below() {
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
     assert_eq!(MAX_MARKET_DECIMALS_SUM, 18);
-    // At the bound, then the pairs the repo's markets use (provisioning, golden, fixtures, benches).
-    let pairs = [(9, 9), (18, 0), (0, 18), (10, 8), (8, 10), (8, 9), (5, 2), (3, 2), (0, 2), (0, 0)];
+    // At the bound, then the pairs the repo's markets use (provisioning, golden, fixtures,
+    // benches).
+    let pairs =
+        [(9, 9), (18, 0), (0, 18), (10, 8), (8, 10), (8, 9), (5, 2), (3, 2), (0, 2), (0, 0)];
     for (id, (bd, pd)) in pairs.into_iter().enumerate() {
         assert!(bd + pd <= MAX_MARKET_DECIMALS_SUM);
         let id = 100 + id as u64;

@@ -59,29 +59,35 @@ pub const DEFAULT_PRICE_BAND_BPS: u32 = 1_000;
 ///
 /// Five functions here scale a product by `10^sum`. At a sum of 18 each product fits its integer
 /// for EVERY value of the operands it is built from, or overflows only where the function's own
-/// narrowing refuses the result anyway — no `10^sum` scale is ever the FIRST thing to fail (the
-/// compile-time block below pins each row):
+/// narrowing refuses the result anyway — no `10^sum` scale is ever the FIRST thing to fail. Per
+/// path: the scaled product, its widest value at 18 against its limit, and the first sum that
+/// breaks it (each pinned by the compile-time block below):
 ///
-/// | path | the scaled product | at a sum of 18 | limit | first sum it breaks |
-/// |---|---|---|---|---|
-/// | [`calc_bankruptcy_price`] | `−(vQuote + margin) · 10^sum`, two `i64`s: at most `2^64 · 10^sum` | `≤ 1.84·10^37` | `i128::MAX ≈ 1.70·10^38` (×9.2) | **19** |
-/// | [`calc_entry_price`] | `−vQuote · 10^sum`: at most `2^63 · 10^sum` | `≤ 9.22·10^36` | `i128::MAX` (×18.4) | 20 |
-/// | [`calc_value_i64`] (mark valuation, uPnL, maintenance) | `price · abs(qty) · 10^6`: past `i128` means `abs(value) > i128::MAX / 10^sum` | `> 1.70·10^20`: past `i64` anyway | `i64::MAX ≈ 9.22·10^18` (×18.4) | 20 |
-/// | [`calc_value`] (fills, `addMarket`'s order-value check, the Q7 bound) | `price · qty · 10^6`: past `u128` means `value > u128::MAX / 10^sum` | `> 3.40·10^20`: past `u64` anyway | `u64::MAX ≈ 1.84·10^19` (×18.4) | 20 |
-/// | [`calc_funding_payment`] (its `10^6` pair cancelled) | `amount · Δindex`: past `i128` means `abs(payment) > i128::MAX / 10^sum` | `> 1.70·10^20`: past `i64` anyway | `i64::MAX` (×18.4) | 20 |
-/// | the denominators | `10^sum` | `10^18` | `i128::MAX` | 39 |
+/// * [`calc_bankruptcy_price`]: `−(vQuote + margin) · 10^sum` — two `i64`s, at most
+///   `2^64 · 10^sum` = `1.84·10^37` against `i128::MAX ≈ 1.70·10^38` (×9.2). Breaks at **19**.
+/// * [`calc_entry_price`]: `−vQuote · 10^sum`, at most `2^63 · 10^sum` = `9.22·10^36` (×18.4).
+///   Breaks at 20.
+/// * [`calc_value_i64`] (mark valuation, uPnL, maintenance): `price · |qty| · 10^6`. Past `i128`
+///   means `|value| > i128::MAX / 10^sum = 1.70·10^20`, past `i64::MAX ≈ 9.22·10^18` anyway
+///   (×18.4). Breaks at 20.
+/// * [`calc_value`] (fills, `addMarket`'s order-value check, the Q7 bound): `price · qty · 10^6`.
+///   Past `u128` means `value > u128::MAX / 10^sum = 3.40·10^20`, past `u64::MAX ≈ 1.84·10^19`
+///   anyway (×18.4). Breaks at 20.
+/// * [`calc_funding_payment`] (its `10^6` pair cancelled): `amount · Δindex`. Past `i128` means
+///   `|payment| > i128::MAX / 10^sum = 1.70·10^20`, past `i64` anyway (×18.4). Breaks at 20.
+/// * The denominators `10^sum`: `10^18`. Break at 39.
 ///
-/// 18 is the bankruptcy row: the only product sized by TWO `i64` operands. At 19 its overflow
-/// becomes reachable — but only on a credit `|vQuote + margin| > i128::MAX / 10^19 ≈ 1.7·10^19`,
-/// already past `i64`, which the function's own equity re-check ([`calc_value_i64`] at the price
-/// it found, narrowed to `i64`) refuses at 18 as well; so 19 would only change which error is
-/// reported. From 20 the entry price and both valuations overflow on positions the Q7 bound
-/// ([`position_fits_market`]) admits — perp-engine computes the first two in `PositionChanged`
-/// AFTER perp writes of the emitting path: the leak and the sweep panic above — and the funding
-/// numerator on payments inside `i64`.
+/// 18 is set by the bankruptcy row, the only product sized by TWO `i64` operands. At 19 its
+/// overflow becomes reachable — but only on a credit `|vQuote + margin| > i128::MAX / 10^19 ≈
+/// 1.7·10^19`, already past `i64`, which the function's own equity re-check ([`calc_value_i64`] at
+/// the price it found, narrowed to `i64`) refuses at 18 as well; so 19 would only change which
+/// error is reported. From 20 the entry price and both valuations overflow on positions the Q7
+/// bound ([`position_fits_market`]) admits — perp-engine computes the first two in
+/// `PositionChanged` AFTER perp writes of the emitting path: the leak and the sweep panic above —
+/// and the funding numerator on payments inside `i64`.
 pub const MAX_MARKET_DECIMALS_SUM: u32 = 18;
 
-// The table above, at `MAX_MARKET_DECIMALS_SUM`. Each row is the inequality that keeps its
+// The list above, at `MAX_MARKET_DECIMALS_SUM`. Each row is the inequality that keeps its
 // `10^sum` scale from being the first failure; the bankruptcy row is pinned from both sides.
 const _: () = {
     let scale = match 10i128.checked_pow(MAX_MARKET_DECIMALS_SUM) {
@@ -2118,31 +2124,36 @@ mod funding_payment_tests {
         i64::try_from(payment).map_err(|_| perp_err("math: funding payment exceeds i64"))
     }
 
-    /// `floor(−amount · Δ / 10^sum)` from the MAGNITUDE `|amount| · |Δ|` in `u128` (`None` past it):
-    /// a third, independent derivation, for the inputs where the old form overflowed.
+    /// `floor(−amount · Δ / 10^sum)` from the MAGNITUDE `|amount| · |Δ|` in `u128` (`None` past
+    /// it, or past `i128`): a third, independent derivation, for the inputs where the old form
+    /// overflowed.
     fn wide_floor(amount: i64, delta: i128, sum: u32) -> Option<i128> {
         let m = (amount.unsigned_abs() as u128).checked_mul(delta.unsigned_abs())?;
         let d = 10u128.pow(sum);
         let negative = (amount < 0) != (delta < 0) && m != 0;
         // −amount·Δ is ≤ 0 when amount·Δ ≥ 0: floor(−m / d) = −ceil(m / d).
-        let v = if negative { (m / d) as i128 } else { -(m.div_ceil(d) as i128) };
-        Some(v)
+        if negative {
+            i128::try_from(m / d).ok()
+        } else {
+            i128::try_from(m.div_ceil(d)).ok()?.checked_neg()
+        }
     }
 
-    /// Cancelling the `10^6` pair changes no result the old form produced. Over every split of every
-    /// decimals sum `0..=32` (the listable `0..=18` and the old `19..=32`) and a grid of amounts and
-    /// index moves — both signs, every magnitude from 0 to the type's edge, fixed and xorshift-drawn
-    /// — wherever the old form returned `Ok` the new one returns the SAME value. Where the old one
-    /// overflowed its numerator and the new one does not, the new value is the floor the wide `u128`
-    /// reference derives. And at a listable sum, a refusal by the new form is never its numerator's
-    /// alone: the exact payment is past `i64`.
+    /// Cancelling the `10^6` pair changes no result the old form produced. Over every split of
+    /// every decimals sum `0..=32` (the listable `0..=18` and the old `19..=32`) and a grid of
+    /// amounts and index moves — both signs, every magnitude from 0 to the type's edge, fixed and
+    /// xorshift-drawn — wherever the old form returned `Ok` the new one returns the SAME value.
+    /// Where the old one overflowed its numerator and the new one does not, the new value is the
+    /// floor the wide `u128` reference derives. And at a listable sum, a refusal by the new form is
+    /// never its numerator's alone: the exact payment is past `i64`.
     #[test]
     fn cancelling_the_10e6_pair_is_bit_identical_wherever_the_old_form_was_ok() {
         let mut amounts: Vec<i64> = vec![0, i64::MIN, i64::MIN + 1, i64::MAX, i64::MAX - 1];
         let mut deltas: Vec<i128> = vec![0, i128::MIN, i128::MIN + 1, i128::MAX, i128::MAX - 1];
         for k in 0..=18 {
             let t = 10i64.pow(k);
-            amounts.extend([t, -t, t + 1, -(t + 1), t - 1, -(t - 1), 3 * (t / 2) + 7, -(3 * (t / 2) + 7)]);
+            let odd = 3 * (t / 2) + 7;
+            amounts.extend([t, -t, t + 1, -(t + 1), t - 1, -(t - 1), odd, -odd]);
         }
         for k in 0..=38 {
             let t = 10i128.pow(k);
@@ -2159,10 +2170,13 @@ mod funding_payment_tests {
             let d = (((hi << 64) | lo) >> (127 - bits)) as i128;
             deltas.push(if next(&mut s) & 1 == 0 { d } else { -d });
         }
-        let (mut same, mut same_past_18, mut window, mut refused_past_i64) = (0u64, 0u64, 0u64, 0u64);
+        let (mut same, mut same_past_18) = (0u64, 0u64);
+        let (mut window, mut refused_past_i64) = (0u64, 0u64);
         for sum in 0..=32u32 {
-            // The formula sees `10^pd · 10^bd` only: the full grid on one split, a sample on the others.
-            for (n, (bd, pd)) in crate::math::decimals_sum_bound_tests::splits(sum).into_iter().enumerate() {
+            // The formula sees `10^pd · 10^bd` only: the full grid on one split, a sample on the
+            // others.
+            let splits = crate::math::decimals_sum_bound_tests::splits(sum);
+            for (n, (bd, pd)) in splits.into_iter().enumerate() {
                 for (i, &a) in amounts.iter().enumerate() {
                     for (j, &d) in deltas.iter().enumerate() {
                         if n > 0 && (i + j) % 16 != 0 {
@@ -2179,10 +2193,9 @@ mod funding_payment_tests {
                                 let old = old.to_string();
                                 if let Ok(p) = new {
                                     // Only the old form's own overflows can have hidden a value.
-                                    assert!(
-                                        old.contains("numerator overflow") || old.contains("denominator overflow"),
-                                        "({a}, {d}, {bd}, {pd}): old {old}, new {p}"
-                                    );
+                                    let hidden = old.contains("numerator overflow")
+                                        || old.contains("denominator overflow");
+                                    assert!(hidden, "({a}, {d}, {bd}, {pd}): old {old}, new {p}");
                                     if let Some(w) = wide_floor(a, d, sum) {
                                         assert_eq!(p as i128, w, "({a}, {d}, {bd}, {pd})");
                                     }
@@ -2192,15 +2205,18 @@ mod funding_payment_tests {
                         }
                         if sum <= MAX_MARKET_DECIMALS_SUM {
                             if let Err(e) = calc_funding_payment(a, d, bd, pd) {
-                                // Past i64 either way: an i128 overflow of `a · Δ` (or its negation)
-                                // is |a · Δ| ≥ 2^127, ≥ 1.7·10^20 µUSDC after `10^sum` — or the
-                                // payment itself, which the reference confirms when it fits.
+                                // Past i64 either way: an i128 overflow of `a · Δ` (or of its
+                                // negation) is |a · Δ| ≥ 2^127, ≥ 1.7·10^20 µUSDC after `10^sum`
+                                // — or the payment itself, which the reference confirms when it
+                                // fits.
                                 let e = e.to_string();
-                                let overflowed = (a as i128).checked_mul(d).and_then(i128::checked_neg).is_none();
+                                let product = (a as i128).checked_mul(d);
+                                let overflowed = product.and_then(i128::checked_neg).is_none();
+                                let past_i64 = wide_floor(a, d, sum)
+                                    .is_none_or(|w| i64::try_from(w).is_err());
                                 assert!(
                                     (e.contains("numerator overflow") && overflowed)
-                                        || (e.contains("exceeds i64")
-                                            && wide_floor(a, d, sum).is_none_or(|w| i64::try_from(w).is_err())),
+                                        || (e.contains("exceeds i64") && past_i64),
                                     "({a}, {d}, {bd}, {pd}): {e}"
                                 );
                                 refused_past_i64 += 1;
@@ -2239,8 +2255,9 @@ mod decimals_sum_bound_tests {
         matches!(r, Err(e) if e.to_string().contains(what))
     }
 
-    /// The largest `|amount|` the Q7 bound admits at `price` on a market of decimals sum `sum >= 6`:
-    /// `price · |amount| · 10^6 < (i64::MAX + 1) · 10^sum`, i.e. the value floors to `<= i64::MAX`.
+    /// The largest `|amount|` the Q7 bound admits at `price` on a market of decimals sum
+    /// `sum >= 6`: `price · |amount| · 10^6 < (i64::MAX + 1) · 10^sum`, i.e. the value floors to
+    /// `<= i64::MAX`.
     pub(super) fn q7_max_amount(price: u64, sum: u32) -> i64 {
         let cap = (1u128 << 63) * 10u128.pow(sum - 6) - 1;
         i64::try_from(cap / price as u128).unwrap_or(i64::MAX)
@@ -2249,10 +2266,11 @@ mod decimals_sum_bound_tests {
     /// The bankruptcy price's numerator `−(vQuote + margin) · 10^sum` is the only scaled product
     /// sized by TWO `i64`s (`|credit| <= 2^64`), and the bound is where it stops being total. At
     /// every pair up to 18 even the widest credits — a long's `i64::MIN + i64::MIN`, a short's
-    /// `i64::MAX + i64::MAX` — get past it; they are refused LATER (the price's `u64`, or the equity
-    /// re-check's `i64` narrowing: such a credit is past `i64` itself). At every pair summing to 19
-    /// the same inputs are the numerator's own overflow. And the largest position the Q7 bound
-    /// admits, bought at the market's ceiling with no margin, is bankrupt exactly at that ceiling.
+    /// `i64::MAX + i64::MAX` — get past it; they are refused LATER (the price's `u64`, or the
+    /// equity re-check's `i64` narrowing: such a credit is past `i64` itself). At every pair
+    /// summing to 19 the same inputs are the numerator's own overflow. And the largest position the
+    /// Q7 bound admits, bought at the market's ceiling with no margin, is bankrupt exactly at that
+    /// ceiling.
     #[test]
     fn the_bound_is_the_bankruptcy_price_numerators_i128_edge() {
         assert_eq!(MAX_MARKET_DECIMALS_SUM, 18);
@@ -2344,44 +2362,52 @@ mod decimals_sum_bound_tests {
                     for &q in &qtys {
                         let mag = q.unsigned_abs();
                         let exact = exact_value(p, mag, sum);
+                        let at = format!("({bd}, {pd}) {p} {q}");
                         // calc_value
                         match calc_value(p, mag, bd, pd) {
-                            Ok(v) => assert_eq!(Some(v as u128), exact, "({bd}, {pd}) {p} {mag}"),
+                            Ok(v) => assert_eq!(Some(v as u128), exact, "{at}"),
                             Err(e) => {
-                                assert!(exact.is_none_or(|x| x > u64::MAX as u128), "({bd}, {pd}) {p} {mag}: {e}");
-                                value_overflows += e.to_string().contains("value numerator overflow") as u32;
+                                let past = exact.is_none_or(|x| x > u64::MAX as u128);
+                                assert!(past, "{at}: {e}");
+                                let numerator = e.to_string().contains("value numerator overflow");
+                                value_overflows += numerator as u32;
                             }
                         }
                         // calc_value_i64 (truncates toward 0: the magnitude is `exact`)
                         match calc_value_i64(p, q, bd, pd) {
-                            Ok(v) => assert_eq!(Some(v.unsigned_abs() as u128), exact, "({bd}, {pd}) {p} {q}"),
+                            Ok(v) => assert_eq!(Some(v.unsigned_abs() as u128), exact, "{at}"),
                             Err(e) => {
                                 let edge = if q < 0 { 1u128 << 63 } else { i64::MAX as u128 };
-                                assert!(exact.is_none_or(|x| x > edge), "({bd}, {pd}) {p} {q}: {e}");
-                                signed_overflows += e.to_string().contains("signed value numerator overflow") as u32;
+                                assert!(exact.is_none_or(|x| x > edge), "{at}: {e}");
+                                let numerator = e.to_string().contains("numerator overflow");
+                                signed_overflows += numerator as u32;
                             }
                         }
                         // calc_entry_price: `−vQuote · 10^sum`, at the widest `vQuote` of each sign
                         for vq in [i64::MIN, i64::MAX] {
                             let r = calc_entry_price(q, vq, bd, pd);
-                            assert!(!says(&r, "entry price numerator overflow"), "({bd}, {pd}) {q} {vq}: {r:?}");
+                            let numerator = says(&r, "entry price numerator overflow");
+                            assert!(!numerator, "{at} {vq}: {r:?}");
                         }
                     }
                 }
             }
         }
         // The sweep reached both numerator overflows (each past range, as asserted above).
-        assert!(value_overflows > 100 && signed_overflows > 100, "{value_overflows} / {signed_overflows}");
+        assert!(value_overflows > 100, "{value_overflows}");
+        assert!(signed_overflows > 100, "{signed_overflows}");
 
         // At 20, `(10, 10)`: each numerator refuses an input whose result is in range.
         let (bd, pd) = (10, 10);
-        // $10^8 per unit, 5·10^14 units: worth 5·10^18 µUSDC (fits u64 and i64), numerator 5·10^38.
+        // 5·10^4 units at $10^8: worth 5·10^18 µUSDC (fits u64 and i64), numerator 5·10^38.
         let (p, q) = (1_000_000_000_000_000_000u64, 500_000_000_000_000u64);
         assert_eq!(exact_value(p, q, 20), Some(5_000_000_000_000_000_000));
+        const SIGNED: &str = "math: signed value numerator overflow";
         assert!(says(&calc_value(p, q, bd, pd), "math: value numerator overflow"));
-        assert!(says(&calc_value_i64(p, q as i64, bd, pd), "math: signed value numerator overflow"));
-        assert!(says(&calc_value_i64(p, -(q as i64), bd, pd), "math: signed value numerator overflow"));
-        // A long bought for `i64::MAX` µUSDC at $10^6 per unit: entry 10^16, numerator 9.2·10^38.
+        assert!(says(&calc_value_i64(p, q as i64, bd, pd), SIGNED));
+        assert!(says(&calc_value_i64(p, -(q as i64), bd, pd), SIGNED));
+        // A long of ≈ 922,337 units bought for `i64::MAX` µUSDC, at $10^7 a unit (raw 10^17):
+        // numerator 9.2·10^38. One decimal less, at 19, it fits.
         let r = calc_entry_price(9_223_372_036_854_775, -i64::MAX, bd, pd);
         assert!(says(&r, "math: entry price numerator overflow"), "{r:?}");
         assert!(calc_entry_price(9_223_372_036_854_775, -i64::MAX, 9, 10).is_ok());
