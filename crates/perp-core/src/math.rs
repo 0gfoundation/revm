@@ -51,6 +51,35 @@ pub const MAX_MAKER_REBATE_CEILING_PPM: u64 = 10_000;
 /// `price_band_bps` is left at `0`. 1_000 bps = ±10%.
 pub const DEFAULT_PRICE_BAND_BPS: u32 = 1_000;
 
+/// The largest `base_decimals + price_decimals` a market may have: `addMarket` refuses more
+/// (perp-engine `risk::market`, owner decision 2026-11-20), on top of its `<= 18` on each field.
+///
+/// [`calc_funding_payment`] divides by `10^price_decimals · 10^base_decimals · FUNDING_RATE_ONE`
+/// `= 10^(sum + 6)`, in `i128` (max ≈ 1.7·10^38). That fits at a sum of 32 and overflows from 33
+/// on — and then EVERY funding settlement on the market errors (`math: funding payment denominator
+/// overflow`) once its index moves; fills, margin changes and liquidations all settle funding
+/// first, so every account holding a position there would be stuck. It is the narrowest of the
+/// per-market scales: `calc_value` / `calc_value_i64` divide by `10^sum` alone (fits up to 38),
+/// and the entry / bankruptcy prices by `amount · 10^QUOTE_DECIMALS`.
+///
+/// It bounds the DENOMINATOR only. The products that carry a `10^sum`-scaled value in `i128` (the
+/// funding numerator `amount · Δindex · 10^6`, the entry / bankruptcy price numerators
+/// `vQuote · 10^sum`) still overflow on large enough magnitudes, and the larger the sum, the sooner.
+pub const MAX_MARKET_DECIMALS_SUM: u32 = 32;
+
+// `10^MAX_MARKET_DECIMALS_SUM · FUNDING_RATE_ONE` fits `i128`; one more decimal does not.
+const _: () = {
+    let fits = match 10i128.checked_pow(MAX_MARKET_DECIMALS_SUM) {
+        Some(p) => p.checked_mul(FUNDING_RATE_ONE as i128).is_some(),
+        None => false,
+    };
+    let one_more_fits = match 10i128.checked_pow(MAX_MARKET_DECIMALS_SUM + 1) {
+        Some(p) => p.checked_mul(FUNDING_RATE_ONE as i128).is_some(),
+        None => false,
+    };
+    assert!(fits && !one_more_fits, "the funding denominator's i128 edge");
+};
+
 // ── Book-derived index (closed external session) ──────────────────────────────
 //
 // When the external price feed has nothing to publish — a US-equity weekend, say — the index

@@ -470,6 +470,17 @@ fn validate_market_bounds(
     if price_decimals > 18 {
         return Err(perp_err(format!("{prefix}: priceDecimals must be <= 18")));
     }
+    // The funding payment divides by `10^(baseDecimals + priceDecimals + 6)` in i128
+    // (`math::calc_funding_payment`), which overflows from a sum of 33: every funding settlement on
+    // such a market would error once its index moves, and every account holding a position there
+    // would be stuck. Decimals are immutable, so on `updateMarket` this re-checks the stored pair
+    // and refuses only a market stored before the rule existed.
+    if base_decimals + price_decimals > crate::math::MAX_MARKET_DECIMALS_SUM {
+        return Err(perp_err(format!(
+            "{prefix}: baseDecimals + priceDecimals must be <= {}",
+            crate::math::MAX_MARKET_DECIMALS_SUM
+        )));
+    }
     if max_quantity > i64::MAX as u64 {
         return Err(perp_err(format!(
             "{prefix}: maxQuantity must be <= i64::MAX"
