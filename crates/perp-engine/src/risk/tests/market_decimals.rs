@@ -1,15 +1,21 @@
-//! A market's `baseDecimals + priceDecimals` is at most `math::MAX_MARKET_DECIMALS_SUM` = 18 (owner
-//! decision 2026-11-20, replacing the 32 of the same day), on top of the `<= 18` on each field. At 18
-//! every `10^sum`-scaled product the engine forms fits its integer or overflows only where the
-//! result is refused anyway (the table on the constant); past it the bankruptcy price's numerator
-//! can overflow, and from 20 the entry price and the valuations overflow on positions the Q7 bound
-//! admits — inside `PositionChanged`, after the emitting path's perp writes. Pinned from both sides:
-//! past 18 is refused write-free by `addMarket` (and by `updateMarket`, which re-checks the stored
-//! pair: decimals are immutable, so only a market stored before the rule can fail it), and 18 is
-//! accepted.
+//! A market's `baseDecimals + priceDecimals` is at most `math::MAX_MARKET_DECIMALS_SUM` = 18
+//! (owner decision 2026-11-20, replacing the 32 of the same day), on top of the `<= 18` on each
+//! field. At 18 every `10^sum`-scaled product the engine forms fits its integer or overflows only
+//! where the result is refused anyway (the table on the constant); past it the bankruptcy price's
+//! numerator can overflow, and from 20 the entry price and the valuations overflow on positions the
+//! Q7 bound admits — inside `PositionChanged`, after the emitting path's perp writes. Pinned from
+//! both sides: past 18 is refused write-free by `addMarket` (and by `updateMarket`, which
+//! re-checks the stored pair: decimals are immutable, so only a market stored before the rule can
+//! fail it), and 18 is accepted. Then the review's three probes of the 32 bound, ported to markets
+//! at 18 at the largest sizes the Q7 bound admits: funding settles, fills emit their rows, and the
+//! liquidation sweep completes.
 
 use super::*;
-use crate::interface::IPerpDex::{addMarketCall, updateMarketCall};
+use crate::interface::IPerpDex::{
+    addMarketCall, setMarginTypeCall, updateMarketCall, FundingSettled, Liquidation,
+    PositionChanged, Trade,
+};
+use crate::InMemoryHost;
 use crate::math::MAX_MARKET_DECIMALS_SUM;
 use crate::types::Market;
 use alloy_sol_types::SolError;
@@ -169,4 +175,312 @@ fn update_market_rechecks_the_stored_decimals_sum() {
     assert_eq!(reason(&out), decimals_sum_reject("updateMarket"));
     assert_eq!(ctx.perp_write_count(), writes, "a refused updateMarket wrote");
     assert_eq!(storage::load_market(&mut ctx, M19).unwrap().unwrap(), before);
+}
+
+// ── The review's probes, at a sum of 18 ─────────────────────────────────────────────────────────
+//
+// The independent review of the 32 bound reproduced three failures on an accepted `(18, 8)` market,
+// a sum of 26: A — one default 100 ppm funding epoch left a $20k long and short unable to settle
+// (`math: funding payment numerator overflow`); B — a fill's maker `PositionChanged` overflowed the
+// entry-price numerator AFTER the fill's perp writes (a commit-only #23 write-then-revert); C — the
+// oracle's liquidation sweep filled a maker into that window and panicked mid-apply. Here are the
+// same three scenarios on markets AT the bound, at the largest position the Q7 bound admits at the
+// market's `maxPrice`, on three splits of 18 — and they all go through. These are the regression
+// pins for "no window is reachable at 18". In a debug build a write-then-revert is itself a panic
+// (`run_perp_dex_call`'s commit-only tripwire), as is the sweep's mid-apply branch in any build.
+//
+// They run on `InMemoryHost`, as the review's probes did, with positions CROSSED unless a test sets
+// ISOLATED through `setMarginType`.
+
+const BOB: Address = address!("4000000000000000000000000000000000000002");
+const CAROL: Address = address!("4000000000000000000000000000000000000003");
+const DAVE: Address = address!("4000000000000000000000000000000000000004");
+/// The market the probes list.
+const PROBE: u64 = 7;
+const T0: u64 = 1_700_000_000;
+
+/// A market at the bound: `maxPrice` is the ceiling, `a_max` the largest `|amount|` the Q7 bound
+/// admits there (worth at most `i64::MAX` µUSDC at `maxPrice`).
+#[derive(Clone, Copy, Debug)]
+struct AtTheBound {
+    bd: u32,
+    pd: u32,
+    max_price: u64,
+    a_max: i64,
+}
+
+/// Three splits of 18, each at its extreme. `(18, 0)`, an ERC-20-style base: `i64::MAX` base units
+/// (9.22 tokens) at $10^12, worth EXACTLY `i64::MAX` µUSDC — the largest amount there is, at the
+/// largest price the bound admits for it. `(9, 9)`: 9,223.372036854 units at $10^9. `(0, 18)`:
+/// 1,024,819,115,206 units at $9, a raw price of `9·10^18` (`maxPrice` itself is held to
+/// `i64::MAX`).
+const AT_THE_BOUND: [AtTheBound; 3] = [
+    AtTheBound { bd: 18, pd: 0, max_price: 1_000_000_000_000, a_max: i64::MAX },
+    AtTheBound { bd: 9, pd: 9, max_price: 1_000_000_000_000_000_000, a_max: 9_223_372_036_854 },
+    AtTheBound { bd: 0, pd: 18, max_price: 9_000_000_000_000_000_000, a_max: 1_024_819_115_206 },
+];
+
+impl AtTheBound {
+    /// `price · qty` in µUSDC, floored — `calc_value`, recomputed in plain `i128` (the products
+    /// here stay below `10^37`).
+    fn value(&self, price: u64, qty: i64) -> i128 {
+        assert_eq!(self.bd + self.pd, 18);
+        price as i128 * qty.unsigned_abs() as i128 * 1_000_000 / 1_000_000_000_000_000_000
+    }
+
+    /// The entry price `|vQuote| · 10^18 / (|amount| · 10^6)`, floored.
+    fn entry(&self, v_quote: i128, amount: i64) -> u64 {
+        u64::try_from(v_quote.abs() * 1_000_000_000_000 / amount.unsigned_abs() as i128).unwrap()
+    }
+
+    /// Lists the market through `addMarket` (`maxQuantity` = `a_max`, the largest single order the
+    /// listing check admits at `maxPrice`), and checks `a_max` is the Q7 edge on the stored market.
+    fn list(&self, h: &mut InMemoryHost, mark: u64) {
+        storage::save_admin(h, ADMIN).unwrap();
+        let input = addMarketCall {
+            marketId: PROBE,
+            baseDecimals: self.bd,
+            priceDecimals: self.pd,
+            tickSize: 1,
+            stepSize: 1,
+            minQuantity: 1,
+            maxQuantity: self.a_max as u64,
+            maxPrice: self.max_price,
+            priceUpdateInterval: 15,
+            fundingInterval: 0,
+            interestRate: 0,
+            liquidationFeeRateBps: 0,
+            initialMarkPrice: mark,
+            priceBandBps: 0,
+        }
+        .abi_encode();
+        let out = run_perp_dex_call(&input, GAS, ADMIN, U256::ZERO, false, h).unwrap();
+        assert!(!out.reverted, "{self:?}: {}", reason(&out));
+        let market = storage::load_market(h, PROBE).unwrap().unwrap();
+        assert!(crate::math::position_fits_market(&market, mark, self.a_max), "{self:?}");
+        if self.a_max < i64::MAX {
+            assert!(!crate::math::position_fits_market(&market, mark, self.a_max + 1), "{self:?}");
+        }
+    }
+}
+
+fn fund(h: &mut InMemoryHost, user: Address, amount: u64) {
+    let mut acc = storage::load_account(h, user).unwrap();
+    acc.credit_perp(amount).unwrap();
+    storage::save_account(h, user, acc, AccountUpdateReason::Adjustment).unwrap();
+}
+
+/// One public call that must go through; returns the logs it emitted.
+fn ok_call(h: &mut InMemoryHost, who: Address, input: Vec<u8>, what: &str) -> Vec<primitives::Log> {
+    h.logs.clear();
+    let out = run_perp_dex_call(&input, GAS, who, U256::ZERO, false, h).unwrap();
+    assert!(!out.reverted, "{what}: {}", reason(&out));
+    core::mem::take(&mut h.logs)
+}
+
+fn leverage_3(h: &mut InMemoryHost, who: Address) {
+    ok_call(h, who, setLeverageCall { marketId: PROBE, leverage: 3 }.abi_encode(), "setLeverage");
+}
+
+/// A GTC limit order (`side` 0 buy, 1 sell).
+fn limit(
+    h: &mut InMemoryHost,
+    who: Address,
+    side: u8,
+    price: u64,
+    qty: i64,
+    what: &str,
+) -> Vec<primitives::Log> {
+    let input = placeOrderCall {
+        marketId: PROBE,
+        side,
+        price,
+        quantity: qty as u64,
+        orderType: 0,
+        tif: 0,
+        clientOrderId: Default::default(),
+        flags: 0,
+    }
+    .abi_encode();
+    ok_call(h, who, input, what)
+}
+
+/// The `PositionChanged` rows of `user` in `logs`.
+fn rows_of(logs: &[primitives::Log], user: Address) -> Vec<PositionChanged> {
+    decode_events::<PositionChanged>(logs).into_iter().filter(|r| r.user == user).collect()
+}
+
+/// Probe A at 18. Both sides open the largest position the Q7 bound admits, at `maxPrice`; ONE
+/// default funding epoch (100 ppm, premium 0: `Δindex = mark · 100`) passes. The old formula's
+/// numerator `a_max · Δ · 10^6` is past `i128` on every split (≈ 9.2·10^38) — the review's stuck
+/// state, at a payment near $922M rather than its $2. Now the ISOLATED long settles through
+/// `addPositionMargin` (`FundingSettled` −922,337,203,685,478 at `(18, 0)`: it owes …477.58 and
+/// pays the ceiling, Q5) and the CROSSED short through the closing fill as a maker (+…477), and
+/// both close flat.
+#[test]
+fn probe_a_at_18_the_largest_positions_settle_a_funding_epoch() {
+    for m in AT_THE_BOUND {
+        let mut h = InMemoryHost::new(T0);
+        m.list(&mut h, m.max_price);
+        for u in [ALICE, BOB] {
+            fund(&mut h, u, 4_000_000_000_000_000_000);
+            leverage_3(&mut h, u);
+        }
+        let isolated = setMarginTypeCall { marketId: PROBE, marginType: 1 }.abi_encode();
+        ok_call(&mut h, ALICE, isolated, "ALICE goes isolated");
+        limit(&mut h, BOB, 1, m.max_price, m.a_max, "BOB rests the short");
+        limit(&mut h, ALICE, 0, m.max_price, m.a_max, "ALICE takes the long");
+        let long = storage::load_position(&mut h, ALICE, PROBE).unwrap();
+        let cost = m.value(m.max_price, m.a_max);
+        assert_eq!((long.amount, long.v_quote_balance as i128), (m.a_max, -cost), "{m:?}");
+
+        let delta = m.max_price as i128 * 100;
+        let a_delta = m.a_max as i128 * delta;
+        assert!(a_delta.checked_mul(1_000_000).is_none(), "{m:?}: the old numerator fits");
+        storage::save_funding_state(
+            &mut h,
+            PROBE,
+            &FundingState {
+                last_funding_rate: 100,
+                next_funding_ts: 0,
+                cumulative_funding_index: delta,
+            },
+        )
+        .unwrap();
+        // floor(∓a·Δ / 10^18): the long pays the ceiling of what it owes, the short gets the floor.
+        let owed = a_delta / 1_000_000_000_000_000_000;
+        let exact = a_delta % 1_000_000_000_000_000_000 == 0;
+        let (pays, gets) = (-(owed + !exact as i128), owed);
+
+        let add = addPositionMarginCall { marketId: PROBE, amount: 1_000_000 }.abi_encode();
+        let logs = ok_call(&mut h, ALICE, add, "ALICE settles through addPositionMargin");
+        let settled = decode_events::<FundingSettled>(&logs);
+        assert_eq!(settled.len(), 1, "{m:?}");
+        assert_eq!((settled[0].user, settled[0].amount as i128), (ALICE, pays), "{m:?}");
+        let after = storage::load_position(&mut h, ALICE, PROBE).unwrap();
+        assert_eq!(after.margin as i128, long.margin as i128 + pays + 1_000_000, "{m:?}");
+        assert_eq!(after.last_funding_index, delta);
+
+        limit(&mut h, BOB, 0, m.max_price, m.a_max, "BOB rests the close");
+        let logs = limit(&mut h, ALICE, 1, m.max_price, m.a_max, "ALICE closes into it");
+        let settled = decode_events::<FundingSettled>(&logs);
+        assert_eq!(settled.len(), 1, "{m:?}: only BOB still had funding to settle");
+        assert_eq!((settled[0].user, settled[0].amount as i128), (BOB, gets), "{m:?}");
+        for u in [ALICE, BOB] {
+            assert_eq!(storage::load_position(&mut h, u, PROBE).unwrap().amount, 0, "{m:?}");
+        }
+        if m.bd == 18 {
+            assert_eq!((pays, gets), (-922_337_203_685_478, 922_337_203_685_477));
+        }
+    }
+}
+
+/// Probe B at 18. The mark sits 8% under `maxPrice`; ALICE buys `a_max` AT `maxPrice` in two fills
+/// against two resting sells of BOB — the second takes both to the Q7 edge, `|vQuote|` the largest
+/// the bound admits (`i64::MAX` at `(18, 0)`). Every fill emits both `PositionChanged` rows, with
+/// the entry price at `maxPrice` and the uPnL at the mark: the entry-price numerator
+/// `|vQuote| · 10^18` tops out at ≈ 9.2·10^36, and the mark valuation `mark · a_max · 10^6` below
+/// it.
+#[test]
+fn probe_b_at_18_fills_to_the_q7_edge_emit_their_position_rows() {
+    for m in AT_THE_BOUND {
+        let mut h = InMemoryHost::new(T0);
+        let mark = m.max_price / 100 * 92;
+        m.list(&mut h, mark);
+        for u in [ALICE, BOB] {
+            fund(&mut h, u, 5_000_000_000_000_000_000);
+            leverage_3(&mut h, u);
+        }
+        let (h1, h2) = (m.a_max / 2, m.a_max - m.a_max / 2);
+        limit(&mut h, BOB, 1, m.max_price, h1, "BOB rests the first sell");
+        limit(&mut h, BOB, 1, m.max_price, h2, "BOB rests the second sell");
+        let mut filled = 0i64;
+        let mut cost = 0i128;
+        for (i, q) in [h1, h2].into_iter().enumerate() {
+            let logs = limit(&mut h, ALICE, 0, m.max_price, q, "ALICE takes");
+            assert_eq!(decode_events::<Trade>(&logs).len(), 1, "{m:?} fill {i}");
+            filled += q;
+            cost += m.value(m.max_price, q);
+            for (user, sign) in [(ALICE, 1i64), (BOB, -1)] {
+                let rows = rows_of(&logs, user);
+                assert_eq!(rows.len(), 1, "{m:?} fill {i} {user}");
+                let r = &rows[0];
+                let want = (sign * filled, -(sign as i128) * cost);
+                assert_eq!((r.amount, r.vQuoteBalance as i128), want, "{m:?} fill {i}");
+                assert_eq!(r.entryPrice, m.entry(cost, filled), "{m:?} fill {i}");
+                assert_eq!(r.entryPrice, m.max_price, "{m:?} fill {i}: entry = the fill price");
+                let upnl = sign as i128 * (m.value(mark, filled) - cost);
+                assert_eq!(r.unrealizedProfit as i128, upnl, "{m:?} fill {i}");
+            }
+        }
+        assert_eq!(filled, m.a_max);
+        let pos = storage::load_position(&mut h, BOB, PROBE).unwrap();
+        assert_eq!((pos.amount, pos.v_quote_balance as i128), (-m.a_max, cost));
+        if m.bd == 18 {
+            assert_eq!(cost, i64::MAX as i128, "(18, 0): the largest vQuote there is");
+        }
+    }
+}
+
+/// Probe C at 18 — the review's sweep panic, at the largest sizes. BOB holds a CROSSED long of
+/// `a_max − a` bought at `maxPrice` (8.7% over the mark); ALICE a CROSSED 3x long of `a` (≈ 43% of
+/// `a_max`) at the mark, wallet 33.75% of its notional. The oracle drops 10% (ALICE stays healthy),
+/// BOB bids `a` 10% under the new mark, and the next tick (−12.2%) liquidates ALICE in the
+/// sweep: her close fills BOB's bid, taking BOB to EXACTLY the Q7 edge — `i64::MAX` base units at
+/// `(18, 0)` — with `|vQuote|` ≈ 8.2·10^18 (the review's `(18, 8)` sweep panicked at 1.74·10^12).
+/// The sweep completes: a `Liquidation` for ALICE, a `PositionChanged` for BOB with his averaged
+/// entry, ALICE flat.
+#[test]
+fn probe_c_at_18_the_sweep_fills_a_maker_to_the_q7_edge_and_completes() {
+    for m in AT_THE_BOUND {
+        let mut h = InMemoryHost::new(T0);
+        let mark0 = m.max_price / 100 * 92;
+        m.list(&mut h, mark0);
+        let a = m.a_max / 100 * 43;
+        let bob_first = m.a_max - a;
+        let alice_wallet = (m.value(mark0, a) * 3375 / 10_000) as u64;
+        fund(&mut h, ALICE, alice_wallet);
+        fund(&mut h, BOB, 6_000_000_000_000_000_000);
+        fund(&mut h, CAROL, 4_000_000_000_000_000_000);
+        fund(&mut h, DAVE, 4_000_000_000_000_000_000);
+        for u in [ALICE, BOB, CAROL, DAVE] {
+            leverage_3(&mut h, u);
+        }
+        limit(&mut h, CAROL, 1, m.max_price, bob_first, "CAROL rests");
+        limit(&mut h, BOB, 0, m.max_price, bob_first, "BOB takes the long");
+        limit(&mut h, DAVE, 1, mark0, a, "DAVE rests");
+        limit(&mut h, ALICE, 0, mark0, a, "ALICE takes the long");
+
+        let p1 = mark0 / 10 * 9;
+        h.now = T0 + 30;
+        let tick = updateIndexPriceCall { marketId: PROBE, indexPrice: p1, timestamp: T0 + 30 };
+        let input = tick.abi_encode();
+        let logs = ok_call(&mut h, ADMIN, input, "oracle −10%");
+        assert!(decode_events::<Liquidation>(&logs).is_empty(), "{m:?}: liquidated too early");
+        assert_eq!(storage::load_mark_price(&mut h, PROBE).unwrap(), p1, "{m:?}");
+        let bid = p1 / 10 * 9;
+        limit(&mut h, BOB, 0, bid, a, "BOB bids under the mark");
+
+        let p2 = p1 / 180 * 158;
+        h.now = T0 + 60;
+        let tick = updateIndexPriceCall { marketId: PROBE, indexPrice: p2, timestamp: T0 + 60 };
+        let input = tick.abi_encode();
+        let logs = ok_call(&mut h, ADMIN, input, "oracle −12.2%: the sweep");
+        let liq = decode_events::<Liquidation>(&logs);
+        assert_eq!(liq.len(), 1, "{m:?}");
+        assert_eq!((liq[0].user, liq[0].amount), (ALICE, a), "{m:?}");
+        assert_eq!(storage::load_position(&mut h, ALICE, PROBE).unwrap().amount, 0, "{m:?}");
+
+        let v_quote = m.value(m.max_price, bob_first) + m.value(bid, a);
+        let rows = rows_of(&logs, BOB);
+        let r = rows.last().unwrap_or_else(|| panic!("{m:?}: no BOB row"));
+        assert_eq!((r.amount, r.vQuoteBalance as i128), (m.a_max, -v_quote), "{m:?}");
+        assert_eq!(r.entryPrice, m.entry(v_quote, m.a_max), "{m:?}");
+        assert_eq!(r.unrealizedProfit as i128, m.value(p2, m.a_max) - v_quote, "{m:?}");
+        let pos = storage::load_position(&mut h, BOB, PROBE).unwrap();
+        assert_eq!((pos.amount, pos.v_quote_balance as i128), (m.a_max, -v_quote), "{m:?}");
+        if m.bd == 18 {
+            assert_eq!(v_quote, 8_212_822_503_008_819_151, "{m:?}");
+        }
+    }
 }
