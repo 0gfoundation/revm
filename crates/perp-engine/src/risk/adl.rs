@@ -606,6 +606,15 @@ fn run_adl_fills<H: PerpHost>(
             }
         }
         let mut winner_account = storage::load_account(context, winner)?;
+        // `Σ pos.margin` over the winner's OTHER markets, off the stored pair (the funding settle
+        // below moves only these copies; `save_position` folds the difference in): what the
+        // header after its fill adds to this market's margin (`adl_fill`'s header trial). One
+        // that does not fit is a header that cannot be formed — passed over, nothing written.
+        let Some(winner_other_market_margin) =
+            winner_account.total_position_margin.checked_sub(winner_pos.margin)
+        else {
+            continue;
+        };
         // ── TOTAL (J4): a winner whose pending funding cannot be settled is passed over ──────────
         //
         // The ranking put such a holder in the fallback tier (its effective margin is unknown), but
@@ -659,6 +668,7 @@ fn run_adl_fills<H: PerpHost>(
             // The fallback tier's floor for a CROSSED winner; the clean tier needs none (R5 above
             // already held the fill within its equity).
             if is_fallback { cross_e } else { None },
+            (loser_other_market_margin, winner_other_market_margin),
             bd,
             pd,
         ) else {
@@ -969,7 +979,7 @@ impl Eq for AdlRank {}
 /// flooring. Both legs use the SAME single-floored `calc_value(fill_price, take)`. Returns the
 /// the committed quantity and each participant's realized PnL, or `None` if no
 /// clean fill is possible near `take` — or no fill can be VALUED (a value past the integer
-/// widths: never an `Err`, this runs inside the liquidation sweep).
+/// widths: never an `Err`, this runs inside the liquidation sweep), its account headers included.
 struct AdlFillOutcome {
     quantity: u64,
     loser_realized_pnl: i64,
@@ -1027,9 +1037,13 @@ fn adl_fill(
     policy: BadDebtPolicy,
     // A CROSSED winner in the FALLBACK tier: its account's `E` before this fill (see below).
     winner_cross_e: Option<i128>,
+    // `Σ pos.margin` over each party's OTHER markets, `(loser, winner)`: its account header's
+    // complement to this market's margin (see the header trial below).
+    other_market_margin: (i64, i64),
     bd: u32,
     pd: u32,
 ) -> Option<AdlFillOutcome> {
+    use crate::margin::view::total_wallet_balance;
     use crate::trading::{apply_position_fill, OpeningMarginFunding};
     let floor = take.saturating_sub(4); // try take, take-1, .., take-4 (dust is <=1-2)
     let mut t = take;
@@ -1099,6 +1113,18 @@ fn adl_fill(
                 winner_bad_debt = winner_bad_debt.checked_add(cover as u64)?;
             }
         }
+        // ── TOTAL (J4): both account headers the fill publishes must fit an `i64` ────────────────
+        //
+        // `cw + Σ pos.margin` (`margin::view::total_wallet_balance`, the one place it is summed):
+        // the loser's off these working copies (`wallet_balances_from_parts` in the fill loop),
+        // the winner's off the store its writes make current (`publish_account_snapshot_now`).
+        // Both are formed AFTER the winner's writes, so one past `i64` was the sweep's `panic!`:
+        // a winner whose solvent close credit took its wallet plus its other silos past it
+        // (review 2026-11-21, round 3; the loser's on the same terms). Held on the trial, as the
+        // maker fill's is: a fill either header cannot carry is a fill that cannot be made.
+        let (loser_other, winner_other) = other_market_margin;
+        total_wallet_balance(lw, loser_other, lp.margin).ok()?;
+        total_wallet_balance(ww, winner_other, wp.margin).ok()?;
         if policy.accepts(loser_outcome.bad_debt, winner_bad_debt) {
             *loser_pos = lp;
             *loser_wallet = lw;
@@ -1320,5 +1346,64 @@ mod adl_rank_tests {
             }
         }
         assert!(fast_paths > 100_000, "the fast path was exercised ({fast_paths})");
+    }
+}
+
+#[cfg(test)]
+mod adl_fill_header_tests {
+    use super::{adl_fill, BadDebtPolicy};
+    use crate::types::{MarginType, PerpPosition};
+
+    /// ISOLATED `(amount, vQuote, margin)` at `bd = 0`, `pd = 2`.
+    fn iso(amount: i64, v_quote_balance: i64, margin: i64) -> PerpPosition {
+        PerpPosition {
+            amount,
+            v_quote_balance,
+            margin,
+            leverage: 2,
+            margin_type: MarginType::Isolated.code(),
+            ..PerpPosition::default()
+        }
+    }
+
+    const SILO: i64 = 500_000_000;
+
+    /// ALICE's long against KEEPER's short, 10 @ $100 on a $500 silo each, ADL'd whole at the $100
+    /// mark (`Forbid`): each leg's close credit is its silo, back to its wallet. The wallets after
+    /// it, or `None` where `adl_fill` refuses the fill.
+    fn fill(loser_wallet: i64, winner_wallet: i64, other: (i64, i64)) -> Option<(i64, i64)> {
+        let mut lp = iso(10, -1_000_000_000, SILO);
+        let mut wp = iso(-10, 1_000_000_000, SILO);
+        let (mut lw, mut ww) = (loser_wallet, winner_wallet);
+        let policy = BadDebtPolicy::Forbid;
+        let outcome = adl_fill(
+            &mut lp, &mut lw, false, &mut wp, &mut ww, true, 10, 10_000, 10_000, policy, None,
+            other, 0, 2,
+        )?;
+        assert_eq!((outcome.quantity, lp.amount, wp.amount), (10, 0, 0));
+        Some((lw, ww))
+    }
+
+    /// **A fill whose account header would pass `i64` cannot be made** (review 2026-11-21, round
+    /// 3). The header `cw + Σ pos.margin` is formed after the winner's writes, so the trial holds
+    /// both parties' to an `i64` — at the edge exactly, the wallet itself still inside it.
+    #[test]
+    fn a_fill_whose_account_header_would_pass_i64_cannot_be_made() {
+        let other = 1_000;
+        let edge = i64::MAX - SILO - other;
+        // The winner: its wallet takes its silo, beside `other` in its other markets.
+        assert_eq!(fill(0, edge, (0, other)), Some((SILO, i64::MAX - other)));
+        assert_eq!(fill(0, edge + 1, (0, other)), None);
+        // The loser, on the same terms.
+        assert_eq!(fill(edge, 0, (other, 0)), Some((i64::MAX - other, SILO)));
+        assert_eq!(fill(edge + 1, 0, (other, 0)), None);
+        // One unit less in the other markets is the unit of room.
+        assert_eq!(fill(0, edge + 1, (0, other - 1)), Some((SILO, i64::MAX - other + 1)));
+        // The other markets' margin alone takes it past.
+        assert_eq!(fill(0, 0, (0, i64::MAX)), None);
+        // Not this check's: with nothing in the other markets the header is the wallet, and a
+        // solvent isolated credit SATURATES it (`apply_position_fill`) — a known silent burn of
+        // the excess, left as it is (review 2026-11-21, round 3, recorded only).
+        assert_eq!(fill(0, i64::MAX, (0, 0)), Some((SILO, i64::MAX)));
     }
 }
