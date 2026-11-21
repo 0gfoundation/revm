@@ -587,9 +587,11 @@ impl<'de> Deserialize<'de> for MarginTiers {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Market {
     pub market_id: u64,
-    /// Decimal places for the base asset (e.g. 8 for BTC).
+    /// Decimal places for the base asset (e.g. 8 for BTC). At most 18, and at most
+    /// [`crate::math::MAX_MARKET_DECIMALS_SUM`] (32) together with `price_decimals` (`addMarket`).
     pub base_decimals: u32,
     /// Decimal places for price representation (e.g. 2 for BTC at $0.01 precision, 18 for meme coins).
+    /// At most 18; see `base_decimals` for the bound on the two together.
     #[serde(default)]
     pub price_decimals: u32,
     /// Minimum price increment (price_decimals fixed-point units).

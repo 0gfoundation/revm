@@ -710,6 +710,13 @@ sol! {
         ///
         /// `priceUpdateInterval` (> 0) and `fundingInterval` (0 = funding off, else a multiple of
         /// `priceUpdateInterval`) are each at most one year, 31,536,000 s; `updateMarket` too.
+        ///
+        /// `baseDecimals` and `priceDecimals` are each at most 18, and together at most 32 —
+        /// reverts `addMarket: baseDecimals + priceDecimals must be <= 32`, nothing written. Every
+        /// funding payment is divided by `10^(baseDecimals + priceDecimals + 6)` in int128, which a
+        /// sum of 33 overflows: every settlement on such a market would revert once its funding
+        /// index moved, and fills, margin changes and liquidations all settle funding first. Both
+        /// are fixed for the market's lifetime.
         function addMarket(uint64 marketId, uint32 baseDecimals, uint32 priceDecimals, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps, uint64 initialMarkPrice, uint32 priceBandBps) external;
         /// Update mutable market parameters (tick/step/quantity/price limits, active flag, and funding config).
         /// `active = false` refuses every new order; conditional orders then neither fire nor
@@ -717,7 +724,8 @@ sol! {
         /// spent — the first oracle tick after reactivation re-tests them all at its own mark, as
         /// for any untriggered conditional (NOT latched). Oracle ticks, funding, the band GC and
         /// liquidations keep running while inactive.
-        /// baseDecimals and priceDecimals cannot be changed after creation.
+        /// baseDecimals and priceDecimals cannot be changed after creation (the bounds `addMarket`
+        /// lists are re-checked on the stored pair, which only a market stored before them can fail).
         /// `liquidationFeeRateBps`: a rate on the NOTIONAL closed (⚠️ ABI CHANGE, cross P3 — see
         /// `addMarket`).
         ///
