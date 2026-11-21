@@ -5861,8 +5861,7 @@ mod cross_liquidation_spec;
 #[cfg(test)]
 mod oracle_timestamp;
 
-/// `baseDecimals + priceDecimals <= 32` (`math::MAX_MARKET_DECIMALS_SUM`, owner decision
-/// 2026-11-20): `addMarket` / `updateMarket` refusals, the accepted bound, and funding settling at
-/// it through a public call.
+/// `baseDecimals + priceDecimals <= 18` (`math::MAX_MARKET_DECIMALS_SUM`, owner decision
+/// 2026-11-20): `addMarket` / `updateMarket` refusals and the accepted bound.
 #[cfg(test)]
 mod market_decimals;

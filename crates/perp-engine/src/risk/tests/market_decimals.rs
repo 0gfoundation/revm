@@ -1,25 +1,24 @@
-//! A market's `baseDecimals + priceDecimals` is at most `math::MAX_MARKET_DECIMALS_SUM` = 32 (owner
-//! decision 2026-11-20), on top of the `<= 18` on each field. From 33 on, the funding payment's
-//! denominator `10^(bd + pd + 6)` no longer fits `i128`, so every funding settlement on the market
-//! errors once its index moves — and fills, margin changes and liquidations all settle funding
-//! first. Pinned from both sides: past 32 is refused write-free by `addMarket` (and by
-//! `updateMarket`, which re-checks the stored pair: decimals are immutable, so only a market stored
-//! before the rule can fail it), 32 is accepted, and a 32 market settles a funding payment through
-//! a public call while a 33 one cannot.
+//! A market's `baseDecimals + priceDecimals` is at most `math::MAX_MARKET_DECIMALS_SUM` = 18 (owner
+//! decision 2026-11-20, replacing the 32 of the same day), on top of the `<= 18` on each field. At 18
+//! every `10^sum`-scaled product the engine forms fits its integer or overflows only where the
+//! result is refused anyway (the table on the constant); past it the bankruptcy price's numerator
+//! can overflow, and from 20 the entry price and the valuations overflow on positions the Q7 bound
+//! admits — inside `PositionChanged`, after the emitting path's perp writes. Pinned from both sides:
+//! past 18 is refused write-free by `addMarket` (and by `updateMarket`, which re-checks the stored
+//! pair: decimals are immutable, so only a market stored before the rule can fail it), and 18 is
+//! accepted.
 
 use super::*;
-use crate::interface::IPerpDex::{addMarketCall, updateMarketCall, FundingSettled};
+use crate::interface::IPerpDex::{addMarketCall, updateMarketCall};
 use crate::math::MAX_MARKET_DECIMALS_SUM;
 use crate::types::Market;
 use alloy_sol_types::SolError;
 
 const GAS: u64 = 30_000_000;
-/// A market at the bound, `(16, 16)`.
-const M32: u64 = 32;
-/// A market one decimal past it, `(17, 16)` — stored directly, as only a pre-rule chain could hold.
-const M33: u64 = 33;
-/// $1.00 at `priceDecimals = 16`; also one 1 ppm epoch's `Δindex` there (`mark · rate`).
-const ONE_USD_PD16: u64 = 10_000_000_000_000_000;
+/// A market at the bound, `(9, 9)`.
+const M18: u64 = 18;
+/// A market one decimal past it, `(10, 9)` — stored directly, as only a pre-rule chain could hold.
+const M19: u64 = 19;
 
 /// The new refusal, under `prefix` (`addMarket` / `updateMarket`).
 fn decimals_sum_reject(prefix: &str) -> String {
@@ -31,9 +30,8 @@ fn reason(out: &crate::PerpOutput) -> String {
 }
 
 /// `addMarket(id, bd, pd)` through the call shell: a $1 mark at a $2 `maxPrice` and one base unit
-/// of `maxQuantity` at the market's own decimals — the largest order is $2, which the `u128`
-/// `maxPrice · maxQuantity · 10^6` check admits at any sum up to 32 (at 32 it stops near $3.40).
-/// A field past 18 saturates `maxPrice`; that call is refused before it is read.
+/// of `maxQuantity` at the market's own decimals — the largest order is $2. A field past 18
+/// saturates `maxPrice`; that call is refused before it is read.
 fn add_market(ctx: &mut TestCtx, id: u64, bd: u32, pd: u32) -> crate::PerpOutput {
     let usd = 10u64.pow(pd);
     let input = addMarketCall {
@@ -77,7 +75,7 @@ fn update_market(ctx: &mut TestCtx, id: u64) -> crate::PerpOutput {
 }
 
 /// A market written straight to storage, bypassing `addMarket`'s checks — the only way a sum past
-/// 32 can exist.
+/// 18 can exist.
 fn store_market(ctx: &mut TestCtx, id: u64, bd: u32, pd: u32, mark: u64) {
     storage::save_market(
         ctx,
@@ -108,10 +106,12 @@ fn store_market(ctx: &mut TestCtx, id: u64, bd: u32, pd: u32, mark: u64) {
 }
 
 #[test]
-fn add_market_refuses_a_decimals_sum_past_32_and_writes_nothing() {
+fn add_market_refuses_a_decimals_sum_past_18_and_writes_nothing() {
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
-    for (id, (bd, pd)) in [(18, 15), (15, 18), (17, 16), (16, 17), (18, 18)].into_iter().enumerate() {
+    let past = [(10, 9), (9, 10), (18, 1), (1, 18), (18, 15), (15, 18), (17, 16), (16, 17), (18, 18)];
+    for (id, (bd, pd)) in past.into_iter().enumerate() {
+        assert!(bd + pd > MAX_MARKET_DECIMALS_SUM);
         let id = 100 + id as u64;
         let _ = JournalTr::take_logs(ctx.journal_mut());
         let writes = ctx.perp_write_count();
@@ -132,11 +132,14 @@ fn add_market_refuses_a_decimals_sum_past_32_and_writes_nothing() {
 }
 
 #[test]
-fn add_market_accepts_a_decimals_sum_of_32() {
+fn add_market_accepts_a_decimals_sum_of_18_and_below() {
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
-    for (id, (bd, pd)) in [(16, 16), (18, 14), (14, 18)].into_iter().enumerate() {
-        assert_eq!(bd + pd, MAX_MARKET_DECIMALS_SUM);
+    assert_eq!(MAX_MARKET_DECIMALS_SUM, 18);
+    // At the bound, then the pairs the repo's markets use (provisioning, golden, fixtures, benches).
+    let pairs = [(9, 9), (18, 0), (0, 18), (10, 8), (8, 10), (8, 9), (5, 2), (3, 2), (0, 2), (0, 0)];
+    for (id, (bd, pd)) in pairs.into_iter().enumerate() {
+        assert!(bd + pd <= MAX_MARKET_DECIMALS_SUM);
         let id = 100 + id as u64;
         let out = add_market(&mut ctx, id, bd, pd);
         assert!(!out.reverted, "({bd}, {pd}) refused: {}", reason(&out));
@@ -146,112 +149,24 @@ fn add_market_accepts_a_decimals_sum_of_32() {
 }
 
 /// `updateMarket` takes no decimals (they are immutable after `addMarket`), but it shares
-/// `validate_market_bounds`, so it re-checks the STORED pair: a market at 32 updates, one stored at
-/// 33 — which only a chain from before the rule could hold — is refused write-free with the
+/// `validate_market_bounds`, so it re-checks the STORED pair: a market at 18 updates, one stored at
+/// 19 — which only a chain from before the rule could hold — is refused write-free with the
 /// `updateMarket` prefix.
 #[test]
 fn update_market_rechecks_the_stored_decimals_sum() {
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
-    store_market(&mut ctx, M32, 16, 16, 500_000);
-    store_market(&mut ctx, M33, 17, 16, 500_000);
+    store_market(&mut ctx, M18, 9, 9, 500_000);
+    store_market(&mut ctx, M19, 10, 9, 500_000);
 
-    let out = update_market(&mut ctx, M32);
-    assert!(!out.reverted, "a 32 market must update: {}", reason(&out));
+    let out = update_market(&mut ctx, M18);
+    assert!(!out.reverted, "an 18 market must update: {}", reason(&out));
 
     let writes = ctx.perp_write_count();
-    let before = storage::load_market(&mut ctx, M33).unwrap().unwrap();
-    let out = update_market(&mut ctx, M33);
-    assert!(out.reverted, "a stored 33 market updated");
+    let before = storage::load_market(&mut ctx, M19).unwrap().unwrap();
+    let out = update_market(&mut ctx, M19);
+    assert!(out.reverted, "a stored 19 market updated");
     assert_eq!(reason(&out), decimals_sum_reject("updateMarket"));
     assert_eq!(ctx.perp_write_count(), writes, "a refused updateMarket wrote");
-    assert_eq!(storage::load_market(&mut ctx, M33).unwrap().unwrap(), before);
-}
-
-/// ALICE: wallet $10 and an ISOLATED long of `amount` with entry basis `v_quote` and a $1 silo,
-/// on `market`.
-fn seed_alice_long(ctx: &mut TestCtx, market: u64, amount: i64, v_quote: i64) {
-    storage::save_account(
-        ctx,
-        ALICE,
-        UserAccount { perp_wallet_balance: 10_000_000, ..UserAccount::default() },
-        AccountUpdateReason::Adjustment,
-    )
-    .unwrap();
-    storage::save_position(
-        ctx,
-        ALICE,
-        market,
-        &PerpPosition {
-            amount,
-            v_quote_balance: v_quote,
-            margin: 1_000_000,
-            leverage: 1,
-            ..crate::margin::margin_type::never_set_position()
-        },
-        AccountUpdateReason::Adjustment,
-    )
-    .unwrap();
-}
-
-/// One epoch at 1 ppm and a $1 mark: `Δindex = mark · rate = 10^16`.
-fn move_funding_index(ctx: &mut TestCtx, market: u64) {
-    storage::save_funding_state(
-        ctx,
-        market,
-        &FundingState {
-            last_funding_rate: 1,
-            next_funding_ts: 0,
-            cumulative_funding_index: ONE_USD_PD16 as i128,
-        },
-    )
-    .unwrap();
-}
-
-fn add_alice_margin(ctx: &mut TestCtx, market: u64, amount: u64) -> crate::PerpOutput {
-    let input = addPositionMarginCall { marketId: market, amount }.abi_encode();
-    run_perp_dex_call(&input, GAS, ALICE, U256::ZERO, false, ctx).unwrap()
-}
-
-/// The bound pinned through a public call. On a `(16, 16)` market LISTED by `addMarket`, one
-/// 1 ppm epoch on a 1.0-unit long at $1 owes exactly 1 µUSDC, and `addPositionMargin` — which
-/// settles funding first — goes through: `FundingSettled(amount −1)`, the silo `$1 − 1 + $1`, the
-/// position re-anchored. On a `(17, 16)` market (stored directly: the rule keeps `addMarket` from
-/// listing it) the same move refuses the call with the denominator overflow and writes nothing even
-/// for the smallest position there is, one raw unit — what every touch of every position there
-/// would do.
-#[test]
-fn a_sum_32_market_settles_funding_and_a_sum_33_one_cannot() {
-    let mut ctx = make_ctx();
-    storage::save_admin(&mut ctx, ADMIN).unwrap();
-    assert!(!add_market(&mut ctx, M32, 16, 16).reverted);
-    seed_alice_long(&mut ctx, M32, 10i64.pow(16), -1_000_000);
-    move_funding_index(&mut ctx, M32);
-    let _ = JournalTr::take_logs(ctx.journal_mut());
-
-    let out = add_alice_margin(&mut ctx, M32, 1_000_000);
-    assert!(!out.reverted, "{}", reason(&out));
-    let settled = decode_events::<FundingSettled>(&JournalTr::take_logs(ctx.journal_mut()));
-    assert_eq!(settled.len(), 1);
-    assert_eq!((settled[0].marketId, settled[0].user, settled[0].amount), (M32, ALICE, -1));
-    let pos = storage::load_position(&mut ctx, ALICE, M32).unwrap();
-    assert_eq!(pos.margin, 1_000_000 - 1 + 1_000_000);
-    assert_eq!(pos.last_funding_index, ONE_USD_PD16 as i128);
-    assert_eq!(storage::load_account(&mut ctx, ALICE).unwrap().perp_wallet_balance, 9_000_000);
-
-    let mut ctx = make_ctx();
-    storage::save_admin(&mut ctx, ADMIN).unwrap();
-    store_market(&mut ctx, M33, 17, 16, ONE_USD_PD16);
-    seed_alice_long(&mut ctx, M33, 1, -1);
-    move_funding_index(&mut ctx, M33);
-    let _ = JournalTr::take_logs(ctx.journal_mut());
-    let pos_before = storage::load_position(&mut ctx, ALICE, M33).unwrap();
-    let writes = ctx.perp_write_count();
-
-    let out = add_alice_margin(&mut ctx, M33, 1_000_000);
-    assert!(out.reverted, "a sum-33 market settled funding");
-    assert!(reason(&out).contains("math: funding payment denominator overflow"), "{}", reason(&out));
-    assert_eq!(ctx.perp_write_count(), writes, "a refused addPositionMargin wrote");
-    assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty());
-    assert_eq!(storage::load_position(&mut ctx, ALICE, M33).unwrap(), pos_before);
+    assert_eq!(storage::load_market(&mut ctx, M19).unwrap().unwrap(), before);
 }

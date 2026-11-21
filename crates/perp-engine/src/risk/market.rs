@@ -470,11 +470,13 @@ fn validate_market_bounds(
     if price_decimals > 18 {
         return Err(perp_err(format!("{prefix}: priceDecimals must be <= 18")));
     }
-    // The funding payment divides by `10^(baseDecimals + priceDecimals + 6)` in i128
-    // (`math::calc_funding_payment`), which overflows from a sum of 33: every funding settlement on
-    // such a market would error once its index moves, and every account holding a position there
-    // would be stuck. Decimals are immutable, so on `updateMarket` this re-checks the stored pair
-    // and refuses only a market stored before the rule existed.
+    // At a sum of 18 every `10^(baseDecimals + priceDecimals)`-scaled product the engine forms
+    // (bankruptcy and entry prices, both valuations, the funding payment) fits its integer or
+    // overflows only where the result is refused anyway (`math::MAX_MARKET_DECIMALS_SUM`). Past it,
+    // the bankruptcy-price numerator can overflow, and from 20 the entry price and the valuations
+    // overflow on positions the Q7 bound admits — inside `PositionChanged`, after the emitting
+    // path's perp writes. Decimals are immutable, so on `updateMarket` this re-checks the stored
+    // pair and refuses only a market stored before the rule existed.
     if base_decimals + price_decimals > crate::math::MAX_MARKET_DECIMALS_SUM {
         return Err(perp_err(format!(
             "{prefix}: baseDecimals + priceDecimals must be <= {}",
