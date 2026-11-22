@@ -432,8 +432,10 @@ pub enum ExpiryReason {
 pub enum CancelReason {
     /// The owner asked: `cancelOrder` / `cancelOrderSigned` / `batchCancelOrders`.
     User = 0,
-    /// Mid-match cover: the taker's own resting orders are cancelled LIFO until the fills she just
-    /// took are affordable (`release_orders_until_margin_covered`).
+    /// Mid-match cover: the taker's own same-side resting orders are cancelled from the back of
+    /// their price-sorted list — farthest from the touch first and, at one price, the last placed
+    /// first — until the fills just taken are affordable
+    /// (`cancel_same_side_orders_until_wallet_covers` in the engine's `trading/settlement.rs`).
     TakerMarginCover = 1,
     /// A maker fill was rejected as opening-into-insolvency (K9), so the maker order it came from is
     /// dropped (`cancel_maker_in_match`).
