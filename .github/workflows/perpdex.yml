@@ -82,10 +82,16 @@ jobs:
       # perp-engine --lib today); one cross-legs test is #[cfg(not(debug_assertions))] and runs
       # only here. A few tests run in both and switch only their debug-only part on
       # cfg(debug_assertions), checking the release behaviour otherwise.
+      # `if: !cancelled()` on each release step: the default `success()` would skip them all
+      # after ANY failed step above, and a debug failure (say a debug_assert! firing) is exactly
+      # when it matters whether the build that ships fails too. So each reports on its own.
       # The release dependency build is separate from the debug one above (rust-cache keeps it).
       - name: Test perp-core (release, production profile)
+        if: ${{ !cancelled() }}
         run: cargo test --release -p perp-core --locked
       - name: Test perp-engine unit tests (release, production profile, incl. golden commitment)
+        if: ${{ !cancelled() }}
         run: cargo test --release -p perp-engine --lib --locked
       - name: Test perp-engine standalone_host (release, production profile)
+        if: ${{ !cancelled() }}
         run: cargo test --release -p perp-engine --test standalone_host --locked
