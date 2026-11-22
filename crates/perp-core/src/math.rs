@@ -2561,6 +2561,47 @@ mod decimals_sum_bound_tests {
 }
 
 #[cfg(test)]
+mod funding_rate_tests {
+    use super::*;
+
+    /// Binance's rule with our bounds, all in ppm (1e6 = 100 %), written out by hand
+    /// (engine-v39 `fees-funding.md` §5a):
+    ///
+    /// ```text
+    /// F = clamp(P + clamp(I − P, −500, +500), −7_500, +7_500)
+    /// ```
+    ///
+    /// Literal expectations only. The engine tests call it either against itself or at `P = 0`
+    /// inside the inner band, where no sign or bound error shows.
+    #[test]
+    fn the_funding_rate_matches_the_hand_computed_table() {
+        // (avg premium P, interest I, F)
+        let table: &[(i64, i64, i64)] = &[
+            (0, 0, 0),
+            (0, 100, 100),          // no premium: F = I
+            (300, 0, 0),            // |I − P| = 300 ≤ 500: F = P + (I − P) = I
+            (300, 100, 100),        // I − P = −200, inside the band: F = I
+            (-300, 0, 0),           // I − P = +300: F = I
+            (600, 100, 100),        // I − P = −500, exactly the lower bound: F = I
+            (601, 100, 101),        // I − P = −501 → −500: F = 601 − 500
+            (-400, 100, 100),       // I − P = +500, exactly the upper bound: F = I
+            (-401, 100, 99),        // I − P = +501 → +500: F = −401 + 500
+            (2_000, 100, 1_500),    // −1_900 → −500: F = 2_000 − 500
+            (-2_000, 100, -1_500),  // +2_100 → +500: F = −2_000 + 500
+            (3_000, 100, 2_500),    // −2_900 → −500
+            (8_000, 0, 7_500),      // 8_000 − 500 = 7_500: exactly the cap
+            (8_001, 0, 7_500),      // 7_501 → capped
+            (10_000, 100, 7_500),   // 9_500 → capped
+            (-8_001, 0, -7_500),    // −7_501 → capped
+            (-10_000, 100, -7_500), // −9_500 → capped
+        ];
+        for &(p, i, f) in table {
+            assert_eq!(calc_funding_rate(p, i), f, "calc_funding_rate(P = {p}, I = {i})");
+        }
+    }
+}
+
+#[cfg(test)]
 mod mark_band_bounds_tests {
     use super::{mark_band_bounds, DEFAULT_PRICE_BAND_BPS};
 
