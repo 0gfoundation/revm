@@ -901,4 +901,79 @@ mod signed_transfers {
             "got {reason}"
         );
     }
+
+    /// A `transferFromPerpSigned` (a withdrawal out of the perp wallet) signed at `ts` with
+    /// `recv_window` — the two fields the fixed-time helpers above pin to `SIGNED_TS`/`SIGNED_RECV`.
+    fn from_input_at(sk: &SigningKey, amount: u64, ts: u64, recv_window: u64) -> Vec<u8> {
+        let mut msg = FROM.to_vec();
+        msg.extend_from_slice(&TEST_CHAIN_ID.to_be_bytes());
+        msg.extend_from_slice(ALICE.as_slice());
+        msg.extend_from_slice(&amount.to_be_bytes());
+        msg.extend_from_slice(&ts.to_be_bytes());
+        msg.extend_from_slice(&recv_window.to_be_bytes());
+        msg.push(0); // keyId
+        transferFromPerpSignedCall {
+            account: ALICE,
+            amount,
+            timestamp: ts,
+            recvWindow: recv_window,
+            keyId: 0,
+            signature: sk.sign(&msg).to_bytes().to_vec().into(),
+        }
+        .abi_encode()
+    }
+
+    /// The time window at a REALISTIC block time. The fixtures here run at block time 1, where
+    /// `block_ts + 5` and `block_ts * 5` are one second apart, and no case pairs `recvWindow > 60`
+    /// with an age above 60 — so neither the 5 s future skew nor the 60 s cap is pinned to the
+    /// second there. Expected outcomes come from the published rule, not from the code
+    /// (engine-v39 `signing.md` §5): accepted iff
+    /// `block_ts − min(recvWindow, 60) ≤ timestamp ≤ block_ts + 5`; `recvWindow = 0` is accepted
+    /// (same second only); a window above 60 is clamped, not refused. Both refusals come before the
+    /// burn, so a refused call writes nothing.
+    #[test]
+    fn the_signed_time_window_holds_at_a_realistic_block_time() {
+        const NOW: u64 = 1_700_000_000;
+        const FUTURE: &str = "transferFromPerpSigned: timestamp is in the future";
+        const STALE: &str = "transferFromPerpSigned: timestamp expired (outside recvWindow)";
+        let (mut ctx, sk) = fixture(2_000_000);
+        // Fund the perp wallet at the fixture's block time (1), where SIGNED_TS is current.
+        assert!(!call(&mut ctx, &to_input(&sk, 1_000_000, TO, false)).0);
+        ctx.block.timestamp = U256::from(NOW);
+
+        // (timestamp, recvWindow, refusal) — `None` = accepted; each accepted call withdraws 1.
+        let cases: &[(u64, u64, Option<&str>)] = &[
+            (NOW + 5, 60, None),                   // the whole 5 s skew allowance
+            (NOW + 6, 60, Some(FUTURE)),           // one second past it
+            (NOW + 365 * 86_400, 60, Some(FUTURE)), // a year ahead
+            (NOW - 60, 60, None),                  // age == window
+            (NOW - 61, 60, Some(STALE)),           // age == window + 1
+            (NOW, 0, None),                        // recvWindow 0: the same second is fresh
+            (NOW - 1, 0, Some(STALE)),
+            (NOW - 60, 10_000, None),              // > 60 is clamped to 60 ...
+            (NOW - 61, 10_000, Some(STALE)),       // ... so age 61 is still stale
+            (NOW - 61, u64::MAX, Some(STALE)),
+        ];
+        let mut perp = 1_000_000i64;
+        for &(ts, recv, refusal) in cases {
+            let writes_before = JournalTr::perp_write_count(ctx.journal_mut());
+            let (reverted, reason) = call(&mut ctx, &from_input_at(&sk, 1, ts, recv));
+            match refusal {
+                None => {
+                    assert!(!reverted, "ts {ts} recvWindow {recv} must be accepted: {reason}");
+                    perp -= 1;
+                }
+                Some(want) => {
+                    assert!(reverted, "ts {ts} recvWindow {recv} must be refused");
+                    assert!(reason.contains(want), "ts {ts} recvWindow {recv}: got {reason}");
+                    assert_eq!(
+                        JournalTr::perp_write_count(ctx.journal_mut()),
+                        writes_before,
+                        "a window refusal is pre-burn: ts {ts} recvWindow {recv} wrote"
+                    );
+                }
+            }
+            assert_eq!(balances(&mut ctx).1, perp, "after ts {ts} recvWindow {recv}");
+        }
+    }
 }
