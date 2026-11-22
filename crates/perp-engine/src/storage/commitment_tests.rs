@@ -69,6 +69,80 @@ fn block_commitment_over_net_delta() {
     assert_eq!(read_commitment(&mut ctx2), U256::ZERO);
 }
 
+/// Independent reference for the documented block commitment
+/// `blake3(C_prev ‖ VERSION ‖ Σ_sorted(key ‖ len(u32 BE) ‖ value))` — BTreeMap order, no call
+/// into `compute_block_commitment`.
+fn reference_block_commitment(prev: U256, entries: &[(B256, Vec<u8>)]) -> U256 {
+    let sorted: std::collections::BTreeMap<B256, Vec<u8>> = entries.iter().cloned().collect();
+    let mut p = Vec::new();
+    p.extend_from_slice(&prev.to_be_bytes::<32>());
+    p.push(BLOCK_COMMITMENT_VERSION);
+    for (k, v) in &sorted {
+        p.extend_from_slice(k.as_slice());
+        p.extend_from_slice(&(v.len() as u32).to_be_bytes());
+        p.extend_from_slice(v);
+    }
+    U256::from_be_bytes(*blake3::hash(&p).as_bytes())
+}
+
+fn delta_of(entries: &[(B256, Vec<u8>)]) -> PerpDelta {
+    let mut delta = PerpDelta::default();
+    for (k, v) in entries {
+        delta.insert(
+            *k,
+            context::journaled_state::PerpDeltaEntry {
+                decoded: None,
+                bytes: v.clone(),
+            },
+        );
+    }
+    delta
+}
+
+/// The chain link itself: `C_prev` is part of the hash. The other tests here pass `prev = 0`,
+/// where "hash `prev`" and "hash zero" are the same bytes.
+#[test]
+fn block_commitment_binds_a_nonzero_prev() {
+    let entries = vec![
+        (B256::with_last_byte(2), vec![0xBBu8, 0xCC]),
+        (B256::with_last_byte(1), vec![0xAAu8]),
+    ];
+    let delta = delta_of(&entries);
+    let prev = U256::from_be_bytes([0x5Au8; 32]);
+
+    assert_eq!(
+        compute_block_commitment(prev, &delta),
+        reference_block_commitment(prev, &entries)
+    );
+    assert_ne!(
+        compute_block_commitment(prev, &delta),
+        compute_block_commitment(U256::ZERO, &delta),
+        "the same delta on a different history must commit differently"
+    );
+}
+
+/// Two block-end finalizes on ONE journal: the second must read the first's result out of the
+/// 0x1003 slot as its `C_prev`. The other finalize tests run once on a fresh context, where the
+/// slot is 0 whatever the code reads.
+#[test]
+fn consecutive_finalizes_chain_through_the_slot() {
+    let mut ctx = new_test_ctx();
+    let block1 = vec![(B256::with_last_byte(0x11), vec![0x01u8, 0x02])];
+    let block2 = vec![
+        (B256::with_last_byte(0x11), Vec::<u8>::new()), // deleted in block 2
+        (B256::with_last_byte(0x22), vec![0x03u8]),
+    ];
+
+    finalize_block_commitment(&mut ctx, &delta_of(&block1)).unwrap();
+    let c1 = read_commitment(&mut ctx);
+    assert_eq!(c1, reference_block_commitment(U256::ZERO, &block1));
+
+    finalize_block_commitment(&mut ctx, &delta_of(&block2)).unwrap();
+    let c2 = read_commitment(&mut ctx);
+    assert_eq!(c2, reference_block_commitment(c1, &block2), "block 2 chains onto block 1");
+    assert_ne!(c2, reference_block_commitment(U256::ZERO, &block2));
+}
+
 /// #16d end-to-end: `store_blob` writes accumulate in the overlay; the on-trie slot stays
 /// untouched until the block-end finalize folds the net delta ONCE (mirroring the executor:
 /// `take_perp_delta` → `finalize_block_commitment`). A key overwritten in-block contributes
