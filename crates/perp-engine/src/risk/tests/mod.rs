@@ -2118,6 +2118,111 @@ fn a_holder_at_the_balance_brim_is_passed_over_not_a_halt() {
     }
 }
 
+// ── Review 2026-11-22, round 4: the ADL header trial refuses only what a fill would publish ──────
+//
+// `adl_fill` holds both account headers `cw + Σ pos.margin` to an `i64` (review 2026-11-21, round
+// 3). As first written it ran before the policy, so a header past `i64` at a size the policy
+// refuses ended the whole trial instead of that size; and a winner whose OTHER markets' margin
+// passes `i64` on its own was skipped, where only the stored total after the fill has to fit. Each
+// passed over a winner whose fill every header carries, and left the loser open.
+
+/// ALICE ISOLATED short 3 @ $100 on a $60 silo, insolvent at the $130 mark, ADL'd at her $120
+/// bankruptcy price by a keeper's `liquidate()` on an empty book, against WHALE, the one holder:
+/// ISOLATED long 5 at `here = (vQuote, margin)`, with `wallet` and a one-lot silo `(market,
+/// margin)` in each of `others`. The `Adl` rows, WHALE's headers, WHALE's position after it and
+/// ALICE's amount.
+fn whale_takes_alice_short(
+    wallet: i64,
+    here: (i64, i64),
+    others: &[(u64, i64)],
+) -> (Vec<(Address, u64, u64)>, Vec<i64>, (i64, i64, i64), i64) {
+    use crate::interface::IPerpDex::{AccountBalanceChanged, Adl};
+    fn isolated(ctx: &mut TestCtx, user: Address, market_id: u64, amount: i64, vq: i64, m: i64) {
+        let pos = PerpPosition {
+            amount,
+            v_quote_balance: vq,
+            margin: m,
+            leverage: 5,
+            margin_type: crate::types::MarginType::Isolated.code(),
+            ..crate::margin::margin_type::never_set_position()
+        };
+        storage::save_position(ctx, user, market_id, &pos, AccountUpdateReason::Adjustment)
+            .unwrap();
+    }
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    for &(id, _) in others {
+        let mut market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
+        market.market_id = id;
+        market.mark_price = ENTRY_PRICE;
+        storage::save_market(&mut ctx, &market).unwrap();
+        storage::save_mark_price(&mut ctx, id, ENTRY_PRICE).unwrap();
+    }
+    isolated(&mut ctx, ALICE, MARKET_ID, -3, 300_000_000, 60_000_000);
+    let account = UserAccount { perp_wallet_balance: wallet, ..UserAccount::default() };
+    storage::save_account(&mut ctx, WHALE, account, AccountUpdateReason::Adjustment).unwrap();
+    isolated(&mut ctx, WHALE, MARKET_ID, 5, here.0, here.1);
+    for &(id, margin) in others {
+        isolated(&mut ctx, WHALE, id, 1, -ENTRY_VALUE / QTY, margin);
+    }
+    storage::save_mark_price(&mut ctx, MARKET_ID, 13_000).unwrap();
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    liquidate(&mut ctx, ALICE).unwrap();
+    let logs = JournalTr::take_logs(ctx.journal_mut());
+    let adls = decode_events::<Adl>(&logs).iter().map(|a| (a.adlUser, a.qty, a.price)).collect();
+    let headers = decode_events::<AccountBalanceChanged>(&logs)
+        .iter()
+        .filter(|e| e.user == WHALE)
+        .map(|e| e.totalWalletBalance)
+        .collect();
+    let whale = position(&mut ctx, WHALE);
+    let whale = (whale.amount, whale.v_quote_balance, whale.margin);
+    (adls, headers, whale, position(&mut ctx, ALICE).amount)
+}
+
+/// **A size the policy refuses is not held to the headers.** WHALE's margin here is −2 (a funding
+/// debt) and its header `i64::MAX − 1`, a $0.001 silo on market 2 beside it. Closed 3, trunc0
+/// leaves its remainder at margin 0 and the slice 1 unit short (`Forbid` refuses), its wallet
+/// untouched and its header `i64::MAX + 1`; closed 2 the slice is clean and the header `i64::MAX`
+/// exactly. Was: no `Adl`, ALICE's 3 left open.
+#[test]
+fn an_adl_size_the_policy_refuses_is_not_held_to_the_headers() {
+    let (adls, headers, whale, alice) =
+        whale_takes_alice_short(i64::MAX - 999, (-599_999_997, -2), &[(2, 1_000)]);
+    assert_eq!(adls, [(WHALE, 2, 12_000)]);
+    assert_eq!(headers, [i64::MAX]);
+    assert_eq!(whale, (3, -359_999_998, -1));
+    // WHALE is taken once; her last lot waits for another holder.
+    assert_eq!(alice, -1);
+}
+
+/// **A winner whose other markets' margin passes `i64` on its own is filled**, its stored total
+/// and its header after the fill inside it. Below `i64::MIN`: a $4.6T silo here, two funding debts
+/// of as much elsewhere. Above `i64::MAX`: two $4.6T silos elsewhere, and here a $80 funding debt
+/// the fill's profit covers. Was: passed over, no `Adl`, ALICE left open.
+#[test]
+fn an_adl_winner_whose_other_markets_pass_i64_is_filled() {
+    let half = 1i64 << 62;
+    let other_sum = |others: &[(u64, i64)]| others.iter().map(|&(_, m)| m as i128).sum::<i128>();
+
+    let others = [(2, -half - 1), (3, -half - 1)];
+    assert!(other_sum(&others) < i64::MIN as i128);
+    let (adls, headers, whale, alice) = whale_takes_alice_short(0, (-600_000_000, half), &others);
+    assert_eq!(adls, [(WHALE, 3, 12_000)]);
+    assert_eq!(headers, [-4_611_686_018_427_387_906]);
+    assert_eq!(whale, (2, -240_000_000, 1_844_674_407_370_955_161));
+    assert_eq!(alice, 0);
+
+    let others = [(2, half), (3, half)];
+    assert!(other_sum(&others) > i64::MAX as i128);
+    let (adls, headers, whale, alice) =
+        whale_takes_alice_short(0, (-500_000_000, -80_000_000), &others);
+    assert_eq!(adls, [(WHALE, 3, 12_000)]);
+    assert_eq!(headers, [i64::MAX - 19_999_999]);
+    assert_eq!(whale, (2, -200_000_000, -32_000_000));
+    assert_eq!(alice, 0);
+}
+
 #[test]
 fn add_margin_rejected_after_funding_writes_nothing() {
     // commit-only #23 (validate-then-apply): a margin op that settles funding IN MEMORY and THEN
