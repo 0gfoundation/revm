@@ -1463,9 +1463,12 @@ mod pre_walk_early_out;
 /// it is the right thing to point the guard at in a test.)
 ///
 /// `#[should_panic]` on the assertion's own text: if the barrier is ever moved back above a reject,
-/// or the `debug_assert!` is downgraded to a counter bump again, THIS test fails.
+/// or the `debug_assert!` is downgraded to a counter bump again, THIS test fails. A release build
+/// (the production profile) has no assertion, so there it pins what production keeps instead: the
+/// call reverts and the counter ticks exactly once, naming `placeOrder`.
 #[test]
-#[should_panic(expected = "commit-only #23 VIOLATED")]
+// The panic is the shell's `debug_assert!`; a release build checks the counter it leaves instead.
+#[cfg_attr(debug_assertions, should_panic(expected = "commit-only #23 VIOLATED"))]
 fn the_tripwire_still_bites_on_a_real_write_then_revert() {
     let _guard = lock_tripwire_counter();
     let mut ctx = make_ctx();
@@ -1495,7 +1498,13 @@ fn the_tripwire_still_bites_on_a_real_write_then_revert() {
             flags: 0,
     }
     .abi_encode();
-    let _ = run_perp_dex_call(&input, 1_000_000, ALICE, U256::ZERO, false, &mut ctx);
+    let (trips_before, _) = crate::call::last_perp_write_then_revert();
+    let out = run_perp_dex_call(&input, 1_000_000, ALICE, U256::ZERO, false, &mut ctx).unwrap();
+    // Reached only in a release build: a debug build has already panicked inside the call.
+    assert!(out.reverted, "the post-barrier fee failure must revert");
+    let (trips_after, sel) = crate::call::last_perp_write_then_revert();
+    assert_eq!(trips_after, trips_before + 1, "the release counter ticks exactly once");
+    assert_eq!(sel, u32::from_be_bytes(placeOrderCall::SELECTOR), "naming the leaking selector");
 }
 
 /// The zero-fill half of the same fork STILL rejects, and must: `match_order` never flushed, so a

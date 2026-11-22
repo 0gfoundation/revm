@@ -4478,12 +4478,21 @@ mod estimated_settle_price_tests {
     /// denominator, and this proves the debug assertion fires rather than the division proceeding.
     ///
     /// Unreachable through `calc_funding_rate` — which is why release keeps a silent floor
-    /// (returns the mark) instead of panicking on the oracle path. That floor is unobservable from
-    /// a test build, since `debug_assertions` are on here; the assertion IS the debug contract.
+    /// (returns the mark) instead of panicking on the oracle path. A debug build pins the
+    /// assertion (the first call panics); a release build, the production profile, pins the floor
+    /// on both the zeroed and the inverted denominator.
     #[test]
-    #[should_panic(expected = "inverted the denominator")]
+    // The panic is a `debug_assert!`, so only a debug build can expect it.
+    #[cfg_attr(debug_assertions, should_panic(expected = "inverted the denominator"))]
     fn an_out_of_clamp_rate_trips_the_denominator_guard() {
-        calc_estimated_settle_price(1_000_000, -(FUNDING_RATE_ONE as i64));
+        assert_eq!(
+            calc_estimated_settle_price(1_000_000, -(FUNDING_RATE_ONE as i64)),
+            1_000_000
+        );
+        assert_eq!(
+            calc_estimated_settle_price(1_000_000, -(FUNDING_RATE_ONE as i64) - 1),
+            1_000_000
+        );
     }
 }
 
