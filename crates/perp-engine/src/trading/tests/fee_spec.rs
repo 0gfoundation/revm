@@ -979,6 +979,73 @@ fn a_fok_self_trade_nets_the_fee_recipient_the_taker_fee_minus_the_rebate() {
     assert_eq!(money(&mut ctx), b.money);
 }
 
+/// The fee recipient TRADES, and positive maker fees are credited to it BEFORE it joins the match:
+///   * as the TAKER — the walk credits BOB's and CAROL's maker fees while the admin is not yet a
+///     party; it joins only when the taker settles after the walk;
+///   * as a maker at a LATER level — BOB's fee at level 0 is credited before the walk reaches the
+///     admin's own order at level 1.
+/// Every fee still ends in the admin's wallet: as the taker it pays `F` and is credited `F` back,
+/// so it nets exactly the makers' charges; as the level-1 maker it pays its own charge and is
+/// credited it back, so it nets the taker fee plus BOB's charge. No unit is created or destroyed,
+/// and the fee total grows by every fee charged.
+#[test]
+fn the_fee_recipient_trading_keeps_every_maker_fee_credited_before_it_joined_the_match() {
+    for side in [BUY, SELL] {
+        let lv = levels(side);
+        let n = [notional(lv[0], 1), notional(lv[1], 1)];
+        let f = fee(n[0] + n[1], 300);
+
+        // The admin as the TAKER of a two-level walk.
+        let mut ctx = fresh();
+        set_wallet(&mut ctx, ADMIN, WALLET);
+        set_fees(&mut ctx, ADMIN, 0, 300);
+        set_maker(&mut ctx, BOB, 100);
+        set_maker(&mut ctx, CAROL, 200);
+        rest(&mut ctx, BOB, 1 - side, lv[0], 1);
+        rest(&mut ctx, CAROL, 1 - side, lv[1], 1);
+        let b = before(&mut ctx);
+        let trades = take(&mut ctx, ADMIN, side, 2);
+        let (c0, c1) = (fee(n[0], 100), fee(n[1], 200));
+        assert!(c0 > 0 && c1 > 0, "side {side}: fixture — both maker fees are positive");
+        assert_eq!(
+            trades.iter().map(|t| (t.taker, t.maker, t.makerFee)).collect::<Vec<_>>(),
+            vec![(ADMIN, BOB, c0 as i64), (ADMIN, CAROL, c1 as i64)],
+            "side {side}"
+        );
+        assert_eq!(trades.iter().map(|t| t.takerFee).sum::<u64>(), f, "side {side}");
+        assert_eq!(
+            b.deltas(&mut ctx),
+            [0, -(c0 as i64), -(c1 as i64), 0, (c0 + c1) as i64],
+            "side {side}: Δwb (ALICE, BOB, CAROL, DAVE, ADMIN) — the admin as taker"
+        );
+        assert_eq!(fee_total(&mut ctx) - b.fee_total, f + c0 + c1, "side {side}");
+        assert_eq!(money(&mut ctx), b.money, "side {side}: conservation, the admin as taker");
+
+        // The admin as the maker at the SECOND level.
+        let mut ctx = fresh();
+        set_wallet(&mut ctx, ADMIN, WALLET);
+        set_fees(&mut ctx, ALICE, 0, 300);
+        set_maker(&mut ctx, BOB, 100);
+        set_maker(&mut ctx, ADMIN, 200);
+        rest(&mut ctx, BOB, 1 - side, lv[0], 1);
+        rest(&mut ctx, ADMIN, 1 - side, lv[1], 1);
+        let b = before(&mut ctx);
+        let trades = take(&mut ctx, ALICE, side, 2);
+        assert_eq!(
+            trades.iter().map(|t| (t.maker, t.makerFee)).collect::<Vec<_>>(),
+            vec![(BOB, c0 as i64), (ADMIN, c1 as i64)],
+            "side {side}"
+        );
+        assert_eq!(
+            b.deltas(&mut ctx),
+            [-(f as i64), -(c0 as i64), 0, 0, (f + c0) as i64],
+            "side {side}: Δwb (ALICE, BOB, CAROL, DAVE, ADMIN) — the admin as level-1 maker"
+        );
+        assert_eq!(fee_total(&mut ctx) - b.fee_total, f + c0 + c1, "side {side}");
+        assert_eq!(money(&mut ctx), b.money, "side {side}: conservation, the admin as maker");
+    }
+}
+
 /// STP is by address only, so a master and its sub-account trade with each other normally. They
 /// share rates (push-down), and each fill's net protocol fee is `F − rebate ≥ 0` — exactly 0 at
 /// `|m| = t` on a fill whose two floors agree, which is the documented free-self-dealing edge.
