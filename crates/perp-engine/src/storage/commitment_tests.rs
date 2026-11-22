@@ -99,8 +99,8 @@ fn delta_of(entries: &[(B256, Vec<u8>)]) -> PerpDelta {
     delta
 }
 
-/// The chain link itself: `C_prev` is part of the hash. The other tests here pass `prev = 0`,
-/// where "hash `prev`" and "hash zero" are the same bytes.
+/// The chain link itself: `C_prev` is part of the hash, big-endian. The other tests here pass
+/// `prev = 0`, where "hash `prev`" and "hash zero" are the same bytes.
 #[test]
 fn block_commitment_binds_a_nonzero_prev() {
     let entries = vec![
@@ -108,7 +108,11 @@ fn block_commitment_binds_a_nonzero_prev() {
         (B256::with_last_byte(1), vec![0xAAu8]),
     ];
     let delta = delta_of(&entries);
-    let prev = U256::from_be_bytes([0x5Au8; 32]);
+    // 0x0102…20: every byte differs, so it reads differently in either byte order and a fold
+    // that hashed `prev` little-endian cannot match the reference. (A uniform fill such as
+    // `[0x5A; 32]` is the same in both orders and only proved that `prev` is hashed at all.)
+    let prev_bytes: [u8; 32] = core::array::from_fn(|i| i as u8 + 1);
+    let prev = U256::from_be_bytes(prev_bytes);
 
     assert_eq!(
         compute_block_commitment(prev, &delta),
