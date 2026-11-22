@@ -604,6 +604,95 @@ fn a_maker_of_an_account_in_liquidation_is_cancelled_not_filled() {
     ledger.check(&mut ctx, "after the flag was cleared");
 }
 
+/// A price level whose ONLY maker is frozen (its account is in liquidation) is GONE once a taker
+/// walks through it — on both sides of the book. The cancelled maker leaves the level's live count,
+/// the count reaches 0, so the price leaves the index, the level blob is deleted (count 0, no ids)
+/// and the best quote moves on to the next level. Kept counted instead, the level would survive as
+/// an empty queue with `count = 1`: still in the index and still the stored best bid / ask, with no
+/// order behind it. ALICE (flagged) is alone at $100; BOB rests 5 one dollar deeper; CAROL's IOC
+/// for 3 walks through $100 (ALICE cancelled, reason Liquidation) and fills 3 of BOB's 5, so BOB's
+/// level stays and becomes the touch.
+#[test]
+fn a_level_whose_only_maker_is_frozen_is_removed_and_the_best_price_advances() {
+    let liquidation = crate::types::CancelReason::Liquidation as u8;
+    for taker_side in [BUY, SELL] {
+        let mut ctx = make_ctx();
+        for m in MARKETS {
+            set_type(&mut ctx, BOB, m, ISOLATED);
+            set_type(&mut ctx, CAROL, m, ISOLATED);
+        }
+        let maker_side = 1 - taker_side;
+        // Asks are walked upwards, bids downwards: BOB's level is the next one either way.
+        let next = if taker_side == BUY { px(101) } else { px(99) };
+        // (price index, stored best, (count, ids) of the $100 level) on the makers' side.
+        let book = |ctx: &mut TestCtx| {
+            if maker_side == SELL {
+                let lvl = storage::load_ask_level_arc(ctx, M1, px(100)).unwrap();
+                (
+                    storage::load_ask_prices(ctx, M1).unwrap(),
+                    storage::load_best_ask(ctx, M1).unwrap(),
+                    (lvl.count, lvl.ids.len()),
+                )
+            } else {
+                let lvl = storage::load_bid_level_arc(ctx, M1, px(100)).unwrap();
+                (
+                    storage::load_bid_prices(ctx, M1).unwrap(),
+                    storage::load_best_bid(ctx, M1).unwrap(),
+                    (lvl.count, lvl.ids.len()),
+                )
+            }
+        };
+        let frozen = place(&mut ctx, ALICE, &order(M1, maker_side, px(100), 3, GTC));
+        ok(&mut ctx, BOB, &order(M1, maker_side, next, 5, GTC));
+        let mut both = vec![px(100), next];
+        both.sort_unstable();
+        assert_eq!(book(&mut ctx), (both, px(100), (1, 1)), "side {taker_side}: ALICE on top");
+        storage::set_in_liquidation_for_test(&mut ctx, ALICE, true).unwrap();
+        let ledger = Ledger::open(&mut ctx);
+
+        let logs = ok(&mut ctx, CAROL, &order(M1, taker_side, next, 3, IOC));
+        ledger.check(&mut ctx, "after the walk through the frozen level");
+        assert_eq!(cancels(&logs, ALICE), vec![(frozen, liquidation)], "side {taker_side}");
+        assert_eq!((trades_with(&logs, ALICE), trades_with(&logs, BOB)), (0, 1));
+        assert_eq!(pos(&mut ctx, CAROL, M1).amount.abs(), 3);
+        assert_eq!(
+            book(&mut ctx),
+            (vec![next], next, (0, 0)),
+            "side {taker_side}: the $100 level is removed and the best price advanced to BOB's"
+        );
+    }
+}
+
+/// R1 on the SELL taker's walk (the bid side): a REDUCE-ONLY buy of an account in liquidation is
+/// exempt from the freeze and fills — the mirror of the reduce-only SELL that
+/// [`a_maker_of_an_account_in_liquidation_is_cancelled_not_filled`] fills against a BUY taker.
+/// ALICE (cross short 5, flagged) rests a reduce-only buy 2 @ $99 ahead of BOB's $98 bid; CAROL
+/// sells 2: they fill against ALICE, nothing is cancelled, BOB is not reached, and ALICE's short
+/// shrinks to 3.
+#[test]
+fn a_reduce_only_bid_of_an_account_in_liquidation_fills_against_a_sell_taker() {
+    let mut ctx = make_ctx();
+    for m in MARKETS {
+        set_type(&mut ctx, BOB, m, ISOLATED);
+        set_type(&mut ctx, CAROL, m, ISOLATED);
+    }
+    trade(&mut ctx, M1, ALICE, BOB, SELL, px(100), 5);
+    let reduce_only = place(&mut ctx, ALICE, &ro_order(M1, BUY, px(99), 2, GTC));
+    ok(&mut ctx, BOB, &order(M1, BUY, px(98), 3, GTC));
+    storage::set_in_liquidation_for_test(&mut ctx, ALICE, true).unwrap();
+    let ledger = Ledger::open(&mut ctx);
+
+    let logs = ok(&mut ctx, CAROL, &order(M1, SELL, px(98), 2, IOC));
+    ledger.check(&mut ctx, "after the reduce-only bid filled");
+    assert!(cancels(&logs, ALICE).is_empty(), "the reduce-only bid was not cancelled");
+    assert_eq!((trades_with(&logs, ALICE), trades_with(&logs, BOB)), (1, 0));
+    assert_eq!(pos(&mut ctx, ALICE, M1).amount, -3, "it reduced the short");
+    assert!(storage::load_buy_orders(&mut ctx, ALICE, M1)
+        .unwrap()
+        .iter()
+        .all(|e| e.order_id != reduce_only));
+}
+
 // ── The pre-walk filter and the resting gate ─────────────────────────────────────────────────
 
 /// A cross order whose fill lands on the good side of the mark has its open GAIN in the available
