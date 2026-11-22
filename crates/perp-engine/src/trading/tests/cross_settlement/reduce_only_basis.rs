@@ -23,6 +23,16 @@
 //! compared the rest's decision with what its pass left — until the check after that pass, which
 //! is the second oracle every scenario here runs under.
 //!
+//! Which test guards the flush pass in a build WITHOUT debug assertions (the release profile CI
+//! also runs): only the cover-simulation tests (the LOOSE direction). If `post_flush_snapshot`
+//! stopped replaying the flush's pass, the other flush-pass tests (the deep-wallet probe and the
+//! too-strict boundaries) would still pass there, because the rest's own overtake replay in
+//! `rest_in_book` evicts the same reduce-only order from the rest's side and prices the rest
+//! correctly anyway; only the debug basis assertion above catches it for them. The too-strict
+//! boundaries fail in release only when both passes are missing. (Checked by mutation: with
+//! the snapshot's sell-side check inverted, `…_sell_its_own_fill_evicts` passes in release and
+//! `the_cover_simulation_…_on_the_sell_side` fails; the buy side behaves the same.)
+//!
 //! A child of `trading::tests::cross_settlement`, so it runs on that fixture ([`Ledger`],
 //! `rejects`, …). Every scenario runs once per margin type, and ALICE trades fee-free so each
 //! boundary is exact to the quote unit.
@@ -150,6 +160,11 @@ fn a_crossing_order_that_closes_the_position_rests_on_the_basis_the_flush_leaves
 ///
 /// Before the fix the rest was priced beside the evicted `$450` (`Bid = $1,050`, flat), so this
 /// order was refused at any wallet below `$1,050`.
+///
+/// "Release-build half" means it asserts the boundary a release build observes; it is NOT the
+/// release guard for the flush's pass. Without debug assertions the overtake replay masks a
+/// missing flush replay here (see the module doc), so in release that break is caught by
+/// [`the_cover_simulation_starts_from_the_lists_the_flush_leaves`] instead.
 #[test]
 fn a_rest_is_not_charged_for_the_reduce_only_order_its_own_fill_evicts() {
     for margin_type in [ISOLATED, CROSSED] {
@@ -294,6 +309,10 @@ fn long_with_a_reduce_only_ask(
 /// isolated long's silo is back in it; a cross wallet never left). Accepted at exactly `$600.90`,
 /// landing on `A = 0`; refused one quote unit below, writing nothing. Priced beside the evicted
 /// sell (`Ask = $550 + $600.90`) it would need `$1,150.90`.
+///
+/// Its too-strict check of the flush's pass relies on debug assertions: in release the overtake
+/// replay masks a missing flush replay (see the module doc), and the release guard for that is
+/// [`the_cover_simulation_starts_from_the_lists_the_flush_leaves_on_the_sell_side`].
 #[test]
 fn a_rest_is_not_charged_for_the_reduce_only_sell_its_own_fill_evicts() {
     // 6 contracts at the remainder's Assuming Price T = ⌈$100 × 1.0015⌉ = $100.15, leverage 1.
