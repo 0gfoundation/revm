@@ -95,3 +95,13 @@ jobs:
       - name: Test perp-engine standalone_host (release, production profile)
         if: ${{ !cancelled() }}
         run: cargo test --release -p perp-engine --test standalone_host --locked
+      # The fork's perp consensus code outside the perp crates ships in the same release build:
+      # revm-context's take_perp_delta / perp_live_init (with their own debug_assert!s) and the
+      # revm-precompile perp_dex wrapper. Same crate set as the debug step above.
+      - name: Test revm crates changed by the fork (release, production profile)
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo test --release --locked
+          -p revm-context -p revm-context-interface
+          -p revm-database -p revm-database-interface
+          -p revm-precompile
