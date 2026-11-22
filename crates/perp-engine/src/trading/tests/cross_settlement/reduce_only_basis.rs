@@ -229,6 +229,152 @@ fn the_cover_simulation_starts_from_the_lists_the_flush_leaves() {
     }
 }
 
+// ── The same on the SELL side: a long with a reduce-only sell ───────────────────────────────────
+//
+// Every scenario above holds a SHORT with a reduce-only BUY, so only the buy-list half of
+// `post_flush_snapshot`'s "does the taker hold a reduce-only order" test was ever exercised. These
+// mirror the two flush-pass boundaries with a LONG and a reduce-only SELL. A resting sell is
+// valued at its Assuming Price `max(T, limit)`, `T = max(last × 1.0015, mark)`: after the $100
+// trades `T = $100.15` (10_015 cents), so a sell at $100 counts `$100.15` a contract and one at
+// $110 or $120 its limit.
+
+fn reduce_only_ask(price: u64, qty: u64) -> Vec<u8> {
+    placeOrderCall {
+        marketId: M1,
+        side: SELL,
+        price,
+        quantity: qty,
+        orderType: 0,
+        tif: GTC,
+        clientOrderId: FixedBytes::default(),
+        flags: REDUCE_ONLY,
+    }
+    .abi_encode()
+}
+
+/// ALICE's resting sells on M1, as `(price, qty, reduce_only)`, nearest the touch first.
+fn alice_asks(ctx: &mut TestCtx) -> Vec<(u64, u64, bool)> {
+    storage::load_sell_orders(ctx, ALICE, M1)
+        .unwrap()
+        .iter()
+        .map(|e| (e.price, e.amount, e.reduce_only))
+        .collect()
+}
+
+/// The mirror of [`short_with_a_reduce_only_bid`]: ALICE LONG `long` at $100 against BOB, then a
+/// reduce-only SELL 5 @ $110 resting — `Ask = $550` against `N = +$500`, so
+/// `max(|N + Bid|, |N − Ask|) = $500 = |N|` and no `ooIM`. Returns that order's id.
+fn long_with_a_reduce_only_ask(
+    ctx: &mut TestCtx,
+    margin_type: u8,
+    wallet: i64,
+    long: u64,
+) -> [u8; 32] {
+    if margin_type == ISOLATED {
+        set_type(ctx, ALICE, M1, ISOLATED);
+    }
+    storage::mutate_account(ctx, ALICE, |a| {
+        a.taker_fee_ppm = 0;
+        a.maker_fee_ppm = 0;
+    })
+    .unwrap();
+    set_wallet(ctx, ALICE, wallet);
+    trade(ctx, M1, ALICE, BOB, BUY, px(100), long);
+    let reduce_only = next_id(ctx, ALICE);
+    ok(ctx, ALICE, &reduce_only_ask(px(110), 5));
+    assert_eq!(pos(ctx, ALICE, M1).amount, long as i64);
+    assert_eq!(alice_asks(ctx), vec![(px(110), 5, true)]);
+    reduce_only
+}
+
+/// Mirror of [`a_rest_is_not_charged_for_the_reduce_only_order_its_own_fill_evicts`]. ALICE
+/// closes her long 5 with a crossing GTC sell 11 @ $100 into BOB's bid 5 and rests 6. Flat, the
+/// reduce-only sell could only open a short, so the flush evicts it, and the remainder is priced
+/// alone: `ooIM = 6 × $100.15 = $600.90` at leverage 1, against a wallet that is whole again (an
+/// isolated long's silo is back in it; a cross wallet never left). Accepted at exactly `$600.90`,
+/// landing on `A = 0`; refused one quote unit below, writing nothing. Priced beside the evicted
+/// sell (`Ask = $550 + $600.90`) it would need `$1,150.90`.
+#[test]
+fn a_rest_is_not_charged_for_the_reduce_only_sell_its_own_fill_evicts() {
+    // 6 contracts at the remainder's Assuming Price T = ⌈$100 × 1.0015⌉ = $100.15, leverage 1.
+    let need = value(10_015, 6);
+    assert_eq!(need, 600_900_000);
+    for margin_type in [ISOLATED, CROSSED] {
+        let mut ctx = make_ctx();
+        long_with_a_reduce_only_ask(&mut ctx, margin_type, need - 1, 5);
+        ok(&mut ctx, BOB, &order(M1, BUY, px(100), 5, GTC));
+        rejects(&mut ctx, ALICE, &order(M1, SELL, px(100), 11, GTC), margin_reject(margin_type));
+        assert_eq!(alice_asks(&mut ctx), vec![(px(110), 5, true)]);
+        assert_eq!(pos(&mut ctx, ALICE, M1).amount, 5);
+
+        let mut ctx = make_ctx();
+        let reduce_only = long_with_a_reduce_only_ask(&mut ctx, margin_type, need, 5);
+        ok(&mut ctx, BOB, &order(M1, BUY, px(100), 5, GTC));
+        let ledger = Ledger::open(&mut ctx);
+        let logs = ok(&mut ctx, ALICE, &order(M1, SELL, px(100), 11, GTC));
+        ledger.check(&mut ctx, "after the crossing sell");
+        assert_eq!(pos(&mut ctx, ALICE, M1).amount, 0);
+        assert_eq!(cancels(&logs), vec![(reduce_only, CancelReason::ReduceOnlyWouldOpen as u8)]);
+        assert_eq!(alice_asks(&mut ctx), vec![(px(100), 6, false)]);
+        assert_eq!(wallet(&mut ctx, ALICE), need);
+        assert_eq!(available(&mut ctx, ALICE), 0, "the rest used the whole wallet, to the unit");
+    }
+}
+
+/// Mirror of [`the_cover_simulation_starts_from_the_lists_the_flush_leaves`] — the LOOSE direction.
+///
+/// ALICE: long 5 with the reduce-only sell 5 @ $110, plus a NORMAL sell 6 @ $120 behind it
+/// (`Ask = $1,270` against `N = $500`: `ooIM = $770 − $500 = $270`). A crossing GTC sell 9 @ $100
+/// fills 8 against BOB's bid — closing the long and opening a short 3 (`PIM = $300`) — and rests 1.
+/// The flush evicts the reduce-only sell (it would open the short further), which leaves the fills
+/// covered with the $120 sell still resting: `N = −$300`, `Ask = $720`, so `IM = $1,020` and the
+/// fills need `W ≥ $1,020`. The rest then lands on `Ask = $720 + $100.15`: `IM = $300 + $820.15`,
+/// so it needs `W ≥ $1,120.15` exactly (isolated: the long's silo back and the short's drawn;
+/// cross: the same with the `$300` inside `A`).
+///
+/// Measured before the eviction, the fills gate would count the doomed `$550` too
+/// (`IM = $1,570 > W`), simulate popping the $120 sell (the LIFO back), and admit the rest on
+/// `Ask = $550 + $100.15`; the real cover loop, running after the eviction, finds the fills covered
+/// and cancels nothing — leaving ALICE at `A = −1` one unit below the boundary.
+#[test]
+fn the_cover_simulation_starts_from_the_lists_the_flush_leaves_on_the_sell_side() {
+    // N = −$300 (short 3 at the $100 mark), Ask = 6 × $120 + 1 × $100.15, leverage 1.
+    let need = 300 * USD + value(px(120), 6) + value(10_015, 1);
+    assert_eq!(need, 1_120_150_000);
+    for margin_type in [ISOLATED, CROSSED] {
+        let scene = |ctx: &mut TestCtx, wallet: i64| {
+            let reduce_only = long_with_a_reduce_only_ask(ctx, margin_type, wallet, 5);
+            ok(ctx, ALICE, &order(M1, SELL, px(120), 6, GTC));
+            ok(ctx, BOB, &order(M1, BUY, px(100), 8, GTC));
+            assert_eq!(
+                alice_asks(ctx),
+                vec![(px(110), 5, true), (px(120), 6, false)],
+                "the normal sell sits BEHIND the reduce-only one, so it is the LIFO back"
+            );
+            reduce_only
+        };
+
+        let mut ctx = make_ctx();
+        scene(&mut ctx, need - 1);
+        rejects(&mut ctx, ALICE, &order(M1, SELL, px(100), 9, GTC), margin_reject(margin_type));
+        assert_eq!(alice_asks(&mut ctx), vec![(px(110), 5, true), (px(120), 6, false)]);
+
+        let mut ctx = make_ctx();
+        let reduce_only = scene(&mut ctx, need);
+        let ledger = Ledger::open(&mut ctx);
+        let logs = ok(&mut ctx, ALICE, &order(M1, SELL, px(100), 9, GTC));
+        ledger.check(&mut ctx, "after the crossing sell");
+        assert_eq!(pos(&mut ctx, ALICE, M1).amount, -3, "flipped to a short 3");
+        assert_eq!(
+            cancels(&logs),
+            vec![(reduce_only, CancelReason::ReduceOnlyWouldOpen as u8)],
+            "the eviction is the only cancel — no cover cancel of the $120 sell"
+        );
+        assert_eq!(alice_asks(&mut ctx), vec![(px(100), 1, false), (px(120), 6, false)]);
+        assert_eq!(available(&mut ctx, ALICE), 0, "the rest used the whole wallet, to the unit");
+    }
+}
+
 // ── The overtake pass: a normal order resting ahead of the owner's reduce-only order ───────────
 
 /// A rest that OVERTAKES is priced without the reduce-only order it kills, to the unit. ALICE,
