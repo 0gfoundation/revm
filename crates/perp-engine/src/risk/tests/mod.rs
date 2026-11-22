@@ -1561,6 +1561,106 @@ fn funding_index_accumulates_mark_times_rate_at_epoch_boundary() {
     );
 }
 
+/// One funding epoch with the mark held ABOVE the index — the case the other epoch tests under
+/// `risk/tests` avoid (they keep mark == index, so the premium index is 0 and the rate is just the
+/// interest rate). Every expected number is worked by hand from the published formulas
+/// (engine-v39 `fees-funding.md` §5a, `interface.rs` `updateIndexPrice`), never by calling the
+/// engine's own math:
+///
+/// ```text
+/// index I = 10_000 ($100.00); book 10_029 / 10_031 → mid 10_030; last trade 10_030
+/// price1  = I · (1 + lastRate · …) = I            (no rate settled yet: lastRate = 0)
+/// price2  = I + basis = 10_000 + 30 = 10_030      (EWMA basis seeds at mid − I = 30; the
+///                                                  ±300 bps clamp allows ±300)
+/// contract = 10_030                               → mark = median(10_000, 10_030, 10_030) = 10_030
+/// PI      = (mark − I) · 1e6 / I = 30 · 1e6 / 10_000 = 3_000   (0.3 %), every 15 s slot
+/// avgPI   = 3_000                                 (a weighted mean of equal samples)
+/// rate    = clamp(avgPI + clamp(interest − avgPI, ±500), ±7_500)
+///         = clamp(3_000 + clamp(100 − 3_000 = −2_900 → −500), ±7_500) = 2_500
+/// index step at the boundary = mark · rate = 10_030 · 2_500 = 25_075_000
+/// ```
+#[test]
+fn a_premium_over_one_funding_epoch_settles_the_hand_computed_rate() {
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    let mut market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
+    market.funding_interval = 60; // four 15 s slots per epoch
+    market.interest_rate = 100;
+    market.basis_mode = crate::types::BASIS_MODE_EWMA;
+    storage::save_market(&mut ctx, &market).unwrap();
+    // Fixture book and last trade: the two mark components that sit above the index.
+    storage::save_best_bid(&mut ctx, MARKET_ID, 10_029).unwrap();
+    storage::save_best_ask(&mut ctx, MARKET_ID, 10_031).unwrap();
+    storage::save_last_traded_price(&mut ctx, MARKET_ID, 10_030).unwrap();
+
+    let push = |ctx: &mut TestCtx, ts: u64| {
+        // An oracle stamp may lead the block by at most 60 s.
+        advance_block_to(ctx, ts);
+        let out = run_perp_dex_call(
+            &updateIndexPriceCall { marketId: MARKET_ID, indexPrice: ENTRY_PRICE, timestamp: ts }
+                .abi_encode(),
+            10_000_000,
+            ADMIN,
+            U256::ZERO,
+            false,
+            ctx,
+        )
+        .unwrap();
+        assert!(!out.reverted, "{}", String::from_utf8_lossy(out.bytes.as_ref()));
+        JournalTr::take_logs(ctx.journal_mut())
+    };
+    let avg_pi = |ctx: &mut TestCtx| {
+        let out = run_get_average_premium_index(
+            &getAveragePremiumIndexCall { marketId: MARKET_ID }.abi_encode(),
+            ctx,
+        )
+        .unwrap();
+        let r = getAveragePremiumIndexCall::abi_decode_returns(&out).unwrap();
+        (r.avgPremiumIndex, r.sampleCount)
+    };
+
+    // Windows 15, 30, 45, 60 of the epoch that settles at 75.
+    for (i, ts) in [16u64, 31, 46, 61].into_iter().enumerate() {
+        let logs = push(&mut ctx, ts);
+        let e = mark_price_events(&logs).pop().unwrap();
+        assert_eq!((e.indexPrice, e.price1, e.price2), (10_000, 10_000, 10_030), "ts {ts}");
+        assert_eq!(e.markPrice, 10_030, "mark = median(10_000, 10_030, 10_030)");
+        assert_eq!(avg_pi(&mut ctx), (3_000, i as u64 + 1), "avgPI after ts {ts}");
+        // The predicted rate off this accumulator: 3_000 − 500.
+        assert_eq!(e.fundingRate, 2_500, "predicted rate at ts {ts}");
+    }
+    assert_eq!(
+        get_funding_state_rate_and_next_time(&mut ctx, MARKET_ID),
+        (0, 75),
+        "nothing settled yet"
+    );
+
+    // The boundary push settles the epoch.
+    let logs = push(&mut ctx, 76);
+    let computed: Vec<_> = logs
+        .iter()
+        .filter(|l| {
+            l.data.topics().first()
+                == Some(&crate::interface::IPerpDex::FundingRateComputed::SIGNATURE_HASH)
+        })
+        .map(|l| {
+            crate::interface::IPerpDex::FundingRateComputed::decode_raw_log(
+                l.data.topics(),
+                &l.data.data,
+            )
+            .unwrap()
+        })
+        .collect();
+    assert_eq!(computed.len(), 1);
+    assert_eq!(computed[0].fundingRate, 2_500);
+    assert_eq!(computed[0].avgPremiumIndex, 3_000);
+    assert_eq!(computed[0].sampleCount, 4);
+    let funding = storage::load_funding_state(&mut ctx, MARKET_ID).unwrap();
+    assert_eq!(funding.last_funding_rate, 2_500);
+    assert_eq!(funding.cumulative_funding_index, 25_075_000, "10_030 · 2_500");
+    assert_eq!(funding.next_funding_ts, 135);
+}
+
 fn set_funding_index(ctx: &mut TestCtx, index: i128) {
     storage::save_funding_state(
         ctx,
