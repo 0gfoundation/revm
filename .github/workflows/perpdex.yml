@@ -71,12 +71,17 @@ jobs:
       # 0g-reth builds the node with its [profile.release], which (like umi's) leaves
       # debug-assertions and overflow-checks OFF. Every step above is a debug build, where the
       # perp crates' ~150 debug_assert!s, their cfg(debug_assertions) guards, the commit-only
-      # write-then-revert tripwire and integer-overflow panics all bite; production has none
-      # of them, so a test can pass in debug while the shipped arithmetic wraps or takes a
-      # different branch. These steps run the code as it ships. Deliberately NO
+      # write-then-revert tripwire's assertion and integer-overflow panics all bite. Production
+      # has none of those (the tripwire's counter still runs there, but nothing reads it), so a
+      # test can pass in debug while the shipped arithmetic wraps or takes a different branch.
+      # These steps run the code as it ships. Deliberately NO
       # CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS / debug-assertions override: that would stop
-      # being the production profile. Tests that only make sense with debug assertions gate
-      # just their debug-only part on cfg(debug_assertions).
+      # being the production profile.
+      # The two runs do not hold the same tests. The older invariant self-tests that need debug
+      # assertions are #[cfg(debug_assertions)] as a whole and do not exist in release (27 in
+      # perp-engine --lib today); one cross-legs test is #[cfg(not(debug_assertions))] and runs
+      # only here. A few tests run in both and switch only their debug-only part on
+      # cfg(debug_assertions), checking the release behaviour otherwise.
       # The release dependency build is separate from the debug one above (rust-cache keeps it).
       - name: Test perp-core (release, production profile)
         run: cargo test --release -p perp-core --locked
