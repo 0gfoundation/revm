@@ -44,6 +44,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2 # caches ~/.cargo and target/ between runs
         with:
           cache-on-failure: true
+          # Names what the cache holds: the debug AND the release build. The cache key hashes
+          # Cargo.lock, the Cargo.tomls, toolchain files, rustc versions and CARGO_* env, NOT this
+          # workflow file, and on an exact key hit rust-cache skips the save ("Cache up-to-date.").
+          # So adding build steps alone keeps restoring the old cache as an exact match and throws
+          # the new build away on every run, until one of those inputs happens to change. Change
+          # this value whenever the set of profiles or crates built below grows, so the next run
+          # saves a cache that holds all of it (that one run starts cold).
+          key: debug-release
 
       # --locked: fail instead of silently changing Cargo.lock.
       - name: Check perp-engine (incl. replay-bench bins)
@@ -85,7 +93,8 @@ jobs:
       # `if: !cancelled()` on each release step: the default `success()` would skip them all
       # after ANY failed step above, and a debug failure (say a debug_assert! firing) is exactly
       # when it matters whether the build that ships fails too. So each reports on its own.
-      # The release dependency build is separate from the debug one above (rust-cache keeps it).
+      # The release dependency build is separate from the debug one above; rust-cache saves it
+      # only because its `key` (top of the job) changed when these steps were added.
       - name: Test perp-core (release, production profile)
         if: ${{ !cancelled() }}
         run: cargo test --release -p perp-core --locked
