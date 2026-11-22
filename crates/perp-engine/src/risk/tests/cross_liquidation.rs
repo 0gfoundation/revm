@@ -598,6 +598,50 @@ fn a_bankrupt_cross_account_pays_its_bankruptcy_price_rounding_dust_as_the_clear
     assert!(!flagged(&mut ctx, ALICE));
 }
 
+/// **`Σ MM == 0`: the whole deficit is the one market's (`share_k = E`).** Maintenance margin
+/// truncates, so a dust position owes none, and `E < Σ MM = 0` is then any negative `E`
+/// (`cross-margin.md` f2: "`share_k = E·MM_k/ΣMM` (or `E` if `ΣMM == 0`)"). M2 re-gridded with
+/// base 6 decimals, so `calc_value(P, q) = ⌊P·q / 100⌋` quote units. ALICE: CROSSED long 5 units at
+/// $1.00 (`N = 5`, `MM = ⌊5 / 6⌋ = 0`), wallet set to 1 quote unit. The tick to $0.60 leaves
+/// `N = 3`, `uPnL = 3 − 5 = −2`, `E = −1 < Σ MM = 0`. The share is all of `E`, so the close
+/// targets a notional of `N − E = 4`: the smallest price with `⌊5·P / 100⌋ ≥ 4`, $0.80 — exactly
+/// the price at which closing 5 from a $1.00 entry loses the 1-unit wallet. The IOC goes out at
+/// $0.80 (inside the 100% band), the empty book fills nothing, BOB takes the 5 by ADL at $0.80, and
+/// ALICE's wallet ends at exactly 0. No division by `Σ MM` anywhere.
+#[test]
+fn a_bankrupt_account_whose_maintenance_rounds_to_zero_clears_its_deficit_in_its_one_market() {
+    let mut ctx = make_ctx();
+    let mut mk = storage::load_market(&mut ctx, M2).unwrap().unwrap();
+    mk.base_decimals = 6;
+    mk.mark_price = 100;
+    storage::save_market(&mut ctx, &mk).unwrap();
+    trade(&mut ctx, M2, ALICE, BOB, BUY, 100, 5);
+    set_wallet(&mut ctx, ALICE, 1);
+    let ledger = Ledger::open(&mut ctx);
+    let (if0, bob_w0) = (insurance_fund(&mut ctx), wallet(&mut ctx, BOB));
+    let bob_silo = pos(&mut ctx, BOB, M2).margin;
+
+    let logs = tick(&mut ctx, M2, 60);
+    ledger.check(&mut ctx, "after the tick");
+    let started = evs::<CrossLiquidationStarted>(&logs);
+    assert_eq!(
+        (started.len(), started[0].crossMarginBalance, started[0].totalCrossMaintMargin),
+        (1, -1, 0),
+        "below maintenance with Σ MM == 0"
+    );
+    let close: Vec<OrderPlaced> =
+        evs::<OrderPlaced>(&logs).into_iter().filter(|o| o.user == ALICE).collect();
+    assert_eq!((close.len(), close[0].price), (1, 80), "the IOC at the share = E price");
+    assert!(evs::<Trade>(&logs).is_empty(), "nothing in the book");
+    assert_eq!(adls(&logs), vec![(ALICE, BOB, M2, 5, 80)]);
+    assert_eq!(pos(&mut ctx, ALICE, M2).amount, 0);
+    assert_eq!(wallet(&mut ctx, ALICE), 0, "the deficit went to the winner, not below zero");
+    // BOB's short 5 from $1.00 closed at $0.80: `⌊500/100⌋ − ⌊400/100⌋ = 1` quote unit of gain.
+    assert_eq!(wallet(&mut ctx, BOB) - bob_w0, bob_silo + 1);
+    assert_eq!(insurance_fund(&mut ctx), if0);
+    assert!(!flagged(&mut ctx, ALICE));
+}
+
 /// **Q4 — the IOC limit is the bankruptcy price CLAMPED into the band.** M1's band is 5%; at $80
 /// the bankruptcy price ($70) is below the band's lower edge ($76), so the IOC goes out at $76: it
 /// takes the 4 bid at $77 and stops there (the $75 bid is outside both the limit and the band),
