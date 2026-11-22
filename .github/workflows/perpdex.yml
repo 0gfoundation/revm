@@ -66,3 +66,21 @@ jobs:
           -p revm-context -p revm-context-interface
           -p revm-database -p revm-database-interface
           -p revm-precompile
+
+      # The SAME perp suites again in a RELEASE build, which is the profile production runs:
+      # 0g-reth builds the node with its [profile.release], which (like umi's) leaves
+      # debug-assertions and overflow-checks OFF. Every step above is a debug build, where the
+      # perp crates' ~150 debug_assert!s, their cfg(debug_assertions) guards, the commit-only
+      # write-then-revert tripwire and integer-overflow panics all bite; production has none
+      # of them, so a test can pass in debug while the shipped arithmetic wraps or takes a
+      # different branch. These steps run the code as it ships. Deliberately NO
+      # CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS / debug-assertions override: that would stop
+      # being the production profile. Tests that only make sense with debug assertions gate
+      # just their debug-only part on cfg(debug_assertions).
+      # The release dependency build is separate from the debug one above (rust-cache keeps it).
+      - name: Test perp-core (release, production profile)
+        run: cargo test --release -p perp-core --locked
+      - name: Test perp-engine unit tests (release, production profile, incl. golden commitment)
+        run: cargo test --release -p perp-engine --lib --locked
+      - name: Test perp-engine standalone_host (release, production profile)
+        run: cargo test --release -p perp-engine --test standalone_host --locked
