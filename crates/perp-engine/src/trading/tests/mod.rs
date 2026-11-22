@@ -1462,13 +1462,12 @@ mod pre_walk_early_out;
 /// non-zero admin and neither `initAdmin` nor `transferAdmin` can zero one — which is exactly why
 /// it is the right thing to point the guard at in a test.)
 ///
-/// `#[should_panic]` on the assertion's own text: if the barrier is ever moved back above a reject,
-/// or the `debug_assert!` is downgraded to a counter bump again, THIS test fails. A release build
-/// (the production profile) has no assertion, so there it pins what production keeps instead: the
-/// call reverts and the counter ticks exactly once, naming `placeOrder`.
+/// A debug build must panic inside the call with the assertion's own text (caught here): if the
+/// barrier is ever moved back above a reject, or the `debug_assert!` is downgraded to a counter
+/// bump again, THIS test fails. A release build (the production profile) has no assertion, so
+/// there the call must revert instead. In BOTH profiles the counter production keeps must then
+/// have ticked exactly once, naming `placeOrder` — the shell bumps it before the assertion.
 #[test]
-// The panic is the shell's `debug_assert!`; a release build checks the counter it leaves instead.
-#[cfg_attr(debug_assertions, should_panic(expected = "commit-only #23 VIOLATED"))]
 fn the_tripwire_still_bites_on_a_real_write_then_revert() {
     let _guard = lock_tripwire_counter();
     let mut ctx = make_ctx();
@@ -1499,11 +1498,26 @@ fn the_tripwire_still_bites_on_a_real_write_then_revert() {
     }
     .abi_encode();
     let (trips_before, _) = crate::call::last_perp_write_then_revert();
-    let out = run_perp_dex_call(&input, 1_000_000, ALICE, U256::ZERO, false, &mut ctx).unwrap();
-    // Reached only in a release build: a debug build has already panicked inside the call.
-    assert!(out.reverted, "the post-barrier fee failure must revert");
+    let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_perp_dex_call(&input, 1_000_000, ALICE, U256::ZERO, false, &mut ctx)
+    }));
+    if cfg!(debug_assertions) {
+        let payload = call.expect_err("a debug build must trip the write-then-revert assertion");
+        let text = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(
+            text.contains("commit-only #23 VIOLATED"),
+            "panicked with the wrong text: {text:?}"
+        );
+    } else {
+        let out = call.expect("a release build has no assertion to panic on").unwrap();
+        assert!(out.reverted, "the post-barrier fee failure must revert");
+    }
     let (trips_after, sel) = crate::call::last_perp_write_then_revert();
-    assert_eq!(trips_after, trips_before + 1, "the release counter ticks exactly once");
+    assert_eq!(trips_after, trips_before + 1, "the counter ticks exactly once, in both profiles");
     assert_eq!(sel, u32::from_be_bytes(placeOrderCall::SELECTOR), "naming the leaking selector");
 }
 

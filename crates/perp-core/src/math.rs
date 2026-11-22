@@ -4478,21 +4478,30 @@ mod estimated_settle_price_tests {
     /// denominator, and this proves the debug assertion fires rather than the division proceeding.
     ///
     /// Unreachable through `calc_funding_rate` — which is why release keeps a silent floor
-    /// (returns the mark) instead of panicking on the oracle path. A debug build pins the
-    /// assertion (the first call panics); a release build, the production profile, pins the floor
-    /// on both the zeroed and the inverted denominator.
+    /// (returns the mark) instead of panicking on the oracle path. Both the zeroed and the
+    /// inverted denominator run in both profiles: a debug build must panic on each with the
+    /// assertion's text (caught here, so the second case is reached too); a release build, the
+    /// production profile, has no assertion and must take the floor on each.
     #[test]
-    // The panic is a `debug_assert!`, so only a debug build can expect it.
-    #[cfg_attr(debug_assertions, should_panic(expected = "inverted the denominator"))]
     fn an_out_of_clamp_rate_trips_the_denominator_guard() {
-        assert_eq!(
-            calc_estimated_settle_price(1_000_000, -(FUNDING_RATE_ONE as i64)),
-            1_000_000
-        );
-        assert_eq!(
-            calc_estimated_settle_price(1_000_000, -(FUNDING_RATE_ONE as i64) - 1),
-            1_000_000
-        );
+        for rate in [-(FUNDING_RATE_ONE as i64), -(FUNDING_RATE_ONE as i64) - 1] {
+            let got = std::panic::catch_unwind(|| calc_estimated_settle_price(1_000_000, rate));
+            if cfg!(debug_assertions) {
+                let payload = got.expect_err("a debug build must trip the denominator guard");
+                let text = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or_default();
+                assert!(
+                    text.contains("inverted the denominator"),
+                    "rate {rate}: panicked with the wrong text: {text:?}"
+                );
+            } else {
+                let price = got.expect("a release build has no assertion to panic on");
+                assert_eq!(price, 1_000_000, "rate {rate}: the floor returns the mark");
+            }
+        }
     }
 }
 
