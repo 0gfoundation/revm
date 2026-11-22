@@ -1113,19 +1113,25 @@ fn adl_fill(
                 winner_bad_debt = winner_bad_debt.checked_add(cover as u64)?;
             }
         }
-        // ── TOTAL (J4): both account headers the fill publishes must fit an `i64` ────────────────
-        //
-        // `cw + Σ pos.margin` (`margin::view::total_wallet_balance`, the one place it is summed):
-        // the loser's off these working copies (`wallet_balances_from_parts` in the fill loop),
-        // the winner's off the store its writes make current (`publish_account_snapshot_now`).
-        // Both are formed AFTER the winner's writes, so one past `i64` was the sweep's `panic!`:
-        // a winner whose solvent close credit took its wallet plus its other silos past it
-        // (review 2026-11-21, round 3; the loser's on the same terms). Held on the trial, as the
-        // maker fill's is: a fill either header cannot carry is a fill that cannot be made.
-        let (loser_other, winner_other) = other_market_margin;
-        total_wallet_balance(lw, loser_other, lp.margin).ok()?;
-        total_wallet_balance(ww, winner_other, wp.margin).ok()?;
         if policy.accepts(loser_outcome.bad_debt, winner_bad_debt) {
+            // ── TOTAL (J4): both account headers the fill publishes must fit an `i64` ────────────
+            //
+            // `cw + Σ pos.margin` (`margin::view::total_wallet_balance`, the one place it is
+            // summed): the loser's off these working copies (`wallet_balances_from_parts` in the
+            // fill loop), the winner's off the store its writes make current
+            // (`publish_account_snapshot_now`). Both are formed AFTER the winner's writes, so one
+            // past `i64` was the sweep's `panic!`: a winner whose solvent close credit took its
+            // wallet plus its other silos past it (review 2026-11-21, round 3; the loser's on the
+            // same terms). Held on the trial, as the maker fill's is: a fill either header cannot
+            // carry is a fill that cannot be made.
+            //
+            // Only on the trial the policy accepts, the one about to be committed: a `t` it
+            // refuses falls to `t - 1` above whatever its headers would have been, so a header
+            // that passes `i64` only at a refused size cannot cost the fill a smaller one makes
+            // (review 2026-11-22, round 4).
+            let (loser_other, winner_other) = other_market_margin;
+            total_wallet_balance(lw, loser_other, lp.margin).ok()?;
+            total_wallet_balance(ww, winner_other, wp.margin).ok()?;
             *loser_pos = lp;
             *loser_wallet = lw;
             *winner_pos = wp;
@@ -1405,5 +1411,37 @@ mod adl_fill_header_tests {
         // solvent isolated credit SATURATES it (`apply_position_fill`) — a known silent burn of
         // the excess, left as it is (review 2026-11-21, round 3, recorded only).
         assert_eq!(fill(0, i64::MAX, (0, 0)), Some((SILO, i64::MAX)));
+    }
+
+    /// `take` 2 at $10 (`Forbid`): ALICE's long 2 owes 11 units past the fill's value on a silo of
+    /// 10, so closed whole it leaves 1 unit of bad debt, which the policy refuses, and half of it
+    /// leaves none. KEEPER's short 2, entered at $11, takes $1 a lot on a silo of 1,000 units,
+    /// beside `winner_other` in its other markets. The size committed and KEEPER's header after
+    /// it, or `None`.
+    fn refused_whole(winner_other: i64) -> Option<(u64, i128)> {
+        let mut lp = iso(2, -(2 * 10_000_000 + 11), 10);
+        let mut wp = iso(-2, 2 * (10_000_000 + 1_000_000), 1_000);
+        let (mut lw, mut ww) = (0, 0);
+        let policy = BadDebtPolicy::Forbid;
+        let outcome = adl_fill(
+            &mut lp, &mut lw, false, &mut wp, &mut ww, true, 2, 1_000, 1_000, policy, None,
+            (0, winner_other), 0, 2,
+        )?;
+        Some((outcome.quantity, ww as i128 + winner_other as i128 + wp.margin as i128))
+    }
+
+    /// **A size the policy refuses is not held to the headers** (review 2026-11-22, round 4). The
+    /// trial falls from `t` to `t - 1` on the policy alone; a header that passes `i64` only at the
+    /// refused size used to end the whole trial (`None`), and the winner was passed over.
+    #[test]
+    fn a_size_the_policy_refuses_is_not_held_to_the_headers() {
+        // At the size committed KEEPER's header is `i64::MAX` exactly; at the size refused it
+        // would be $1 past it.
+        let edge = i64::MAX - 1_001_000;
+        assert_eq!(refused_whole(edge), Some((1, i64::MAX as i128)));
+        // One unit more and the size committed cannot carry it either.
+        assert_eq!(refused_whole(edge + 1), None);
+        // With room for both, the policy alone picks the smaller size.
+        assert_eq!(refused_whole(0), Some((1, 1_001_000)));
     }
 }
