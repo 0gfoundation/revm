@@ -3437,6 +3437,185 @@ fn set_margin_tiers_requires_admin_or_market_manager() {
     assert_eq!(get_margin_tiers(&mut ctx, MARKET_ID), (vec![0], vec![3]));
 }
 
+// ── Role gates, one gated CALL SITE at a time ───────────────────────────────
+//
+// The gate functions are exercised through other selectors (`updateIndexPriceFromBook`,
+// `setMarginTiers`, `withdrawInsuranceFund`; `updateIndexPrice` from a stranger in
+// `oracle_timestamp.rs`); these pin each gated call site from every role it does not grant, so
+// dropping one `require_*` line cannot pass silently. Roles are the ABI docs' (`interface.rs`):
+// `updateIndexPrice` — admin or the configured oracle; `addMarket` / `updateMarket` — admin or the
+// market manager; `setOracleAddress`, `setMarketManagerAddress`, `depositInsuranceFund` — admin
+// only; a zero address revokes a role.
+
+const ORACLE: Address = address!("c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0");
+const MANAGER: Address = address!("d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0");
+const ROLE_GAS: u64 = 10_000_000;
+
+/// `(reverted, reason)` of `input` from `caller` through the full shell.
+fn role_call(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> (bool, String) {
+    let out = run_perp_dex_call(input, ROLE_GAS, caller, U256::ZERO, false, ctx)
+        .expect("a gated call must revert cleanly, not hard-fail");
+    (out.reverted, String::from_utf8_lossy(out.bytes.as_ref()).to_string())
+}
+
+/// `setup_market` plus ORACLE and MANAGER installed through their selectors, and $100 in the
+/// admin's perp wallet (what `depositInsuranceFund` draws on).
+fn roles_fixture() -> TestCtx {
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    for a in [ORACLE, MANAGER] {
+        JournalTr::load_account(ctx.journal_mut(), a).unwrap();
+    }
+    let mut admin = storage::load_account(&mut ctx, ADMIN).unwrap();
+    admin.perp_wallet_balance = 100_000_000;
+    storage::save_account(&mut ctx, ADMIN, admin, AccountUpdateReason::Adjustment).unwrap();
+    let set_oracle = crate::interface::IPerpDex::setOracleAddressCall { oracle: ORACLE };
+    let set_manager = crate::interface::IPerpDex::setMarketManagerAddressCall { manager: MANAGER };
+    for input in [set_oracle.abi_encode(), set_manager.abi_encode()] {
+        let (reverted, reason) = role_call(&mut ctx, ADMIN, &input);
+        assert!(!reverted, "fixture role grant failed: {reason}");
+    }
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    ctx
+}
+
+fn push_index_input() -> Vec<u8> {
+    updateIndexPriceCall { marketId: MARKET_ID, indexPrice: ENTRY_PRICE + 100, timestamp: 31 }
+        .abi_encode()
+}
+
+fn update_market_input() -> Vec<u8> {
+    crate::interface::IPerpDex::updateMarketCall {
+        marketId: MARKET_ID,
+        tickSize: 2,
+        stepSize: 1,
+        minQuantity: 1,
+        maxQuantity: 1_000_000,
+        maxPrice: 1_000_000,
+        priceUpdateInterval: 15,
+        active: true,
+        fundingInterval: 0,
+        interestRate: 0,
+        liquidationFeeRateBps: 0,
+        priceBandBps: 0,
+    }
+    .abi_encode()
+}
+
+/// The roles/markets/fund/index a gated call could have moved.
+fn role_world(ctx: &mut TestCtx) -> (Address, Address, u64, bool, u64, u64, i64) {
+    (
+        storage::load_oracle(ctx).unwrap(),
+        storage::load_market_manager(ctx).unwrap(),
+        storage::load_insurance_fund(ctx).unwrap(),
+        storage::load_market(ctx, 2).unwrap().is_some(),
+        storage::load_market(ctx, MARKET_ID).unwrap().unwrap().tick_size,
+        storage::load_index_price_state(ctx, MARKET_ID).unwrap().index_price,
+        storage::load_account(ctx, ADMIN).unwrap().perp_wallet_balance,
+    )
+}
+
+/// Each gated selector, from every role it does NOT grant: reverted with the gate's reason, zero
+/// perp writes, no log, nothing moved. Then the role it DOES grant succeeds with the same
+/// calldata — so each refusal above was the gate, not the arguments.
+#[test]
+fn every_role_gated_selector_refuses_every_other_role() {
+    use crate::interface::IPerpDex::{
+        depositInsuranceFundCall, setMarketManagerAddressCall, setOracleAddressCall,
+    };
+    const NOT_ORACLE: &str = "not authorised: caller is not admin or oracle";
+    const NOT_MANAGER: &str = "not authorised: caller is not admin or market manager";
+    const NOT_ADMIN: &str = "not authorised: caller is not admin";
+    let mut ctx = roles_fixture();
+    let world = role_world(&mut ctx);
+
+    // (selector, calldata, refused callers, reason, the caller it is granted to)
+    let cases: Vec<(&str, Vec<u8>, Vec<Address>, &str, Address)> = vec![
+        ("updateIndexPrice", push_index_input(), vec![ALICE, MANAGER], NOT_ORACLE, ORACLE),
+        ("addMarket", add_market_call(2, ENTRY_PRICE), vec![ALICE, ORACLE], NOT_MANAGER, MANAGER),
+        ("updateMarket", update_market_input(), vec![ALICE, ORACLE], NOT_MANAGER, MANAGER),
+        (
+            "depositInsuranceFund",
+            depositInsuranceFundCall { amount: 1_000_000 }.abi_encode(),
+            vec![ALICE, ORACLE, MANAGER],
+            NOT_ADMIN,
+            ADMIN,
+        ),
+        (
+            "setMarketManagerAddress",
+            setMarketManagerAddressCall { manager: ALICE }.abi_encode(),
+            vec![ALICE, ORACLE, MANAGER],
+            NOT_ADMIN,
+            ADMIN,
+        ),
+        (
+            "setOracleAddress",
+            setOracleAddressCall { oracle: ALICE }.abi_encode(),
+            vec![ALICE, ORACLE, MANAGER],
+            NOT_ADMIN,
+            ADMIN,
+        ),
+    ];
+
+    for (name, input, refused, reason, _) in &cases {
+        for &caller in refused {
+            let writes_before = JournalTr::perp_write_count(ctx.journal_mut());
+            let (reverted, got) = role_call(&mut ctx, caller, input);
+            assert!(reverted, "{name} from {caller} must be refused");
+            assert!(got.contains(reason), "{name} from {caller}: got {got:?}");
+            assert_eq!(
+                JournalTr::perp_write_count(ctx.journal_mut()),
+                writes_before,
+                "{name} from {caller}: a refused call must write nothing"
+            );
+            assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty(), "{name}: no log");
+            assert_eq!(role_world(&mut ctx), world, "{name} from {caller} moved state");
+        }
+    }
+
+    // Positive controls, AFTER every refusal (the last two re-assign roles).
+    for (name, input, _, _, granted) in &cases {
+        let (reverted, got) = role_call(&mut ctx, *granted, input);
+        assert!(!reverted, "{name} from its role holder must succeed: {got}");
+    }
+    assert_eq!(
+        role_world(&mut ctx),
+        (ALICE, ALICE, 1_000_000, true, 2, ENTRY_PRICE + 100, 99_000_000),
+        "every control call landed"
+    );
+}
+
+/// A replaced oracle and a revoked (zero) manager lose their selectors at once.
+#[test]
+fn a_replaced_oracle_and_a_revoked_manager_are_refused() {
+    use crate::interface::IPerpDex::{setMarketManagerAddressCall, setOracleAddressCall};
+    let mut ctx = roles_fixture();
+    let (reverted, got) =
+        role_call(&mut ctx, ADMIN, &setOracleAddressCall { oracle: KEEPER }.abi_encode());
+    assert!(!reverted, "{got}");
+    let (reverted, got) = role_call(
+        &mut ctx,
+        ADMIN,
+        &setMarketManagerAddressCall { manager: Address::ZERO }.abi_encode(),
+    );
+    assert!(!reverted, "{got}");
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    let world = role_world(&mut ctx);
+
+    for (caller, input, reason) in [
+        (ORACLE, push_index_input(), "caller is not admin or oracle"),
+        (MANAGER, add_market_call(2, ENTRY_PRICE), "caller is not admin or market manager"),
+        (MANAGER, update_market_input(), "caller is not admin or market manager"),
+    ] {
+        let (reverted, got) = role_call(&mut ctx, caller, &input);
+        assert!(reverted && got.contains(reason), "{caller}: got {got:?}");
+        assert_eq!(role_world(&mut ctx), world, "{caller} moved state");
+    }
+    // The new oracle holds the role.
+    let (reverted, got) = role_call(&mut ctx, KEEPER, &push_index_input());
+    assert!(!reverted, "{got}");
+}
+
 /// Every invariant gets its OWN error string, and every reject leaves the stored table
 /// untouched (validate-then-apply: perp writes are commit-only).
 #[test]
