@@ -691,6 +691,46 @@ fn cross_profit_opens_but_does_not_withdraw() {
     assert_eq!(f.x, f.cwb - f.cross_mm, "X is the wallet term, not A");
 }
 
+/// `X`'s THIRD term `E − Σ_I ooIM − Σ_C MM` — ours, "no money out may take a healthy account below
+/// cross maintenance" (`engineering/account-field-derivation.md` §2.0) — is the one that binds when
+/// a cross leg's maintenance exceeds its initial margin, the cross uPnL is negative, and an
+/// isolated market holds open-order margin. ALICE:
+///   * CROSSED 20x short 10 entered at $100, carried by a $500 mark from tier 0 (`[0, $2,000)` at
+///     20x, MMR 2.5%) into tier 1 (from $2,000 at 2x, MMR 25%): `|N| = $5,000`, `uPnL = −$4,000`,
+///     `PIM = ⌈$5,000 / 20⌉ = $250`, `MM = $2,000/40 + $3,000/4 = $800`;
+///   * ISOLATED long 1 at $100 (leverage 1, silo $100) with a resting buy 4 @ $100:
+///     `ooIM = ⌈max($100 + $400, $100)⌉ − $100 = $400`;
+///   * wallet $6,000, so `E = $2,000`.
+/// The three terms: `cWB − Σ_I ooIM − Σ_C MM = $4,800`, `A = E − Σ_C PIM − Σ ooIM = $1,350`, and
+/// `E − Σ_I ooIM − Σ_C MM = $800`, so `X = $800`. Binance's two terms alone would let $1,350 out
+/// and leave `E' = $650 < Σ_C MM = $800`: a withdrawal straight into liquidation.
+#[test]
+fn the_third_withdrawal_term_binds_when_cross_maintenance_exceeds_initial_margin() {
+    let mut ctx = make_ctx();
+    let usd = USD as u64;
+    set_market(&mut ctx, M1, 50_000, &[(0, 20, 0), (2_000 * usd, 2, 0)]);
+    set_market(&mut ctx, M2, P100, &[(0, 3, 0)]);
+    plant_leg(&mut ctx, ALICE, &Leg::new(M1, -10, P100, 20, true, 0));
+    let mut iso = Leg::new(M2, 1, P100, 1, false, 100 * USD);
+    iso.buys = vec![(P100, 4)];
+    plant_leg(&mut ctx, ALICE, &iso);
+    set_wallet(&mut ctx, ALICE, 6_000 * USD);
+
+    let d = |dollars: i64| (dollars * USD) as i128;
+    let f = fold(&mut ctx, ALICE);
+    assert_eq!(
+        (f.e, f.cross_upnl, f.cross_pim, f.cross_mm, f.iso_oo_im, f.oo_im_all),
+        (d(2_000), d(-4_000), d(250), d(800), d(400), d(400)),
+        "the fixture: MM > PIM on the cross leg, uPnL < 0, isolated ooIM > 0"
+    );
+    assert_eq!(f.a, d(1_350));
+    assert_eq!(f.x, d(800), "X = E − Σ_I ooIM − Σ_C MM, below both of Binance's terms");
+    assert!(!f.below_cross_maintenance());
+    let a = get_account(&mut ctx, ALICE);
+    assert_eq!(a.maxWithdrawAmount, 800 * usd);
+    assert_eq!(a.availableBalance, 1_350 * USD);
+}
+
 /// A cross leg in a market with NO mark (`0`, a fixture-only state): `uPnL`, `PIM` and `MM` are 0 —
 /// it neither props the account up nor drags it under — while its resting orders still count.
 #[test]

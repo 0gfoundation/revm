@@ -1300,6 +1300,35 @@ fn liquidate_judges_the_account_and_starts_the_episode_at_the_given_market() {
     assert!(!fold(&mut ctx, ALICE).below_cross_maintenance());
 }
 
+/// The boundary `E == Σ MM` is HEALTHY — the condition is strict, `E < Σ_C MM`
+/// (`engineering/account-field-derivation.md` §2.0; `cross-margin.md`) — on the health check the
+/// episode itself judges by (`cross_health`, not the fold): `liquidate()` is refused write-clean
+/// there, and one quote unit less in the wallet starts the episode. ALICE's long 10 at a $80 mark:
+/// `E = W − $200` against `Σ MM = ⌊$800 / 6⌋ = 133_333_333`.
+#[test]
+fn liquidate_refuses_an_account_exactly_at_cross_maintenance() {
+    let mm: i64 = 800 * USD / 6;
+    assert_eq!(mm, 133_333_333);
+    let mut ctx = make_ctx();
+    long_10_on_m1(&mut ctx, usd(200) + mm);
+    set_mark(&mut ctx, M1, px(80));
+    let h = crate::margin::view::cross_health(&mut ctx, ALICE, None).unwrap();
+    assert_eq!((h.e, h.cross_mm, h.has_cross), (mm as i128, mm as i128, true));
+    assert!(!h.below_cross_maintenance(), "E == Σ MM is healthy");
+    rejects(&mut ctx, KEEPER, &liquidate(ALICE, M1), crate::risk::LIQUIDATE_CROSS_HEALTHY_REJECT);
+    assert!(!flagged(&mut ctx, ALICE));
+
+    set_wallet(&mut ctx, ALICE, usd(200) + mm - 1);
+    let ledger = Ledger::open(&mut ctx);
+    let logs = ok(&mut ctx, KEEPER, &liquidate(ALICE, M1));
+    ledger.check(&mut ctx, "after liquidate() one unit under");
+    let started = evs::<CrossLiquidationStarted>(&logs);
+    assert_eq!(
+        (started.len(), started[0].crossMarginBalance, started[0].totalCrossMaintMargin),
+        (1, mm - 1, mm as u64)
+    );
+}
+
 /// `liquidate()` for a FLAGGED account goes to the episode through ANY market — one where it holds
 /// nothing included — so a keeper need not know where the account trades: a flag on an account
 /// that has recovered (here a fixture flag on a flat account, the one way to get a flag without a
