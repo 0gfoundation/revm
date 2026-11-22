@@ -717,7 +717,9 @@ pub fn run_perp_dex_call<H: PerpHost>(
                 // ⚠️ NOT a release halt, deliberately. Every node running the same code takes the
                 // same branch, so a leak is deterministic and consensus-safe; promoting it to a
                 // chain halt would convert one user's stuck order into a liveness failure. The
-                // release build keeps the counter, which the correctness gate reads.
+                // release build keeps the counter (`last_perp_write_then_revert`), but nothing
+                // reads it today: no gate, node or metric in perpdex-perf or 0g-reth does, so in
+                // production a leak is silent. Only this crate's tests read it.
                 //
                 // ⚠️ Blind spot to keep in mind: it only sees calls routed through THIS shell.
                 // Unit tests that invoke `run_place_order` / `run_cancel_order` directly are below
