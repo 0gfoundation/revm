@@ -25,7 +25,7 @@ use context_interface::{
     Block, Cfg, ContextTr, JournalTr,
 };
 use perp_core::{
-    error::{perp_err, PerpError},
+    error::PerpError,
     keys::erc20_balance_slot,
     typed_store::TypedPerpStore,
 };
@@ -130,10 +130,20 @@ pub trait PerpHost {
 
 // ── Blanket host: any revm context ────────────────────────────────────────────
 
-/// Maps a journal/database error into a clean engine reject, mirroring the historical
-/// `convert_db_err` behavior (same `Storage Error: …` reason string, `Other` shape).
-fn db_err<E: core::fmt::Debug>(e: E) -> PerpError {
-    perp_err(format!("Storage Error: {e:?}"))
+/// Maps a journal/database error into [`PerpError::Fatal`] — never a revert (T4 P0).
+///
+/// A storage-layer failure is a NODE fault (an unreadable trie or perp-store page, an I/O error),
+/// not a property of the transaction: another node running the same code on the same state reads
+/// the value. Surfaced as a `Reject` it would become a clean revert — or, inside a system-tx sweep
+/// or a batch, a skipped item or a per-item `Rejected` — on this node only, and the receipts and
+/// state would fork. As `Fatal` it is what revm's own `EVMError::Database` is: the handler discards
+/// the whole transaction and the node fails the block, the same on every node that cannot read.
+///
+/// What stays a `Reject`: a blob that READ fine but does not decode (`msgpack decode error`). That
+/// is a property of the state, identical on every node, so it is deterministic. The reason text
+/// keeps the historical `Storage Error: …` prefix.
+pub(crate) fn db_err<E: core::fmt::Debug>(e: E) -> PerpError {
+    PerpError::Fatal(format!("Storage Error: {e:?}"))
 }
 
 impl<CTX: ContextTr> PerpHost for CTX {
@@ -467,5 +477,20 @@ impl PerpHost for InMemoryHost {
     fn call_depth(&self) -> usize {
         // Standalone host: always a top-level call (the depth gate never fires).
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// T4 P0: a storage-layer error is `Fatal` — the handler discards the transaction — and keeps
+    /// the historical `Storage Error: ` reason text. A `Reject` here would be a revert, a skipped
+    /// sweep item or a per-item batch `Rejected` on the one node that could not read.
+    #[test]
+    fn a_database_error_is_fatal() {
+        let e = db_err("x");
+        assert!(matches!(e, PerpError::Fatal(_)), "a database error must be Fatal, got {e:?}");
+        assert_eq!(e.to_string(), "Storage Error: \"x\"");
     }
 }

@@ -20,7 +20,7 @@ use perp_engine::{
         addMarketCall, depositCall, initAdminCall, placeOrderCall, placeOrderSignedCall,
         registerApiKeyCall, transferToPerpCall,
     },
-    storage::keys::erc20_balance_slot,
+    storage::keys::{erc20_balance_slot, position_key},
     PERP_DEX_ADDRESS, USDC_ADDRESS,
 };
 use revm::{
@@ -140,26 +140,35 @@ impl<CTX: ContextTr> PrecompileProvider<CTX> for PerpPrecompiles {
     }
 }
 
-// ── A database that can fail one account read ──────────────────────────────────────────────
+// ── A database that can fail one account read or one perp-store read ───────────────────────
 
 /// The injected database error.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Unavailable(Address);
+enum Unavailable {
+    /// `basic(address)` failed.
+    Account(Address),
+    /// `perp_storage(key)` (the committed off-trie perp store's cold read) failed.
+    Perp(B256),
+}
 
 impl core::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "account {} unavailable", self.0)
+        match self {
+            Unavailable::Account(a) => write!(f, "account {a} unavailable"),
+            Unavailable::Perp(k) => write!(f, "perp key {k} unavailable"),
+        }
     }
 }
 
 impl core::error::Error for Unavailable {}
 impl DBErrorMarker for Unavailable {}
 
-/// [`InMemoryDB`] whose `basic(fail)` errors.
+/// [`InMemoryDB`] whose `basic(fail)` and `perp_storage(fail_perp)` error.
 #[derive(Debug, Clone, Default)]
 struct FlakyDb {
     inner: InMemoryDB,
     fail: Option<Address>,
+    fail_perp: Option<B256>,
 }
 
 impl Database for FlakyDb {
@@ -167,9 +176,15 @@ impl Database for FlakyDb {
 
     fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Unavailable> {
         if self.fail == Some(address) {
-            return Err(Unavailable(address));
+            return Err(Unavailable::Account(address));
         }
         Ok(self.inner.basic(address).expect("infallible"))
+    }
+    fn perp_storage(&mut self, key: B256) -> Result<Vec<u8>, Unavailable> {
+        if self.fail_perp == Some(key) {
+            return Err(Unavailable::Perp(key));
+        }
+        Ok(self.inner.perp_storage(key).expect("infallible"))
     }
     fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Unavailable> {
         Ok(self.inner.code_by_hash(code_hash).expect("infallible"))
@@ -484,7 +499,7 @@ fn perp_undo_a_post_execution_error_discards_the_committed_perp_writes() {
     evm.ctx.db_mut().fail = Some(FRESH_COINBASE);
     let r = send(&mut evm, ALICE, &place(0, PRICE, 2, 0));
     assert!(
-        matches!(r, Err(EVMError::Database(Unavailable(a))) if a == FRESH_COINBASE),
+        matches!(r, Err(EVMError::Database(Unavailable::Account(a))) if a == FRESH_COINBASE),
         "{r:?}"
     );
     assert_eq!(print(&evm), pre, "the discarded transaction's perp writes are gone");
@@ -492,6 +507,37 @@ fn perp_undo_a_post_execution_error_discards_the_committed_perp_writes() {
 
     // The same transaction once the beneficiary is readable: it lands.
     evm.ctx.db_mut().fail = None;
+    ok(&mut evm, ALICE, &place(0, PRICE, 2, 0));
+    assert_ne!(print(&evm), pre);
+}
+
+/// T4 P0: a storage-layer error inside the perp call — the committed perp store cannot serve a
+/// cold read — is `Fatal`, never a revert. The provider maps it to its `Err`, the handler discards
+/// the transaction: `transact_one` returns the error, and the block's perp delta, the USDC storage,
+/// the logs and the depth are exactly as before. As a revert it would be a receipt on this node
+/// only (another node reads the key), and inside a sweep or a batch a skipped item or a `Rejected`.
+#[test]
+fn a_perp_storage_error_fails_the_transaction_not_the_call() {
+    let mut evm = world();
+    let pre = print(&evm);
+    // ALICE has never touched the market's position record, so her crossing placement cold-reads
+    // it from the committed store — the read the database fails.
+    let key = position_key(ALICE, MARKET_ID);
+    evm.ctx.db_mut().fail_perp = Some(key);
+    let r = send(&mut evm, ALICE, &place(0, PRICE, 2, 0));
+    match &r {
+        Err(EVMError::Custom(e)) => {
+            assert!(e.contains("Storage Error: "), "not the storage error: {e}");
+            assert!(e.contains(&format!("{key}")), "not the failed key: {e}");
+        }
+        other => panic!("a storage error must fail the transaction, got {other:?}"),
+    }
+    assert_eq!(print(&evm), pre, "the failed transaction left a trace");
+    assert_eq!(evm.ctx.journal_ref().depth, 0);
+    assert!(evm.ctx.journal_ref().logs.is_empty());
+
+    // The same transaction once the key is readable: it lands.
+    evm.ctx.db_mut().fail_perp = None;
     ok(&mut evm, ALICE, &place(0, PRICE, 2, 0));
     assert_ne!(print(&evm), pre);
 }

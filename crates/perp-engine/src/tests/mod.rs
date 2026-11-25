@@ -30,6 +30,11 @@ pub(crate) mod tx_frame;
 #[cfg(test)]
 mod undo_backstop;
 
+/// Every `PerpError::Fatal` producer is allowlisted (T4 P0): a new one is a new way to fail the
+/// block, so it is a reviewed decision.
+#[cfg(test)]
+mod fatal_scan;
+
 /// The fault sweeps (`fault-inject` feature): a failpoint after every perp write of every call of
 /// both golden scenarios, the fixture scenarios and the remaining signed selectors — each fault
 /// rolled back exactly (`Reject` → a clean revert, `Fatal` → a discarded transaction), and each

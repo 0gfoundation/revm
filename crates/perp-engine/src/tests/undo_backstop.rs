@@ -7,8 +7,8 @@
 //!
 //! * a `Reject` → a reverted call, and the host (the block's whole perp delta on both tiers, the
 //!   ERC-20 balances, the log stream, the batch working set) is exactly what it was;
-//! * a `Fatal` → `Err(Fatal)` (never swallowed), the host exactly what it was even before the
-//!   transaction is discarded, and still after `discard_tx`;
+//! * a `Fatal` → `Err(Fatal)` (never swallowed — no `Fatal` is ever absorbed, T4 P0), the host
+//!   exactly what it was even before the transaction is discarded, and still after `discard_tx`;
 //! * in both cases the transaction CONTINUES identically: the same call, un-armed, on the trial
 //!   host and on an untouched copy gives the same output, logs and state.
 //!
@@ -411,15 +411,15 @@ fn sweep(base: &InMemoryHost, caller: Address, input: &[u8], batch: bool) -> Sta
                 (Kind::Reject, Ok(o)) if o.reverted => {
                     assert_eq!(print(&h), pre, "{what}: the reverted call left a trace");
                 }
-                (_, Ok(o)) if !o.reverted => {
-                    // Absorbed. A batch may absorb an injected REJECT by its own contract (a
-                    // per-item reject, or abort-forward: `assert_batch_absorbed`). Anything else
-                    // may only be a read the call's result does not depend on — today exactly
-                    // one: the debug-build cross-check in
-                    // `margin::view::index_account_wallet_balances` (`if let Ok(wide) =
-                    // index_account_scalars(..)`, compiled out in release) — and then the call
-                    // must be EXACTLY the un-armed one. A swallowed `Fatal` that changed anything
-                    // fails here.
+                (Kind::Reject, Ok(o)) if !o.reverted => {
+                    // Absorbed — a `Reject` only: `Fatal` is caught nowhere (T4 P0), so a
+                    // swallowed one lands in the unexpected-outcome arm below. A batch may absorb
+                    // an injected REJECT by its own contract (a per-item reject, or abort-forward:
+                    // `assert_batch_absorbed`). Anything else may only be a read the call's result
+                    // does not depend on — today exactly one: the debug-build cross-check in
+                    // `margin::view::index_account_wallet_balances` (its `Reject` guard around
+                    // `index_account_scalars(..)`, compiled out in release; it re-raises a
+                    // `Fatal`) — and then the call must be EXACTLY the un-armed one.
                     stats.absorbed += 1;
                     let logs = h.logs[base.logs.len()..].to_vec();
                     h.commit_tx();

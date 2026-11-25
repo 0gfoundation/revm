@@ -2522,10 +2522,12 @@ pub fn index_account_wallet_balances<H: PerpHost>(
     // in debug it runs on EVERY published snapshot rather than only where a test happens to call
     // `getAccount`.
     //
-    // `Ok(..)` guard, not `unwrap`: the wide fold has narrowing guards (on its unrealized-profit and
-    // margin sums; its wallet fields are `i128` like these) and per-market rejects this one does not
-    // need, and a state that trips them is exactly a state in which `getAccount` itself
-    // reverts — there is then no published number to disagree with.
+    // A `Reject` guard, not `unwrap`: the wide fold has narrowing guards (on its unrealized-profit
+    // and margin sums; its wallet fields are `i128` like these) and per-market rejects this one does
+    // not need, and a state that trips them is exactly a state in which `getAccount` itself
+    // reverts — there is then no published number to disagree with. A `Fatal` (a storage-layer
+    // failure, T4 P0) is RE-RAISED, never swallowed: `Fatal` is caught nowhere, and swallowing one
+    // here would let a debug build carry on past a read the node could not make.
     //
     // The event reports the LEDGER — the stored wallet — while `getAccount`'s cross wallet also
     // carries the funding cross positions have accrued and not settled (cross P2: `cWB = W + Σ_C
@@ -2533,13 +2535,17 @@ pub fn index_account_wallet_balances<H: PerpHost>(
     // leg (`totalWalletBalance − totalCrossWalletBalance`); for an account with no cross position
     // the two pairs are the published fields themselves.
     #[cfg(debug_assertions)]
-    if let Ok(wide) = index_account_scalars(context, user, who, None, None) {
-        let silos = wide.total_wallet_balance - wide.total_cross_wallet_balance;
-        debug_assert_eq!(
-            (total_wallet_balance, total_cross_wallet_balance),
-            (wide.perp_wallet_balance + silos, wide.perp_wallet_balance),
-            "{who}: the lean snapshot fold and the wide getAccount fold disagree for {user}"
-        );
+    match index_account_scalars(context, user, who, None, None) {
+        Ok(wide) => {
+            let silos = wide.total_wallet_balance - wide.total_cross_wallet_balance;
+            debug_assert_eq!(
+                (total_wallet_balance, total_cross_wallet_balance),
+                (wide.perp_wallet_balance + silos, wide.perp_wallet_balance),
+                "{who}: the lean snapshot fold and the wide getAccount fold disagree for {user}"
+            );
+        }
+        Err(e @ PerpError::Fatal(_)) => return Err(e),
+        Err(_) => {}
     }
 
     Ok(AccountWalletBalances {

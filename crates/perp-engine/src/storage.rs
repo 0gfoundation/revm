@@ -224,6 +224,9 @@ pub(crate) fn store_blob_sticky<H: PerpHost>(
 /// becomes a bundle transition. The alloy-evm `Evm::finalize_perp_commitment` wrapper does exactly
 /// that. (Pre-#16d this ran inside a tx, so the enclosing `transact`+commit carried it; the
 /// block-end call site has no such enclosing commit.) Journaled like any sstore.
+///
+/// A database error is [`PerpError::Fatal`] ([`crate::host::db_err`], T4 P0), like every other
+/// storage-layer failure: the block cannot be finished on a node that cannot read the slot.
 pub fn finalize_block_commitment<CTX: context_interface::ContextTr>(
     context: &mut CTX,
     delta: &PerpDelta,
@@ -234,17 +237,17 @@ pub fn finalize_block_commitment<CTX: context_interface::ContextTr>(
     context
         .journal_mut()
         .warm_account(PERP_DEX_ADDRESS)
-        .map_err(|e| perp_err(format!("Database error: {e:?}")))?;
+        .map_err(crate::host::db_err)?;
     let c_prev = context
         .journal_mut()
         .sload(PERP_DEX_ADDRESS, commitment_slot().into())
-        .map_err(|e| perp_err(format!("Database error: {e:?}")))?
+        .map_err(crate::host::db_err)?
         .data;
     let c_new = compute_block_commitment(c_prev, delta);
     context
         .journal_mut()
         .sstore(PERP_DEX_ADDRESS, commitment_slot().into(), c_new)
-        .map_err(|e| perp_err(format!("Database error: {e:?}")))?;
+        .map_err(crate::host::db_err)?;
     context.journal_mut().touch_account(PERP_DEX_ADDRESS);
     Ok(())
 }
