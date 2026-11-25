@@ -19,9 +19,10 @@
 //! * **`Fatal`** → `Err(Fatal)` (never swallowed), and after the handler's `discard_tx` the state
 //!   is EXACTLY as before, burn included; the call then re-runs exactly like the reference.
 //! * **Absorbed** (`Ok`, not reverted, after an injected `Reject`) is accepted only where the
-//!   contract absorbs a reject by design, each listed in [`Absorbed`]: a batch's per-item reject
-//!   / abort-forward (unchanged by T3) and the signed calls' best-effort seen-bucket GC. Anything
-//!   else fails the sweep.
+//!   contract absorbs a reject by design, each listed in [`Absorbed`]: a batch's abort-forward
+//!   (unchanged by T3), which must be exact — the faulted item `Aborted`, the tail `NotAttempted`,
+//!   the prefix as in the reference (`undo_backstop::assert_batch_absorbed`) — and the signed
+//!   calls' best-effort seen-bucket GC. Anything else fails the sweep.
 //! * **Panics** only the known liquidation-sweep `panic!`s (`"liquidation sweep:"`, T4), counted.
 //!
 //! Size: the two golden scenarios (and their fixture replays) sweep every call; the other fixture
@@ -215,7 +216,8 @@ pub(crate) struct Stats {
 /// Injected `Reject`s a call absorbed by contract.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Absorbed {
-    /// A batch item's per-item reject, or abort-forward (the batch contract; unchanged by T3).
+    /// A batch's abort-forward on the faulted item (the batch contract; unchanged by T3), checked
+    /// by `undo_backstop::assert_batch_absorbed`.
     pub batch: u64,
     /// A signed call's best-effort seen-bucket GC (`signing::gc_seen_buckets_best_effort`): the
     /// GC is storage bounding only, and its partial deletes are sticky replay-guard writes.
@@ -408,6 +410,7 @@ fn sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64, stat
         for k in 1u64.. {
             assert!(k < 100_000, "{what_call}: runaway sweep");
             let mut trial = base.fork();
+            let aborts_before = crate::batch::perp_batch_abort_count();
             let (res, tripped, hits, in_batch) = {
                 let _armed = fault::arm(k, kind);
                 let res = catch_unwind(AssertUnwindSafe(|| {
@@ -471,6 +474,20 @@ fn sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64, stat
                     trial.tx_commit();
                     let after = trial.print();
                     if batch {
+                        // The fault fired right after a counted write of an item: that item must
+                        // abort (abort-forward), never pass as a write-clean `Rejected` — that
+                        // would mean the per-item write witness missed its write and the batch
+                        // carried on past a half-applied item.
+                        assert!(in_batch, "{what}: a batch absorbed a fault outside its items");
+                        let aborts = crate::batch::perp_batch_abort_count() - aborts_before;
+                        let reference = match &ref_out {
+                            Ok(r) if !r.reverted => r,
+                            other => panic!("{what}: absorbed, but the reference is {other:?}"),
+                        };
+                        let aborted = super::undo_backstop::assert_batch_absorbed(
+                            &what, &o, reference, aborts,
+                        );
+                        assert!(aborted, "{what}: the item the fault hit did not abort");
                         stats.absorbed.batch += 1;
                     } else if signed
                         && Ok(&o) == ref_out.as_ref()

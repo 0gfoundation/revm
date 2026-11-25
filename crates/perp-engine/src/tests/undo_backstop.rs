@@ -13,7 +13,8 @@
 //!   host and on an untouched copy gives the same output, logs and state.
 //!
 //! Batch selectors may also absorb an injected `Reject` (a per-item reject or abort-forward — the
-//! batch contract, unchanged by T3), so `Ok(!reverted)` is accepted there and only there.
+//! batch contract, unchanged by T3), so `Ok(!reverted)` is accepted there and only there, with
+//! exactly the status records that contract gives ([`assert_batch_absorbed`]).
 //!
 //! The InMemoryHost unit test at the top pins the host's own checkpoint semantics (every tier,
 //! nesting, sticky writes, the tx boundaries) without the engine.
@@ -247,6 +248,58 @@ fn print(h: &InMemoryHost) -> Print {
     Print { delta, balances, logs: h.logs.clone(), attached: h.live.batch_attached() }
 }
 
+/// A batch's status records, `(tag, orderId, reason)` in item order (every batch selector returns
+/// the one `bytes statuses` blob).
+pub(super) fn batch_statuses(out: &PerpOutput) -> Vec<(u8, [u8; 32], u8)> {
+    use crate::batch::BATCH_STATUS_RECORD_LEN;
+    let blob = batchPlaceOrdersCall::abi_decode_returns(&out.bytes)
+        .expect("a batch call returns its status blob");
+    assert_eq!(blob.len() % BATCH_STATUS_RECORD_LEN, 0, "a ragged status blob");
+    blob.chunks(BATCH_STATUS_RECORD_LEN)
+        .map(|r| (r[0], r[1..33].try_into().unwrap(), r[33]))
+        .collect()
+}
+
+/// An injected `Reject` a batch absorbed (`batch::drive_batch`), against the un-armed
+/// `reference`: every item before the faulted one reports exactly what it did there, and the
+/// faulted one reports the injected error (reason `Other`: it is in no reason table) —
+///
+/// * `Aborted`, with every later item `NotAttempted` and the process-wide abort counter ticked
+///   once (`aborts`), when the item had written (abort-forward); returns `true`;
+/// * else `Rejected`, the counter untouched (a write-clean item: the batch carried on); returns
+///   `false`. No record need differ from the reference then — the faulted item may have been
+///   rejected there too, with reason `Other`.
+pub(super) fn assert_batch_absorbed(
+    what: &str,
+    out: &PerpOutput,
+    reference: &PerpOutput,
+    aborts: u64,
+) -> bool {
+    use crate::batch::{PerpBatchReason, PerpBatchTag};
+    let (got, want) = (batch_statuses(out), batch_statuses(reference));
+    assert_eq!(got.len(), want.len(), "{what}: the status blob lost its index alignment");
+    if let Some(at) = got.iter().position(|r| r.0 == PerpBatchTag::Aborted as u8) {
+        assert_eq!(got[..at], want[..at], "{what}: the items before the aborted one changed");
+        assert_eq!(got[at].2, PerpBatchReason::Other as u8, "{what}: the aborted item's reason");
+        assert!(
+            got[at + 1..].iter().all(|r| (r.0, r.2)
+                == (PerpBatchTag::NotAttempted as u8, PerpBatchReason::None as u8)),
+            "{what}: the tail after the aborted item ran: {got:?}"
+        );
+        assert_eq!(aborts, 1, "{what}: one abort, but the abort counter ticked {aborts} times");
+        return true;
+    }
+    assert_eq!(aborts, 0, "{what}: no item aborted, but the abort counter ticked {aborts} times");
+    if let Some(at) = got.iter().zip(&want).position(|(g, w)| g != w) {
+        assert_eq!(
+            (got[at].0, got[at].2),
+            (PerpBatchTag::Rejected as u8, PerpBatchReason::Other as u8),
+            "{what}: the first item off the reference is not the faulted one, rejected: {got:?}"
+        );
+    }
+    false
+}
+
 /// One un-armed call as its own transaction: the output and the call's logs.
 fn tx(h: &mut InMemoryHost, caller: Address, input: &[u8]) -> (PerpOutput, Vec<Log>) {
     let n = h.logs.len();
@@ -286,6 +339,7 @@ fn sweep(base: &InMemoryHost, caller: Address, input: &[u8], batch: bool) -> Sta
         for at in 1u64.. {
             assert!(at < 10_000, "runaway sweep");
             let mut trial = Faulty::new(base.clone(), at, kind);
+            let aborts_before = crate::batch::perp_batch_abort_count();
             let out = run_perp_dex_call(input, GAS, caller, U256::ZERO, false, &mut trial);
             let Some(trip) = trial.trip else {
                 // `at` is past the call's last host access.
@@ -303,16 +357,20 @@ fn sweep(base: &InMemoryHost, caller: Address, input: &[u8], batch: bool) -> Sta
                 }
                 (_, Ok(o)) if !o.reverted => {
                     // Absorbed. A batch may absorb an injected REJECT by its own contract (a
-                    // per-item reject, or abort-forward), with its own outcome. Anything else may
-                    // only be a read the call's result does not depend on — today exactly one: the
-                    // debug-build cross-check in `margin::view::index_account_wallet_balances`
-                    // (`if let Ok(wide) = index_account_scalars(..)`, compiled out in release) —
-                    // and then the call must be EXACTLY the un-armed one. A swallowed `Fatal`
-                    // that changed anything fails here.
+                    // per-item reject, or abort-forward: `assert_batch_absorbed`). Anything else
+                    // may only be a read the call's result does not depend on — today exactly
+                    // one: the debug-build cross-check in
+                    // `margin::view::index_account_wallet_balances` (`if let Ok(wide) =
+                    // index_account_scalars(..)`, compiled out in release) — and then the call
+                    // must be EXACTLY the un-armed one. A swallowed `Fatal` that changed anything
+                    // fails here.
                     stats.absorbed += 1;
                     let logs = h.logs[base.logs.len()..].to_vec();
                     h.commit_tx();
-                    if !(batch && kind == Kind::Reject) {
+                    if batch && kind == Kind::Reject {
+                        let aborts = crate::batch::perp_batch_abort_count() - aborts_before;
+                        assert_batch_absorbed(&what, &o, &ref_out, aborts);
+                    } else {
                         assert_eq!(o, ref_out, "{what}: an absorbed fault changed the output");
                         assert_eq!(logs, ref_logs, "{what}: an absorbed fault changed the logs");
                         assert_eq!(print(&h), ref_print, "{what}: an absorbed fault moved state");
