@@ -75,8 +75,10 @@
 //! set). Everything here uses the total health check (`margin::view::cross_health`, the TOTAL
 //! policy of `margin::view::cross_fold` on the account's stored cross legs — cross P4), skips what
 //! it cannot evaluate (a leg naming a market that does not exist, a leg whose arithmetic faulted, a
-//! mark of 0), clamps instead of failing (the bankruptcy price, the band, the fee), and saturates
-//! the event fields. The only `Err` left is the storage layer's.
+//! mark of 0), clamps instead of failing (the bankruptcy price, the band, the fee), and carries
+//! the episode events' `crossMarginBalance` exactly (`int128`, like the `i128` wallet it is derived
+//! from) while saturating their `totalCrossMaintMargin` (a sum of at most 16 legs' maintenance
+//! margins, at the `uint64` bound). The only `Err` left is the storage layer's.
 
 use alloy_primitives::IntoLogData;
 use primitives::{Address, Log};
@@ -187,7 +189,7 @@ pub(crate) fn liquidate_cross_account<H: PerpHost>(
             data: IPerpDex::CrossLiquidationStarted {
                 user,
                 triggerMarketId: start_market,
-                crossMarginBalance: saturate_i64(health.e),
+                crossMarginBalance: health.e,
                 totalCrossMaintMargin: saturate_u64(health.cross_mm),
             }
             .to_log_data(),
@@ -688,7 +690,7 @@ fn end_episode<H: PerpHost>(
         data: IPerpDex::CrossLiquidationEnded {
             user,
             marketId: market_id,
-            crossMarginBalance: saturate_i64(e),
+            crossMarginBalance: e,
             totalCrossMaintMargin: saturate_u64(cross_mm),
         }
         .to_log_data(),
@@ -757,10 +759,6 @@ fn has_open_orders<H: PerpHost>(
 
 fn is_crossed(pos: &PerpPosition) -> bool {
     crate::margin::margin_type::effective_margin_type(pos) == MarginType::Crossed
-}
-
-fn saturate_i64(v: i128) -> i64 {
-    v.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
 fn saturate_u64(v: i128) -> u64 {

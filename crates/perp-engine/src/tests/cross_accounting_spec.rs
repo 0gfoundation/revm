@@ -2370,7 +2370,7 @@ fn liq_the_sweep_and_liquidate_judge_a_crossed_position_on_its_account() {
     assert_eq!((started[0].user, started[0].triggerMarketId), (ALICE, M1));
     assert_eq!(
         (started[0].crossMarginBalance, started[0].totalCrossMaintMargin),
-        ((-400 * USD) as i64, (225 * USD) as u64),
+        (-400 * USD, u64::try_from(225 * USD).unwrap()),
         "the detection values"
     );
     assert_eq!(evs::<CrossLiquidationEnded>(&c.logs).len(), 1);

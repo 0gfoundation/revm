@@ -420,13 +420,13 @@ fn a_partial_cross_liquidation_stops_once_the_account_is_back_at_maintenance() {
     let started = evs::<CrossLiquidationStarted>(&logs);
     assert_eq!(started.len(), 1);
     assert_eq!((started[0].user, started[0].triggerMarketId), (ALICE, M1));
-    assert_eq!(started[0].crossMarginBalance, usd(100));
+    assert_eq!(started[0].crossMarginBalance, i128::from(usd(100)));
     assert!((133_333_333..=133_333_334).contains(&started[0].totalCrossMaintMargin));
     let ended = evs::<CrossLiquidationEnded>(&logs);
     assert_eq!(ended.len(), 1);
     assert_eq!(
         (ended[0].user, ended[0].marketId, ended[0].crossMarginBalance),
-        (ALICE, M1, usd(100))
+        (ALICE, M1, i128::from(usd(100)))
     );
     assert_eq!(ended[0].totalCrossMaintMargin, usd(80) as u64);
     assert!(!flagged(&mut ctx, ALICE));
@@ -526,7 +526,7 @@ fn a_bankrupt_account_is_adld_at_its_bankruptcy_price_and_pays_no_fee() {
     assert_eq!(wallet(&mut ctx, BOB) - bob_w0, bob_silo + usd(100));
     assert_eq!(evs::<Liquidation>(&logs)[0].reward, 0);
     assert_eq!(insurance_fund(&mut ctx), if0);
-    assert_eq!(evs::<CrossLiquidationStarted>(&logs)[0].crossMarginBalance, usd(-100));
+    assert_eq!(evs::<CrossLiquidationStarted>(&logs)[0].crossMarginBalance, i128::from(usd(-100)));
     assert!(!flagged(&mut ctx, ALICE));
 }
 
@@ -775,7 +775,7 @@ fn a_stale_leg_sets_no_adl_price_the_rest_goes_at_the_mark() {
     ctx.block.timestamp = U256::from(1_046);
     let logs = tick_at(&mut ctx, M1, px(67), 1_046);
     ledger.check(&mut ctx, "after M1's tick");
-    assert_eq!(evs::<CrossLiquidationStarted>(&logs)[0].crossMarginBalance, usd(-60));
+    assert_eq!(evs::<CrossLiquidationStarted>(&logs)[0].crossMarginBalance, i128::from(usd(-60)));
     assert_eq!(adls(&logs), vec![(ALICE, BOB, M1, 20, px(67))], "at the mark");
     assert_eq!(
         wallet(&mut ctx, BOB) - bob_w0,
@@ -1326,7 +1326,7 @@ fn liquidate_refuses_an_account_exactly_at_cross_maintenance() {
     let started = evs::<CrossLiquidationStarted>(&logs);
     assert_eq!(
         (started.len(), started[0].crossMarginBalance, started[0].totalCrossMaintMargin),
-        (1, mm - 1, mm as u64)
+        (1, i128::from(mm - 1), u64::try_from(mm).unwrap())
     );
 }
 
@@ -1431,9 +1431,39 @@ fn the_flag_ends_with_the_last_cross_position_closed_by_any_route() {
     let ended = evs::<CrossLiquidationEnded>(&logs);
     assert_eq!(ended.len(), 1);
     assert_eq!((ended[0].user, ended[0].marketId, ended[0].totalCrossMaintMargin), (ALICE, M2, 0));
-    assert_eq!(ended[0].crossMarginBalance, wallet(&mut ctx, ALICE), "E is the wallet now");
+    assert_eq!(
+        ended[0].crossMarginBalance,
+        i128::from(wallet(&mut ctx, ALICE)),
+        "E is the wallet now"
+    );
     assert!(!flagged(&mut ctx, ALICE));
     ok(&mut ctx, ALICE, &order(M1, BUY, px(90), 1, GTC));
+}
+
+/// **`crossMarginBalance` is exact past `int64` (T1).** The episode events used to saturate `E` at
+/// the `int64` bounds — a silent clamp of a number derived from the `i128` wallet. ALICE, flagged
+/// (the fixture flag stands in for an unfinished episode), holds one cross long on M1 and a cross
+/// wallet past `i64::MAX` (fixture: the fee sink, PnL and funding credit it uncapped). Her resting
+/// reduce-only close, filled as a maker, closes her last cross position and ends the episode:
+/// `Ended` carries her wallet to the unit, past `i64::MAX`.
+#[test]
+fn the_episode_end_carries_a_cross_margin_balance_past_i64_exactly() {
+    let mut ctx = make_ctx();
+    trade(&mut ctx, M1, ALICE, BOB, BUY, px(100), 10);
+    storage::set_in_liquidation_for_test(&mut ctx, ALICE, true).unwrap();
+    let past = i128::from(i64::MAX) + i128::from(usd(5));
+    storage::mutate_account(&mut ctx, ALICE, |a| a.perp_wallet_balance = past).unwrap();
+
+    rest_flags(&mut ctx, ALICE, M1, SELL, px(100), 10, RO);
+    let logs = ok(&mut ctx, BOB, &order(M1, BUY, px(100), 10, IOC));
+    assert_eq!(pos(&mut ctx, ALICE, M1).amount, 0);
+    let ended = evs::<CrossLiquidationEnded>(&logs);
+    assert_eq!(ended.len(), 1);
+    assert_eq!((ended[0].user, ended[0].marketId, ended[0].totalCrossMaintMargin), (ALICE, M1, 0));
+    let w = storage::load_account(&mut ctx, ALICE).unwrap().perp_wallet_balance;
+    assert!(w > i128::from(i64::MAX), "the fixture really is past int64: {w}");
+    assert_eq!(ended[0].crossMarginBalance, w, "E is the wallet, unclamped");
+    assert!(!flagged(&mut ctx, ALICE));
 }
 
 /// The same for a last cross position closed by a FIRED STOP (on M1's tick, before the sweep) and
@@ -2913,3 +2943,34 @@ fn a_maker_capped_market_is_finished_before_the_episode_moves_on() {
 // mark branch fills at `maxPrice`, a long loser's gap taking the band edge's route (the next leg,
 // then Q8).
 mod adl_max_price;
+
+/// **…and `Started` carries an `E` past `i64::MIN` exactly.** ALICE's cross wallet is a receivable
+/// past `i64::MIN` (fixture) beside a cross long on M1; the $99 tick finds `E = W − $10` far below
+/// `Σ MM` and starts the episode. `Started` used to clamp that `E` to `i64::MIN`; it now publishes
+/// it to the unit. The close then runs to the end on the sweep, total throughout — the position is
+/// ADL'd, `Ended` carries the wallet the close left, and the part of that receivable no fund covers
+/// is published as bad debt in `uint64` rows that sum to it, leaving the wallet at 0.
+#[test]
+fn the_episode_start_carries_a_cross_margin_balance_past_i64_min_exactly() {
+    let mut ctx = make_ctx();
+    trade(&mut ctx, M1, ALICE, BOB, BUY, px(100), 10);
+    let past = i128::from(i64::MIN) - i128::from(usd(5));
+    storage::mutate_account(&mut ctx, ALICE, |a| a.perp_wallet_balance = past).unwrap();
+    assert_eq!(insurance_fund(&mut ctx), 0, "nothing to absorb it: all of it is bad debt");
+
+    let logs = tick(&mut ctx, M1, px(99));
+    let started = evs::<CrossLiquidationStarted>(&logs);
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0].crossMarginBalance, past - i128::from(usd(10)), "W + uPnL, unclamped");
+    assert!(started[0].crossMarginBalance < i128::from(i64::MIN));
+    assert_eq!(pos(&mut ctx, ALICE, M1).amount, 0, "closed");
+    let ended = evs::<CrossLiquidationEnded>(&logs);
+    assert_eq!(ended.len(), 1);
+    let e_end = ended[0].crossMarginBalance;
+    assert!(e_end < 0, "the close left a receivable: {e_end}");
+    let bad_debt: i128 =
+        evs::<InsuranceFundDepleted>(&logs).iter().map(|e| i128::from(e.badDebt)).sum();
+    assert_eq!(bad_debt, -e_end, "every unit of it, in uint64 rows");
+    assert_eq!(storage::load_account(&mut ctx, ALICE).unwrap().perp_wallet_balance, 0);
+    assert!(!flagged(&mut ctx, ALICE));
+}

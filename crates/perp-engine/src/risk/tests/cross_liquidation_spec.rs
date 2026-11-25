@@ -1044,7 +1044,7 @@ fn binance_lp_boundary(m: u64, published: u64) {
     assert_eq!(started.len(), 1, "the episode starts one tick below LP1");
     assert_eq!((started[0].user, started[0].triggerMarketId), (ALICE, m));
     assert_eq!(
-        (started[0].crossMarginBalance as i128, started[0].totalCrossMaintMargin as i128),
+        (started[0].crossMarginBalance, i128::from(started[0].totalCrossMaintMargin)),
         (e_new, cmm_new),
         "the detection values"
     );
@@ -1152,7 +1152,7 @@ fn det_the_condition_is_the_accounts_not_a_positions() {
     assert_eq!(started.len(), 1);
     assert_eq!((started[0].user, started[0].triggerMarketId), (ALICE, M2));
     assert_eq!(
-        (started[0].crossMarginBalance as i128, started[0].totalCrossMaintMargin as i128),
+        (started[0].crossMarginBalance, i128::from(started[0].totalCrossMaintMargin)),
         (0, d(950))
     );
     assert_eq!(liq_markets(&logs, ALICE)[0], M2, "the market whose tick caught it closes first");
@@ -1320,7 +1320,7 @@ fn ep_the_ioc_limit_is_the_mm_share_bankruptcy_price_then_adl_at_mark_and_a_part
     let ended = evs::<CrossLiquidationEnded>(&logs);
     assert_eq!(ended.len(), 1);
     assert_eq!(
-        (ended[0].crossMarginBalance as i128, ended[0].totalCrossMaintMargin as i128),
+        (ended[0].crossMarginBalance, i128::from(ended[0].totalCrossMaintMargin)),
         (d(520), d(500))
     );
     let liq = evs::<Liquidation>(&logs);

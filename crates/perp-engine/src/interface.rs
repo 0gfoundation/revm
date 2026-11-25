@@ -2980,8 +2980,13 @@ sol! {
         // `marketId` is the market being processed when it ended, the two balances the values that
         // ended it. Between the two, every closed market emits its own `Liquidation` (marginType 0).
         // An episode may span several transactions (a per-tick step budget); a `Started` with no
-        // `Ended` yet means the account is still flagged. Both values saturate at the int64 /
-        // uint64 bounds. ⚠️ ABI CHANGE (cross P3): both events are NEW (two new topic0s).
+        // `Ended` yet means the account is still flagged. `crossMarginBalance` is exact (`int128`:
+        // it is derived from the `i128` wallet); `totalCrossMaintMargin`, a sum of at most 16 legs'
+        // maintenance margins that never involves the wallet, saturates at the uint64 bound.
+        // ⚠️ ABI CHANGE (cross P3): both events are NEW (two new topic0s).
+        // ⚠️ ABI CHANGE (overflow → tx fails, never halt; T1): `crossMarginBalance` is `int128`
+        // (was `int64`, saturated at its bounds), so BOTH topic0s moved again. The data word is
+        // the same 32 bytes for every value that fits `int64`.
         //
         // An episode's close of one market is an `OrderPlaced` of the liquidated user with
         // `orderType` 0 (LIMIT), `tif` 1 (IOC) and `price` = its MM-share bankruptcy price clamped
@@ -2989,8 +2994,8 @@ sol! {
         // by its `Trade`s, then any `Adl` rows for the rest; an ISOLATED liquidation's close stays
         // `orderType` 1 (MARKET) with `price` 0. Either way the order never rests and leaves no
         // record (`getOrder` does not find it).
-        event CrossLiquidationStarted(address indexed user, uint64 indexed triggerMarketId, int64 crossMarginBalance, uint64 totalCrossMaintMargin);
-        event CrossLiquidationEnded(address indexed user, uint64 indexed marketId, int64 crossMarginBalance, uint64 totalCrossMaintMargin);
+        event CrossLiquidationStarted(address indexed user, uint64 indexed triggerMarketId, int128 crossMarginBalance, uint64 totalCrossMaintMargin);
+        event CrossLiquidationEnded(address indexed user, uint64 indexed marketId, int128 crossMarginBalance, uint64 totalCrossMaintMargin);
 
         // Auto-deleveraging: one per forced trade closing a liquidated position's book-unfillable
         // residual (`liquidatedUser`) against an opposite-side holder (`adlUser`) at `price`: the
