@@ -42,6 +42,12 @@
 //!   gap priced into its next leg, CROSSED winners (a long held to `min(E, 0)`, a short served
 //!   last), a stale leg, a clearance fee. (A drain continuation needs 128 makers, too many actors
 //!   for one file; `risk::tests::cross_liquidation::adl_max_price` covers it.)
+//! * `engine_faults` — T4's engine-fault receipts: a batch whose item fails after writing (the
+//!   whole transaction reverts) and an oracle tick that skips one item of each system-loop kind
+//!   (`SweepItemSkipped`: an expiry, a trigger fire with `AlgoOrderCancelled(12)`, a liquidation
+//!   candidate before its checkpoint, and one after it, quarantined). No call can produce an
+//!   engine fault, so its VEHICLES are committed records corrupted between blocks — the one
+//!   scenario here that touches the host outside a call (see `engine_faults`).
 //!
 //! Every checkpoint also reads `getAccountMargin` over no market (the STORED wallet, which
 //! `AccountBalanceChanged` carries) and over each market an actor holds a position in (that leg's
@@ -291,6 +297,10 @@ struct Recorder {
     genesis: Vec<(Address, U256)>,
     /// Return data of the last recorded call.
     last_ret: Vec<u8>,
+    /// While set, a call may skip a system-loop item or need the shell's rollback (an engine fault
+    /// a scenario provokes on purpose, `engine_faults`): the strict checks are opted out of and the
+    /// process-wide counters put back after the call, instead of pinned.
+    faults: bool,
 }
 
 impl Recorder {
@@ -308,6 +318,7 @@ impl Recorder {
             markets: Vec::new(),
             genesis: Vec::new(),
             last_ret: Vec::new(),
+            faults: false,
         }
     }
 
@@ -345,6 +356,22 @@ impl Recorder {
             crate::tests::fault_sweep::maybe_sweep(&self.h, from, input, GAS);
             let (trips_before, _) = crate::call::last_perp_write_then_revert();
             let (skips_before, _, _) = crate::sweep_skip::last_perp_sweep_skip();
+            if self.faults {
+                // A provoked engine fault (`engine_faults`): no strict check, no pin.
+                let backstop = crate::call::last_perp_write_then_revert();
+                let skips = crate::sweep_skip::snapshot();
+                let out = {
+                    let _allow = crate::call::allow_backstop();
+                    let _allow_skip = crate::sweep_skip::allow_sweep_skip();
+                    run_perp_dex_call(input, GAS, from, U256::ZERO, false, &mut self.h)
+                        .unwrap_or_else(|e| panic!("hard failure (not a revert) from {from}: {e:?}"))
+                };
+                use core::sync::atomic::Ordering::Relaxed;
+                crate::call::PERP_WRITE_THEN_REVERT_COUNT.store(backstop.0, Relaxed);
+                crate::call::LAST_WRITE_THEN_REVERT_SELECTOR.store(backstop.1, Relaxed);
+                crate::sweep_skip::restore(&skips);
+                return self.record(from, input, n, out);
+            }
             let out = run_perp_dex_call(input, GAS, from, U256::ZERO, false, &mut self.h)
                 .unwrap_or_else(|e| panic!("hard failure (not a revert) from {from}: {e:?}"));
             let (trips_after, sel) = crate::call::last_perp_write_then_revert();
@@ -361,6 +388,18 @@ impl Recorder {
             );
             out
         };
+        self.record(from, input, n, out)
+    }
+
+    /// Records the call that just ran (its logs start at `n`) as a receipt, and closes its
+    /// transaction.
+    fn record(
+        &mut self,
+        from: Address,
+        input: &[u8],
+        n: usize,
+        out: crate::PerpOutput,
+    ) -> Result<Vec<Log>, String> {
         // The receipt's logs, then the transaction boundary (one call is one transaction).
         let logs = self.h.logs.split_off(n);
         self.h.commit_tx();
@@ -642,6 +681,10 @@ fn event_counts(calls: &[CallRec]) -> (BTreeMap<String, u64>, BTreeMap<String, u
                 "FundingSettled" => {
                     let e = I::FundingSettled::decode_raw_log(t, d).unwrap();
                     Some(if e.amount == 0 { "amount=0".into() } else { "amount!=0".into() })
+                }
+                "SweepItemSkipped" => {
+                    let e = I::SweepItemSkipped::decode_raw_log(t, d).unwrap();
+                    Some(format!("kind={}.quarantined={}", e.kind, e.quarantined))
                 }
                 _ => None,
             };
@@ -3577,6 +3620,346 @@ pub(super) fn fixture_export_cross_adl_window() {
          min(E, 0) and covered by the fund, a CROSSED short winner served last, E < 0 with a \
          stale leg (the mark held at $70), a 1.25% clearance fee, and the fund running out \
          (InsuranceFundDepleted).",
+        None,
+    );
+}
+
+// ── (i) engine faults: every T4 skip shape, from real deterministic vehicles ───────────────────
+
+/// What T4 does with an ENGINE FAULT (a bug, never a market condition) inside one item of a system
+/// loop, and with a post-write fault inside a batch item — the receipts the harness must classify
+/// as tier-1 engine findings. No call can produce such a fault (that is what makes it a bug), so
+/// the VEHICLES are blobs corrupted between blocks: a committed record replaced by `0xc1` (a
+/// msgpack byte no value starts with), which every node reads identically and which decodes to a
+/// `Reject` — deterministic, like every fault T4 absorbs. They are applied at a block boundary,
+/// outside every call, and restored at the next one; they are not calls, so the fixture carries no
+/// record of them beyond this description and the skip rows themselves.
+///
+/// One block with three corrupt records — the fee recipient's ACCOUNT, P's POSITION and X's
+/// POSITION — then:
+///
+/// * B's batch (a 1% taker fee): its crossing item fills, then the fee credit cannot read the fee
+///   recipient's account — after the flush — so the WHOLE transaction reverts with
+///   `batch item 0: …` and no logs;
+/// * one oracle crash tick, in which
+///   * the out-of-band expiry of X's stranded bid fails after its level detach (its owner's
+///     position does not decode): `SweepItemSkipped` kind 3, the order stays resting;
+///   * S's stop fires and its market sell fills MK's fee-charging bid, whose fee credit fails after
+///     the flush: `AlgoOrderTriggered`, `AlgoOrderCancelled(12)`, `SweepItemSkipped` kind 2;
+///   * A's liquidation reaches MK's bid after writing and faults the same way: rolled back,
+///     QUARANTINED, `SweepItemSkipped` kind 0 quarantined;
+///   * the liquidation sweep cannot read P's position at all (before any checkpoint):
+///     `SweepItemSkipped` kind 0, not quarantined.
+///
+/// The records are then restored, and the next blocks show the aftermath: the next tick passes the
+/// quarantined A over, liquidates P and expires X's bid; A, still under water, closes itself with a
+/// reduce-only order, which ends the quarantine.
+mod engine_faults {
+    use super::*;
+    use context_interface::journaled_state::PerpBlob as Blob;
+
+    const ADMIN: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    const ORACLE: Address = address!("0000000000000000000000000000000000000c1e");
+    /// Fee-free liquidity, ISOLATED.
+    const LP: Address = address!("7777777777777777777777777777777777777777");
+    /// A maker charging a 0.1% maker fee — what every fault's fill reaches.
+    const MK: Address = address!("6666666666666666666666666666666666666666");
+    /// The liquidation candidate whose attempt faults after writing (quarantined).
+    const A: Address = address!("1111111111111111111111111111111111111111");
+    /// The liquidation candidate whose position record cannot be read (a pre-check skip).
+    const P: Address = address!("2222222222222222222222222222222222222222");
+    /// The stop owner (a 1% taker fee).
+    const S: Address = address!("3333333333333333333333333333333333333333");
+    /// The owner of the stranded bid whose expiry faults.
+    const X: Address = address!("4444444444444444444444444444444444444444");
+    /// The batch sender (a 1% taker fee).
+    const B: Address = address!("5555555555555555555555555555555555555555");
+    const M: u64 = 30;
+    const USD: u64 = 1_000_000;
+    const BUY: u8 = 0;
+    const SELL: u8 = 1;
+    const RO: u8 = 0b01;
+    const ISOLATED: u8 = 1;
+    const T0: u64 = 3_600;
+    /// The vehicle: a byte no msgpack value starts with.
+    const CORRUPT: u8 = 0xc1;
+
+    const fn px(dollars: u64) -> u64 {
+        dollars * 100
+    }
+
+    fn limit(side: u8, price: u64, qty: u64, flags: u8) -> Vec<u8> {
+        placeOrderCall {
+            marketId: M,
+            side,
+            price,
+            quantity: qty,
+            orderType: 0,
+            tif: 0,
+            clientOrderId: FixedBytes::default(),
+            flags,
+        }
+        .abi_encode()
+    }
+
+    fn market(side: u8, qty: u64, flags: u8) -> Vec<u8> {
+        placeOrderCall {
+            marketId: M,
+            side,
+            price: 0,
+            quantity: qty,
+            orderType: 1,
+            tif: 0,
+            clientOrderId: FixedBytes::default(),
+            flags,
+        }
+        .abi_encode()
+    }
+
+    fn tick(r: &mut Recorder, cents: u64) -> Vec<Log> {
+        let ts = r.h.now - r.h.now % 15;
+        let u = updateIndexPriceCall { marketId: M, indexPrice: cents, timestamp: ts };
+        r.ok(ORACLE, &u.abi_encode())
+    }
+
+    fn rows<E: SolEvent>(logs: &[Log]) -> Vec<E> {
+        logs.iter()
+            .filter(|l| l.data.topics()[0] == E::SIGNATURE_HASH)
+            .map(|l| E::decode_raw_log(l.data.topics(), &l.data.data).unwrap())
+            .collect()
+    }
+
+    /// `(user, kind, itemId, quarantined)` of every skip row, in log order.
+    fn skips(logs: &[Log]) -> Vec<(Address, u8, Id, bool)> {
+        rows::<I::SweepItemSkipped>(logs)
+            .into_iter()
+            .map(|e| {
+                assert_eq!(e.marketId, M);
+                assert_eq!(e.reason, "msgpack decode error", "the vehicle's reason");
+                (e.user, e.kind, e.itemId.0, e.quarantined)
+            })
+            .collect()
+    }
+
+    /// Replaces the COMMITTED record at `key` by the vehicle byte; returns what it was. At a block
+    /// boundary only (nothing of the key is in the live store or the overlay).
+    fn corrupt(r: &mut Recorder, key: B256) -> (Vec<u8>, Option<std::sync::Arc<Blob>>) {
+        assert_eq!(r.open_calls, 0, "vehicles go in at a block boundary");
+        r.h.committed.insert(key, (vec![CORRUPT], None)).expect("a committed record")
+    }
+
+    pub(super) fn scenario() -> Recorder {
+        let mut rec = Recorder::new(T0, 1);
+        let r = &mut rec;
+        for (u, label) in [
+            (ADMIN, "admin_fee_recipient"),
+            (ORACLE, "oracle"),
+            (LP, "lp"),
+            (MK, "mk_fee_maker"),
+            (A, "a_quarantined"),
+            (P, "p_unreadable"),
+            (S, "s_stop"),
+            (X, "x_stranded_bid"),
+            (B, "b_batch"),
+        ] {
+            r.actor(u, label);
+        }
+        r.markets = vec![M];
+        r.mint(ADMIN, 1_000_000 * USD);
+        r.mint(LP, 10_000_000 * USD);
+        for u in [MK, A, P, S, X, B] {
+            r.mint(u, 10_000 * USD);
+        }
+        r.ok(ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
+        r.ok(ADMIN, &setOracleAddressCall { oracle: ORACLE }.abi_encode());
+        let add = addMarketCall {
+            marketId: M,
+            baseDecimals: 0,
+            priceDecimals: 2,
+            tickSize: 1,
+            stepSize: 1,
+            minQuantity: 1,
+            maxQuantity: 1_000_000,
+            maxPrice: 100_000_000,
+            priceUpdateInterval: 15,
+            fundingInterval: 0,
+            interestRate: 0,
+            liquidationFeeRateBps: 0,
+            initialMarkPrice: px(100),
+            // ±10%: the out-of-band expiry runs.
+            priceBandBps: 1_000,
+        };
+        r.ok(ADMIN, &add.abi_encode());
+        let tiers = setMarginTiersCall {
+            marketId: M,
+            lowerBounds: vec![0],
+            maxLeverages: vec![20],
+            maintMarginRatesPpm: vec![0],
+            notionalCap: 0,
+        };
+        r.ok(ADMIN, &tiers.abi_encode());
+        r.ok(ADMIN, &depositCall { amount: U256::from(500_000 * USD) }.abi_encode());
+        r.ok(ADMIN, &transferToPerpCall { amount: 100_000 * USD }.abi_encode());
+        r.ok(ADMIN, &depositInsuranceFundCall { amount: 100_000 * USD }.abi_encode());
+        r.ok(LP, &depositCall { amount: U256::from(5_000_000 * USD) }.abi_encode());
+        r.ok(LP, &transferToPerpCall { amount: 5_000_000 * USD }.abi_encode());
+        for u in [MK, A, P, S, X, B] {
+            r.ok(u, &depositCall { amount: U256::from(10_000 * USD) }.abi_encode());
+            r.ok(u, &transferToPerpCall { amount: 10_000 * USD }.abi_encode());
+            r.ok(u, &setMarginTypeCall { marketId: M, marginType: ISOLATED }.abi_encode());
+        }
+        r.ok(LP, &setMarginTypeCall { marketId: M, marginType: ISOLATED }.abi_encode());
+        // A and P at 10x (under water below ~$92.5), S at 2x (safe).
+        for (u, lev) in [(A, 10), (P, 10), (S, 2)] {
+            r.ok(u, &setLeverageCall { marketId: M, leverage: lev }.abi_encode());
+        }
+        tick(r, px(100));
+        r.checkpoint("setup: one ISOLATED market at $100, +/-10% band, no fees yet");
+
+        // ── The longs, the stop, the book ──
+        r.next_block(T0 + 15);
+        for u in [A, P, S] {
+            r.ok(LP, &limit(SELL, px(100), 10, 0));
+            r.ok(u, &market(BUY, 10, 0));
+        }
+        let stop = placeAlgoOrderCall {
+            algoType: 0,
+            marketId: M,
+            side: SELL,
+            orderType: crate::types::AlgoOrderType::StopMarket as u8,
+            triggerPrice: px(95),
+            price: 0,
+            quantity: 10,
+            tif: 0,
+            workingType: 0,
+            clientAlgoId: FixedBytes::default(),
+            flags: RO,
+        };
+        r.ok(S, &stop.abi_encode());
+        let stop_id: Id = r.last_ret[..32].try_into().unwrap();
+        // X's bid at $99: in band now, stranded above the band after the crash.
+        r.ok(X, &limit(BUY, px(99), 1, 0));
+        let x_bid: Id = r.last_ret[..32].try_into().unwrap();
+        // The fees (a maker's rate is snapshotted when its order rests, so MK's comes first).
+        let fee = |user, maker: i64, taker: u64| {
+            setUserFeeRatesCall { user, makerFeePpm: maker, takerFeePpm: taker }.abi_encode()
+        };
+        r.ok(ADMIN, &fee(MK, 1_000, 0));
+        r.ok(ADMIN, &fee(S, 0, 10_000));
+        r.ok(ADMIN, &fee(B, 0, 10_000));
+        // MK's fee-charging bid at $90 is the first in-band bid after the crash; LP's below it.
+        r.ok(MK, &limit(BUY, px(90), 5, 0));
+        r.ok(LP, &limit(BUY, px(84), 100, 0));
+        // LP's ask for B's batch to cross.
+        r.ok(LP, &limit(SELL, px(100), 5, 0));
+        r.checkpoint("A and P 10x long, S 2x long with a stop at $95, X's bid at $99, fee makers set");
+
+        // ── The vehicles, at the block boundary ──
+        r.end_block();
+        let saved = [
+            (perp_core::keys::account_key(ADMIN), corrupt(r, perp_core::keys::account_key(ADMIN))),
+            (perp_core::keys::position_key(P, M), corrupt(r, perp_core::keys::position_key(P, M))),
+            (perp_core::keys::position_key(X, M), corrupt(r, perp_core::keys::position_key(X, M))),
+        ];
+        r.next_block(T0 + 30);
+        r.faults = true;
+        // B's batch: item 0 fills LP's ask, then cannot credit the fee — after the flush.
+        let batch = batchPlaceOrdersCall {
+            orders: vec![PlaceItem {
+                marketId: M,
+                side: BUY,
+                price: px(100),
+                quantity: 1,
+                orderType: 0,
+                tif: 0,
+                clientOrderId: FixedBytes::default(),
+                flags: 0,
+            }],
+        };
+        let reason = r.send(B, &batch.abi_encode()).expect_err("the batch reverts whole");
+        assert_eq!(reason, "batch item 0: msgpack decode error");
+        // The crash tick.
+        let crash = tick(r, px(85));
+        r.faults = false;
+        assert_eq!(
+            skips(&crash),
+            vec![
+                (X, crate::sweep_skip::SkipKind::BandExpiry as u8, x_bid, false),
+                (S, crate::sweep_skip::SkipKind::TriggerFire as u8, stop_id, false),
+                (A, crate::sweep_skip::SkipKind::IsolatedLiquidation as u8, [0; 32], true),
+                (P, crate::sweep_skip::SkipKind::IsolatedLiquidation as u8, [0; 32], false),
+            ],
+            "every item kind skipped, in sweep order (the registry's: A opened before P)"
+        );
+        let cancels: Vec<(Id, u8)> =
+            rows::<I::AlgoOrderCancelled>(&crash).iter().map(|e| (e.algoId.0, e.reason)).collect();
+        assert_eq!(cancels, vec![(stop_id, crate::types::CancelReason::TriggerFaulted as u8)]);
+        assert!(rows::<I::Trade>(&crash).is_empty(), "no fill of any faulted item survived");
+        assert!(rows::<I::Liquidation>(&crash).is_empty());
+        assert!(rows::<I::OrderCancelled>(&crash).is_empty(), "X's bid still rests");
+        r.end_block();
+        for (key, was) in saved {
+            r.h.committed.insert(key, was);
+        }
+        r.checkpoint("the fault block: a whole-reverted batch, and a tick that skipped one item of each kind");
+
+        // ── The aftermath: the records restored, the index lower still ──
+        r.next_block(T0 + 45);
+        let next = tick(r, px(80));
+        assert!(skips(&next).is_empty(), "the next tick skips nothing");
+        let liquidated: Vec<Address> = rows::<I::Liquidation>(&next).iter().map(|e| e.user).collect();
+        assert_eq!(liquidated, vec![P], "P is liquidated; the quarantined A is passed over");
+        let expired: Vec<(Id, u8)> =
+            rows::<I::OrderCancelled>(&next).iter().map(|e| (e.orderId.0, e.reason)).collect();
+        assert!(
+            expired.contains(&(x_bid, crate::types::CancelReason::PriceBandExpiry as u8)),
+            "X's stranded bid expires: {expired:?}"
+        );
+        // A, still under water and quarantined, closes itself reduce-only.
+        r.ok(A, &market(SELL, 10, RO));
+        assert_eq!(r.view(&getPositionCall { user: A, marketId: M }).amount, 0);
+        r.checkpoint("end");
+        rec
+    }
+}
+
+#[test]
+#[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
+            fixture_export -- --ignored"]
+pub(super) fn fixture_export_engine_faults() {
+    let r = engine_faults::scenario();
+    for (key, at_least) in [
+        ("SweepItemSkipped.kind=0.quarantined=true", 1),
+        ("SweepItemSkipped.kind=0.quarantined=false", 1),
+        ("SweepItemSkipped.kind=2.quarantined=false", 1),
+        ("SweepItemSkipped.kind=3.quarantined=false", 1),
+        ("AlgoOrderCancelled.reason=12", 1),
+    ] {
+        assert!(count(&r, key) >= at_least, "engine_faults: {key} < {at_least}");
+    }
+    assert!(
+        r.calls.iter().any(|c| !c.success
+            && c.revert.as_deref().is_some_and(|s| s.starts_with("batch item 0: "))),
+        "engine_faults: no whole-reverted batch"
+    );
+    emit(
+        &r,
+        "engine_faults",
+        "T4 engine-fault receipts on one ISOLATED market (id 30, 0 / 2 decimals, +/-10% band, \
+         $100 mark), from deterministic vehicles: between two blocks three COMMITTED records are \
+         replaced by the byte 0xc1 (which decodes to the deterministic reject 'msgpack decode \
+         error') - the fee recipient's account, P's position and X's position - and restored \
+         after the next block. That block holds a batchPlaceOrders whose crossing item fills and \
+         then cannot credit its 1% taker fee (the WHOLE transaction reverts, 'batch item 0: \
+         msgpack decode error', no logs), and an oracle crash tick that skips one item of each \
+         kind: X's stranded bid (its expiry fails after the level detach: SweepItemSkipped kind \
+         3, the order stays resting), S's stop (its fill of a fee-charging maker cannot be \
+         credited after the flush: AlgoOrderTriggered, AlgoOrderCancelled reason 12, \
+         SweepItemSkipped kind 2), A (its liquidation reaches the same maker after writing: \
+         rolled back, SweepItemSkipped kind 0, QUARANTINED) and P (its position cannot be read \
+         before any checkpoint: SweepItemSkipped kind 0, not quarantined). The next tick passes \
+         A over, liquidates P and expires X's bid; A closes itself reduce-only, which ends the \
+         quarantine. These are not calls: nothing but this text records the vehicles.",
         None,
     );
 }
