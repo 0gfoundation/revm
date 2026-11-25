@@ -427,7 +427,7 @@ pub fn load_account_ref<H: PerpHost>(
 /// | [`save_position_reservation_only`] | ❌ | per-side AGGREGATES only — `Bid`/`Ask`, i.e. `Σ ooIM` |
 /// | [`save_position_reservation_only_after_funding`] | ❌ | + a 0-payment funding re-anchor |
 /// | [`save_position_leverage_only`] | ❌ | `leverage` only — not a field of this event, and it moves no other |
-/// | [`mutate_account`] | ❌ | nonce bump / fee-rate update; provably cannot move a balance |
+/// | [`mutate_account`], [`save_user_nonce`] | ❌ | fee rates / nonce bump; cannot move a balance |
 ///
 /// The last two lines are the whole point: **a pure placement and a pure cancel publish NOTHING.**
 /// Resting and cancelling touch only `total_buy/sell_{qty,notional}`, and both routes for that go
@@ -615,9 +615,9 @@ pub(crate) fn clear_account_snapshot_mark<H: PerpHost>(context: &mut H, user: Ad
 ///
 /// Clearing unconditionally is sound only because nothing further in the call writes this user's
 /// account *for this order*: the placement path's remaining writes are `rest_in_book`'s
-/// `save_position_reservation_only` and the nonce's `mutate_account`, neither of which marks (see the
-/// trigger table on [`mark_account_snapshot_dirty`]). A later batch item DOES write, re-marks, and is
-/// published again — one event per order, as intended.
+/// `save_position_reservation_only` and the nonce's `save_user_nonce`, neither of which marks (see
+/// the trigger table on [`mark_account_snapshot_dirty`]). A later batch item DOES write, re-marks,
+/// and is published again — one event per order, as intended.
 ///
 /// # This is also what caps a SELF-MATCH at exactly two rows
 ///
@@ -861,52 +861,20 @@ pub(crate) fn set_in_liquidation_for_test<H: PerpHost>(
     })
 }
 
-/// A position's per-side resting-order aggregates — `Bid` (`total_buy_{qty,notional}`) and `Ask`
-/// (`total_sell_{qty,notional}`), the terms derived `ooIM` is computed from — and NOTHING else of
-/// it: what [`save_position_reservation_only`] takes and writes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SideAggregates {
-    /// `PerpPosition::total_buy_qty`.
-    pub buy_qty: u64,
-    /// `PerpPosition::total_buy_notional`.
-    pub buy_notional: u64,
-    /// `PerpPosition::total_sell_qty`.
-    pub sell_qty: u64,
-    /// `PerpPosition::total_sell_notional`.
-    pub sell_notional: u64,
-}
-
-impl SideAggregates {
-    /// `pos`'s four aggregates.
-    #[inline]
-    pub fn of(pos: &PerpPosition) -> Self {
-        Self {
-            buy_qty: pos.total_buy_qty,
-            buy_notional: pos.total_buy_notional,
-            sell_qty: pos.total_sell_qty,
-            sell_notional: pos.total_sell_notional,
-        }
-    }
-
-    /// Writes the four aggregates into `pos`, leaving every other field as it is.
-    #[inline]
-    fn apply(self, pos: &mut PerpPosition) {
-        pos.total_buy_qty = self.buy_qty;
-        pos.total_buy_notional = self.buy_notional;
-        pos.total_sell_qty = self.sell_qty;
-        pos.total_sell_notional = self.sell_notional;
-    }
-}
+/// A position's per-side resting-order aggregates — what [`save_position_reservation_only`] takes
+/// and writes (defined with the typed store, whose `position_set_sides` records exactly them).
+pub use crate::types::SideAggregates;
 
 /// Position write for the paths that touch ONLY the per-side aggregates ([`SideAggregates`] — the
 /// `Bid`/`Ask` that derived `ooIM` is computed from): an order resting, an order being cancelled, a
 /// cancel-all clearing both sides.
 ///
 /// It takes the four aggregates, not a position, and sets them on the STORED position in place
-/// (`position_mut`; the one-time materialization of a never-set position otherwise): every other
-/// field is the store's by construction. So no caller can write back a stale or funding-settled
-/// copy through it — `amount`, `margin`, `v_quote_balance`, `last_funding_index`, `generation`,
-/// `margin_type` and `leverage` are out of its reach, in release builds as much as in debug ones.
+/// (`TypedPerpStore::position_set_sides`; the one-time materialization of a never-set position
+/// otherwise): every other field is the store's by construction. So no caller can write back a
+/// stale or funding-settled copy through it — `amount`, `margin`, `v_quote_balance`,
+/// `last_funding_index`, `generation`, `margin_type` and `leverage` are out of its reach, in
+/// release builds as much as in debug ones.
 ///
 /// Two things it deliberately skips, and they are the same two facts:
 ///
@@ -935,9 +903,9 @@ pub fn save_position_reservation_only<H: PerpHost>(
     sides: SideAggregates,
 ) -> Result<(), PerpError> {
     // Resident (every caller has just read it): in place — CoW on the first write after a cold
-    // fill, as `mutate_account` — and marked dirty by `position_mut`.
-    if let Some(p) = typed_store_mut(context).position_mut(user, market_id) {
-        sides.apply(p);
+    // fill only — and marked dirty by `position_set_sides`, which records just these four fields
+    // for the undo log (so it never deep-copies the position for a rollback it may not need).
+    if typed_store_mut(context).position_set_sides(user, market_id, sides) {
         return crate::fault::after_write();
     }
     // Not resident, or a never-set position: materialize what a read returns, then write it.
@@ -1032,9 +1000,9 @@ pub fn mutate_account<H: PerpHost, R>(
 /// Split from `mutate_account` (which stays silent) so neither path pays for change DETECTION. The
 /// caller always knows whether it moved money, and marking unconditionally is the fail-safe
 /// direction — a redundant snapshot is harmless, a missing one is not. `mutate_account` therefore
-/// serves only the writes that provably cannot move a balance: the per-placement nonce bump and
-/// fee-rate updates. Detecting instead cost those a `usdc_balance` String clone per call for a
-/// comparison that could never fire.
+/// serves only the writes that provably cannot move a balance: fee-rate updates and the like (the
+/// per-placement nonce bump has its own field write, [`save_user_nonce`]). Detecting instead cost
+/// those a `usdc_balance` String clone per call for a comparison that could never fire.
 pub fn mutate_account_balance<H: PerpHost, R>(
     context: &mut H,
     user: Address,
@@ -1365,8 +1333,9 @@ pub fn save_position<H: PerpHost>(
     // read — only the account write, and only when the margin actually moved.
     //
     // ⚠️ This is the ONLY place the aggregate may be touched. `save_position` is the single door
-    // for every `pos.margin` write (`TypedPerpStore::set_position` / `position_mut` have no caller
-    // outside this file's position routes — verified by grep), and `save_position_reservation_only`
+    // for every `pos.margin` write (`TypedPerpStore::set_position` / `position_mut` /
+    // `position_set_sides` have no caller outside this file's position routes — verified by grep,
+    // and the last cannot reach `margin`), and `save_position_reservation_only`
     // takes only the side aggregates, so it cannot change `margin`, which is precisely why the
     // aggregate is cheap: it does NOT move on an order resting or being cancelled. A second
     // maintenance site, or one added to the reservation-only route, re-opens exactly the drift
@@ -1425,33 +1394,46 @@ pub fn save_position<H: PerpHost>(
         let closed_crossed = count_delta == -1
             && crate::margin::margin_type::effective_margin_type(pos)
                 == crate::types::MarginType::Crossed;
-        // `mutate_account`, not `mutate_account_balance`: this is not a WALLET move (no
-        // `credit_perp`/`debit_perp`), and `save_position` marks the snapshot itself two lines below,
-        // so marking here as well would be redundant.
-        let settle = mutate_account(context, user, |a| {
-            a.total_position_margin += delta;
+        // `mutate_account`'s two paths, not `mutate_account_balance`: this is not a WALLET move
+        // (no `credit_perp`/`debit_perp`), and `save_position` marks the snapshot itself two lines
+        // below, so marking here as well would be redundant. The edit reaches the two totals only
+        // (`AccountTotals`), which is what lets the resident path record just them for the undo
+        // log (`account_totals_mut`) instead of deep-copying the account.
+        let edit = |t: crate::types::AccountTotals<'_>| {
+            *t.total_position_margin += delta;
             match count_delta {
                 1 => {
                     debug_assert!(
-                        (a.open_position_count as usize) < crate::types::MAX_USER_MARKETS,
+                        (*t.open_position_count as usize) < crate::types::MAX_USER_MARKETS,
                         "save_position: {user} opens a position with open_position_count {} \
                          already at MAX_USER_MARKETS",
-                        a.open_position_count
+                        t.open_position_count
                     );
-                    a.open_position_count = a.open_position_count.saturating_add(1);
+                    *t.open_position_count = t.open_position_count.saturating_add(1);
                 }
                 -1 => {
                     debug_assert!(
-                        a.open_position_count > 0,
+                        *t.open_position_count > 0,
                         "save_position: {user} closes a position with open_position_count 0"
                     );
-                    a.open_position_count = a.open_position_count.saturating_sub(1);
+                    *t.open_position_count = t.open_position_count.saturating_sub(1);
                 }
                 _ => {}
             }
             count_delta == -1
-                && (a.open_position_count == 0 || (closed_crossed && a.in_liquidation()))
-        })?;
+                && (*t.open_position_count == 0 || (closed_crossed && t.in_liquidation()))
+        };
+        let settle = if let Some(t) = typed_store_mut(context).account_totals_mut(user) {
+            let settle = edit(t);
+            crate::fault::after_write()?;
+            settle
+        } else {
+            let mut a = load_account(context, user)?;
+            let settle = edit(a.totals_mut());
+            typed_store_mut(context).set_account(user, a);
+            crate::fault::after_write()?;
+            settle
+        };
         if settle {
             typed_store_mut(context).note_account_to_settle(user, market_id);
         }
@@ -1814,9 +1796,8 @@ fn set_cross_leg<H: PerpHost>(
     market_id: u64,
     leg: Option<crate::types::CrossLegState>,
 ) -> Result<(), PerpError> {
-    if let Some(legs) = typed_store_mut(context).cross_legs_mut(user) {
-        legs.set(market_id, leg);
-        let emptied = legs.is_empty();
+    // Resident: one leg set in place, recorded as that leg alone (`cross_legs_set`).
+    if let Some(emptied) = typed_store_mut(context).cross_legs_set(user, market_id, leg) {
         crate::fault::after_write()?;
         if emptied {
             typed_store_mut(context).remove_cross_legs(user);
@@ -2293,12 +2274,21 @@ pub fn load_user_nonce<H: PerpHost>(
     Ok(load_account_ref(context, user)?.nonce)
 }
 
+/// Sets `user`'s nonce — [`mutate_account`]'s two paths, with the resident one through the typed
+/// store's `account_set_nonce`, which records only the nonce for the undo log (the per-placement
+/// bump would otherwise deep-copy the account, `usdc_balance` String included, every call).
 pub fn save_user_nonce<H: PerpHost>(
     context: &mut H,
     user: Address,
     nonce: u64,
 ) -> Result<(), PerpError> {
-    mutate_account(context, user, |a| a.nonce = nonce)
+    if typed_store_mut(context).account_set_nonce(user, nonce) {
+        return crate::fault::after_write();
+    }
+    let mut a = load_account(context, user)?;
+    a.nonce = nonce;
+    typed_store_mut(context).set_account(user, a);
+    crate::fault::after_write()
 }
 
 // ── Market ────────────────────────────────────────────────────────────────────

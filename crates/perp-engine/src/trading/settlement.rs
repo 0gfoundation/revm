@@ -826,7 +826,7 @@ pub(super) fn finalize_apply<H: PerpHost>(
     //
     // Clearing the mark unconditionally is sound for the same reason as before: nothing further in
     // the call writes this user's account *for this order* (the placement path's remaining writes
-    // are `rest_in_book`'s `save_position_reservation_only` and the nonce's `mutate_account`,
+    // are `rest_in_book`'s `save_position_reservation_only` and the nonce's `save_user_nonce`,
     // neither of which marks). A later batch item, or a later liquidation leg, DOES write, re-marks,
     // and is published again.
     storage::publish_account_snapshot_now(context, plan.user, AccountUpdateReason::Order)?;

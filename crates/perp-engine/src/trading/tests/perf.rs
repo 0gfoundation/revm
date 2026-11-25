@@ -727,6 +727,49 @@ fn perf_tx_bbo_churn() {
     f.report("bbo_churn (place+cancel @ best bid/ask, no match, 2 levels)");
 }
 
+/// Not a bench — the property the T3 perf fallback (field-level undo records) exists for: the
+/// order path's per-call writes of the account (the nonce bump), the position (the resting-order
+/// aggregates) and the market's hot scalars (the best bid) mutate the resident value IN PLACE and
+/// record only what they change, so once a block has lifted the committed values (the first
+/// write's copy-on-write) no place or cancel copies those structs again. A whole-value snapshot
+/// holding a second `Arc` would copy each of them on every call (and free the copy at
+/// `commit_tx`), moving every address below.
+#[test]
+fn the_order_path_mutates_the_account_position_and_hot_scalars_in_place() {
+    use context::JournalTr;
+    use perp_core::typed_store::TypedPerpStore;
+
+    fn addrs(ctx: &mut TxCtx, m: Address) -> [*const (); 3] {
+        let live = ctx.journal_mut().perp_live_get_mut().expect("the live store is installed");
+        let ts = live.as_any_mut().downcast_mut::<TypedPerpStore>().unwrap();
+        [
+            ts.account(m).hit().unwrap() as *const _ as *const (),
+            ts.position(m, MARKET_ID).hit().unwrap() as *const _ as *const (),
+            ts.market_hot(MARKET_ID).hit().unwrap() as *const _ as *const (),
+        ]
+    }
+    let m = tx_maker(1);
+    let mut ctx = tx_world(&[m]);
+    let mut f = TxFramer::new(0);
+    // The only bid, so each placement sets the best bid and each cancel clears it.
+    let bid = place_input(0, PRICE - TICK, QTY, 0, 0);
+    let (o, _) = f.call_ok(&mut ctx, m, &bid);
+    f.call_ok(&mut ctx, m, &cancel_input(order_id(&o)));
+    let lifted = addrs(&mut ctx, m);
+    let nonce = storage::load_user_nonce(&mut ctx, m).unwrap();
+    // Checked after EVERY call: a copy made and freed in one call can land back on the freed
+    // address in the next (the allocator reuses it), but never while the original is resident.
+    for _ in 0..3 {
+        let (o, _) = f.call_ok(&mut ctx, m, &bid);
+        assert_eq!(storage::load_best_bid(&mut ctx, MARKET_ID).unwrap(), PRICE - TICK);
+        assert_eq!(addrs(&mut ctx, m), lifted, "a placement copied a struct");
+        f.call_ok(&mut ctx, m, &cancel_input(order_id(&o)));
+        assert_eq!(addrs(&mut ctx, m), lifted, "a cancel copied a struct");
+    }
+    assert_eq!(storage::load_user_nonce(&mut ctx, m).unwrap(), nonce + 3, "the writes landed");
+    assert_eq!(storage::load_best_bid(&mut ctx, MARKET_ID).unwrap(), 0);
+}
+
 /// Resting-only flow: 64 makers post GTC buys across an 8-level band below `PRICE` (no asks, so
 /// every buy rests). 120 rounds keep each maker at 120 open orders, inside the 200-order cap that
 /// `perf_block_rest_heavy`'s 500-per-maker shape now trips — so the workload scales by MAKERS.
