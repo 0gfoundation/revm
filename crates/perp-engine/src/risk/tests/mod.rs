@@ -6250,3 +6250,9 @@ mod oracle_timestamp;
 /// probes of the old 32 bound (funding, a fill's `PositionChanged`, the liquidation sweep) at 18.
 #[cfg(test)]
 mod market_decimals;
+
+/// T1 (overflow → that tx fails, never halt): the `i128` wallet and `Σ pos.margin` make every
+/// `W + Σ` header total — probe A's sweep halt, the drain leak, the `Σ` mint and the fee sink,
+/// each driven past `i64::MAX` and checked for conservation.
+#[cfg(test)]
+mod total_headers;
