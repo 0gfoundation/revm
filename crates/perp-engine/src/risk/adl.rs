@@ -343,6 +343,17 @@ fn isolated_adl_price(
     Ok((fill_price, loser_policy))
 }
 
+/// A holder's own load or valuation in the ADL ranking (T4, amendment A4): `Ok(None)` — the holder
+/// is ineligible — when it does not decode (a `Reject`, a property of the state); every other error
+/// (a storage-layer `Fatal`) propagates.
+fn holder_ok<T>(r: Result<T, PerpError>) -> Result<Option<T>, PerpError> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(PerpError::Reject(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// The ADL fill loop proper, at a price and loser policy already decided ([`run_adl`]).
 #[allow(clippy::too_many_arguments)]
 fn run_adl_fills<H: PerpHost>(
@@ -389,9 +400,28 @@ fn run_adl_fills<H: PerpHost>(
         if user == loser {
             continue;
         }
-        let wp = storage::load_position(context, user, market.market_id)?;
+        // ── A holder whose OWN record cannot be read is INELIGIBLE (T4, amendment A4) ───────────
+        //
+        // This runs inside a liquidation candidate's apply, after its writes: a `?` here would make
+        // ONE undecodable holder fail — and quarantine — every candidate of the market that reaches
+        // ADL. A decode error depends on state alone, so passing over the holder is deterministic;
+        // a storage error (`Fatal`) is a node fault and still propagates ([`holder_ok`]).
+        let Some(wp) = holder_ok(storage::load_position(context, user, market.market_id))? else {
+            continue;
+        };
         if wp.amount == 0 || (wp.amount > 0) == loser_is_long {
             continue; // flat or same side as the loser
+        }
+        // ── A QUARANTINED holder is not a counterparty (T4) ─────────────────────────────────────
+        //
+        // Its own liquidation faulted and was rolled back, so a fill against it would most likely
+        // fault the same way — and quarantine this candidate too. Excluded from both tiers: an
+        // ISOLATED holder by its position's flag (free: the position is loaded), a CROSSED one by
+        // its account's (below — the health check loads the account anyway). This lowers ADL's
+        // capacity by the quarantined holders; a residual left without a counterparty stays open
+        // as for any shortfall of eligible interest.
+        if wp.liq_quarantined {
+            continue;
         }
         // ── A CROSSED winner: judged and ranked on its ACCOUNT (R5 — see the doc) ───────────────
         //
@@ -408,13 +438,24 @@ fn run_adl_fills<H: PerpHost>(
         if crate::margin::margin_type::effective_margin_type(&wp)
             == crate::types::MarginType::Crossed
         {
-            let (health, leg) = crate::margin::view::cross_health_for_adl(
+            let Some(quarantined) =
+                holder_ok(storage::load_account_ref(context, user).map(|a| a.liq_quarantined()))?
+            else {
+                continue;
+            };
+            if quarantined {
+                continue;
+            }
+            let Some((health, leg)) = holder_ok(crate::margin::view::cross_health_for_adl(
                 context,
                 user,
                 market.market_id,
                 memoize,
                 &mut legs,
-            )?;
+            ))?
+            else {
+                continue;
+            };
             let e = health.e;
             match leg {
                 Some(leg) if e > 0 => {
@@ -431,8 +472,9 @@ fn run_adl_fills<H: PerpHost>(
         // Every number below is arithmetic on this holder's own position, and any of it can fail
         // to fit an `i64` — the notional at the FILL price above all: a CROSSED loser's price is
         // clamped into the band, but a wide band still leaves room for a huge holder's value there
-        // to overflow. This runs inside the liquidation sweep, which panics on an `Err`, so a value
-        // that does not fit decides the TIER instead: fallback (at `i128::MIN` — after every
+        // to overflow. This runs inside a liquidation candidate's apply, where an `Err` would skip
+        // and quarantine that candidate (T4), so a value that does not fit decides the TIER
+        // instead: fallback (at `i128::MIN` — after every
         // holder that could be valued — when even its equity at the mark is unknown), where
         // `adl_fill` skips it outright if the fill itself cannot be valued either.
         // ⚠️ Holders with resting orders are NOT excluded. v1 skipped them — an ADL fill moves the

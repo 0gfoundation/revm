@@ -335,3 +335,43 @@ fn fault_sweep_a_maker_capped_tick() {
     assert!(s.deferred_restores > 0, "no skip exercised the deferral restore: {s:?}");
 }
 
+
+// ── ADL passes over quarantined holders (T4 E7) ──────────────────────────────────────────────────
+
+/// ALICE an isolated long of 10 underwater at $85 with an empty book (her rest goes to ADL), and
+/// two profitable shorts of 10: W_HI at 10x (ranks first), W_LO at 5x.
+fn adl_world() -> (TestCtx, Address, Address) {
+    let (w_hi, w_lo) = (Address::from([0xA1; 20]), Address::from([0xA2; 20]));
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    seed_position_account(&mut ctx, ALICE, QTY, -ENTRY_VALUE, MARGIN, 5, 0);
+    seed_position_account(&mut ctx, w_hi, -QTY, ENTRY_VALUE, MARGIN / 2, 10, 0);
+    seed_position_account(&mut ctx, w_lo, -QTY, ENTRY_VALUE, MARGIN, 5, 0);
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    (ctx, w_hi, w_lo)
+}
+
+/// **F.** A quarantined holder is not an ADL counterparty: with the highest-ranked winner
+/// quarantined the fills go to the next one in rank order, and the quarantined position is left
+/// exactly as it was.
+#[test]
+fn adl_passes_over_quarantined_holders() {
+    use crate::interface::IPerpDex::Adl;
+    // Control: W_HI ranks first and takes the whole residual.
+    let (mut ctx, w_hi, w_lo) = adl_world();
+    super::liquidation_cap::oracle_update_at(&mut ctx, 8_500, 31);
+    let logs = JournalTr::take_logs(ctx.journal_mut());
+    let adl: Vec<Address> = decode_events::<Adl>(&logs).iter().map(|a| a.adlUser).collect();
+    assert_eq!(adl, vec![w_hi], "the premise: W_HI ranks first");
+
+    let (mut ctx, w_hi, w_lo2) = adl_world();
+    assert_eq!(w_lo, w_lo2);
+    storage::quarantine_position(&mut ctx, w_hi, MARKET_ID).unwrap();
+    let hi_before = position(&mut ctx, w_hi);
+    super::liquidation_cap::oracle_update_at(&mut ctx, 8_500, 31);
+    let logs = JournalTr::take_logs(ctx.journal_mut());
+    let adl: Vec<Address> = decode_events::<Adl>(&logs).iter().map(|a| a.adlUser).collect();
+    assert_eq!(adl, vec![w_lo], "the fills went to the next holder");
+    assert_eq!(position(&mut ctx, w_hi), hi_before, "the quarantined holder is untouched");
+    assert_eq!(position(&mut ctx, ALICE).amount, 0);
+}

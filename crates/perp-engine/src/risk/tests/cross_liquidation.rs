@@ -3110,3 +3110,33 @@ fn a_flagged_account_with_a_quarantined_isolated_position_resumes_its_episode_th
         crate::risk::LIQUIDATE_POSITION_QUARANTINED_REJECT,
     );
 }
+
+/// **F (cross).** A CROSSED holder whose ACCOUNT is quarantined is not an ADL counterparty: ALICE's
+/// cross long is ADL'd (empty book) against BOB (ISOLATED) and CAROL (CROSSED) — with CAROL's
+/// account quarantined, against BOB alone, and CAROL's position is left as it was.
+#[test]
+fn adl_passes_over_a_quarantined_cross_holder() {
+    let run = |quarantine: bool| {
+        let mut ctx = make_ctx();
+        set_type(&mut ctx, CAROL, M1, CROSSED);
+        trade(&mut ctx, M1, ALICE, BOB, BUY, px(100), 5);
+        trade(&mut ctx, M1, ALICE, CAROL, BUY, px(100), 5);
+        set_wallet(&mut ctx, ALICE, usd(300));
+        if quarantine {
+            storage::mutate_account(&mut ctx, CAROL, |a| {
+                a.liq_flags |= crate::types::LIQ_FLAG_QUARANTINED
+            })
+            .unwrap();
+        }
+        let carol = pos(&mut ctx, CAROL, M1);
+        let logs = tick(&mut ctx, M1, px(80));
+        let mut winners: Vec<Address> = adls(&logs).iter().map(|a| a.1).collect();
+        winners.sort();
+        (winners, carol, pos(&mut ctx, CAROL, M1))
+    };
+    let (winners, _, _) = run(false);
+    assert_eq!(winners, vec![BOB, CAROL], "the premise: both are counterparties");
+    let (winners, before, after) = run(true);
+    assert_eq!(winners, vec![BOB], "the quarantined account is passed over");
+    assert_eq!(after, before);
+}

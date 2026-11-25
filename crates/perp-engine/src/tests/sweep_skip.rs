@@ -247,3 +247,41 @@ fn only_candidates_that_will_write_open_a_checkpoint() {
     assert_eq!(evs::<Liquidation>(&logs).len(), 1, "the victim, and only it");
     assert_eq!(f.checkpoints, 2, "the shell's and the one liquidatable candidate's");
 }
+
+/// **A4.** One holder whose position does not decode does not poison ADL: the candidates whose rest
+/// reaches ADL pass it over (it is ineligible, not an `Err` after their writes) and are liquidated
+/// against the other holder — none is quarantined. Its own candidacy is a probe skip.
+#[test]
+fn a_corrupt_adl_holder_does_not_quarantine_the_candidates_that_rank_it() {
+    let _lock = crate::trading::tests::lock_tripwire_counter();
+    let _allow = crate::sweep_skip::allow_sweep_skip();
+    let corrupt = address!("0909090909090909090909090909090909090909");
+    let whale = address!("0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e");
+    let mut h = InMemoryHost::new(T0);
+    storage::save_admin(&mut h, ADMIN).unwrap();
+    storage::save_market(&mut h, &market()).unwrap();
+    for u in OTHERS {
+        seed(&mut h, u, 10, 0, MarginType::Isolated);
+    }
+    // Two profitable shorts able to absorb both: the corrupt one ranked first (10x), the whale.
+    seed(&mut h, corrupt, -20, 0, MarginType::Isolated);
+    seed(&mut h, whale, -20, 0, MarginType::Isolated);
+    h.end_block();
+    h.committed.insert(perp_core::keys::position_key(corrupt, M), (vec![0xc1], None));
+    h.now = T0 + 15;
+
+    let n = h.logs.len();
+    let out = tick(&mut h, 8_500, T0 + 15).unwrap();
+    assert!(!out.reverted);
+    h.end_block();
+    let logs = h.logs[n..].to_vec();
+    let s = evs::<SweepItemSkipped>(&logs);
+    assert_eq!(s.len(), 1, "only the corrupt holder's own candidacy");
+    assert_eq!((s[0].user, s[0].quarantined), (corrupt, false));
+    for u in OTHERS {
+        let p = storage::load_position(&mut h, u, M).unwrap();
+        assert_eq!((p.amount, p.liq_quarantined), (0, false), "{u} liquidated, not quarantined");
+    }
+    let adl = evs::<crate::interface::IPerpDex::Adl>(&logs);
+    assert!(!adl.is_empty() && adl.iter().all(|a| a.adlUser == whale), "against the whale only");
+}
