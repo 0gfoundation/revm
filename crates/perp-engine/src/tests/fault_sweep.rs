@@ -10,7 +10,8 @@
 //! scenario still ends at its pinned values — which every sweep test asserts.
 //!
 //! What a trial must give, against the copy's state before the call ([`Print`]: the block's net
-//! perp delta on both tiers, the ERC-20 balances, the logs, the batch working set, the depth):
+//! perp delta on both tiers, the ERC-20 balances, the logs, the batch working set, the depth —
+//! and the typed store's non-dirty cache, which must agree wherever both sides hold an entry):
 //!
 //! * **`Reject`** → `Ok(reverted)`, and the state exactly as before — except that a SIGNED call may
 //!   keep its replay burn (`seen` / `snbk` keys: sticky writes). The transaction then continues
@@ -40,6 +41,8 @@ use context::{BlockEnv, CfgEnv, Context, ContextTr, Journal, JournalTr, TxEnv};
 use database::InMemoryDB;
 use primitives::{Address, Log, B256, U256};
 
+use perp_core::typed_store::TypedPerpStore;
+
 use crate::{
     fault::{self, FaultKind},
     host::{InMemoryHost, PerpHost},
@@ -52,8 +55,9 @@ pub(crate) type TestCtx = Context<BlockEnv, TxEnv, CfgEnv, InMemoryDB, Journal<I
 
 // ── What a failed call must leave untouched ──────────────────────────────────────────────────
 
-/// A host's observable state at a transaction boundary.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A host's observable state at a transaction boundary. `==` compares everything but the cache,
+/// which [`Print::cache_off`] compares.
+#[derive(Clone, Debug)]
 pub(crate) struct Print {
     /// The block's net perp delta so far (both tiers), sorted by key.
     delta: Vec<(B256, Vec<u8>)>,
@@ -67,9 +71,36 @@ pub(crate) struct Print {
     attached: bool,
     /// The journal depth.
     depth: usize,
+    /// The typed live store, for its RESIDENT entries: the block delta shows only the dirty ones,
+    /// but a non-dirty cache entry a rollback restored wrongly would be served to every later read.
+    cache: Cache,
+}
+
+/// A copy of the typed live store, kept for [`Print::cache_off`] (its `Debug` is a summary).
+#[derive(Clone)]
+pub(crate) struct Cache(TypedPerpStore);
+
+impl std::fmt::Debug for Cache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Cache(..)")
+    }
+}
+
+impl PartialEq for Print {
+    fn eq(&self, o: &Print) -> bool {
+        (&self.delta, &self.erc20, self.logs, self.attached, self.depth)
+            == (&o.delta, &o.erc20, o.logs, o.attached, o.depth)
+    }
 }
 
 impl Print {
+    /// The keys whose cached entries disagree between the two: resident on both sides, with
+    /// different values. An entry only one side holds is not compared (a cache fill the call
+    /// made outlives its rollback, and mirrors the committed store).
+    fn cache_off(&self, other: &Print) -> Vec<B256> {
+        self.cache.0.resident_disagreements(&other.cache.0)
+    }
+
     /// The keys whose bytes differ between the two deltas (present in either).
     fn delta_diff(&self, other: &Print) -> Vec<B256> {
         let a: std::collections::BTreeMap<_, _> = self.delta.iter().cloned().collect();
@@ -125,6 +156,7 @@ impl SweepHost for TestCtx {
     fn print(&self) -> Print {
         let mut c = self.clone();
         let attached = c.live().batch_attached();
+        let cache = Cache(c.live().clone());
         let mut delta: Vec<_> =
             c.journal_mut().take_perp_delta().into_iter().map(|(k, e)| (k, e.bytes)).collect();
         delta.sort();
@@ -141,7 +173,7 @@ impl SweepHost for TestCtx {
             })
             .unwrap_or_default();
         erc20.sort();
-        Print { delta, erc20, logs: j.logs.len(), attached, depth: j.depth }
+        Print { delta, erc20, logs: j.logs.len(), attached, depth: j.depth, cache }
     }
     fn logs(&self) -> &[Log] {
         &self.journal_ref().logs
@@ -179,7 +211,8 @@ impl SweepHost for InMemoryHost {
             })
             .collect();
         erc20.sort();
-        Print { delta, erc20, logs: self.logs.len(), attached, depth: self.call_depth() }
+        let cache = Cache(self.live.clone());
+        Print { delta, erc20, logs: self.logs.len(), attached, depth: self.call_depth(), cache }
     }
     fn logs(&self) -> &[Log] {
         &self.logs
@@ -443,6 +476,11 @@ fn sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64, stat
             // The state the call left, inside its transaction.
             let post = trial.print();
             assert!(!post.attached, "{what}: the working set is still attached");
+            if matches!((kind, &out), (FaultKind::Reject, Ok(o)) if o.reverted)
+                || matches!((kind, &out), (FaultKind::Fatal, Err(PerpError::Fatal(_))))
+            {
+                assert_same_cache(&what, "the rolled-back call", &post, &pre);
+            }
             match (kind, out) {
                 (FaultKind::Reject, Ok(o)) if o.reverted => {
                     stats.rejects += 1;
@@ -494,6 +532,7 @@ fn sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64, stat
                         && logs == ref_logs
                         && after.eq_but_replay_guard(&ref_print)
                     {
+                        assert_same_cache(&what, "the absorbed GC fault", &after, &ref_print);
                         stats.absorbed.signed_gc += 1;
                     } else {
                         panic!(
@@ -513,6 +552,7 @@ fn sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64, stat
                     trial.tx_discard();
                     let discarded = trial.print();
                     assert_eq!(discarded, pre, "{what}: discard_tx did not restore the tx start");
+                    assert_same_cache(&what, "the discarded tx", &discarded, &pre);
                     stats.fatals += 1;
                     stats.fatal_mid_batch += in_batch as u64;
                     continue_like_reference(
@@ -550,6 +590,14 @@ fn continue_like_reference<H: SweepHost>(
         "{what}: the continuation's state differs: keys {:?}",
         print.delta_diff(ref_print)
     );
+    assert_same_cache(what, "the continuation", &print, ref_print);
+}
+
+/// `got`'s typed-store cache agrees with `want`'s wherever both hold an entry
+/// ([`Print::cache_off`]).
+fn assert_same_cache(what: &str, whose: &str, got: &Print, want: &Print) {
+    let off = got.cache_off(want);
+    assert!(off.is_empty(), "{what}: {whose} left the typed store's cache off at keys {off:?}");
 }
 
 // ── The sweeps ───────────────────────────────────────────────────────────────────────────────

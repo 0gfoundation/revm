@@ -2034,6 +2034,58 @@ impl TypedPerpStore {
         self.log.undo.len()
     }
 
+    /// The keys whose RESIDENT entries disagree between `self` and `other`, sorted: resident in
+    /// both, with different values (a live value against a tombstone, or two different values).
+    /// An entry resident in only one of them is not compared — a cache fill legitimately outlives
+    /// a rollback. Shared `Arc`s compare equal without a look inside.
+    ///
+    /// Tests and diagnostics only (it walks the whole cache): the engine's fault sweeps check with
+    /// it that a rollback left the NON-dirty cache as it found it, which the block delta — the
+    /// dirty set — does not show. Not a consensus or hot path.
+    #[doc(hidden)]
+    pub fn resident_disagreements(&self, other: &TypedPerpStore) -> Vec<B256> {
+        fn diff<K: Copy + Eq + Hash, T>(
+            a: &HashMap<K, Slot<T>>,
+            b: &HashMap<K, Slot<T>>,
+            key: impl Fn(K) -> B256,
+            eq: impl Fn(&T, &T) -> bool,
+            out: &mut Vec<B256>,
+        ) {
+            for (k, va) in a {
+                let Some(vb) = b.get(k) else { continue };
+                let same = match (va, vb) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => Arc::ptr_eq(x, y) || eq(x, y),
+                    _ => false,
+                };
+                if !same {
+                    out.push(key(*k));
+                }
+            }
+        }
+        let (s, o, out) = (self, other, &mut Vec::new());
+        diff(&s.accounts, &o.accounts, keys::account_key, |x, y| x == y, out);
+        diff(&s.markets, &o.markets, keys::market_key, |x, y| x == y, out);
+        let pos = |(u, m)| keys::position_key(u, m);
+        diff(&s.positions, &o.positions, pos, |x, y| x == y, out);
+        diff(&s.market_hots, &o.market_hots, keys::market_hot_key, |x, y| x == y, out);
+        let buy = |(u, m)| keys::user_buy_orders_key(u, m);
+        diff(&s.buy_orders, &o.buy_orders, buy, |x, y| x == y, out);
+        let sell = |(u, m)| keys::user_sell_orders_key(u, m);
+        diff(&s.sell_orders, &o.sell_orders, sell, |x, y| x == y, out);
+        diff(&s.orders, &o.orders, |id| keys::order_key(&id), |x, y| x == y, out);
+        diff(&s.bid_prices, &o.bid_prices, keys::bid_prices_key, |x, y| x == y, out);
+        diff(&s.ask_prices, &o.ask_prices, keys::ask_prices_key, |x, y| x == y, out);
+        let lvl = |x: &LevelBlob, y: &LevelBlob| pack_level(x) == pack_level(y);
+        diff(&s.bid_levels, &o.bid_levels, |(m, p)| keys::bid_level_key(m, p), lvl, out);
+        diff(&s.ask_levels, &o.ask_levels, |(m, p)| keys::ask_level_key(m, p), lvl, out);
+        diff(&s.user_markets, &o.user_markets, keys::user_markets_key, |x, y| x == y, out);
+        diff(&s.cross_legs, &o.cross_legs, keys::cross_legs_key, |x, y| x == y, out);
+        let mut out = core::mem::take(out);
+        out.sort_unstable();
+        out
+    }
+
     /// Applies one undo record (rollback only).
     #[cold]
     fn apply(&mut self, r: Undo) {

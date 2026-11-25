@@ -1159,3 +1159,28 @@ fn random_nested_savepoints_match_a_cloned_reference() {
     }
     assert!(rollbacks > 1_000 && deepest >= 6, "coverage: {rollbacks} rollbacks, depth {deepest}");
 }
+
+// ── The cache comparison the engine's fault sweeps use ───────────────────────────
+
+/// `resident_disagreements` reports exactly the keys resident on BOTH sides with different values,
+/// in every codec: an equal value in a fresh `Arc` agrees, an entry only one side holds is not
+/// compared, and it is symmetric.
+#[test]
+fn resident_disagreements_compare_what_both_sides_hold() {
+    let a = world(Start::LiveCold);
+    let mut b = a.clone();
+    assert!(a.resident_disagreements(&b).is_empty(), "a clone shares every Arc");
+    b.set_account(u(), account(1));
+    assert!(!Arc::ptr_eq(&a.account_arc(u()).unwrap(), &b.account_arc(u()).unwrap()));
+    assert!(a.resident_disagreements(&b).is_empty(), "an equal value in a fresh Arc agrees");
+
+    b.set_market(M, market(501));
+    b.remove_order(&OID);
+    b.level_push(Side::Buy, M, P, [9; 32]);
+    b.fill_market_hot(M + 1, Some(Arc::new(hot(1))));
+    b.fill_account(Address::repeat_byte(0x42), None);
+    let mut want = vec![keys::market_key(M), keys::order_key(&OID), keys::bid_level_key(M, P)];
+    want.sort();
+    assert_eq!(a.resident_disagreements(&b), want);
+    assert_eq!(b.resident_disagreements(&a), want);
+}
