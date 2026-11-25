@@ -83,3 +83,21 @@ pub mod opt_address_bin {
         Ok(raw.map(Address::from))
     }
 }
+
+/// `#[serde(serialize_with = "crate::as_bin::compact_i128")]` for an `i128` field that holds an
+/// `i64`-sized value almost always: the value is written as a plain msgpack int (exactly the bytes an
+/// `i64` field writes) whenever it fits in an `i64`, and as rmp's 16-byte big-endian `bin` (its
+/// native `i128` form) only beyond that.
+///
+/// No `deserialize_with` is needed: rmp-serde's `deserialize_i128` reads BOTH forms (every int
+/// marker, and a `bin` of length 16), so the field keeps the derived `Deserialize`.
+///
+/// Canonical — one value has exactly one encoding, which the commitment requires — and
+/// byte-identical to the former `i64` field for every in-range value, so widening a field with it
+/// moves no stored byte until a value actually leaves the `i64` range.
+pub fn compact_i128<S: Serializer>(v: &i128, s: S) -> Result<S::Ok, S::Error> {
+    match i64::try_from(*v) {
+        Ok(narrow) => s.serialize_i64(narrow),
+        Err(_) => s.serialize_i128(*v),
+    }
+}
