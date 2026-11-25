@@ -280,21 +280,27 @@ mod imp {
     /// One recorded skip (`sweep_skip::record_sweep_skip`).
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct SkipRecord {
+        /// What the loop skipped.
         pub kind: SkipKind,
+        /// The item's user (a liquidation candidate, a trigger's or an order's owner).
         pub user: Address,
+        /// The market whose sweep ran.
         pub market_id: u64,
+        /// Zero for a liquidation candidate, the algoId / orderId otherwise.
         pub item_id: [u8; 32],
         /// Steps of the shared sweep budget the attempt had spent before it failed.
         pub spent: u32,
         /// The skip quarantined the candidate.
         pub quarantined: bool,
+        /// The full error text.
         pub reason: String,
-        /// The liquidation sweep's shared ADL budget before the attempt, and at the fault (before
-        /// the restore). Equal for every other kind (0).
+        /// The liquidation sweep's shared ADL budget before the attempt (0 for other kinds).
         pub adl_before: u32,
+        /// … and at the fault, before the restore.
         pub adl_at_fault: u32,
-        /// The sweep's `deferred` before the attempt, and at the fault (before the restore).
+        /// The sweep's `deferred` before the attempt (false for other kinds).
         pub deferred_before: bool,
+        /// … and at the fault, before the restore.
         pub deferred_at_fault: bool,
     }
 
