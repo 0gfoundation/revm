@@ -21,9 +21,38 @@
 //! entity's canonical key dirty (conservative — any `&mut` is a potential write, matching the
 //! current `get_struct_mut` write-count semantics), and `take_delta` reads each dirty entity's FINAL
 //! value straight from its sub-map (absent = removed = empty bytes = the delete convention).
+//!
+//! ## Undo log
+//!
+//! Every write to the main sub-maps also records how to take it back, in a TRANSACTION-scoped undo
+//! log. [`TypedPerpStore::savepoint`] returns a position in it and opens a dedup scope (an
+//! "epoch"); [`TypedPerpStore::rollback_to`] undoes every record from that position on, newest
+//! first, restoring each touched entity exactly: its value, its residency (absent / resident
+//! tombstone / live) and its dirty-set entry. [`TypedPerpStore::release_tx`] (the tx boundary) and
+//! `take_delta` (the block boundary) drop the log and keep the values.
+//!
+//! Two record shapes, chosen per collection by cost:
+//!
+//! * the small structs (`&mut` accessors, every `set_*`/`remove_*`, the batch flush) record a
+//!   whole-value SNAPSHOT — the previous `Arc` (a `set` moves it out of the map, so nothing is
+//!   copied; a `&mut` keeps it, so `Arc::make_mut`'s copy-on-write makes the one clone). At most one
+//!   snapshot per (epoch, key): a key whose dirty-set stamp is the current epoch is already
+//!   covered, and later writes in that epoch record nothing;
+//! * the three big collections — order lists (≤ 200 entries), price indexes (up to ~20k levels)
+//!   and level FIFOs (thousands of ids) — record the INVERSE of each op (insert at `i` ↔ remove at
+//!   `i`, previous count + FIFO length), never a copy of the collection.
+//!
+//! Why the dedup is exact: a savepoint opens a new epoch, so every record of the current epoch sits
+//! at or after the position of every open savepoint; rolling back to the innermost one undoes them
+//! all and restores each key's stamp to a value that is not the current epoch. A write skipped
+//! because its key was covered is therefore always undone by that covering snapshot, which LIFO
+//! applies after every newer record. Inverse records never set the stamp, so one is never skipped in
+//! favour of another and always runs on its op's exact post-state.
 
 use context_interface::journaled_state::{PerpBlob, PerpDelta, PerpDeltaEntry, PerpStore};
-use primitives::{Address, HashMap, HashSet, B256};
+use core::hash::Hash;
+use primitives::{hash_map::Entry, Address, HashMap, HashSet, B256};
+use std::boxed::Box;
 use std::sync::Arc;
 use std::vec::Vec;
 
@@ -128,6 +157,300 @@ impl<'a, T> Resident<'a, T> {
 /// [`Resident::Deleted`] instead of falling through to the stale committed store; the block delta
 /// emits empty bytes). `Some` = live value.
 type Slot<T> = Option<Arc<T>>;
+
+impl StoreSlot {
+    /// The canonical off-trie key of this entity (the dirty-set key).
+    #[inline]
+    fn key(self) -> B256 {
+        match self {
+            StoreSlot::Account(u) => keys::account_key(u),
+            StoreSlot::Market(m) => keys::market_key(m),
+            StoreSlot::Position(u, m) => keys::position_key(u, m),
+            StoreSlot::MarketHot(m) => keys::market_hot_key(m),
+            StoreSlot::BuyOrders(u, m) => keys::user_buy_orders_key(u, m),
+            StoreSlot::SellOrders(u, m) => keys::user_sell_orders_key(u, m),
+            StoreSlot::Order(id) => keys::order_key(&id),
+            StoreSlot::BidPrices(m) => keys::bid_prices_key(m),
+            StoreSlot::AskPrices(m) => keys::ask_prices_key(m),
+            StoreSlot::BidLevel(m, p) => keys::bid_level_key(m, p),
+            StoreSlot::AskLevel(m, p) => keys::ask_level_key(m, p),
+            StoreSlot::UserMarkets(u) => keys::user_markets_key(u),
+            StoreSlot::CrossLegs(u) => keys::cross_legs_key(u),
+        }
+    }
+
+    /// The slot of `user`'s `side` order list in `market_id`.
+    #[inline]
+    fn orders(side: Side, user: Address, market_id: u64) -> Self {
+        match side {
+            Side::Buy => StoreSlot::BuyOrders(user, market_id),
+            Side::Sell => StoreSlot::SellOrders(user, market_id),
+        }
+    }
+
+    /// The slot of the `side` price index of `market_id`.
+    #[inline]
+    fn prices(side: Side, market_id: u64) -> Self {
+        match side {
+            Side::Buy => StoreSlot::BidPrices(market_id),
+            Side::Sell => StoreSlot::AskPrices(market_id),
+        }
+    }
+
+    /// The slot of the `side` level at (`market_id`, `price`).
+    #[inline]
+    fn level(side: Side, market_id: u64, price: u64) -> Self {
+        match side {
+            Side::Buy => StoreSlot::BidLevel(market_id, price),
+            Side::Sell => StoreSlot::AskLevel(market_id, price),
+        }
+    }
+}
+
+// ── Undo log (see the module docs) ──────────────────────────────────────────────
+
+/// [`DirtyEntry::stamp`] of a key no snapshot record of any epoch covers.
+const NO_SNAP: u64 = u64::MAX;
+
+/// One key written this block: the sub-map slot its final value is read from at block end, and the
+/// undo log's dedup stamp — the epoch of the snapshot record that covers the key, or [`NO_SNAP`].
+/// A write to a key stamped with the CURRENT epoch records nothing (the snapshot restores it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirtyEntry {
+    slot: StoreSlot,
+    stamp: u64,
+}
+
+/// Residency of an entry before an inverse-recorded op materialized it: no entry (reads miss to
+/// the cold path), a resident `None` (tombstone or cold-absent fill: reads report `Deleted`), or a
+/// live value. Rolling back restores the first two outright; only `Live` needs the inverse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Absent,
+    Tombstone,
+    Live,
+}
+
+/// The entry for `k` with its [`Shape`] before this call. An absent key is left as a resident
+/// `None` — every caller materializes the entry right after, so the map never keeps it.
+#[inline]
+fn resident_entry<K: Eq + Hash, T>(
+    map: &mut HashMap<K, Slot<T>>,
+    k: K,
+) -> (Shape, &mut Slot<T>) {
+    match map.entry(k) {
+        Entry::Vacant(v) => (Shape::Absent, v.insert(None)),
+        Entry::Occupied(o) => {
+            let s = o.into_mut();
+            let shape = if s.is_some() { Shape::Live } else { Shape::Tombstone };
+            (shape, s)
+        }
+    }
+}
+
+/// Puts a snapshot's previous entry back: `None` = the key had no entry (removed again, so reads
+/// miss to the committed store), `Some(slot)` = that exact entry (a tombstone or the old `Arc`).
+#[inline]
+fn put_back<K: Eq + Hash, T>(map: &mut HashMap<K, Slot<T>>, k: K, prev: Option<Slot<T>>) {
+    match prev {
+        None => {
+            map.remove(&k);
+        }
+        Some(s) => {
+            map.insert(k, s);
+        }
+    }
+}
+
+/// A snapshot record's previous entry, with the entity's identity. The inner value is the map's
+/// `Option<Slot<T>>` as it was: `None` = no entry, `Some(None)` = resident tombstone or cold-absent
+/// fill, `Some(Some(arc))` = live — a rollback needs all three.
+#[derive(Clone, Debug)]
+enum PrevSlot {
+    Account(Address, Option<Slot<UserAccount>>),
+    Market(u64, Option<Slot<Market>>),
+    Position(Address, u64, Option<Slot<PerpPosition>>),
+    MarketHot(u64, Option<Slot<MarketHot>>),
+    BuyOrders(Address, u64, Option<Slot<std::collections::VecDeque<OrderEntry>>>),
+    SellOrders(Address, u64, Option<Slot<std::collections::VecDeque<OrderEntry>>>),
+    Order([u8; 32], Option<Slot<Order>>),
+    BidPrices(u64, Option<Slot<Vec<u64>>>),
+    AskPrices(u64, Option<Slot<Vec<u64>>>),
+    BidLevel(u64, u64, Option<Slot<LevelBlob>>),
+    AskLevel(u64, u64, Option<Slot<LevelBlob>>),
+    UserMarkets(Address, Option<Slot<Vec<u64>>>),
+    CrossLegs(Address, Option<Slot<CrossLegs>>),
+}
+
+impl PrevSlot {
+    /// The dirty-set slot of the entity this record restores.
+    fn store_slot(&self) -> StoreSlot {
+        match self {
+            PrevSlot::Account(u, _) => StoreSlot::Account(*u),
+            PrevSlot::Market(m, _) => StoreSlot::Market(*m),
+            PrevSlot::Position(u, m, _) => StoreSlot::Position(*u, *m),
+            PrevSlot::MarketHot(m, _) => StoreSlot::MarketHot(*m),
+            PrevSlot::BuyOrders(u, m, _) => StoreSlot::BuyOrders(*u, *m),
+            PrevSlot::SellOrders(u, m, _) => StoreSlot::SellOrders(*u, *m),
+            PrevSlot::Order(id, _) => StoreSlot::Order(*id),
+            PrevSlot::BidPrices(m, _) => StoreSlot::BidPrices(*m),
+            PrevSlot::AskPrices(m, _) => StoreSlot::AskPrices(*m),
+            PrevSlot::BidLevel(m, p, _) => StoreSlot::BidLevel(*m, *p),
+            PrevSlot::AskLevel(m, p, _) => StoreSlot::AskLevel(*m, *p),
+            PrevSlot::UserMarkets(u, _) => StoreSlot::UserMarkets(*u),
+            PrevSlot::CrossLegs(u, _) => StoreSlot::CrossLegs(*u),
+        }
+    }
+}
+
+/// The edit a price-index op made, inverted on rollback.
+#[derive(Clone, Copy, Debug)]
+enum PriceOp {
+    /// `price` was newly inserted (an unchanged insert records nothing).
+    Inserted(u64),
+    /// `price` was removed, or was absent (`was_present: false` — nothing to put back, but the key
+    /// was still marked, so the record restores its dirty entry).
+    Removed { price: u64, was_present: bool },
+}
+
+/// The edit an order-list op made, inverted on rollback.
+#[derive(Clone, Copy, Debug)]
+enum ListOp {
+    /// An entry was inserted at this index.
+    Inserted(usize),
+    /// `entry` was removed from this index.
+    Removed { idx: usize, entry: OrderEntry },
+    /// The list was marked but not edited (a failed locate): only the dirty entry is restored.
+    Touched,
+}
+
+/// One undo record. `prev_dirty` is the key's dirty entry before the write: `None` = not in the
+/// dirty set, `Some(stamp)` = present with that stamp (the slot is implied by the identity).
+#[derive(Clone, Debug)]
+enum Undo {
+    /// Whole-value snapshot of a small struct (or of a collection replaced whole by `set_*`).
+    Snap { prev_dirty: Option<u64>, prev: PrevSlot },
+    /// Inverse of a price-index op.
+    Prices { prev_dirty: Option<u64>, side: Side, market: u64, prev_shape: Shape, op: PriceOp },
+    /// Inverse of a level op: the previous live count and FIFO length, and the ids an emptying
+    /// decrement took out (`None` = the FIFO was only appended to, so truncating restores it).
+    Level {
+        prev_dirty: Option<u64>,
+        side: Side,
+        market: u64,
+        price: u64,
+        prev_shape: Shape,
+        prev_count: u64,
+        prev_len: usize,
+        cleared: Option<Vec<[u8; 32]>>,
+    },
+    /// Inverse of an order-list op on a live main-store list.
+    List { prev_dirty: Option<u64>, side: Side, user: Address, market: u64, op: ListOp },
+    /// `touched_accounts[user]` before a mark / unmark (`None` = absent).
+    Touched { user: Address, prev: Option<AccountUpdateReason> },
+    /// `settle_accounts[user]` before a note (`None` = absent).
+    Settle { user: Address, prev: Option<u64> },
+    /// The batch working set was attached here: rolling back past it detaches it.
+    BatchBegin,
+    /// The batch working set as a savepoint opened inside it found it (working-set writes are
+    /// never recorded, so a rollback to that savepoint restores the whole set).
+    WsSnapshot(Box<BatchWorkingSet>),
+}
+
+/// The write bookkeeping of the main sub-maps: the block's dirty set, the tx's undo log, the dedup
+/// epoch and the write counter. A separate struct so a write can book itself while a sub-map
+/// value is still mutably borrowed (disjoint fields).
+#[derive(Clone, Debug, Default)]
+struct WriteLog {
+    /// Keys written this block → the slot to read their final value from at block end, plus the
+    /// dedup stamp (see [`DirtyEntry`]). Deduplicated by `B256`; drained by `take_delta`.
+    dirty: HashMap<B256, DirtyEntry>,
+    /// Transaction-scoped undo records, oldest first (see the module docs).
+    undo: Vec<Undo>,
+    /// Dedup scope: bumped by every savepoint and at every tx / block release; never by a
+    /// rollback. Starts at 0 and never reaches [`NO_SNAP`].
+    epoch: u64,
+    /// Monotonic main-store write counter — the typed-store half of the commit-only #23 tripwire
+    /// (summed with the overlay's counter by the journal). Never decremented, not even by a
+    /// rollback.
+    write_count: u64,
+}
+
+impl WriteLog {
+    /// The bookkeeping every main-store write does, at exactly the sites that used to `mark`: +1
+    /// write, `slot`'s key enters the dirty set, and whether the write must be recorded. `None` =
+    /// a snapshot of this epoch already covers the key (record nothing); `Some(prev_dirty)` =
+    /// record, with the key's dirty entry as it was. A `snapshot` write stamps the key with the
+    /// current epoch; an inverse write leaves its stamp alone. One hash probe, like the old insert.
+    #[inline]
+    fn touch(&mut self, slot: StoreSlot, snapshot: bool) -> Option<Option<u64>> {
+        self.write_count += 1;
+        match self.dirty.entry(slot.key()) {
+            Entry::Occupied(mut o) => {
+                let d = o.get_mut();
+                if d.stamp == self.epoch {
+                    return None;
+                }
+                let prev = d.stamp;
+                if snapshot {
+                    d.stamp = self.epoch;
+                }
+                Some(Some(prev))
+            }
+            Entry::Vacant(v) => {
+                v.insert(DirtyEntry { slot, stamp: if snapshot { self.epoch } else { NO_SNAP } });
+                Some(None)
+            }
+        }
+    }
+
+    /// A whole-value write ("moved snapshot"): books it, moves `v` into `map`, and records the
+    /// entry it replaced — moved out of the map, so nothing is cloned.
+    #[inline]
+    fn put<K: Eq + Hash, T>(
+        &mut self,
+        map: &mut HashMap<K, Slot<T>>,
+        k: K,
+        slot: StoreSlot,
+        v: Slot<T>,
+        wrap: impl FnOnce(Option<Slot<T>>) -> PrevSlot,
+    ) {
+        let rec = self.touch(slot, true);
+        let prev = map.insert(k, v);
+        if let Some(prev_dirty) = rec {
+            self.undo.push(Undo::Snap { prev_dirty, prev: wrap(prev) });
+        }
+    }
+
+    /// An in-place write of the live value `cur` ("Arc snapshot"): books it and, when it must be
+    /// recorded, keeps a second reference to `cur` — so the caller's `Arc::make_mut` copies the
+    /// value once (copy-on-write) and the record holds the untouched original. Call BEFORE
+    /// `make_mut`.
+    #[inline]
+    fn snap<T>(
+        &mut self,
+        slot: StoreSlot,
+        cur: &Arc<T>,
+        wrap: impl FnOnce(Option<Slot<T>>) -> PrevSlot,
+    ) {
+        if let Some(prev_dirty) = self.touch(slot, true) {
+            self.undo.push(Undo::Snap { prev_dirty, prev: wrap(Some(Some(Arc::clone(cur)))) });
+        }
+    }
+
+    /// Restores `slot`'s dirty entry as a record found it.
+    #[inline]
+    fn restore_dirty(&mut self, slot: StoreSlot, prev_dirty: Option<u64>) {
+        match prev_dirty {
+            None => {
+                self.dirty.remove(&slot.key());
+            }
+            Some(stamp) => {
+                self.dirty.insert(slot.key(), DirtyEntry { slot, stamp });
+            }
+        }
+    }
+}
 
 // ── Sorted-`Vec<u64>` set helpers (the per-market price indexes) ─────────────────
 // Ascending `Vec<u64>` + `binary_search`: O(log n) search, O(n) memmove of contiguous u64 — the
@@ -237,18 +560,16 @@ pub struct TypedPerpStore {
     //   market_fee_total / trade_count / position_registry / api_keys / api_key_ids /
     //   index_price / index_history / basis_window / funding_state / premium_accumulator /
     //   roles (admin/oracle/market_manager) / insurance_fund / seen_sig / seen_bucket
-    /// Keys written this block → the sub-map slot to read their final value from at block end.
-    /// Deduplicated by `B256` (a key written N times keeps one slot; the value read at block end is
-    /// the last-written one). Mirrors the phase-1 `dirty_keys` list, but carries the typed slot so
-    /// `take_delta` needs no packed-key parsing. Drained by [`TypedPerpStore::take_delta`].
-    dirty: HashMap<B256, StoreSlot>,
-    /// Monotonic write counter — the typed-store half of the commit-only #23 tripwire (summed with
-    /// the overlay's counter by the journal). Cutover namespaces would otherwise be invisible to
-    /// the write-then-revert detector.
-    write_count: u64,
-    /// Whether the CURRENT transaction wrote this store (reset at tx boundaries by the journal) —
-    /// the typed-store half of the `discard_tx` corruption guard.
-    tx_dirty: bool,
+    /// The main sub-maps' write bookkeeping ([`WriteLog`]): the block's dirty set — keys written
+    /// this block → the slot to read their final value from at block end, deduplicated by `B256`
+    /// (a key written N times keeps one entry; the value read at block end is the last-written
+    /// one), drained by [`TypedPerpStore::take_delta`] — plus the tx's undo log, its dedup epoch,
+    /// and the monotonic write counter.
+    log: WriteLog,
+    /// [`WriteLog::write_count`] at the last tx boundary: the store wrote in the CURRENT
+    /// transaction iff the counter moved since (every main write bumps it) — the typed-store half
+    /// of the `discard_tx` corruption guard, until the journal rolls this store back itself.
+    tx_write_mark: u64,
     /// Batch single-initiator working-set — `Some` only between [`Self::begin_batch`] and
     /// [`Self::flush_batch`] (i.e. for the duration of one batch call). See [`BatchWorkingSet`].
     batch: Option<BatchWorkingSet>,
@@ -274,9 +595,9 @@ pub struct TypedPerpStore {
     /// all it has is "this user moved". Two marks for one user in one call are joined by
     /// [`AccountUpdateReason::merge`] — see [`Self::mark_account_touched`].
     ///
-    /// Deliberately NOT routed through [`Self::mark`]: it is not a storage key. It enters no dirty
-    /// entry, bumps no `write_count`, and sets no `tx_dirty`, so it cannot reach the block delta or
-    /// the commitment.
+    /// Deliberately NOT booked like a storage write: it is not a storage key. It enters no dirty
+    /// entry and bumps no `write_count`, so it cannot reach the block delta or the commitment. Its
+    /// marks ARE undo-recorded (`Undo::Touched`), so a rollback restores the set exactly.
     touched_accounts: std::collections::BTreeMap<Address, AccountUpdateReason>,
     /// Users who, during the CURRENT perp call, closed a position to flat in a way the end of the
     /// call has to SETTLE — their last position (`open_position_count` reached 0: a negative wallet
@@ -288,17 +609,20 @@ pub struct TypedPerpStore {
     /// CALL-scoped exactly like [`Self::touched_accounts`] (same [`Self::begin_call`] reset, same
     /// reason: a reverted call settles nothing), a `BTreeMap` for the same deterministic ascending
     /// order, and likewise NOT a storage key — no dirty entry, no `write_count`, no commitment.
+    /// Undo-recorded like it (`Undo::Settle`).
     settle_accounts: std::collections::BTreeMap<Address, u64>,
-    /// Moves on every change to the `markets` sub-map — a write (`market_mut`, `set_market`) or a
-    /// cold fill — and on nothing else; never reset. Equal values bracket a span in which no
-    /// resident `Market` changed, which is how a [`CrossHealthMemo`] knows its markets still hold.
-    /// Not a storage key: no dirty entry, no `write_count`, no commitment.
+    /// Moves on every change to the `markets` sub-map — a write (`market_mut`, `set_market`), a
+    /// cold fill, or a rollback (which may restore any resident market) — and on nothing else;
+    /// never reset. Equal values bracket a span in which no resident `Market` changed, which is how
+    /// a [`CrossHealthMemo`] knows its markets still hold. Not a storage key: no dirty entry, no
+    /// `write_count`, no commitment.
     market_epoch: u64,
     /// The cross health checks priced so far in the CURRENT perp call, per user
     /// ([`CrossHealthMemo`]). CALL-scoped like [`Self::touched_accounts`] (the same
     /// [`Self::begin_call`] reset), so the `Arc`s it holds — which make the next write of those
     /// legs clone them — never outlive the call that took them. Not a storage key: no dirty entry,
-    /// no `write_count`, no commitment; iteration order never matters (lookups only).
+    /// no `write_count`, no commitment; iteration order never matters (lookups only). A pure cache,
+    /// so a rollback simply clears it.
     cross_health_memo: HashMap<Address, CrossHealthMemo>,
     /// ADL rankings run so far in the CURRENT perp call — the memo above is kept only from the
     /// second one on (`perp_engine::risk::adl`), so a call that ranks once pays nothing
@@ -307,14 +631,9 @@ pub struct TypedPerpStore {
 }
 
 impl TypedPerpStore {
-    /// Single write-bookkeeping choke point: dirty-set entry (delta membership) + tripwire
-    /// counters. Every state-changing accessor funnels through here — the typed-store analogue of
-    /// the overlay's `store_struct`/`store_bytes` bookkeeping.
-    fn mark(&mut self, key: B256, slot: StoreSlot) {
-        self.dirty.insert(key, slot);
-        self.write_count += 1;
-        self.tx_dirty = true;
-    }
+    // Every state-changing accessor books its write through [`WriteLog`] (`touch`, or `put` /
+    // `snap` around it): dirty-set entry (delta membership) + tripwire counter + undo record — the
+    // typed-store analogue of the overlay's `store_bytes` bookkeeping.
 
     // ── per-user account ───────────────────────────────────────────────────────
     /// Three-state read of a user's account (see [`Resident`]).
@@ -371,11 +690,8 @@ impl TypedPerpStore {
         }
         match self.accounts.get_mut(&user) {
             Some(Some(a)) => {
-                // Inlined `mark` (disjoint-field borrows: `a` holds `accounts`).
-                self.dirty
-                    .insert(keys::account_key(user), StoreSlot::Account(user));
-                self.write_count += 1;
-                self.tx_dirty = true;
+                // Disjoint-field borrows: `a` holds `accounts`, the booking `log`.
+                self.log.snap(StoreSlot::Account(user), a, |p| PrevSlot::Account(user, p));
                 Some(Arc::make_mut(a))
             }
             _ => None,
@@ -429,8 +745,13 @@ impl TypedPerpStore {
                 return;
             }
         }
-        self.mark(keys::account_key(user), StoreSlot::Account(user));
-        self.accounts.insert(user, Some(Arc::new(value)));
+        self.log.put(
+            &mut self.accounts,
+            user,
+            StoreSlot::Account(user),
+            Some(Arc::new(value)),
+            |p| PrevSlot::Account(user, p),
+        );
     }
 
     /// Removes a user's account: leaves a resident tombstone (reads → [`Resident::Deleted`]) and
@@ -445,8 +766,9 @@ impl TypedPerpStore {
                 return;
             }
         }
-        self.mark(keys::account_key(user), StoreSlot::Account(user));
-        self.accounts.insert(user, None);
+        self.log.put(&mut self.accounts, user, StoreSlot::Account(user), None, |p| {
+            PrevSlot::Account(user, p)
+        });
     }
 
     // ── per-market config ────────────────────────────────────────────────────
@@ -465,11 +787,9 @@ impl TypedPerpStore {
     pub fn market_mut(&mut self, market_id: u64) -> Option<&mut Market> {
         match self.markets.get_mut(&market_id) {
             Some(Some(m)) => {
-                // Inlined `mark` (disjoint-field borrows: `m` holds `markets`).
-                self.dirty
-                    .insert(keys::market_key(market_id), StoreSlot::Market(market_id));
-                self.write_count += 1;
-                self.tx_dirty = true;
+                // Disjoint-field borrows: `m` holds `markets`, the booking `log`.
+                self.log
+                    .snap(StoreSlot::Market(market_id), m, |p| PrevSlot::Market(market_id, p));
                 self.market_epoch += 1;
                 Some(Arc::make_mut(m))
             }
@@ -493,9 +813,14 @@ impl TypedPerpStore {
     /// Inserts/overwrites a market and marks its key dirty.
     #[inline]
     pub fn set_market(&mut self, market_id: u64, value: Market) {
-        self.mark(keys::market_key(market_id), StoreSlot::Market(market_id));
         self.market_epoch += 1;
-        self.markets.insert(market_id, Some(Arc::new(value)));
+        self.log.put(
+            &mut self.markets,
+            market_id,
+            StoreSlot::Market(market_id),
+            Some(Arc::new(value)),
+            |p| PrevSlot::Market(market_id, p),
+        );
     }
 
     /// The market sub-map's change counter (see [`CrossHealthMemo`]).
@@ -552,13 +877,10 @@ impl TypedPerpStore {
         }
         match self.positions.get_mut(&(user, market_id)) {
             Some(Some(p)) => {
-                // Inlined `mark` (disjoint-field borrows: `p` holds `positions`).
-                self.dirty.insert(
-                    keys::position_key(user, market_id),
-                    StoreSlot::Position(user, market_id),
-                );
-                self.write_count += 1;
-                self.tx_dirty = true;
+                // Disjoint-field borrows: `p` holds `positions`, the booking `log`.
+                self.log.snap(StoreSlot::Position(user, market_id), p, |prev| {
+                    PrevSlot::Position(user, market_id, prev)
+                });
                 Some(Arc::make_mut(p))
             }
             _ => None,
@@ -606,11 +928,13 @@ impl TypedPerpStore {
                 return;
             }
         }
-        self.mark(
-            keys::position_key(user, market_id),
+        self.log.put(
+            &mut self.positions,
+            (user, market_id),
             StoreSlot::Position(user, market_id),
-            );
-        self.positions.insert((user, market_id), Some(Arc::new(value)));
+            Some(Arc::new(value)),
+            |p| PrevSlot::Position(user, market_id, p),
+        );
     }
 
     /// Removes a position: resident tombstone + dirty mark (delta emits empty bytes).
@@ -624,11 +948,13 @@ impl TypedPerpStore {
                 return;
             }
         }
-        self.mark(
-            keys::position_key(user, market_id),
+        self.log.put(
+            &mut self.positions,
+            (user, market_id),
             StoreSlot::Position(user, market_id),
-            );
-        self.positions.insert((user, market_id), None);
+            None,
+            |p| PrevSlot::Position(user, market_id, p),
+        );
     }
 
     // ── per-market hot scalars (MarketHot) ──────────────────────────────────
@@ -647,12 +973,10 @@ impl TypedPerpStore {
     pub fn market_hot_mut(&mut self, market_id: u64) -> Option<&mut MarketHot> {
         match self.market_hots.get_mut(&market_id) {
             Some(Some(h)) => {
-                self.dirty.insert(
-                    keys::market_hot_key(market_id),
-                    StoreSlot::MarketHot(market_id),
-                );
-                self.write_count += 1;
-                self.tx_dirty = true;
+                // Disjoint-field borrows: `h` holds `market_hots`, the booking `log`.
+                self.log.snap(StoreSlot::MarketHot(market_id), h, |p| {
+                    PrevSlot::MarketHot(market_id, p)
+                });
                 Some(Arc::make_mut(h))
             }
             _ => None,
@@ -662,11 +986,13 @@ impl TypedPerpStore {
     /// Inserts/overwrites and marks dirty.
     #[inline]
     pub fn set_market_hot(&mut self, market_id: u64, value: MarketHot) {
-        self.mark(
-            keys::market_hot_key(market_id),
+        self.log.put(
+            &mut self.market_hots,
+            market_id,
             StoreSlot::MarketHot(market_id),
+            Some(Arc::new(value)),
+            |p| PrevSlot::MarketHot(market_id, p),
         );
-        self.market_hots.insert(market_id, Some(Arc::new(value)));
     }
 
     /// Cold-fill (cache semantics, no dirty mark; see [`Self::fill_account`]).
@@ -721,11 +1047,13 @@ impl TypedPerpStore {
                 return;
             }
         }
-        self.mark(
-            keys::user_buy_orders_key(user, market_id),
+        self.log.put(
+            &mut self.buy_orders,
+            (user, market_id),
             StoreSlot::BuyOrders(user, market_id),
+            Some(Arc::new(value)),
+            |p| PrevSlot::BuyOrders(user, market_id, p),
         );
-        self.buy_orders.insert((user, market_id), Some(Arc::new(value)));
     }
 
     /// Cold-fill (cache semantics, no dirty mark).
@@ -789,11 +1117,13 @@ impl TypedPerpStore {
                 return;
             }
         }
-        self.mark(
-            keys::user_sell_orders_key(user, market_id),
+        self.log.put(
+            &mut self.sell_orders,
+            (user, market_id),
             StoreSlot::SellOrders(user, market_id),
+            Some(Arc::new(value)),
+            |p| PrevSlot::SellOrders(user, market_id, p),
         );
-        self.sell_orders.insert((user, market_id), Some(Arc::new(value)));
     }
 
     /// Cold-fill (cache semantics, no dirty mark).
@@ -816,32 +1146,18 @@ impl TypedPerpStore {
     // ── Order-list ops (op-specific mutators) ───────────────────────────────────
     // A per-(user, market, side) `OrderEntry` list (≤ 200 entries) is edited ONLY through these ops
     // (or replaced whole by `set_*_orders`), never through a raw `&mut VecDeque`: each op names its
-    // exact edit — insert at, remove at — so an undo can record the inverse of the edit instead of
-    // a snapshot of the list. They do exactly what the former `buy_orders_mut`/`sell_orders_mut`
-    // plus a closure did:
+    // exact edit — insert at, remove at — so the undo log records the inverse of the edit
+    // (`Undo::List`) instead of a snapshot of the list. They do exactly what the former
+    // `buy_orders_mut`/`sell_orders_mut` plus a closure did:
     //
     // * the batch working-set's owner is routed to the ws (seeded from main only while the ws slot
-    //   is untouched and main is resident; ws dirty flag + ws write count), everyone else to a LIVE
-    //   resident main list (dirty mark + write count);
+    //   is untouched and main is resident; ws dirty flag + ws write count; never undo-recorded),
+    //   everyone else to a LIVE resident main list (dirty mark + write count + inverse record);
     // * the mark and the count land BEFORE the edit, so a failed locate still leaves the key marked
-    //   (+1 write) — the side effect the `[INVARIANT] … not found during cancel` path has always had;
+    //   (+1 write) — the side effect the `[INVARIANT] … not found during cancel` path has always had
+    //   (recorded as `ListOp::Touched`, whose undo restores only the dirty entry);
     // * `None` = the list is not live-resident (miss, tombstone, cold-absent): nothing is marked
     //   and the caller takes the load → edit → `set_*_orders` path.
-
-    /// Key + slot of `user`'s `side` order list in `market_id`.
-    #[inline]
-    fn orders_key(side: Side, user: Address, market_id: u64) -> (B256, StoreSlot) {
-        match side {
-            Side::Buy => (
-                keys::user_buy_orders_key(user, market_id),
-                StoreSlot::BuyOrders(user, market_id),
-            ),
-            Side::Sell => (
-                keys::user_sell_orders_key(user, market_id),
-                StoreSlot::SellOrders(user, market_id),
-            ),
-        }
-    }
 
     /// The batch working-set half: the owner's live ws list, seeded from main only when the ws slot
     /// is untouched and main is RESIDENT (a resident tombstone seeds a tombstone; an absent main
@@ -878,44 +1194,36 @@ impl TypedPerpStore {
         }
     }
 
-    /// The main-store half: the LIVE resident list (`Some(Some)`), with its dirty mark + write
-    /// count. CoW: clones iff the Arc is shared (first write after a cold fill), in place after.
+    /// Runs `edit` on `user`'s `side` list in `market_id`: the ws list for the batch owner (not
+    /// recorded), else the LIVE resident main list — booked BEFORE the edit (dirty mark + write
+    /// count; CoW: clones iff the Arc is shared, in place after) and undo-recorded with the
+    /// [`ListOp`] `edit` reports. `None` (nothing booked) when that list is not live-resident.
     #[inline]
-    fn main_orders_mut(
+    fn orders_op<R>(
         &mut self,
         side: Side,
         user: Address,
         market_id: u64,
-    ) -> Option<&mut std::collections::VecDeque<OrderEntry>> {
+        edit: impl FnOnce(&mut std::collections::VecDeque<OrderEntry>) -> (R, ListOp),
+    ) -> Option<R> {
+        if self.batch.as_ref().is_some_and(|b| b.owner == user) {
+            return self.ws_orders_mut(side, user, market_id).map(|list| edit(list).0);
+        }
         let map = match side {
             Side::Buy => &mut self.buy_orders,
             Side::Sell => &mut self.sell_orders,
         };
         match map.get_mut(&(user, market_id)) {
             Some(Some(v)) => {
-                // Inlined `mark` (disjoint-field borrows: `v` holds the order-list map).
-                let (key, slot) = Self::orders_key(side, user, market_id);
-                self.dirty.insert(key, slot);
-                self.write_count += 1;
-                self.tx_dirty = true;
-                Some(Arc::make_mut(v))
+                // Disjoint-field borrows: `v` holds the order-list map, the booking `log`.
+                let rec = self.log.touch(StoreSlot::orders(side, user, market_id), false);
+                let (r, op) = edit(Arc::make_mut(v));
+                if let Some(prev_dirty) = rec {
+                    self.log.undo.push(Undo::List { prev_dirty, side, user, market: market_id, op });
+                }
+                Some(r)
             }
             _ => None,
-        }
-    }
-
-    /// The live list an order-list op edits: the ws for the batch owner, else main.
-    #[inline]
-    fn orders_live_mut(
-        &mut self,
-        side: Side,
-        user: Address,
-        market_id: u64,
-    ) -> Option<&mut std::collections::VecDeque<OrderEntry>> {
-        if self.batch.as_ref().is_some_and(|b| b.owner == user) {
-            self.ws_orders_mut(side, user, market_id)
-        } else {
-            self.main_orders_mut(side, user, market_id)
         }
     }
 
@@ -932,11 +1240,12 @@ impl TypedPerpStore {
         locate: &impl Fn(&std::collections::VecDeque<OrderEntry>) -> usize,
         entry: OrderEntry,
     ) -> Option<bool> {
-        let list = self.orders_live_mut(side, user, market_id)?;
-        let was_active = !list.is_empty();
-        let at = locate(list);
-        list.insert(at, entry);
-        Some(was_active)
+        self.orders_op(side, user, market_id, |list| {
+            let was_active = !list.is_empty();
+            let at = locate(list);
+            list.insert(at, entry);
+            (was_active, ListOp::Inserted(at))
+        })
     }
 
     /// Removes the entry at `locate(&list)` from `user`'s live `side` list in `market_id` (marks the
@@ -952,11 +1261,17 @@ impl TypedPerpStore {
         market_id: u64,
         locate: &impl Fn(&std::collections::VecDeque<OrderEntry>) -> Result<usize, E>,
     ) -> Option<(bool, Result<OrderEntry, E>, bool)> {
-        let list = self.orders_live_mut(side, user, market_id)?;
-        let was_active = !list.is_empty();
-        let removed = locate(list)
-            .map(|at| list.remove(at).expect("a located order-list index is in bounds"));
-        Some((was_active, removed, !list.is_empty()))
+        self.orders_op(side, user, market_id, |list| {
+            let was_active = !list.is_empty();
+            let (removed, op) = match locate(list) {
+                Ok(idx) => {
+                    let entry = list.remove(idx).expect("a located order-list index is in bounds");
+                    (Ok(entry), ListOp::Removed { idx, entry })
+                }
+                Err(e) => (Err(e), ListOp::Touched),
+            };
+            ((was_active, removed, !list.is_empty()), op)
+        })
     }
 
     // ── per-order records (delete-on-terminal) ──────────────────────────────
@@ -980,16 +1295,18 @@ impl TypedPerpStore {
     /// Inserts/overwrites and marks dirty.
     #[inline]
     pub fn set_order(&mut self, order_id: &[u8; 32], value: Order) {
-        self.mark(keys::order_key(order_id), StoreSlot::Order(*order_id));
-        self.orders.insert(*order_id, Some(Arc::new(value)));
+        let id = *order_id;
+        self.log.put(&mut self.orders, id, StoreSlot::Order(id), Some(Arc::new(value)), |p| {
+            PrevSlot::Order(id, p)
+        });
     }
 
     /// Deletes the record (delete-on-terminal): resident tombstone + dirty mark → the delta emits
     /// empty bytes (the store DELETE convention).
     #[inline]
     pub fn remove_order(&mut self, order_id: &[u8; 32]) {
-        self.mark(keys::order_key(order_id), StoreSlot::Order(*order_id));
-        self.orders.insert(*order_id, None);
+        let id = *order_id;
+        self.log.put(&mut self.orders, id, StoreSlot::Order(id), None, |p| PrevSlot::Order(id, p));
     }
 
     /// Cold-fill (cache semantics, no dirty mark).
@@ -1018,8 +1335,13 @@ impl TypedPerpStore {
     /// Inserts/overwrites the whole index and marks dirty.
     #[inline]
     pub fn set_bid_prices(&mut self, market_id: u64, value: Vec<u64>) {
-        self.mark(keys::bid_prices_key(market_id), StoreSlot::BidPrices(market_id));
-        self.bid_prices.insert(market_id, Some(Arc::new(value)));
+        self.log.put(
+            &mut self.bid_prices,
+            market_id,
+            StoreSlot::BidPrices(market_id),
+            Some(Arc::new(value)),
+            |p| PrevSlot::BidPrices(market_id, p),
+        );
     }
 
     /// Cold-fill (cache semantics, no dirty mark).
@@ -1047,8 +1369,13 @@ impl TypedPerpStore {
     /// Inserts/overwrites the whole index and marks dirty.
     #[inline]
     pub fn set_ask_prices(&mut self, market_id: u64, value: Vec<u64>) {
-        self.mark(keys::ask_prices_key(market_id), StoreSlot::AskPrices(market_id));
-        self.ask_prices.insert(market_id, Some(Arc::new(value)));
+        self.log.put(
+            &mut self.ask_prices,
+            market_id,
+            StoreSlot::AskPrices(market_id),
+            Some(Arc::new(value)),
+            |p| PrevSlot::AskPrices(market_id, p),
+        );
     }
 
     /// Cold-fill (cache semantics, no dirty mark).
@@ -1059,63 +1386,76 @@ impl TypedPerpStore {
 
     // ── Price-index ops (op-specific mutators) ──────────────────────────────────
     // A price index (up to ~20k levels) is edited ONLY through these two ops (or replaced whole by
-    // `set_*_prices`): each names its exact edit, so an undo can record the inverse instead of a
-    // snapshot of the index. The caller has made the index resident first (cold fill).
+    // `set_*_prices`): each names its exact edit, so the undo log records the inverse
+    // (`Undo::Prices`: the price, plus the entry's prior residency) instead of a snapshot of the
+    // index. The caller has made the index resident first (cold fill).
 
-    /// Key + slot of the `side` price index of `market_id`.
+    /// The `side` price-index sub-map.
     #[inline]
-    fn prices_key(side: Side, market_id: u64) -> (B256, StoreSlot) {
+    fn prices_map(&mut self, side: Side) -> &mut HashMap<u64, Slot<Vec<u64>>> {
         match side {
-            Side::Buy => (keys::bid_prices_key(market_id), StoreSlot::BidPrices(market_id)),
-            Side::Sell => (keys::ask_prices_key(market_id), StoreSlot::AskPrices(market_id)),
+            Side::Buy => &mut self.bid_prices,
+            Side::Sell => &mut self.ask_prices,
         }
     }
 
     /// Inserts `price` into the `side` index of `market_id`; returns whether it was newly inserted.
     ///
-    /// A CONDITIONAL write: only a real insert marks the key (+1 write) — an index that already
-    /// holds the price is binary-searched BEFORE any `Arc::make_mut`, so a no-op insert mutates,
-    /// clones and marks nothing (a shared index is not copied for nothing). A tombstone /
-    /// cold-absent slot materializes as an empty index, which always takes the insert.
+    /// A CONDITIONAL write: only a real insert marks the key (+1 write) and is recorded — an index
+    /// that already holds the price is binary-searched BEFORE any `Arc::make_mut`, so a no-op
+    /// insert mutates, clones, marks and records nothing (a shared index is not copied for
+    /// nothing). A tombstone / cold-absent slot materializes as an empty index, which always takes
+    /// the insert.
     #[inline]
     pub fn prices_insert(&mut self, side: Side, market_id: u64, price: u64) -> bool {
         let map = match side {
             Side::Buy => &mut self.bid_prices,
             Side::Sell => &mut self.ask_prices,
         };
-        let slot = map.entry(market_id).or_insert_with(|| Some(Arc::new(Vec::new())));
+        let (prev_shape, slot) = resident_entry(map, market_id);
         let at = match slot.as_deref().map(|v| v.binary_search(&price)) {
             Some(Ok(_)) => return false,
             Some(Err(at)) => at,
             None => 0,
         };
         Arc::make_mut(slot.get_or_insert_with(|| Arc::new(Vec::new()))).insert(at, price);
-        let (key, slot) = Self::prices_key(side, market_id);
-        self.mark(key, slot);
+        if let Some(prev_dirty) = self.log.touch(StoreSlot::prices(side, market_id), false) {
+            self.log.undo.push(Undo::Prices {
+                prev_dirty,
+                side,
+                market: market_id,
+                prev_shape,
+                op: PriceOp::Inserted(price),
+            });
+        }
         true
     }
 
     /// Removes `price` from the `side` index of `market_id`; returns whether it was present.
     ///
     /// An UNCONDITIONAL write, like the load → remove → save it replaced: the key is marked (+1
-    /// write) even when the price is absent, a tombstone / cold-absent slot materializes as an empty
-    /// index, and a shared index is lifted (copy-on-write).
+    /// write) and recorded even when the price is absent, a tombstone / cold-absent slot
+    /// materializes as an empty index, and a shared index is lifted (copy-on-write).
     #[inline]
     pub fn prices_remove(&mut self, side: Side, market_id: u64, price: u64) -> bool {
-        let (key, slot) = Self::prices_key(side, market_id);
-        self.mark(key, slot);
+        let rec = self.log.touch(StoreSlot::prices(side, market_id), false);
         let map = match side {
             Side::Buy => &mut self.bid_prices,
             Side::Sell => &mut self.ask_prices,
         };
-        sorted_remove(
-            Arc::make_mut(
-                map.entry(market_id)
-                    .or_insert_with(|| Some(Arc::new(Vec::new())))
-                    .get_or_insert_with(|| Arc::new(Vec::new())),
-            ),
-            price,
-        )
+        let (prev_shape, slot) = resident_entry(map, market_id);
+        let was_present =
+            sorted_remove(Arc::make_mut(slot.get_or_insert_with(|| Arc::new(Vec::new()))), price);
+        if let Some(prev_dirty) = rec {
+            self.log.undo.push(Undo::Prices {
+                prev_dirty,
+                side,
+                market: market_id,
+                prev_shape,
+                op: PriceOp::Removed { price, was_present },
+            });
+        }
+        was_present
     }
 
     // ── per-(market, price) level FIFO blobs (bidl / askl), RAW pack_level codec ──
@@ -1148,8 +1488,13 @@ impl TypedPerpStore {
     /// Inserts/overwrites the level blob and marks dirty.
     #[inline]
     pub fn set_bid_level(&mut self, market_id: u64, price: u64, value: LevelBlob) {
-        self.mark(keys::bid_level_key(market_id, price), StoreSlot::BidLevel(market_id, price));
-        self.bid_levels.insert((market_id, price), Some(Arc::new(value)));
+        self.log.put(
+            &mut self.bid_levels,
+            (market_id, price),
+            StoreSlot::BidLevel(market_id, price),
+            Some(Arc::new(value)),
+            |p| PrevSlot::BidLevel(market_id, price, p),
+        );
     }
 
     /// Cold-fill (cache semantics, no dirty mark).
@@ -1181,8 +1526,13 @@ impl TypedPerpStore {
     /// Inserts/overwrites and marks dirty. See bid side.
     #[inline]
     pub fn set_ask_level(&mut self, market_id: u64, price: u64, value: LevelBlob) {
-        self.mark(keys::ask_level_key(market_id, price), StoreSlot::AskLevel(market_id, price));
-        self.ask_levels.insert((market_id, price), Some(Arc::new(value)));
+        self.log.put(
+            &mut self.ask_levels,
+            (market_id, price),
+            StoreSlot::AskLevel(market_id, price),
+            Some(Arc::new(value)),
+            |p| PrevSlot::AskLevel(market_id, price, p),
+        );
     }
 
     /// Cold-fill (cache semantics, no dirty mark). See bid side.
@@ -1193,57 +1543,86 @@ impl TypedPerpStore {
 
     // ── Level ops (op-specific mutators) ────────────────────────────────────────
     // A level FIFO (thousands of ids at a deep level) is edited ONLY through these two ops (or
-    // replaced whole by `set_*_level`): each names its exact edit, so an undo can record the inverse
-    // (count + FIFO length) instead of a snapshot of the ids. Both are one UNCONDITIONAL write: the
-    // key is marked (+1 write), a tombstone / cold-absent slot materializes as the empty default
-    // blob, and a shared blob is lifted (copy-on-write). The caller has made the level resident
-    // first (cold fill).
+    // replaced whole by `set_*_level`): each names its exact edit, so the undo log records the
+    // inverse (`Undo::Level`: previous count + FIFO length, and the ids an emptying decrement took
+    // out) instead of a snapshot of the ids. Both are one UNCONDITIONAL write: the key is marked
+    // (+1 write), a tombstone / cold-absent slot materializes as the empty default blob, and a
+    // shared blob is lifted (copy-on-write). The caller has made the level resident first (cold
+    // fill).
 
-    /// The `side` level blob at (`market_id`, `price`), marked dirty and materialized.
+    /// The `side` level-blob sub-map.
     #[inline]
-    fn level_mut(&mut self, side: Side, market_id: u64, price: u64) -> &mut LevelBlob {
-        let (key, slot, map) = match side {
-            Side::Buy => (
-                keys::bid_level_key(market_id, price),
-                StoreSlot::BidLevel(market_id, price),
-                &mut self.bid_levels,
-            ),
-            Side::Sell => (
-                keys::ask_level_key(market_id, price),
-                StoreSlot::AskLevel(market_id, price),
-                &mut self.ask_levels,
-            ),
+    fn levels_map(&mut self, side: Side) -> &mut HashMap<(u64, u64), Slot<LevelBlob>> {
+        match side {
+            Side::Buy => &mut self.bid_levels,
+            Side::Sell => &mut self.ask_levels,
+        }
+    }
+
+    /// Runs `edit` on the `side` level blob at (`market_id`, `price`) — marked dirty and
+    /// materialized — and records the inverse. `edit` gets whether the op is being recorded and
+    /// returns the ids it took out of the FIFO, if any (see [`Self::level_decr`]).
+    #[inline]
+    fn level_op<R>(
+        &mut self,
+        side: Side,
+        market_id: u64,
+        price: u64,
+        edit: impl FnOnce(&mut LevelBlob, bool) -> (R, Option<Vec<[u8; 32]>>),
+    ) -> R {
+        let rec = self.log.touch(StoreSlot::level(side, market_id, price), false);
+        let map = match side {
+            Side::Buy => &mut self.bid_levels,
+            Side::Sell => &mut self.ask_levels,
         };
-        // Inlined `mark` (disjoint-field borrows: `map` holds the level map).
-        self.dirty.insert(key, slot);
-        self.write_count += 1;
-        self.tx_dirty = true;
-        Arc::make_mut(
-            map.entry((market_id, price))
-                .or_insert_with(|| Some(Arc::new(LevelBlob::default())))
-                .get_or_insert_with(|| Arc::new(LevelBlob::default())),
-        )
+        let (prev_shape, slot) = resident_entry(map, (market_id, price));
+        let (prev_count, prev_len) = slot.as_deref().map_or((0, 0), |b| (b.count, b.ids.len()));
+        let blob = Arc::make_mut(slot.get_or_insert_with(|| Arc::new(LevelBlob::default())));
+        let (r, cleared) = edit(blob, rec.is_some());
+        if let Some(prev_dirty) = rec {
+            self.log.undo.push(Undo::Level {
+                prev_dirty,
+                side,
+                market: market_id,
+                price,
+                prev_shape,
+                prev_count,
+                prev_len,
+                cleared,
+            });
+        }
+        r
     }
 
     /// Rests `order_id` at the `side` level (`market_id`, `price`): pushes it onto the FIFO and
     /// bumps the live count, in one write.
     #[inline]
     pub fn level_push(&mut self, side: Side, market_id: u64, price: u64, order_id: [u8; 32]) {
-        let b = self.level_mut(side, market_id, price);
-        b.ids.push(order_id);
-        b.count += 1;
+        self.level_op(side, market_id, price, |b, _| {
+            b.ids.push(order_id);
+            b.count += 1;
+            ((), None)
+        })
     }
 
     /// Lowers the `side` level's live count by `n` (saturating at 0) and returns the new count. At
     /// 0 the level is EMPTY: its FIFO ids are cleared so the blob packs to empty bytes (the delete).
+    /// A recorded op MOVES the ids into its undo record instead of dropping them (same resulting
+    /// blob), so a rollback puts the exact FIFO back.
     #[inline]
     pub fn level_decr(&mut self, side: Side, market_id: u64, price: u64, n: u64) -> u64 {
-        let b = self.level_mut(side, market_id, price);
-        b.count = b.count.saturating_sub(n);
-        if b.count == 0 {
-            b.ids.clear();
-        }
-        b.count
+        self.level_op(side, market_id, price, |b, recorded| {
+            b.count = b.count.saturating_sub(n);
+            let cleared = if b.count != 0 {
+                None
+            } else if recorded {
+                Some(core::mem::take(&mut b.ids))
+            } else {
+                b.ids.clear();
+                None
+            };
+            (b.count, cleared)
+        })
     }
 
     // ── per-user market index (umkt), sorted Vec<u64> ───────────────────────
@@ -1285,16 +1664,22 @@ impl TypedPerpStore {
             value.windows(2).all(|w| w[0] < w[1]),
             "user market set must be strictly ascending (canonical bytes)"
         );
-        self.mark(keys::user_markets_key(user), StoreSlot::UserMarkets(user));
-        self.user_markets.insert(user, Some(Arc::new(value)));
+        self.log.put(
+            &mut self.user_markets,
+            user,
+            StoreSlot::UserMarkets(user),
+            Some(Arc::new(value)),
+            |p| PrevSlot::UserMarkets(user, p),
+        );
     }
 
     /// Removes the set (the user left their last market): resident tombstone + dirty mark, so the
     /// block delta emits empty bytes (the store DELETE convention).
     #[inline]
     pub fn remove_user_markets(&mut self, user: Address) {
-        self.mark(keys::user_markets_key(user), StoreSlot::UserMarkets(user));
-        self.user_markets.insert(user, None);
+        self.log.put(&mut self.user_markets, user, StoreSlot::UserMarkets(user), None, |p| {
+            PrevSlot::UserMarkets(user, p)
+        });
     }
 
     // ── Per-user cross legs (cross margin P4) ────────────────────────────────────
@@ -1331,10 +1716,8 @@ impl TypedPerpStore {
     pub fn cross_legs_mut(&mut self, user: Address) -> Option<&mut CrossLegs> {
         match self.cross_legs.get_mut(&user) {
             Some(Some(v)) => {
-                // Inlined `mark` (disjoint-field borrows: `v` holds `cross_legs`).
-                self.dirty.insert(keys::cross_legs_key(user), StoreSlot::CrossLegs(user));
-                self.write_count += 1;
-                self.tx_dirty = true;
+                // Disjoint-field borrows: `v` holds `cross_legs`, the booking `log`.
+                self.log.snap(StoreSlot::CrossLegs(user), v, |p| PrevSlot::CrossLegs(user, p));
                 Some(Arc::make_mut(v))
             }
             _ => None,
@@ -1349,16 +1732,22 @@ impl TypedPerpStore {
             !value.is_empty() && value.0.windows(2).all(|w| w[0].market_id < w[1].market_id),
             "cross legs must be non-empty and strictly ascending by market (canonical bytes)"
         );
-        self.mark(keys::cross_legs_key(user), StoreSlot::CrossLegs(user));
-        self.cross_legs.insert(user, Some(Arc::new(value)));
+        self.log.put(
+            &mut self.cross_legs,
+            user,
+            StoreSlot::CrossLegs(user),
+            Some(Arc::new(value)),
+            |p| PrevSlot::CrossLegs(user, p),
+        );
     }
 
     /// Removes the list (the account's last cross position closed): resident tombstone + dirty
     /// mark, so the block delta emits empty bytes (the store DELETE convention).
     #[inline]
     pub fn remove_cross_legs(&mut self, user: Address) {
-        self.mark(keys::cross_legs_key(user), StoreSlot::CrossLegs(user));
-        self.cross_legs.insert(user, None);
+        self.log.put(&mut self.cross_legs, user, StoreSlot::CrossLegs(user), None, |p| {
+            PrevSlot::CrossLegs(user, p)
+        });
     }
 
     // ── Batch single-initiator working-set lifecycle ───────────────────────────
@@ -1366,6 +1755,10 @@ impl TypedPerpStore {
     /// accessor whose subject is `owner` routes to the local working-set until [`Self::flush_batch`];
     /// non-owner subjects (makers, admin, insurance fund) fall straight through, unchanged. Called by
     /// `drive_batch` before the item loop.
+    ///
+    /// Records `Undo::BatchBegin`: a rollback to a savepoint opened before this call detaches the
+    /// working set again (after undoing its flush, if one ran), so a failed batch call never leaves
+    /// a stale working set attached for the next call.
     #[inline]
     pub fn begin_batch(&mut self, owner: Address) {
         debug_assert!(self.batch.is_none(), "nested batch working-set");
@@ -1373,10 +1766,12 @@ impl TypedPerpStore {
             owner,
             ..BatchWorkingSet::default()
         });
+        self.log.undo.push(Undo::BatchBegin);
     }
 
     /// Flushes the batch working-set into the main store and detaches it. Each DIRTY entity's final
-    /// `Slot` is moved into its main sub-map and its key `mark`ed (→ block delta, → write witness).
+    /// `Slot` is moved into its main sub-map and its key booked like any whole-value write (→ block
+    /// delta, → write witness, → a snapshot record of the main entry it replaced).
     /// Loaded-but-unwritten entities are dropped (a fill is a cache event; flushing it would inject a
     /// spurious delta key = commitment fork). This is a RAW move-and-mark, NOT a `save_*` replay: the
     /// per-item co-writes (position registry, other users' balances) already
@@ -1391,18 +1786,21 @@ impl TypedPerpStore {
         let owner = b.owner;
         if b.account_dirty {
             if let Some(slot) = b.account.take() {
-                self.accounts.insert(owner, slot);
-                self.mark(keys::account_key(owner), StoreSlot::Account(owner));
+                self.log.put(&mut self.accounts, owner, StoreSlot::Account(owner), slot, |p| {
+                    PrevSlot::Account(owner, p)
+                });
             }
         }
         let mut pos_keys: Vec<u64> = b.pos_dirty.iter().copied().collect();
         pos_keys.sort_unstable();
         for mid in pos_keys {
             if let Some(slot) = b.positions.remove(&mid) {
-                self.positions.insert((owner, mid), slot);
-                self.mark(
-                    keys::position_key(owner, mid),
+                self.log.put(
+                    &mut self.positions,
+                    (owner, mid),
                     StoreSlot::Position(owner, mid),
+                    slot,
+                    |p| PrevSlot::Position(owner, mid, p),
                 );
             }
         }
@@ -1410,10 +1808,12 @@ impl TypedPerpStore {
         buy_keys.sort_unstable();
         for mid in buy_keys {
             if let Some(slot) = b.buy.remove(&mid) {
-                self.buy_orders.insert((owner, mid), slot);
-                self.mark(
-                    keys::user_buy_orders_key(owner, mid),
+                self.log.put(
+                    &mut self.buy_orders,
+                    (owner, mid),
                     StoreSlot::BuyOrders(owner, mid),
+                    slot,
+                    |p| PrevSlot::BuyOrders(owner, mid, p),
                 );
             }
         }
@@ -1421,13 +1821,22 @@ impl TypedPerpStore {
         sell_keys.sort_unstable();
         for mid in sell_keys {
             if let Some(slot) = b.sell.remove(&mid) {
-                self.sell_orders.insert((owner, mid), slot);
-                self.mark(
-                    keys::user_sell_orders_key(owner, mid),
+                self.log.put(
+                    &mut self.sell_orders,
+                    (owner, mid),
                     StoreSlot::SellOrders(owner, mid),
+                    slot,
+                    |p| PrevSlot::SellOrders(owner, mid, p),
                 );
             }
         }
+    }
+
+    /// Whether a batch working set is attached (between [`Self::begin_batch`] and
+    /// [`Self::flush_batch`], or until a rollback past its `BatchBegin`).
+    #[inline]
+    pub fn batch_attached(&self) -> bool {
+        self.batch.is_some()
     }
 
     // ── Per-call account-snapshot coalescing set ───────────────────────────────
@@ -1485,9 +1894,13 @@ impl TypedPerpStore {
 
     /// Records that `user` closed a position in `market_id` in a way the end of the current call
     /// must settle (see [`Self::settle_accounts`]). Idempotent per user; the latest market wins.
+    /// A change is undo-recorded (`Undo::Settle`).
     #[inline]
     pub fn note_account_to_settle(&mut self, user: Address, market_id: u64) {
-        self.settle_accounts.insert(user, market_id);
+        let prev = self.settle_accounts.insert(user, market_id);
+        if prev != Some(market_id) {
+            self.log.undo.push(Undo::Settle { user, prev });
+        }
     }
 
     /// Takes the call's to-settle set, leaving it empty — ascending address order, each user with
@@ -1513,12 +1926,25 @@ impl TypedPerpStore {
     /// property first-wins/last-wins cannot offer: under either of those, moving a `save_account`
     /// above a `save_position` — a refactor with no other observable effect, and one this file's
     /// history contains several of — would silently change a published field.
+    ///
+    /// A change is undo-recorded (`Undo::Touched`); a mark that leaves the entry as it was records
+    /// nothing.
     #[inline]
     pub fn mark_account_touched(&mut self, user: Address, reason: AccountUpdateReason) {
-        self.touched_accounts
-            .entry(user)
-            .and_modify(|r| *r = r.merge(reason))
-            .or_insert(reason);
+        match self.touched_accounts.entry(user) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(reason);
+                self.log.undo.push(Undo::Touched { user, prev: None });
+            }
+            std::collections::btree_map::Entry::Occupied(mut o) => {
+                let old = *o.get();
+                let new = old.merge(reason);
+                if new != old {
+                    *o.get_mut() = new;
+                    self.log.undo.push(Undo::Touched { user, prev: Some(old) });
+                }
+            }
+        }
     }
 
     /// Un-marks `user`: the drain at the end of the call will NOT publish for them.
@@ -1528,9 +1954,13 @@ impl TypedPerpStore {
     /// run AFTER the writes it is compensating for, since those writes are what did the marking.
     /// Getting this wrong in the un-marking direction loses an update, which is why the caller in
     /// `perp-engine` gates it on payload equality rather than on "I emitted something".
+    ///
+    /// Undo-recorded (`Undo::Touched`) when it removed a mark.
     #[inline]
     pub fn unmark_account_touched(&mut self, user: Address) {
-        self.touched_accounts.remove(&user);
+        if let Some(old) = self.touched_accounts.remove(&user) {
+            self.log.undo.push(Undo::Touched { user, prev: Some(old) });
+        }
     }
 
     /// Takes the call's touched set, leaving it empty. Iterating the result yields **ascending
@@ -1546,7 +1976,193 @@ impl TypedPerpStore {
     /// Number of keys written this block (dirty-set size). Diagnostic / test hook.
     #[inline]
     pub fn dirty_len(&self) -> usize {
-        self.dirty.len()
+        self.log.dirty.len()
+    }
+
+    // ── Undo log: savepoints, rollback, release (see the module docs) ──────────────
+
+    /// Opens a savepoint: starts a new dedup epoch and returns the undo position to roll back to
+    /// ([`Self::rollback_to`]). There is no matching commit — closing a savepoint without rolling
+    /// back needs nothing (the records stay until the tx ends, for any enclosing savepoint).
+    ///
+    /// Opened while a batch working set is attached, it also records a copy of the working set
+    /// (`Undo::WsSnapshot`): working-set writes are never recorded one by one, so a rollback to this
+    /// savepoint restores the whole set instead. Nothing opens one there today — a failed batch call
+    /// is reverted whole, by a savepoint taken before `begin_batch` — but the path is exact, and it
+    /// keeps the working set's write count, so the folded [`PerpStore::write_count`] still never
+    /// drops at a rollback inside a batch.
+    #[inline]
+    pub fn savepoint(&mut self) -> usize {
+        self.log.epoch += 1;
+        let pos = self.log.undo.len();
+        if let Some(b) = self.batch.as_ref() {
+            self.log.undo.push(Undo::WsSnapshot(Box::new(b.clone())));
+        }
+        pos
+    }
+
+    /// Undoes every record at index `>= pos`, newest first — every main-store write, batch
+    /// attach/flush and touched/settle mark since the savepoint that returned `pos` — then clears
+    /// the cross-health memo (a pure cache) and moves [`Self::market_epoch`]. Values, residency and
+    /// dirty entries come back exactly; cache fills are kept (they mirror the committed store);
+    /// the write counter is never decremented and the epoch is not moved. `pos >= undo_len()` is a
+    /// no-op.
+    pub fn rollback_to(&mut self, pos: usize) {
+        if pos >= self.log.undo.len() {
+            return;
+        }
+        // Taken out so `apply` can borrow `self` whole; `apply` never pushes a record.
+        let mut undo = core::mem::take(&mut self.log.undo);
+        for r in undo.drain(pos..).rev() {
+            self.apply(r);
+        }
+        debug_assert!(self.log.undo.is_empty(), "an undo record was pushed during a rollback");
+        self.log.undo = undo;
+        self.cross_health_memo.clear();
+        self.market_epoch += 1;
+    }
+
+    /// The transaction boundary: drops the undo log (the values stay) and starts a new epoch, so
+    /// the next write of every key records again.
+    #[inline]
+    pub fn release_tx(&mut self) {
+        self.log.undo.clear();
+        self.log.epoch += 1;
+    }
+
+    /// Length of the undo log (asserts, perf stats).
+    #[inline]
+    pub fn undo_len(&self) -> usize {
+        self.log.undo.len()
+    }
+
+    /// Applies one undo record (rollback only).
+    #[cold]
+    fn apply(&mut self, r: Undo) {
+        match r {
+            Undo::Snap { prev_dirty, prev } => {
+                let slot = prev.store_slot();
+                match prev {
+                    PrevSlot::Account(u, p) => put_back(&mut self.accounts, u, p),
+                    PrevSlot::Market(m, p) => put_back(&mut self.markets, m, p),
+                    PrevSlot::Position(u, m, p) => put_back(&mut self.positions, (u, m), p),
+                    PrevSlot::MarketHot(m, p) => put_back(&mut self.market_hots, m, p),
+                    PrevSlot::BuyOrders(u, m, p) => put_back(&mut self.buy_orders, (u, m), p),
+                    PrevSlot::SellOrders(u, m, p) => put_back(&mut self.sell_orders, (u, m), p),
+                    PrevSlot::Order(id, p) => put_back(&mut self.orders, id, p),
+                    PrevSlot::BidPrices(m, p) => put_back(&mut self.bid_prices, m, p),
+                    PrevSlot::AskPrices(m, p) => put_back(&mut self.ask_prices, m, p),
+                    PrevSlot::BidLevel(m, px, p) => put_back(&mut self.bid_levels, (m, px), p),
+                    PrevSlot::AskLevel(m, px, p) => put_back(&mut self.ask_levels, (m, px), p),
+                    PrevSlot::UserMarkets(u, p) => put_back(&mut self.user_markets, u, p),
+                    PrevSlot::CrossLegs(u, p) => put_back(&mut self.cross_legs, u, p),
+                }
+                self.log.restore_dirty(slot, prev_dirty);
+            }
+            Undo::Prices { prev_dirty, side, market, prev_shape, op } => {
+                let map = self.prices_map(side);
+                match prev_shape {
+                    Shape::Absent => {
+                        map.remove(&market);
+                    }
+                    Shape::Tombstone => {
+                        map.insert(market, None);
+                    }
+                    Shape::Live => {
+                        if let Some(Some(v)) = map.get_mut(&market) {
+                            match op {
+                                PriceOp::Inserted(p) => {
+                                    sorted_remove(Arc::make_mut(v), p);
+                                }
+                                PriceOp::Removed { price, was_present: true } => {
+                                    sorted_insert(Arc::make_mut(v), price);
+                                }
+                                PriceOp::Removed { was_present: false, .. } => {}
+                            }
+                        }
+                    }
+                }
+                self.log.restore_dirty(StoreSlot::prices(side, market), prev_dirty);
+            }
+            Undo::Level {
+                prev_dirty,
+                side,
+                market,
+                price,
+                prev_shape,
+                prev_count,
+                prev_len,
+                cleared,
+            } => {
+                let map = self.levels_map(side);
+                match prev_shape {
+                    Shape::Absent => {
+                        map.remove(&(market, price));
+                    }
+                    Shape::Tombstone => {
+                        map.insert((market, price), None);
+                    }
+                    Shape::Live => {
+                        if let Some(Some(b)) = map.get_mut(&(market, price)) {
+                            let b = Arc::make_mut(b);
+                            match cleared {
+                                Some(ids) => b.ids = ids,
+                                None => b.ids.truncate(prev_len),
+                            }
+                            b.count = prev_count;
+                        }
+                    }
+                }
+                self.log.restore_dirty(StoreSlot::level(side, market, price), prev_dirty);
+            }
+            Undo::List { prev_dirty, side, user, market, op } => {
+                let map = match side {
+                    Side::Buy => &mut self.buy_orders,
+                    Side::Sell => &mut self.sell_orders,
+                };
+                if let Some(Some(v)) = map.get_mut(&(user, market)) {
+                    match op {
+                        ListOp::Inserted(idx) => {
+                            if idx < v.len() {
+                                Arc::make_mut(v).remove(idx);
+                            }
+                        }
+                        ListOp::Removed { idx, entry } => {
+                            let list = Arc::make_mut(v);
+                            list.insert(idx.min(list.len()), entry);
+                        }
+                        ListOp::Touched => {}
+                    }
+                }
+                self.log.restore_dirty(StoreSlot::orders(side, user, market), prev_dirty);
+            }
+            Undo::Touched { user, prev } => match prev {
+                None => {
+                    self.touched_accounts.remove(&user);
+                }
+                Some(r) => {
+                    self.touched_accounts.insert(user, r);
+                }
+            },
+            Undo::Settle { user, prev } => match prev {
+                None => {
+                    self.settle_accounts.remove(&user);
+                }
+                Some(m) => {
+                    self.settle_accounts.insert(user, m);
+                }
+            },
+            Undo::BatchBegin => self.batch = None,
+            Undo::WsSnapshot(ws) => {
+                let mut ws = *ws;
+                // Keep the count the working set has reached: the folded write counter must not
+                // drop (working-set writes are counted, not recorded).
+                if let Some(cur) = self.batch.as_ref() {
+                    ws.write_count = cur.write_count;
+                }
+                self.batch = Some(ws);
+            }
+        }
     }
 
     /// Drains the block's dirty set into canonical `(key, bytes)` pairs — the input
@@ -1555,11 +2171,13 @@ impl TypedPerpStore {
     /// from the SAME [`encode`](crate::codec::encode) as `save_*`, so the stream is
     /// byte-identical to the current overlay drain. Returned sorted by key (deterministic; the
     /// commitment sorts regardless).
+    ///
+    /// The block boundary is also a tx boundary: the undo log is released ([`Self::release_tx`]).
     #[inline]
     pub fn take_delta(&mut self) -> Result<Vec<(B256, Vec<u8>)>, PerpError> {
-        let mut out: Vec<(B256, Vec<u8>)> = Vec::with_capacity(self.dirty.len());
-        // Disjoint field borrows: draining `self.dirty` while reading the typed sub-maps.
-        for (key, slot) in self.dirty.drain() {
+        let mut out: Vec<(B256, Vec<u8>)> = Vec::with_capacity(self.log.dirty.len());
+        // Disjoint field borrows: draining `self.log.dirty` while reading the typed sub-maps.
+        for (key, DirtyEntry { slot, .. }) in self.log.dirty.drain() {
             // Absent-from-map and resident-tombstone both lower to empty bytes (delete).
             let bytes = match slot {
                 StoreSlot::Account(u) => match self.accounts.get(&u) {
@@ -1618,6 +2236,7 @@ impl TypedPerpStore {
             };
             out.push((key, bytes));
         }
+        self.release_tx();
         out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
@@ -1664,7 +2283,7 @@ impl PerpStore for TypedPerpStore {
                 },
             }
         }
-        for (key, slot) in self.dirty.drain() {
+        for (key, DirtyEntry { slot, .. }) in self.log.dirty.drain() {
             let e = match slot {
                 StoreSlot::Account(u) => entry(self.accounts.get(&u)),
                 StoreSlot::Market(m) => entry(self.markets.get(&m)),
@@ -1682,6 +2301,8 @@ impl PerpStore for TypedPerpStore {
             };
             out.insert(key, e);
         }
+        // The block boundary is also a tx boundary.
+        self.release_tx();
         out
     }
 
@@ -1701,19 +2322,27 @@ impl PerpStore for TypedPerpStore {
         // is safe: the per-item witness samples deltas strictly inside the loop (pre-flush), and the
         // whole-call write-then-revert tripwire only cares whether the count MOVED (it never does on
         // an Ok-returning batch). Do not add a consumer that assumes monotonic growth across a batch.
-        self.write_count + self.batch.as_ref().map_or(0, |b| b.write_count)
+        self.log.write_count + self.batch.as_ref().map_or(0, |b| b.write_count)
     }
 
     fn tx_dirty(&self) -> bool {
-        // Fold the working-set: an initiator write during a batch (even one not yet flushed — the
-        // Fatal early-return path) keeps the `discard_tx` commit-only guard armed.
-        self.tx_dirty || self.batch.as_ref().is_some_and(|b| b.write_count > 0)
+        // Every main write bumps the counter, so "wrote this tx" = "the counter moved since the
+        // last tx boundary". Fold the working-set: an initiator write during a batch (even one not
+        // yet flushed — the Fatal early-return path) keeps the `discard_tx` commit-only guard armed.
+        self.log.write_count != self.tx_write_mark
+            || self.batch.as_ref().is_some_and(|b| b.write_count > 0)
     }
 
     fn reset_tx_dirty(&mut self) {
-        self.tx_dirty = false;
+        // The journal calls this at every tx boundary (commit_tx / discard_tx / finalize), which is
+        // also where the tx-scoped undo log is released until the journal rolls this store back.
+        self.tx_write_mark = self.log.write_count;
+        self.release_tx();
     }
 }
+
+#[cfg(test)]
+mod undo_tests;
 
 #[cfg(test)]
 mod tests {

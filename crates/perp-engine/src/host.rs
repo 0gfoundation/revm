@@ -237,11 +237,14 @@ impl InMemoryHost {
     /// Transaction boundary: one perp call is one transaction on chain, so a driver calls this
     /// after every call, like the block executor's `commit_tx` after every tx.
     ///
-    /// A no-op today (the in-memory host keeps no per-tx state yet). It exists so the perf drivers
-    /// (`hl_replay`, `cross_bench`) are tx-framed in the T3 A/B baseline: T3 makes it release the
-    /// tx-scoped undo log, and that release cost must already sit inside their timed regions.
+    /// Releases the live store's tx-scoped undo log ([`TypedPerpStore::release_tx`]). The perf
+    /// drivers (`hl_replay`, `cross_bench`) call it inside their timed regions, so that release cost
+    /// is measured. (Nothing rolls this host back yet; a driver that never calls it only keeps the
+    /// log until [`Self::end_block`] replaces the store.)
     #[inline]
-    pub fn commit_tx(&mut self) {}
+    pub fn commit_tx(&mut self) {
+        self.live.release_tx();
+    }
 
     /// Ends the simulated block: harvests the net perp delta (typed-store dirty set +
     /// byte overlay), merges it into the committed store, and resets the live store —
