@@ -657,6 +657,9 @@ pub fn run_perp_dex_call<H: PerpHost>(
     // account can get there — the same exposure the write-site emission had.
     let result = result.and_then(|bytes| {
         crate::storage::flush_account_snapshots(context)?;
+        // The fault sweeps' last failpoint (a deferred fault, or one after the call's last write
+        // reaching here): an inlined no-op without the test-only `fault-inject` feature.
+        crate::fault::check()?;
         Ok(bytes)
     });
 

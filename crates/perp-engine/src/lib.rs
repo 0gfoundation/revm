@@ -23,6 +23,8 @@ pub mod call;
 /// Derived event payloads — the single `PositionChanged` derivation shared by all seven emit
 /// sites. Crate-private: nothing outside the engine constructs its own log.
 mod events;
+/// Test-only failpoint after every perp write (the `fault-inject` feature; a no-op without it).
+pub mod fault;
 pub mod host;
 pub mod interface;
 pub mod margin;

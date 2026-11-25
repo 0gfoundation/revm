@@ -37,6 +37,12 @@ std = ["perp-core/std", "primitives/std", "context-interface/std", "ed25519-dale
 # Gates the engine-only benchmark binaries (`hl_replay`, the HL-window replay; `cross_bench`, the
 # synthetic cross-margin benches).
 replay-bench = ["std"]
+# TEST-ONLY, never in a node build: the failpoint after every perp write (`fault` module) that the
+# undo-backstop fault sweeps arm. Without it every hook is an inlined no-op. Not implied by
+# cfg(test): run the engine's sweeps with `cargo test -p perp-engine --lib --features fault-inject`;
+# other crates' tests enable it through a dev-dependency (which cargo then unifies into every crate
+# of that build — harmless, an un-armed failpoint never fires).
+fault-inject = ["std"]
 
 [[bin]]
 name = "hl_replay"

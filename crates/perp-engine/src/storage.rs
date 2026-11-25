@@ -191,7 +191,7 @@ pub(crate) fn store_blob_owned<H: PerpHost>(
     #[cfg(test)]
     bench_counter::record_write(key, buf.len());
     context.perp_store(key, buf);
-    Ok(())
+    crate::fault::after_write()
 }
 
 /// [`store_blob`] as a STICKY write ([`PerpHost::perp_store_sticky`]): it survives every rollback
@@ -209,7 +209,7 @@ pub(crate) fn store_blob_sticky<H: PerpHost>(
     #[cfg(test)]
     bench_counter::record_write(key, buf.len());
     context.perp_store_sticky(key, buf.to_vec());
-    Ok(())
+    crate::fault::after_write()
 }
 
 /// Block-end hook (catalog #16d): folds the block's net perp delta into the on-trie 0x1003 anchor
@@ -834,6 +834,7 @@ pub fn save_account<H: PerpHost>(
         account.liq_flags = stored.liq_flags;
     }
     typed_store_mut(context).set_account(user, account);
+    crate::fault::after_write()?;
     // The wallet moved ⇒ one snapshot at the end of the call, carrying `reason`. Ordering against
     // the write no longer matters (nothing is folded here); the drain reads the settled store.
     mark_account_snapshot_dirty(context, user, reason);
@@ -937,13 +938,13 @@ pub fn save_position_reservation_only<H: PerpHost>(
     // fill, as `mutate_account` — and marked dirty by `position_mut`.
     if let Some(p) = typed_store_mut(context).position_mut(user, market_id) {
         sides.apply(p);
-        return Ok(());
+        return crate::fault::after_write();
     }
     // Not resident, or a never-set position: materialize what a read returns, then write it.
     let mut p = load_position(context, user, market_id)?;
     sides.apply(&mut p);
     typed_store_mut(context).set_position(user, market_id, p);
-    Ok(())
+    crate::fault::after_write()
 }
 
 /// [`save_position_reservation_only`] for the one flush that may also have RE-ANCHORED the
@@ -985,7 +986,7 @@ pub fn save_position_reservation_only_after_funding<H: PerpHost>(
         );
     }
     typed_store_mut(context).set_position(user, market_id, pos);
-    Ok(())
+    crate::fault::after_write()
 }
 
 /// [`save_order`] taking the order BY VALUE — the place path owns its `Order`, so this skips the
@@ -996,7 +997,7 @@ pub fn save_order_owned<H: PerpHost>(
     order: Order,
 ) -> Result<(), PerpError> {
     typed_store_mut(context).set_order(order_id, order);
-    Ok(())
+    crate::fault::after_write()
 }
 
 /// In-place RMW of a user's account blob (mirror of [`mutate_market_hot`]): fast-path mutates the
@@ -1013,12 +1014,15 @@ pub fn mutate_account<H: PerpHost, R>(
 ) -> Result<R, PerpError> {
     // Fast path: resident in the typed store → in-place &mut (CoW lift on first write).
     if let Some(a) = typed_store_mut(context).account_mut(user) {
-        return Ok(f(a));
+        let r = f(a);
+        crate::fault::after_write()?;
+        return Ok(r);
     }
     // Deleted/absent fallback: materialize the default, mutate, and store it.
     let mut a = load_account(context, user)?;
     let r = f(&mut a);
     typed_store_mut(context).set_account(user, a);
+    crate::fault::after_write()?;
     Ok(r)
 }
 
@@ -1049,6 +1053,7 @@ pub fn mutate_account_balance<H: PerpHost, R>(
         typed_store_mut(context).set_account(user, a);
         r
     };
+    crate::fault::after_write()?;
     mark_account_snapshot_dirty(context, user, reason);
     Ok(r)
 }
@@ -1059,6 +1064,7 @@ pub fn mutate_account_balance<H: PerpHost, R>(
 /// batch-scoped local instead of the main store, flushed once by [`flush_batch_ws`].
 pub fn begin_batch_ws<H: PerpHost>(context: &mut H, owner: Address) {
     typed_store_mut(context).begin_batch(owner);
+    crate::fault::note_batch(true);
 }
 
 /// Flushes the batch working-set into the main store and detaches it (see
@@ -1066,6 +1072,8 @@ pub fn begin_batch_ws<H: PerpHost>(context: &mut H, owner: Address) {
 /// the normal-completion and abort-forward paths, before the driver returns.
 pub fn flush_batch_ws<H: PerpHost>(context: &mut H) {
     typed_store_mut(context).flush_batch();
+    crate::fault::note_batch(false);
+    crate::fault::after_write_deferred();
 }
 
 
@@ -1163,7 +1171,8 @@ pub fn save_erc20_balance<H: PerpHost>(
     account: Address,
     balance: U256,
 ) -> Result<(), PerpError> {
-    context.set_external_balance(token, account, balance)
+    context.set_external_balance(token, account, balance)?;
+    crate::fault::after_write()
 }
 
 // ── PerpPosition ──────────────────────────────────────────────────────────────
@@ -1342,6 +1351,7 @@ pub fn save_position<H: PerpHost>(
         old_generation
     };
     typed_store_mut(context).set_position(user, market_id, stored);
+    crate::fault::after_write()?;
     // Per-user market index: the SAME zero-crossing, but evaluated AFTER the write — the
     // leave branch re-reads the position to decide whether the user still has anything here,
     // so it has to see the new `amount`.
@@ -1501,7 +1511,7 @@ pub fn save_position_leverage_only<H: PerpHost>(
         );
     }
     typed_store_mut(context).set_position(user, market_id, pos);
-    Ok(())
+    crate::fault::after_write()
 }
 
 /// Position write for the one path that touches ONLY `margin_type`: `setMarginType`
@@ -1541,7 +1551,7 @@ pub fn save_position_margin_type_only<H: PerpHost>(
         );
     }
     typed_store_mut(context).set_position(user, market_id, pos);
-    Ok(())
+    crate::fault::after_write()
 }
 
 /// Everything on a [`PerpPosition`] except its two SETTINGS (`leverage`, `margin_type`) — the
@@ -1806,8 +1816,11 @@ fn set_cross_leg<H: PerpHost>(
 ) -> Result<(), PerpError> {
     if let Some(legs) = typed_store_mut(context).cross_legs_mut(user) {
         legs.set(market_id, leg);
-        if legs.is_empty() {
+        let emptied = legs.is_empty();
+        crate::fault::after_write()?;
+        if emptied {
             typed_store_mut(context).remove_cross_legs(user);
+            crate::fault::after_write()?;
         }
         return Ok(());
     }
@@ -1818,7 +1831,7 @@ fn set_cross_leg<H: PerpHost>(
     } else {
         typed_store_mut(context).set_cross_legs(user, legs);
     }
-    Ok(())
+    crate::fault::after_write()
 }
 
 /// Test-only: sets `user`'s cross leg of `market_id` through the list's one writer WITHOUT a
@@ -1928,7 +1941,7 @@ fn user_markets_add<H: PerpHost>(
     }
     markets.insert(i, market_id);
     typed_store_mut(context).set_user_markets(user, markets);
-    Ok(())
+    crate::fault::after_write()
 }
 
 /// Removes `market_id` from `user`'s set; deletes the key when the set empties.
@@ -1947,7 +1960,7 @@ fn user_markets_remove<H: PerpHost>(
     } else {
         typed_store_mut(context).set_user_markets(user, markets);
     }
-    Ok(())
+    crate::fault::after_write()
 }
 
 /// Ground truth of the membership predicate, read back from storage: does `user` hold a non-zero
@@ -2052,6 +2065,7 @@ pub fn save_buy_orders<H: PerpHost>(
     let was_active = !load_buy_orders_ref(context, user, market_id)?.is_empty();
     // An EMPTY list is a stored value (msgpack `0x90`, key present) — never a delete.
     typed_store_mut(context).set_buy_orders(user, market_id, entries.iter().copied().collect());
+    crate::fault::after_write()?;
     sync_user_market_membership(context, user, market_id, was_active, !entries.is_empty())?;
     Ok(())
 }
@@ -2102,6 +2116,7 @@ pub fn save_sell_orders<H: PerpHost>(
 ) -> Result<(), PerpError> {
     let was_active = !load_sell_orders_ref(context, user, market_id)?.is_empty();
     typed_store_mut(context).set_sell_orders(user, market_id, entries.iter().copied().collect());
+    crate::fault::after_write()?;
     sync_user_market_membership(context, user, market_id, was_active, !entries.is_empty())?;
     Ok(())
 }
@@ -2136,6 +2151,7 @@ fn edit_order_list_slow<H: PerpHost, R>(
         Side::Buy => typed_store_mut(context).set_buy_orders(user, market_id, entries),
         Side::Sell => typed_store_mut(context).set_sell_orders(user, market_id, entries),
     }
+    crate::fault::after_write()?;
     Ok((r, was, now))
 }
 
@@ -2151,7 +2167,10 @@ pub fn insert_order_entry<H: PerpHost>(
     // Emptiness before/after drives the per-user market index (free here: the list is in hand).
     let (was_active, now_active) =
         match typed_store_mut(context).orders_insert(side, user, market_id, locate, entry) {
-            Some(was) => (was, true),
+            Some(was) => {
+                crate::fault::after_write()?;
+                (was, true)
+            }
             None => {
                 let ((), was, now) =
                     edit_order_list_slow(context, side, user, market_id, |list| {
@@ -2176,7 +2195,10 @@ pub fn remove_order_entry<H: PerpHost>(
 ) -> Result<OrderEntry, PerpError> {
     let (removed, was_active, now_active) =
         match typed_store_mut(context).orders_remove(side, user, market_id, locate) {
-            Some((was, removed, now)) => (removed, was, now),
+            Some((was, removed, now)) => {
+                crate::fault::after_write()?;
+                (removed, was, now)
+            }
             None => edit_order_list_slow(context, side, user, market_id, |list| {
                 locate(list).map(|at| {
                     list.remove(at).expect("a located order-list index is in bounds")
@@ -2229,7 +2251,7 @@ pub fn save_order<H: PerpHost>(
     order: &Order,
 ) -> Result<(), PerpError> {
     typed_store_mut(context).set_order(order_id, order.clone());
-    Ok(())
+    crate::fault::after_write()
 }
 
 /// Deletes an order record (delete-on-terminal): a resident tombstone in the typed store —
@@ -2242,7 +2264,7 @@ pub fn delete_order<H: PerpHost>(
     order_id: &[u8; 32],
 ) -> Result<(), PerpError> {
     typed_store_mut(context).remove_order(order_id);
-    Ok(())
+    crate::fault::after_write()
 }
 
 // ── Global trade counter ──────────────────────────────────────────────────────
@@ -2320,7 +2342,7 @@ pub fn save_market<H: PerpHost>(
     market: &Market,
 ) -> Result<(), PerpError> {
     typed_store_mut(context).set_market(market.market_id, market.clone());
-    Ok(())
+    crate::fault::after_write()
 }
 
 /// In-place RMW of the Market blob (mirror of [`mutate_account`]): fast-path mutates the value
@@ -2336,13 +2358,16 @@ fn mutate_market<H: PerpHost, R>(
 ) -> Result<R, PerpError> {
     // Fast path: resident in the typed store → in-place &mut.
     if let Some(m) = typed_store_mut(context).market_mut(market_id) {
-        return Ok(f(m));
+        let r = f(m);
+        crate::fault::after_write()?;
+        return Ok(r);
     }
     // Cold/deleted: materialize once (fills the store), mutate, store the result.
     let mut m = load_market(context, market_id)?
         .ok_or_else(|| perp_err("mutate_market: unknown market"))?;
     let r = f(&mut m);
     typed_store_mut(context).set_market(market_id, m);
+    crate::fault::after_write()?;
     Ok(r)
 }
 
@@ -2375,11 +2400,14 @@ fn mutate_market_hot<H: PerpHost, R>(
     f: impl FnOnce(&mut MarketHot) -> R,
 ) -> Result<R, PerpError> {
     if let Some(h) = typed_store_mut(context).market_hot_mut(market_id) {
-        return Ok(f(h));
+        let r = f(h);
+        crate::fault::after_write()?;
+        return Ok(r);
     }
     let mut h = load_market_hot(context, market_id)?;
     let r = f(&mut h);
     typed_store_mut(context).set_market_hot(market_id, h);
+    crate::fault::after_write()?;
     Ok(r)
 }
 
@@ -2694,7 +2722,7 @@ pub fn save_bid_prices<H: PerpHost>(
     prices: &Vec<u64>,
 ) -> Result<(), PerpError> {
     typed_store_mut(context).set_bid_prices(market_id, prices.clone());
-    Ok(())
+    crate::fault::after_write()
 }
 
 /// Active ask price levels (best = min).
@@ -2737,7 +2765,7 @@ pub fn save_ask_prices<H: PerpHost>(
     prices: &Vec<u64>,
 ) -> Result<(), PerpError> {
     typed_store_mut(context).set_ask_prices(market_id, prices.clone());
-    Ok(())
+    crate::fault::after_write()
 }
 
 // (Removed the key-based `mutate_level` — superseded by the typed store's op-specific level edits,
@@ -2875,7 +2903,7 @@ pub fn save_bid_level<H: PerpHost>(
             ids: ids.to_vec(),
         },
     );
-    Ok(())
+    crate::fault::after_write()
 }
 
 /// Reads an ask level's FIFO ids.
@@ -2912,7 +2940,7 @@ pub fn save_ask_level<H: PerpHost>(
             ids: ids.to_vec(),
         },
     );
-    Ok(())
+    crate::fault::after_write()
 }
 
 // ── Order book helpers ────────────────────────────────────────────────────────
@@ -2928,7 +2956,7 @@ pub fn insert_bid_price<H: PerpHost>(
     // first (cold fill), then the store's op.
     ensure_bid_prices_resident(context, market_id)?;
     typed_store_mut(context).prices_insert(Side::Buy, market_id, price);
-    Ok(())
+    crate::fault::after_write()
 }
 
 /// Insert `price` into the active ask price set if not already present. O(log n) binary_search + O(n) memmove.
@@ -2939,7 +2967,7 @@ pub fn insert_ask_price<H: PerpHost>(
 ) -> Result<(), PerpError> {
     ensure_ask_prices_resident(context, market_id)?;
     typed_store_mut(context).prices_insert(Side::Sell, market_id, price);
-    Ok(())
+    crate::fault::after_write()
 }
 
 /// Remove `price` from the active bid price set (call when level becomes empty). O(log n).
@@ -2951,7 +2979,7 @@ pub fn remove_bid_price<H: PerpHost>(
 ) -> Result<(), PerpError> {
     ensure_bid_prices_resident(context, market_id)?;
     typed_store_mut(context).prices_remove(Side::Buy, market_id, price);
-    Ok(())
+    crate::fault::after_write()
 }
 
 /// Remove `price` from the active ask price set (call when level becomes empty). O(log n).
@@ -2963,7 +2991,7 @@ pub fn remove_ask_price<H: PerpHost>(
 ) -> Result<(), PerpError> {
     ensure_ask_prices_resident(context, market_id)?;
     typed_store_mut(context).prices_remove(Side::Sell, market_id, price);
-    Ok(())
+    crate::fault::after_write()
 }
 
 /// Rest an order at a bid level: push its id to the FIFO AND bump the live count, in ONE in-place
@@ -2976,7 +3004,7 @@ pub fn push_bid_order<H: PerpHost>(
 ) -> Result<(), PerpError> {
     ensure_level_resident(context, Side::Buy, market_id, price)?;
     typed_store_mut(context).level_push(Side::Buy, market_id, price, order_id);
-    Ok(())
+    crate::fault::after_write()
 }
 
 /// Rest an order at an ask level. See [`push_bid_order`].
@@ -2988,7 +3016,7 @@ pub fn push_ask_order<H: PerpHost>(
 ) -> Result<(), PerpError> {
     ensure_level_resident(context, Side::Sell, market_id, price)?;
     typed_store_mut(context).level_push(Side::Sell, market_id, price, order_id);
-    Ok(())
+    crate::fault::after_write()
 }
 
 // ── Per-level live-order count (lazy-queue) ────────────────────────────────────
@@ -3026,7 +3054,9 @@ pub fn decr_level_count<H: PerpHost>(
     n: u64,
 ) -> Result<u64, PerpError> {
     ensure_level_resident(context, side, market_id, price)?;
-    Ok(typed_store_mut(context).level_decr(side, market_id, price, n))
+    let count = typed_store_mut(context).level_decr(side, market_id, price, n);
+    crate::fault::after_write()?;
+    Ok(count)
 }
 
 // ── Best bid / ask cache ──────────────────────────────────────────────────────
