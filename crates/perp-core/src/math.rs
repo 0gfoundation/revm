@@ -1009,8 +1009,38 @@ pub fn is_above_maintenance_margin(
     base_decimals: u32,
     price_decimals: u32,
 ) -> Result<bool, PerpError> {
+    is_above_maintenance_margin_i128(
+        tiers,
+        mark_price,
+        amount,
+        v_quote_balance,
+        i128::from(margin),
+        base_decimals,
+        price_decimals,
+    )
+}
+
+/// [`is_above_maintenance_margin`] with the margin term in `i128` — the ONE predicate, which the
+/// `i64` entry point above calls verbatim. [`calc_liquidation_price`] searches it directly, because
+/// a CROSS leg's margin term is the account's effective margin `cWB + Σ_{j≠k} (uPnL_j − MM_j)`,
+/// derived from the `i128` wallet (T1), and is not bounded by `i64`.
+///
+/// `notional + vQuote` is below `2^64` in magnitude; adding the margin SATURATES at the `i128`
+/// bounds, which cannot change the verdict: a sum that saturates is more than `2^126` away from any
+/// threshold (`< 2^63`), on the same side as the exact sum. For an `i64` margin nothing saturates
+/// and the sum is the plain `i128` sum it always was.
+#[inline]
+fn is_above_maintenance_margin_i128(
+    tiers: &MarginTiers,
+    mark_price: u64,
+    amount: i64,
+    v_quote_balance: i64,
+    margin: i128,
+    base_decimals: u32,
+    price_decimals: u32,
+) -> Result<bool, PerpError> {
     let notional = calc_value_i64(mark_price, amount, base_decimals, price_decimals)?;
-    let position_value = notional as i128 + v_quote_balance as i128 + margin as i128;
+    let position_value = (notional as i128 + v_quote_balance as i128).saturating_add(margin);
     let threshold = maintenance_margin(
         tiers,
         notional
@@ -1209,42 +1239,49 @@ pub fn calc_bankruptcy_price(
 /// narrowing), so the search domain is NOT all of `u64` and an `Err` must never be silently read as
 /// one side of the predicate. This bounds the domain from below the first failure instead.
 ///
-/// The bound is `|notional(P)| <= cap`, with
-/// `cap = i64::MAX − |v_quote_balance| − |margin|` evaluated in `i128`. That single inequality
-/// discharges every failure mode inside the predicate at once:
+/// The bound is `|notional(P)| <= i64::MAX`, i.e. `calc_value_i64` returned a value other than
+/// `i64::MIN`. That single inequality discharges every failure mode inside the predicate at once,
+/// whatever `v_quote_balance` and `margin` are:
 ///
 /// * `calc_value_i64` itself — Ok by construction, since the search only accepts prices where it
 ///   returned a value.
-/// * `notional + v_quote_balance + margin` — `|notional| + |vq| + |margin| <= i64::MAX`, so
-///   neither `checked_add` can overflow.
-/// * `notional.checked_abs()` — `|notional| <= cap < i64::MAX`, so `notional != i64::MIN`.
-/// * `maintenance_margin` — its accumulator is bounded by `|notional| / 2`.
+/// * `notional.checked_abs()` — `notional != i64::MIN` by construction.
+/// * `maintenance_margin` — its accumulator is bounded by `|notional|` (every rate is `<= 1`).
+/// * `notional + v_quote_balance + margin` — summed in `i128` (saturating on an `i128` margin, see
+///   [`is_above_maintenance_margin_i128`]), so it has no failure mode at all.
 ///
 /// So the whole predicate is total on `[1, hi]`, and an `Err` from it inside the search is a
 /// genuine bug rather than a domain edge.
 ///
+/// The bound used to be `|notional(P)| <= i64::MAX − |v_quote_balance| − |margin|`: room reserved
+/// for a `checked_add` of the three terms in `i64`. The predicate sums them in `i128` since
+/// c6963025, so the reservation guarded nothing any more — but it still shrank the domain as the
+/// margin grew and made it EMPTY (an `Err`) once `|v_quote_balance| + |margin|` passed `i64::MAX`.
+/// A CROSS leg's margin term is the account's effective margin, derived from the `i128` wallet
+/// (T1), so that made `getAccount` / `getPositionRisk` revert for an account whose wallet is past
+/// `i64`. The domain now depends on the position alone; a price the old bound already admitted
+/// gets the same answer, and only a flip (or a domain end) at `|notional| > i64::MAX − |vq| −
+/// |margin|`, which the old bound cut off, now reads its true value.
+///
 /// The search is sound because "evaluable" is a PREFIX property of `P`: `|notional(P)|` is
-/// non-decreasing in `P` (it is `⌊P·|amount|·10^6 / D⌋`), and every condition above is a threshold
-/// on that magnitude, so once a price fails no larger price succeeds.
+/// non-decreasing in `P` (it is `⌊P·|amount|·10^6 / D⌋`), and the condition above is a threshold on
+/// that magnitude, so once a price fails no larger price succeeds.
 ///
 /// `P = 0` is deliberately NOT in the domain. A mark of zero is not a state this engine can be in
 /// (`addMarket` rejects it and every mark component is floored at 1), so a liquidation price
 /// reachable only at `P = 0` is not reachable at all.
+///
+/// The domain is empty (an `Err`) only when the notional at `P = 1` is already past `i64` — a
+/// position the market's position bound ([`position_fits_market`]) does not admit.
 fn liquidation_price_domain_hi(
     amount: i64,
-    v_quote_balance: i64,
-    margin: i64,
     base_decimals: u32,
     price_decimals: u32,
 ) -> Result<u64, PerpError> {
-    let cap = (i64::MAX as i128) - (v_quote_balance as i128).abs() - (margin as i128).abs();
-    if cap < 0 {
-        return Err(perp_err("math: liquidation price domain empty"));
-    }
     let evaluable = |p: u64| {
         matches!(
             calc_value_i64(p, amount, base_decimals, price_decimals),
-            Ok(v) if (v as i128).abs() <= cap
+            Ok(v) if v != i64::MIN
         )
     };
     if !evaluable(1) {
@@ -1347,11 +1384,22 @@ fn liquidation_price_domain_hi(
 /// apart has `positionAmt` in the same response (`getPositionRisk` returns it), which separates the
 /// flat case; separating "never liquidatable" from "flat" any further would need a sentinel this
 /// return type does not have.
+///
+/// # `margin` is `i128`
+///
+/// An ISOLATED position passes its silo (an `i64`, widened losslessly). A CROSS position passes the
+/// account's effective margin `cWB + Σ_{j≠k} (uPnL_j − MM_j)`, which is derived from the `i128`
+/// wallet (T1) and is not bounded by `i64` — narrowing it made the account views revert for a
+/// wallet past `i64`. The search needs no bound on it: the predicate sums the margin in `i128`
+/// ([`is_above_maintenance_margin_i128`]) and the domain depends on the position alone
+/// ([`liquidation_price_domain_hi`]). A margin past `i64::MAX` on a LONG covers it at every price
+/// (`vq + margin >= 0`, the fully-funded case: `0`); past it on a SHORT, or past `i64::MIN` on a
+/// LONG, the flip is wherever the predicate puts it, or the domain end.
 pub fn calc_liquidation_price(
     tiers: &MarginTiers,
     amount: i64,
     v_quote_balance: i64,
-    margin: i64,
+    margin: i128,
     base_decimals: u32,
     price_decimals: u32,
 ) -> Result<u64, PerpError> {
@@ -1364,18 +1412,12 @@ pub fn calc_liquidation_price(
         tiers.as_slice()
     );
 
-    let hi = liquidation_price_domain_hi(
-        amount,
-        v_quote_balance,
-        margin,
-        base_decimals,
-        price_decimals,
-    )?;
+    let hi = liquidation_price_domain_hi(amount, base_decimals, price_decimals)?;
     // The ORACLE — the exact predicate `liquidate()` and the sweep enforce, not a restatement of
     // it. Total on `[1, hi]` (see `liquidation_price_domain_hi`), so an `Err` here is a bug and is
     // propagated rather than folded into either side of the comparison.
     let above = |p: u64| {
-        is_above_maintenance_margin(
+        is_above_maintenance_margin_i128(
             tiers,
             p,
             amount,
@@ -3633,7 +3675,7 @@ mod liquidation_price_tests {
         let (bd, pd) = (EXACT_BD, EXACT_PD);
         let margin = 100_000_000i64;
 
-        let long = calc_liquidation_price(&t, 3, -300_000_000, margin, bd, pd).unwrap();
+        let long = calc_liquidation_price(&t, 3, -300_000_000, margin.into(), bd, pd).unwrap();
         assert_eq!(
             long, 8148,
             "long: see the arithmetic in this test's doc comment"
@@ -3645,7 +3687,7 @@ mod liquidation_price_tests {
             "the answer must land INSIDE the middle band, or the table is not being exercised"
         );
 
-        let short = calc_liquidation_price(&t, -3, 300_000_000, margin, bd, pd).unwrap();
+        let short = calc_liquidation_price(&t, -3, 300_000_000, margin.into(), bd, pd).unwrap();
         assert_eq!(
             short, 11112,
             "short: see the arithmetic in this test's doc comment"
@@ -3657,11 +3699,11 @@ mod liquidation_price_tests {
         // 1/6 instead of walking the bands. These are the values the assertions above rule out.
         let flat = MarginTiers::default();
         assert_eq!(
-            calc_liquidation_price(&flat, 3, -300_000_000, margin, bd, pd).unwrap(),
+            calc_liquidation_price(&flat, 3, -300_000_000, margin.into(), bd, pd).unwrap(),
             7999
         );
         assert_eq!(
-            calc_liquidation_price(&flat, -3, 300_000_000, margin, bd, pd).unwrap(),
+            calc_liquidation_price(&flat, -3, 300_000_000, margin.into(), bd, pd).unwrap(),
             11429
         );
     }
@@ -3736,7 +3778,8 @@ mod liquidation_price_tests {
     fn a_fully_funded_long_has_no_liquidation_price() {
         for tiers in [MarginTiers::default(), three_tiers()] {
             let price = |margin: i64| {
-                calc_liquidation_price(&tiers, 3, -300_000_000, margin, EXACT_BD, EXACT_PD).unwrap()
+                calc_liquidation_price(&tiers, 3, -300_000_000, margin.into(), EXACT_BD, EXACT_PD)
+                    .unwrap()
             };
             assert_eq!(
                 price(300_000_000),
@@ -3798,11 +3841,11 @@ mod liquidation_price_tests {
             let vq = (next(&mut s) % 1_000_000_000) as i64 - 500_000_000;
             let margin = (next(&mut s) % 500_000_000) as i64;
 
-            let hi = match liquidation_price_domain_hi(amount, vq, margin, bd, pd) {
+            let hi = match liquidation_price_domain_hi(amount, bd, pd) {
                 Ok(h) => h,
                 Err(_) => continue, // no evaluable domain for this draw
             };
-            let p_liq = calc_liquidation_price(&t, amount, vq, margin, bd, pd).unwrap();
+            let p_liq = calc_liquidation_price(&t, amount, vq, margin.into(), bd, pd).unwrap();
 
             // A tiny closure so both sweeps assert the identical rule.
             let check = |prices: &mut dyn Iterator<Item = u64>| {
@@ -3881,7 +3924,7 @@ mod liquidation_price_tests {
             let vq = (next(&mut s) % 12_000) as i64 - 6_000;
             let margin = (next(&mut s) % 6_000) as i64;
 
-            let got = calc_liquidation_price(&t, amount, vq, margin, bd, pd).unwrap();
+            let got = calc_liquidation_price(&t, amount, vq, margin.into(), bd, pd).unwrap();
             let liquidatable: Vec<u64> = (1..=SCAN)
                 .filter(|&p| !above(&t, p, amount, vq, margin, bd, pd))
                 .collect();
@@ -3952,7 +3995,7 @@ mod liquidation_price_tests {
             let vq = (next(&mut s) % 12_000) as i64 - 6_000;
             let margin = (next(&mut s) % 6_000) as i64;
 
-            let got = calc_liquidation_price(&t, amount, vq, margin, bd, pd).unwrap();
+            let got = calc_liquidation_price(&t, amount, vq, margin.into(), bd, pd).unwrap();
 
             // Brute force over the scanned prefix: for a long the LAST liquidatable price, for a
             // short the FIRST.
@@ -3999,7 +4042,8 @@ mod liquidation_price_tests {
     /// The domain bound is a real bound: `is_above_maintenance_margin` EVALUATES everywhere in
     /// `[1, hi]` and the search never has to read an `Err` as a predicate value. Checked at the two
     /// ends plus a geometric sweep, on positions large enough that `hi` is genuinely below
-    /// `u64::MAX`.
+    /// `u64::MAX` — and with margins far past `i64` (a cross leg's effective margin, T1), which the
+    /// domain no longer depends on.
     #[test]
     fn the_search_domain_is_total_for_the_predicate() {
         let t = three_tiers();
@@ -4011,39 +4055,75 @@ mod liquidation_price_tests {
             let qty = (next(&mut s) % 1_000_000_000 + 1) as i64;
             let amount = if next(&mut s) & 1 == 0 { qty } else { -qty };
             let vq = (next(&mut s) % 2_000_000_000) as i64 - 1_000_000_000;
-            let margin = (next(&mut s) % 1_000_000_000) as i64;
-            let Ok(hi) = liquidation_price_domain_hi(amount, vq, margin, bd, pd) else {
+            let margin = match next(&mut s) % 4 {
+                0 => (next(&mut s) % 1_000_000_000) as i128,
+                1 => i128::from(i64::MAX) + (next(&mut s) % 1_000_000_000) as i128,
+                2 => i128::from(i64::MIN) - (next(&mut s) % 1_000_000_000) as i128,
+                _ => if next(&mut s) & 1 == 0 { i128::MAX } else { i128::MIN },
+            };
+            let pred = |p: u64| is_above_maintenance_margin_i128(&t, p, amount, vq, margin, bd, pd);
+            let Ok(hi) = liquidation_price_domain_hi(amount, bd, pd) else {
                 continue;
             };
             if hi < u64::MAX {
                 bounded += 1;
-                // `hi + 1` is past the bound. It is allowed to still evaluate (the bound is
-                // conservative — it also reserves room for `vq + margin`), but it must not be the
-                // case that `hi` itself fails.
-                assert!(
-                    is_above_maintenance_margin(&t, hi, amount, vq, margin, bd, pd).is_ok(),
-                    "predicate failed AT the domain bound {hi}"
-                );
+                // The bound is EXACT: it evaluates at `hi` and fails at `hi + 1`.
+                assert!(pred(hi).is_ok(), "predicate failed AT the domain bound {hi}");
+                assert!(pred(hi + 1).is_err(), "the domain stops short of {}", hi + 1);
             }
             for p in [1u64, hi] {
-                assert!(
-                    is_above_maintenance_margin(&t, p, amount, vq, margin, bd, pd).is_ok(),
-                    "predicate failed at P={p} inside [1, {hi}]"
-                );
+                assert!(pred(p).is_ok(), "predicate failed at P={p} inside [1, {hi}]");
             }
             for k in 1..32u128 {
                 let p = ((hi as u128 * k) / 32).max(1) as u64;
-                assert!(
-                    is_above_maintenance_margin(&t, p, amount, vq, margin, bd, pd).is_ok(),
-                    "predicate failed at P={p} inside [1, {hi}]"
-                );
+                assert!(pred(p).is_ok(), "predicate failed at P={p} inside [1, {hi}]");
             }
+            // And the search over it answers.
+            calc_liquidation_price(&t, amount, vq, margin, bd, pd).unwrap();
         }
         assert!(
             bounded > 100,
             "the fixture never produced a domain strictly below u64::MAX, so the bound was never \
              exercised ({bounded} cases)"
         );
+    }
+
+    /// An effective margin past `i64` (a CROSS leg on a wallet past `i64`, T1) gets a price, not an
+    /// `Err` — and the price is the exact flip of the `i128` predicate.
+    ///
+    /// * A LONG with `margin > i64::MAX` has `vq + margin >= 0`: covered at every price, `0` — the
+    ///   fully-funded case.
+    /// * A SHORT with `margin = i64::MAX + 5` (`vq = 0`, one tier at 1x: `mm = ⌊|n|/2⌋`) flips where
+    ///   `|n| + ⌊|n|/2⌋ > i64::MAX + 5`, i.e. at `|n| = 6_148_914_691_236_517_209` — a REAL price
+    ///   (`|n|` itself fits `i64`). The old domain (`|n| <= i64::MAX − |vq| − |margin|`) was empty.
+    /// * A LONG with `margin < i64::MIN` is liquidatable at every price the position can be valued
+    ///   at: the domain end.
+    /// * One unit past the old bound on an `i64` margin answers as well (`|vq| + |margin| > i64::MAX`).
+    #[test]
+    fn an_effective_margin_past_i64_gets_the_exact_flip() {
+        let t = table(&[(0, 1)]);
+        let (bd, pd) = (6u32, 0u32); // `calc_value_i64(P, A) = P · A`
+        let past = i128::from(i64::MAX) + 5;
+
+        assert_eq!(calc_liquidation_price(&t, 1, -1, past, bd, pd).unwrap(), 0);
+        assert_eq!(calc_liquidation_price(&t, 1, i64::MIN, past, bd, pd).unwrap(), 0);
+
+        let short = calc_liquidation_price(&t, -1, 0, past, bd, pd).unwrap();
+        assert_eq!(short, 6_148_914_691_236_517_209);
+        assert!(!is_above_maintenance_margin_i128(&t, short, -1, 0, past, bd, pd).unwrap());
+        assert!(is_above_maintenance_margin_i128(&t, short - 1, -1, 0, past, bd, pd).unwrap());
+
+        let hi = liquidation_price_domain_hi(1, bd, pd).unwrap();
+        assert_eq!(hi, i64::MAX as u64);
+        let deep = i128::from(i64::MIN) - 1;
+        assert_eq!(calc_liquidation_price(&t, 1, -1, deep, bd, pd).unwrap(), hi);
+
+        // `|vq| + |margin| = i64::MAX + 1`: the old bound's domain was empty.
+        let m = i64::MAX - 1;
+        let short = calc_liquidation_price(&t, -1, 2, m.into(), bd, pd).unwrap();
+        assert!(short > 0);
+        assert!(!is_above_maintenance_margin(&t, short, -1, 2, m, bd, pd).unwrap());
+        assert!(is_above_maintenance_margin(&t, short - 1, -1, 2, m, bd, pd).unwrap());
     }
 }
 

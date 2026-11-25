@@ -537,7 +537,7 @@ pub fn margin_info_of(
         &market.tiers,
         pos.amount,
         pos.v_quote_balance,
-        pos.margin,
+        i128::from(pos.margin),
         base_decimals,
         price_decimals,
     )
@@ -1546,6 +1546,12 @@ pub fn run_get_position_risk<H: PerpHost>(
 ///
 /// The same `0` conventions as the isolated search: flat ⇒ `0`; a long the account carries at
 /// every price ⇒ `0`.
+///
+/// The bracket is handed to the search in `i128`, exactly: it is derived from the `i128` wallet
+/// (T1) and is not bounded by `i64`. It used to be narrowed to `i64` here, which made `getAccount`
+/// and `getPositionRisk` revert for an account holding a cross position once `cWB + Σ_{j≠k}` passed
+/// `i64` — a wallet the uncapped fee sink, a close credit, funding or an ADL cover can reach. A
+/// long on such a bracket is covered at every price (`0`); a short's flip is still a real price.
 pub fn cross_liquidation_price(
     market: &crate::types::Market,
     amount: i64,
@@ -1554,13 +1560,11 @@ pub fn cross_liquidation_price(
     fold: &CrossFold,
 ) -> Result<u64, PerpError> {
     let others = (fold.cross_upnl - leg.upnl) - (fold.cross_mm - leg.mm);
-    let effective_margin = i64::try_from(fold.cwb + others)
-        .map_err(|_| perp_err("cross liquidation price: effective margin exceeds i64"))?;
     crate::math::calc_liquidation_price(
         &market.tiers,
         amount,
         v_quote_balance,
-        effective_margin,
+        fold.cwb + others,
         market.base_decimals,
         market.price_decimals,
     )

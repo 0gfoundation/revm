@@ -976,7 +976,7 @@ fn get_account_reports_the_cross_quantities() {
                 &m.tiers,
                 row.positionAmt,
                 row.vQuoteBalance,
-                row.isolatedWallet,
+                row.isolatedWallet.into(),
                 0,
                 2,
             )
@@ -1012,6 +1012,44 @@ fn the_cross_liquidation_price_moves_with_the_rest_of_the_account() {
     assert!(lp(&mut ctx) > base);
     // …and getAccount agrees with getPositionRisk throughout.
     assert_eq!(get_account(&mut ctx, ALICE).positions[0].liquidationPrice, lp(&mut ctx));
+}
+
+/// T1: a cross wallet past `i64` — which the uncapped fee sink, a close credit, funding or an ADL
+/// cover can produce — must not make a cross row's liquidation price, and with it `getAccount` and
+/// `getPositionRisk`, revert. Each leg's effective margin `cWB + Σ_{j≠k} (uPnL_j − MM_j)` is past
+/// `i64::MAX` here, and it used to be narrowed to `i64` (`effective margin exceeds i64`); with
+/// `|vQuote|` beside it the old search domain was empty as well. Searched in `i128`, the long is
+/// covered at every price (`0`) and the short's price is the exact flip of the ACCOUNT condition.
+#[test]
+fn the_cross_liquidation_price_reads_a_wallet_past_i64() {
+    let mut ctx = make_ctx();
+    set_market(&mut ctx, M1, 10_000, &[(0, 3, 0)]);
+    set_market(&mut ctx, M2, 10_000, &[(0, 3, 0)]);
+    plant_leg(&mut ctx, ALICE, &Leg::new(M1, 10, 10_000, 3, true, 0));
+    plant_leg(&mut ctx, ALICE, &Leg::new(M2, -10, 10_000, 3, true, 0));
+    let wallet = i128::from(i64::MAX) + 1_000 * i128::from(USD);
+    storage::mutate_account(&mut ctx, ALICE, |a| a.perp_wallet_balance = wallet).unwrap();
+    let f = fold(&mut ctx, ALICE);
+    assert!(f.cwb - f.cross_mm > i128::from(i64::MAX), "each leg's bracket is past i64");
+
+    let a = get_account(&mut ctx, ALICE);
+    assert_eq!(a.totalCrossWalletBalance, wallet);
+    assert_eq!(a.positions.iter().map(|r| r.marketId).collect::<Vec<_>>(), vec![M1, M2]);
+    for row in &a.positions {
+        let single = position_risk(&mut ctx, ALICE, row.marketId);
+        assert_eq!(
+            getPositionRiskCall::abi_encode_returns(&single),
+            getPositionRiskCall::abi_encode_returns(row),
+            "getPositionRisk vs getAccount row, market {}",
+            row.marketId
+        );
+    }
+    assert_eq!(a.positions[0].liquidationPrice, 0, "the wallet carries the long at every price");
+    assert!(!liquidatable_at(&mut ctx, ALICE, M1, 1));
+    let lp = a.positions[1].liquidationPrice;
+    assert!(lp > 0, "the short still has a price");
+    assert!(liquidatable_at(&mut ctx, ALICE, M2, lp));
+    assert!(!liquidatable_at(&mut ctx, ALICE, M2, lp - 1));
 }
 
 // ── Binance's LP1 on a two-market cross account ───────────────────────────────
