@@ -6,6 +6,9 @@
 //! * a `Reject` there (a blob that does not decode) is a pre-checkpoint skip: no flag, no budget,
 //!   no deferral, `SweepItemSkipped(quarantined = false)`, re-reported every pass;
 //! * only a candidate that will write opens a checkpoint;
+//! * an ADL holder whose own record does not decode — an ISOLATED one's position, a CROSSED one's
+//!   account or cross legs, read by the ranking — is ineligible, never a fault of the candidates
+//!   whose rest reaches ADL (amendment A4);
 //! * a stranded resting order whose own record does not decode is that order's out-of-band expiry
 //!   skip (amendment A5), not the tick's.
 //!
@@ -250,6 +253,48 @@ fn only_candidates_that_will_write_open_a_checkpoint() {
     assert_eq!(f.checkpoints, 2, "the shell's and the one liquidatable candidate's");
 }
 
+/// The A4 world: OTHERS — ISOLATED 5x longs of 10 at $100 with no book, so at $85 their whole
+/// rest reaches ADL — and two profitable shorts of 20, each able to absorb both: `corrupt`, held
+/// `margin_type`, and the ISOLATED whale. Every blob committed; then the blob `corrupt_key` names is
+/// replaced by one that does not decode, and the tick to $85 runs. Returns the host (block ended)
+/// and the tick's logs.
+fn adl_holder_tick(
+    corrupt: Address,
+    margin_type: MarginType,
+    corrupt_key: primitives::B256,
+) -> (InMemoryHost, Vec<Log>) {
+    let whale = address!("0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e");
+    let mut h = InMemoryHost::new(T0);
+    storage::save_admin(&mut h, ADMIN).unwrap();
+    storage::save_market(&mut h, &market()).unwrap();
+    for u in OTHERS {
+        seed(&mut h, u, 10, 0, MarginType::Isolated);
+    }
+    // A CROSSED holder's account carries its equity ($1,000 wallet); an ISOLATED one's, its silo.
+    let wallet = if margin_type == MarginType::Crossed { 1_000_000_000 } else { 0 };
+    seed(&mut h, corrupt, -20, wallet, margin_type);
+    seed(&mut h, whale, -20, 0, MarginType::Isolated);
+    h.end_block();
+    assert!(h.committed.contains_key(&corrupt_key), "the corrupted blob exists");
+    h.committed.insert(corrupt_key, (vec![0xc1], None));
+    h.now = T0 + 15;
+
+    let n = h.logs.len();
+    let out = tick(&mut h, 8_500, T0 + 15).unwrap();
+    assert!(!out.reverted);
+    h.end_block();
+    let logs = h.logs[n..].to_vec();
+    for u in OTHERS {
+        let p = storage::load_position(&mut h, u, M).unwrap();
+        assert_eq!((p.amount, p.liq_quarantined), (0, false), "{u} liquidated, not quarantined");
+    }
+    let adl = evs::<crate::interface::IPerpDex::Adl>(&logs);
+    assert_eq!(adl.len(), 2, "one fill per candidate");
+    let winners: Vec<Address> = adl.iter().map(|a| a.adlUser).collect();
+    assert_eq!(winners, [whale, whale], "against the whale only");
+    (h, logs)
+}
+
 /// **A4.** One holder whose position does not decode does not poison ADL: the candidates whose rest
 /// reaches ADL pass it over (it is ineligible, not an `Err` after their writes) and are liquidated
 /// against the other holder — none is quarantined. Its own candidacy is a probe skip.
@@ -258,34 +303,37 @@ fn a_corrupt_adl_holder_does_not_quarantine_the_candidates_that_rank_it() {
     let _lock = crate::trading::tests::lock_tripwire_counter();
     let _allow = crate::sweep_skip::allow_sweep_skip();
     let corrupt = address!("0909090909090909090909090909090909090909");
-    let whale = address!("0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e");
-    let mut h = InMemoryHost::new(T0);
-    storage::save_admin(&mut h, ADMIN).unwrap();
-    storage::save_market(&mut h, &market()).unwrap();
-    for u in OTHERS {
-        seed(&mut h, u, 10, 0, MarginType::Isolated);
-    }
-    // Two profitable shorts able to absorb both: the corrupt one ranked first (10x), the whale.
-    seed(&mut h, corrupt, -20, 0, MarginType::Isolated);
-    seed(&mut h, whale, -20, 0, MarginType::Isolated);
-    h.end_block();
-    h.committed.insert(perp_core::keys::position_key(corrupt, M), (vec![0xc1], None));
-    h.now = T0 + 15;
-
-    let n = h.logs.len();
-    let out = tick(&mut h, 8_500, T0 + 15).unwrap();
-    assert!(!out.reverted);
-    h.end_block();
-    let logs = h.logs[n..].to_vec();
+    let key = perp_core::keys::position_key(corrupt, M);
+    let (_, logs) = adl_holder_tick(corrupt, MarginType::Isolated, key);
     let s = evs::<SweepItemSkipped>(&logs);
     assert_eq!(s.len(), 1, "only the corrupt holder's own candidacy");
-    assert_eq!((s[0].user, s[0].quarantined), (corrupt, false));
-    for u in OTHERS {
-        let p = storage::load_position(&mut h, u, M).unwrap();
-        assert_eq!((p.amount, p.liq_quarantined), (0, false), "{u} liquidated, not quarantined");
+    assert_eq!((s[0].user, s[0].kind, s[0].quarantined), (corrupt, 0, false));
+}
+
+/// **A4, a CROSSED holder.** The ranking reads a CROSSED holder's account (its quarantine) and its
+/// total health (the cross-leg blob, the legs' markets). Either not decoding makes the holder
+/// ineligible: the candidates are filled against the other holder and none is quarantined; the
+/// holder's own candidacy is a kind-1 probe skip (its account, or its health check).
+#[test]
+fn a_corrupt_cross_adl_holder_does_not_quarantine_the_candidates_that_rank_it() {
+    let _lock = crate::trading::tests::lock_tripwire_counter();
+    let _allow = crate::sweep_skip::allow_sweep_skip();
+    let corrupt = address!("0909090909090909090909090909090909090909");
+    for (what, key) in [
+        ("account", perp_core::keys::account_key(corrupt)),
+        ("cross legs", perp_core::keys::cross_legs_key(corrupt)),
+    ] {
+        let (mut h, logs) = adl_holder_tick(corrupt, MarginType::Crossed, key);
+        let s = evs::<SweepItemSkipped>(&logs);
+        assert_eq!(s.len(), 1, "{what}: only the corrupt holder's own candidacy");
+        assert_eq!(
+            (s[0].user, s[0].kind, s[0].quarantined),
+            (corrupt, crate::sweep_skip::SkipKind::CrossLiquidation as u8, false),
+            "{what}"
+        );
+        let p = storage::load_position(&mut h, corrupt, M).unwrap();
+        assert_eq!(p.amount, -20, "{what}: the corrupt holder is untouched");
     }
-    let adl = evs::<crate::interface::IPerpDex::Adl>(&logs);
-    assert!(!adl.is_empty() && adl.iter().all(|a| a.adlUser == whale), "against the whale only");
 }
 
 /// A5: a stranded order whose own record does not decode is THAT order's expiry skip — with `user`
