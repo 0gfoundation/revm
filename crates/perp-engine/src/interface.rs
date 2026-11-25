@@ -2085,6 +2085,17 @@ sol! {
         /// liquidated by the call as an isolated position — call again for the episode). ⚠️ ABI
         /// CHANGE (cross P3): the P2 refusal `liquidate: position is CROSSED —
         /// account-level cross liquidation is not live yet` is gone.
+        ///
+        /// T4: a candidate the liquidation sweep had to skip after its attempt started writing
+        /// (`SweepItemSkipped` with `quarantined = true`) is QUARANTINED and refused, with no write:
+        /// an ISOLATED position with `liquidate: position quarantined`, an account (its CROSSED
+        /// positions) with `liquidate: account quarantined` — through any market where the account
+        /// holds nothing or a CROSSED position. The quarantine lasts until the position (CROSSED:
+        /// the account's last cross position) closes; meanwhile the position (the account) trades
+        /// reduce-only. A keeper should stop retrying on either string: no view exposes the
+        /// quarantine, so `getPositionRisk` still reports the position below maintenance. A FLAGGED
+        /// account whose position in `marketId` is the quarantined isolated one still has its
+        /// episode run through it.
         function liquidate(address user, uint64 marketId) external;
 
         // ── Insurance Fund ────────────────────────────────────────────────
