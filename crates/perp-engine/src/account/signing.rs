@@ -9,9 +9,9 @@ use ed25519_dalek::{Signature, VerifyingKey};
 ///
 /// The sweep is pure housekeeping — it drops replay markers whose recv window expired a full
 /// retention margin ago — but it is a fallible WRITE, and it runs after the signature has been
-/// burned. Under commit-only an `Err` here would revert a call whose burn is already committed:
+/// burned. The burn is sticky, so an `Err` here would revert a call whose signature stays spent:
 /// that signature becomes permanently unusable while its work never happened. So an ordinary error
-/// is dropped on the floor. A half-done sweep is harmless by the same retention argument
+/// is dropped on the floor (the GC's own deletes are sticky too, so a partial sweep stays). A half-done sweep is harmless by the same retention argument
 /// (`storage::gc_seen_buckets`): the markers it drops can no longer cause a false reject, and a
 /// bucket it fails to finish is re-visited or simply leaks stale markers until a wipe.
 ///

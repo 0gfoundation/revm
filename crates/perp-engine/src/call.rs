@@ -597,20 +597,34 @@ pub fn run_perp_dex_call<H: PerpHost>(
         charged_gas = cost;
     }
 
-    // commit-only #23: EOA-direct calls only. Perp writes are commit-only (the per-op undo is
-    // being removed), so no enclosing frame that could revert AFTER a successful perp call may
-    // exist. Frame depth: a top-level (tx-level) call executes at depth 1 (0 when unit tests
-    // invoke this entry directly); ANY contract-mediated call — CALL or DELEGATECALL (which
-    // spoofs caller==origin but still adds a frame) — is deeper and is rejected. The in-process
-    // liquidation sweep is a plain function call inside this same frame, unaffected.
+    // EOA-direct calls only. Frame depth: a top-level (tx-level) call executes at depth 1 (0 when
+    // unit tests invoke this entry directly); ANY contract-mediated call — CALL or DELEGATECALL
+    // (which spoofs caller==origin but still adds a frame) — is deeper and is rejected here, before
+    // any write and before the call's own checkpoint below (which raises the depth). The
+    // in-process liquidation sweep is a plain function call inside this same frame, unaffected.
     if context.call_depth() > 1 {
         return Err(errors::perp_err("perpdex: EOA direct calls only"));
     }
 
-    // commit-only #23 residual-write-then-error tripwire: snapshot the journal's perp-write counter
-    // before dispatch. A call that ends REVERTED must not have written the overlay
-    // (validate-then-apply); if it did, undo is gone and the write leaked. Diagnostic only.
+    // Write witnesses, sampled before the call's own checkpoint: a REVERTED exit that wrote more
+    // than its sticky writes means validate-then-apply was violated (the backstop below rolls it
+    // back; see `record_backstop_rollback`). Diagnostic only.
     let writes_before = context.perp_write_count();
+    let sticky_before = context.perp_sticky_write_count();
+
+    // ── The undo backstop: the call's own savepoint ──
+    //
+    // Every failed call is rolled back to here, whatever it wrote — perp state on both tiers
+    // (sticky writes re-applied, so a rejected signed call keeps its signature burned), logs, and
+    // the external side (the EVM journal's ERC-20 slots and warm marks; an `InMemoryHost`'s
+    // balances). validate-then-apply stays the rule for business rejects — a reject still decides
+    // before it writes — and this is what guarantees that an overflow or any other unexpected
+    // error fails only its own transaction and never leaves a partial perp write set behind.
+    //
+    // Taken before `begin_perp_call`, the call's first touch of the live store: a store installed
+    // by this call is covered too (it starts with an empty undo log; see the journal's
+    // `perp_live_init`).
+    let cp = context.checkpoint();
 
     // Open the call for `AccountBalanceChanged` coalescing: drop any marks a PREVIOUS call left
     // un-drained (it reverted, so it published nothing — see `storage::flush_account_snapshots`).
@@ -625,8 +639,8 @@ pub fn run_perp_dex_call<H: PerpHost>(
     // ── The coalesced account snapshots: one per STILL-marked user, in address order, LAST ──
     //
     // SUCCESS PATH ONLY, and this is the whole reason it sits between the dispatch and the output:
-    // a reverted call must publish nothing (its perp writes are validate-then-apply, so there is
-    // nothing to report), and a snapshot taken after the dispatch is a settled account state rather
+    // a reverted call must publish nothing (the backstop rolls back whatever it wrote, logs
+    // included), and a snapshot taken after the dispatch is a settled account state rather
     // than one of the half-updated intermediates the old per-write emission produced. TOP-LEVEL by
     // construction — the depth gate above rejects `> 1`, so this entry point cannot be nested and no
     // inner call can drain early; the liquidation sweep and the batch drivers are plain calls in this
@@ -639,8 +653,8 @@ pub fn run_perp_dex_call<H: PerpHost>(
     // and is drained here too, which is the fail-safe direction.
     //
     // A drain failure is folded back into `result` so it takes the same clean-revert path a dispatch
-    // error takes (and trips the same `perp_write_count` witness). Only a pathological account can
-    // get there — the same exposure the write-site emission had.
+    // error takes (rolled back by the backstop, counted by the same witness). Only a pathological
+    // account can get there — the same exposure the write-site emission had.
     let result = result.and_then(|bytes| {
         crate::storage::flush_account_snapshots(context)?;
         Ok(bytes)
@@ -648,102 +662,47 @@ pub fn run_perp_dex_call<H: PerpHost>(
 
     match result {
         Ok(bytes) => {
+            context.checkpoint_commit();
             // The snapshots are FREE — the call is charged only `charged_gas` (the flat per-selector
             // cost, or `BASE_BATCH_GAS + N * unit` for a batch selector, or the inner charge +
             // overhead for `asSubAccount`). Never per event, never dynamic: per-event metering for
             // this precompile was rejected outright.
             Ok(PerpOutput::new(charged_gas, bytes))
         }
-        // Fatal + shell errors propagate as-is (halt / precompile-level error, never a revert).
+        // Fatal + shell errors propagate as-is (a halt-class / precompile-level error, never a
+        // revert) — but rolled back first like any failure, so the guarantee holds on every host
+        // and the journal depth stays balanced. On chain the handler then discards the whole
+        // transaction (`discard_tx`), which also drops the sticky writes this revert re-applied.
         Err(
             e @ (PerpError::Fatal(_)
             | PerpError::OutOfGas
             | PerpError::StaticRestrictionViolation
             | PerpError::StatefulInvalidInput),
-        ) => Err(e),
+        ) => {
+            context.checkpoint_revert(cp);
+            // A test that continues with direct handler calls must not see this call's state.
+            crate::events::reset_log_group_guard();
+            Err(e)
+        }
         // All other errors become a clean REVERT with an ABI-encoded reason
         // string, so ethers.js exposes `e.reason` to the caller.
         Err(error) => {
-            // Tripwire: a reverting call that WROTE the overlay is a residual write-then-error
-            // (commit-only #23 — the write leaks with no undo). Record the offending selector +
-            // count into a global so the exact path can be surfaced (read via
-            // [`last_perp_write_then_revert`]).
-            //
-            // ── The one sanctioned exception ─────────────────────────────────────────────────
-            // A path may deliberately retain writes across its own reject, but it has to SAY SO,
-            // per write, by returning `PerpError::RejectAfterRetainedWrite` with a count it
-            // measured around those writes. Today the only user is the signed-call replay burn:
-            // spending a signature has to outlive the reject it is spent on, or a rejected
-            // signature stays replayable for the rest of its recv window. Subtracting an ALLOWANCE
-            // rather than skipping the check keeps the guard live on the same call — anything the
-            // rejecting code wrote on TOP of the sanctioned writes still trips it, which is the
-            // property that matters, since `place_order_core` is where the val0 leak lived.
-            let writes_after = context.perp_write_count();
-            let sanctioned = match &error {
-                PerpError::RejectAfterRetainedWrite {
-                    sanctioned_writes, ..
-                } => *sanctioned_writes,
-                _ => 0,
-            };
-            if writes_after.saturating_sub(writes_before) > sanctioned {
-                // Under `asSubAccount` the handler that leaked is the INNER one: report its
-                // selector, not the envelope's, or every wrapped leak reads as `asSubAccount`.
-                // Cold path — only reached when a leak has already happened.
-                let reported = if selector == asSubAccountCall::SELECTOR {
-                    asSubAccountCall::abi_decode_validate(input_bytes)
-                        .ok()
-                        .and_then(|a| a.data.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()))
-                        .unwrap_or(selector)
-                } else {
-                    selector
-                };
-                let sel = u32::from_be_bytes(reported);
-                LAST_WRITE_THEN_REVERT_SELECTOR.store(sel, core::sync::atomic::Ordering::Relaxed);
-                PERP_WRITE_THEN_REVERT_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                // ── STRUCTURAL GUARD (debug builds only; zero release cost) ──────────────────
-                //
-                // This counter existed before and was DIAGNOSTIC ONLY, which is precisely how the
-                // val0 leak at block 1,098,719 shipped: `rest_in_book`'s rest-margin reject fired
-                // after `match_order` had flushed, the counter ticked, and nothing failed. A
-                // silent witness is not a guard.
-                //
-                // Why an assertion here and not a test per reject path: the class is "ANY reject
-                // reachable after ANY perp write", and enumerating reject paths can only ever pin
-                // the ones already known. This is the fixed point every path funnels through, and
-                // `perp_write_count` is monotonic and revert-blind (commit-only — a revert does
-                // not decrement it), so "wrote, then reverted" is exactly `writes_after !=
-                // writes_before` with no bookkeeping of our own.
-                //
-                // ⚠️ NOT a release halt, deliberately. Every node running the same code takes the
-                // same branch, so a leak is deterministic and consensus-safe; promoting it to a
-                // chain halt would convert one user's stuck order into a liveness failure. The
-                // release build keeps the counter (`last_perp_write_then_revert`), but nothing
-                // reads it today: no gate, node or metric in perpdex-perf or 0g-reth does, so in
-                // production a leak is silent. Only this crate's tests read it.
-                //
-                // ⚠️ Blind spot to keep in mind: it only sees calls routed through THIS shell.
-                // Unit tests that invoke `run_place_order` / `run_cancel_order` directly are below
-                // it and are not covered — those need the state-snapshot assertions in
-                // `trading::tests` instead.
-                debug_assert!(
-                    false,
-                    "commit-only #23 VIOLATED: selector {sel:#010x} reverted with \
-                     {} unsanctioned perp write(s) already committed ({sanctioned} sanctioned) \
-                     (error: {error}). Perp writes have NO undo, \
-                     so this leaks off-trie state under a failed receipt — and because logs ARE \
-                     EVM-journaled, on-chain it appears as status 0x0 with zero logs and silently \
-                     mutated state. Fix the PATH, not this assertion: move the DECISION above the \
-                     first write. That is usually cheaper than it looks — the val0 leak was fixed \
-                     by hoisting the write barrier past a rest decision that was already \
-                     write-clean (see `trading::MatchOutcome`), not by rewriting the path. \
-                     Making the outcome a partial success instead is a LAST resort: it has to be \
-                     an outcome the order-lifecycle contract can express, which \
-                     'expire a remainder that never rested' was not. \
-                     `PerpError::RejectAfterRetainedWrite` is NOT a way out of this: it sanctions \
-                     writes whose survival is what the caller should observe (a spent signature), \
-                     not writes that merely happen to have run first.",
-                    writes_after - writes_before - sanctioned,
+            // Non-sticky writes this call made: the ones the backstop is about to roll back. Sticky
+            // writes (the signed-call replay burn and its GC) are meant to survive the reject and
+            // are not a violation. May under-count after a batch flush (the folded working-set
+            // count drops there), never over-count.
+            let rolled_back = context
+                .perp_write_count()
+                .saturating_sub(writes_before)
+                .saturating_sub(
+                    context
+                        .perp_sticky_write_count()
+                        .saturating_sub(sticky_before),
                 );
+            context.checkpoint_revert(cp);
+            crate::events::reset_log_group_guard();
+            if rolled_back > 0 {
+                record_backstop_rollback(selector, input_bytes, rolled_back, &error);
             }
             Ok(PerpOutput::new_reverted(
                 charged_gas,
@@ -753,15 +712,70 @@ pub fn run_perp_dex_call<H: PerpHost>(
     }
 }
 
+/// Records a REVERTED call whose non-sticky perp writes the undo backstop just rolled back — a
+/// validate-then-apply violation: the reject was decided after the path had started writing.
+///
+/// State is safe either way (the rollback is exact), so in production this is a diagnostic only:
+/// the selector and a process-wide count ([`last_perp_write_then_revert`]). Not a halt and not an
+/// assertion, deliberately — every node running the same code takes the same branch, and the
+/// transaction's outcome (a revert with zero effects) is already correct.
+///
+/// Under `cfg(test)` it is STRICT: it panics, unless the thread holds [`allow_backstop`]. That
+/// keeps the test-time guarantee the old commit-only tripwire gave — every reject reachable through
+/// the shell in this crate's tests is write-clean — without any production effect. Tests that
+/// provoke a write-then-fail on purpose (the fault sweeps, the backstop test) hold the guard.
+#[cold]
+#[inline(never)]
+fn record_backstop_rollback(
+    selector: [u8; 4],
+    input_bytes: &[u8],
+    rolled_back: u64,
+    error: &PerpError,
+) {
+    // Under `asSubAccount` the handler that wrote is the INNER one: report its selector, not the
+    // envelope's, or every wrapped violation reads as `asSubAccount`.
+    let reported = if selector == asSubAccountCall::SELECTOR {
+        asSubAccountCall::abi_decode_validate(input_bytes)
+            .ok()
+            .and_then(|a| a.data.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()))
+            .unwrap_or(selector)
+    } else {
+        selector
+    };
+    let sel = u32::from_be_bytes(reported);
+    LAST_WRITE_THEN_REVERT_SELECTOR.store(sel, core::sync::atomic::Ordering::Relaxed);
+    PERP_WRITE_THEN_REVERT_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    if !backstop::allowed() {
+        // Why an assertion here and not a test per reject path: the class is "ANY reject reachable
+        // after ANY perp write", and enumerating reject paths can only ever pin the ones already
+        // known. This is the fixed point every path funnels through. It is how the val0 leak at
+        // block 1,098,719 (a rest-margin reject after `match_order` had flushed) would be caught.
+        panic!(
+            "validate-then-apply VIOLATED: selector {sel:#010x} reverted after {rolled_back} \
+             non-sticky perp write(s) (error: {error}). The undo backstop rolled them back, so \
+             state is safe, but the path decided to reject AFTER it had started writing. Fix the \
+             PATH, not this assertion: move the DECISION above the first write. That is usually \
+             cheaper than it looks — the val0 leak was fixed by hoisting the write barrier past a \
+             rest decision that was already write-clean (see `trading::MatchOutcome`), not by \
+             rewriting the path. Making the outcome a partial success instead is a LAST resort: \
+             it has to be an outcome the order-lifecycle contract can express. A test that \
+             provokes this on purpose holds `call::allow_backstop()`."
+        );
+    }
+    #[cfg(not(test))]
+    let _ = (rolled_back, error);
+}
+
 /// **The selector → handler table** — the one place a selector is routed to its handler.
 ///
 /// Factored out of [`run_perp_dex_call`] so `asSubAccount` can run its inner call through EXACTLY
 /// the handlers a direct call reaches, with `caller` replaced by the sub-account
 /// (`account::sub_account::run_as_sub_account`). Everything that must happen ONCE per call — the
-/// gas charge, the static check, the EOA depth guard, the commit-only write tripwire and the
-/// `AccountBalanceChanged` snapshot open/flush — stays in `run_perp_dex_call` and is deliberately
-/// NOT in here, so an inner call can neither re-open nor drain the snapshot set nor run the
-/// tripwire twice.
+/// gas charge, the static check, the EOA depth guard, the undo backstop (the call's own checkpoint
+/// and its write witness) and the `AccountBalanceChanged` snapshot open/flush — stays in
+/// `run_perp_dex_call` and is deliberately NOT in here, so an inner call can neither re-open nor
+/// drain the snapshot set nor open a second backstop.
 ///
 /// No `?` on the handlers: the result is returned as-is and the caller decides what an error
 /// becomes. A selector with no arm is a loud `Fatal` — the table and this match drifting apart.
@@ -928,17 +942,58 @@ pub(crate) fn dispatch<H: PerpHost>(
     }
 }
 
-/// commit-only #23 tripwire state: the last selector that reverted AFTER writing the overlay
-/// (a residual write-then-error), and how many such events have occurred process-wide.
+/// The undo backstop's diagnostic: the selector of the last failed call whose non-sticky perp
+/// writes the backstop rolled back (a validate-then-apply violation; see
+/// `record_backstop_rollback`). Under `asSubAccount`, the inner selector.
 pub static LAST_WRITE_THEN_REVERT_SELECTOR: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
+/// Process-wide count of failed calls whose non-sticky perp writes the undo backstop rolled back
+/// (validate-then-apply violations).
 pub static PERP_WRITE_THEN_REVERT_COUNT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
-/// Returns `(count, last_selector)` of residual write-then-error reverts seen so far.
+/// Returns `(count, last_selector)` of failed calls whose non-sticky perp writes the undo backstop
+/// rolled back (validate-then-apply violations) so far.
 pub fn last_perp_write_then_revert() -> (u64, u32) {
     (
         PERP_WRITE_THEN_REVERT_COUNT.load(core::sync::atomic::Ordering::Relaxed),
         LAST_WRITE_THEN_REVERT_SELECTOR.load(core::sync::atomic::Ordering::Relaxed),
     )
+}
+
+/// Test-only opt-out of the strict backstop check ([`record_backstop_rollback`]): while the
+/// returned guard lives, a reverted call that rolled back non-sticky writes on THIS thread only
+/// ticks the counter instead of panicking. For tests that provoke a write-then-fail on purpose.
+#[cfg(test)]
+pub(crate) fn allow_backstop() -> backstop::Allowed {
+    backstop::allow()
+}
+
+#[cfg(test)]
+pub(crate) mod backstop {
+    use core::cell::Cell;
+
+    std::thread_local! {
+        /// Live [`Allowed`] guards on this thread (nesting allowed).
+        static ALLOWED: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// RAII guard of [`super::allow_backstop`]; dropping it (unwinding included) re-arms the check.
+    #[must_use = "the opt-out lasts only while the guard lives"]
+    pub(crate) struct Allowed(());
+
+    impl Drop for Allowed {
+        fn drop(&mut self) {
+            ALLOWED.with(|a| a.set(a.get() - 1));
+        }
+    }
+
+    pub(super) fn allow() -> Allowed {
+        ALLOWED.with(|a| a.set(a.get() + 1));
+        Allowed(())
+    }
+
+    pub(super) fn allowed() -> bool {
+        ALLOWED.with(|a| a.get() > 0)
+    }
 }

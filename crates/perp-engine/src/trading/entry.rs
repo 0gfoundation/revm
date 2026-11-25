@@ -105,9 +105,11 @@ pub fn run_place_order_signed<H: PerpHost>(
     //
     // Same rule as the two signed batch entrypoints. A signed one-shot authorization is consumed
     // by SUBMISSION, not by success — exactly how an Ethereum nonce is spent by a failed
-    // transaction. Commit-only (#23) is what makes that implementable: the marker survives the
-    // frame revert a rejected placement triggers (`journal/inner.rs`: "perp overlay writes are NOT
-    // rolled back by frame reverts"), so the burn outlives the reject it exists to outlive.
+    // transaction. The burn is a STICKY write (`storage::store_blob_sticky`): it survives the call
+    // shell's rollback of the rejected work and the frame revert a rejected placement triggers
+    // (a revert undoes, then re-applies the sticky writes it undid), so the burn outlives the
+    // reject it exists to outlive. Only a discarded transaction (a `Fatal`, a handler error) loses
+    // it — and then nothing of the call happened at all.
     //
     // Burning only on success left a REJECTED signature replayable for the rest of its recv window
     // (≤65s), which is reachable whenever the rejection was TRANSIENT — a FOK that could not be
@@ -123,17 +125,15 @@ pub fn run_place_order_signed<H: PerpHost>(
     // ⚠️ Two invariants hold this together, and both are load-bearing:
     //   * the burn stays AFTER `verify_ed25519` — burning before authentication would let anyone
     //     write replay markers from arbitrary bytes;
-    //   * the reject below is tagged with the MEASURED burn write count, so the commit-only #23
-    //     guard exempts exactly these writes and still fires on anything `place_order_core` wrote
-    //     before its own reject. Do not hardcode the count: the GC sweep's write count varies.
+    //   * ONLY the replay-guard namespace is sticky (`mark_signature_seen` / `gc_seen_buckets`).
+    //     Anything `place_order_core` writes before its own reject is rolled back by the shell and
+    //     counted by its validate-then-apply witness, exactly as for an unsigned placement.
     //
     // The GC is best-effort — see `gc_seen_buckets_best_effort`: a fallible write running after a
-    // committed burn, so surfacing its `Err` would revert a call whose signature is already spent.
+    // sticky burn, so surfacing its `Err` would revert a call whose signature is already spent.
     let block_ts: u64 = context.timestamp();
-    let writes_before_burn = context.perp_write_count();
     storage::mark_signature_seen(context, &order_id, args.timestamp)?;
     gc_seen_buckets_best_effort(context, block_ts)?;
-    let burn_writes = context.perp_write_count().saturating_sub(writes_before_burn);
 
     place_order_core(
         args.account,
@@ -150,8 +150,7 @@ pub fn run_place_order_signed<H: PerpHost>(
         TouchBudget::SINGLE,
         &mut 0,
         context,
-    )
-    .map_err(|e| e.after_retained_writes(burn_writes))?;
+    )?;
 
     Ok(Bytes::from(placeOrderSignedCall::abi_encode_returns(
         &FixedBytes(order_id),
@@ -207,7 +206,7 @@ pub fn run_cancel_order_signed<H: PerpHost>(
 
     // Burned unconditionally, after verification and before the cancel — see the long note at
     // `run_place_order_signed`'s burn site for why submission (not success) spends a signed
-    // authorization, and why the reject carries the MEASURED burn write count.
+    // authorization, and why the burn (a sticky write) survives the cancel's reject.
     //
     // Keyed on `keccak256(signature)` like the others. Note this is NOT the orderId here: the
     // cancel takes its target as an argument rather than deriving it, so the two namespaces are
@@ -221,13 +220,10 @@ pub fn run_cancel_order_signed<H: PerpHost>(
 
     // ── last pre-write fault has passed; the first write happens here ──
     let block_ts: u64 = context.timestamp();
-    let writes_before_burn = context.perp_write_count();
     storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
     gc_seen_buckets_best_effort(context, block_ts)?;
-    let burn_writes = context.perp_write_count().saturating_sub(writes_before_burn);
 
     cancel_order_core(args.account, args.orderId.0, context)
-        .map_err(|e| e.after_retained_writes(burn_writes))
 }
 
 /// `cancelOrder(bytes32 orderId, uint64 marketId)`

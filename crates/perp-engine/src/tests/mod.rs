@@ -23,6 +23,9 @@ mod fixture_export;
 #[cfg(test)]
 pub(crate) mod tx_frame;
 
-/// `InMemoryHost`'s rollback: checkpoints and tx boundaries on every tier, like the journal.
+/// `InMemoryHost`'s rollback (checkpoints and tx boundaries on every tier, like the journal), and
+/// the call shell's undo backstop on it: every host fault of a call, as a `Reject` and as a
+/// `Fatal`, rolls the call back exactly (ERC-20 leg and batch working set included), and the
+/// transaction continues identically.
 #[cfg(test)]
 mod undo_backstop;

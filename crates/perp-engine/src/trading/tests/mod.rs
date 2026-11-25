@@ -842,16 +842,20 @@ fn a_refused_crossing_gtc_remainder_rolls_back_its_own_fills() {
 /// nonce before any of this, so even a perfectly clean reject moves the commitment. What must be
 /// invariant across a reject is the *economic* state — positions, wallets, the book and the order
 /// map — which is exactly what the val0 projector observed moving.
-/// Serialises every test that touches `call::PERP_WRITE_THEN_REVERT_COUNT`.
+/// Serialises every test that touches `call::PERP_WRITE_THEN_REVERT_COUNT` (the undo backstop's
+/// validate-then-apply witness).
 ///
-/// Same reason as `batch_place::ABORT_COUNTER_LOCK`: the counter is deliberately PROCESS-WIDE and
-/// cargo runs tests in parallel, so `the_tripwire_still_bites_on_a_real_write_then_revert` bumping
-/// it can land between another test's `before` and `after` reads. Poisoning is ignored — a panic in
-/// one of these tests is already a failure, and `#[should_panic]` unwinds through this guard by
-/// design.
-static TRIPWIRE_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Same reason as `batch_cancel::ABORT_COUNTER_LOCK`: the counter is deliberately PROCESS-WIDE and
+/// cargo runs tests in parallel, so a test that ticks it on purpose
+/// (`the_backstop_rolls_back_a_real_write_then_revert`, the fault sweeps — every holder of
+/// `call::allow_backstop()`) can land between another test's `before` and `after` reads. Every test
+/// that ticks or asserts the counter holds this lock. Poisoning is ignored — a panic in one of
+/// these tests is already a failure, and `#[should_panic]` unwinds through this guard by design.
+pub(crate) static TRIPWIRE_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn lock_tripwire_counter() -> std::sync::MutexGuard<'static, ()> {
+/// Takes [`TRIPWIRE_COUNTER_LOCK`], ignoring poisoning. Hold the guard for the whole read-run-read
+/// window.
+pub(crate) fn lock_tripwire_counter() -> std::sync::MutexGuard<'static, ()> {
     TRIPWIRE_COUNTER_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1177,21 +1181,23 @@ fn an_unaffordable_gtc_remainder_rejects_the_whole_order() {
 }
 
 /// The same scenario driven through the FULL CALL SHELL (`run_perp_dex_call`) rather than the
-/// handler, which is the only way to exercise the structural guard in `call.rs`.
+/// handler, which is the only way to exercise the validate-then-apply witness in `call.rs`.
 ///
 /// Swept over BOTH sides of the affordability boundary, because the two outcomes exercise different
-/// halves of the tripwire's contract and only the second one is new:
+/// halves of the witness's contract and only the second one is new:
 ///
-/// * **accepted** (`2 x FILL_VALUE`) — the call must not revert. Nothing for the tripwire to see.
-/// * **refused** (`2 x FILL_VALUE − 1`) — the call MUST revert, and the tripwire must stay silent
+/// * **accepted** (`2 x FILL_VALUE`) — the call must not revert. Nothing for the witness to see.
+/// * **refused** (`2 x FILL_VALUE − 1`) — the call MUST revert, and the witness must stay silent
 ///   anyway, i.e. the revert carried ZERO perp writes. That is the clean-reject path the hoist
-///   created, and it is exactly the shape the tripwire exists to catch: a reverting `placeOrder`
-///   that had written the overlay. It ticks on `writes_after != writes_before` with no bookkeeping
-///   of its own, so passing here means the barrier really is below the decision.
+///   created, and it is exactly the shape the witness exists to catch: a reverting `placeOrder`
+///   that had written perp state before deciding. The undo backstop would roll such writes back
+///   (so state would be safe), but the counter ticks on them, so passing here means the barrier
+///   really is below the decision.
 ///
-/// The tripwire is also a `debug_assert!`, so a regression fails INSIDE the shell (naming the
-/// offending selector) before this assertion is even reached — which is the difference between a
-/// guard and the silent witness that let the val0 leak ship.
+/// Under `cfg(test)` the witness is also STRICT (it panics unless `call::allow_backstop()` is
+/// held), so a regression fails INSIDE the shell, naming the offending selector, before this
+/// assertion is even reached — the difference between a guard and the silent witness that let the
+/// val0 leak ship.
 #[test]
 fn the_val0_scenario_through_the_call_shell_never_trips_the_tripwire() {
     let _guard = lock_tripwire_counter();
@@ -1228,8 +1234,8 @@ fn the_val0_scenario_through_the_call_shell_never_trips_the_tripwire() {
         let (trips_after, sel) = crate::call::last_perp_write_then_revert();
         assert_eq!(
             trips_after, trips_before,
-            "available={available}: commit-only #23 tripwire ticked (last selector {sel:#010x}) — \
-             a reverting call committed perp writes"
+            "available={available}: the validate-then-apply witness ticked (last selector \
+             {sel:#010x}) — a reverting call had written perp state before deciding"
         );
     }
 }
@@ -1457,27 +1463,76 @@ fn the_match_and_rest_path_is_mirror_symmetric_between_buy_and_sell() {
 // message is a direct witness to whether the walk happened.
 mod pre_walk_early_out;
 
-/// **Proof the tripwire still BITES.**
+/// **Proof the undo backstop rolls back a REAL write-then-revert — and that the witness sees it.**
 ///
 /// A guard that cannot be made to fail is indistinguishable from a comment, and the val0 leak
-/// shipped precisely because this counter was diagnostic-only. So this drives a REAL write-then-
-/// revert through the shell and requires the `debug_assert!` in `call.rs` to fire.
+/// shipped precisely because the old witness was diagnostic-only. So this drives a REAL
+/// write-then-revert through the shell.
 ///
 /// The vehicle is the one genuine post-barrier failure the engine still has, the same one
 /// `batch_place::arm_post_write_place_abort` uses: a non-zero taker fee with the fee recipient
 /// UNSET, so `credit_fee_recipient` fails INSIDE `MatchOutcome::apply`, after
 /// `MatchRegistry::flush`. (It is unreachable on a live chain — a market cannot be added without a
 /// non-zero admin and neither `initAdmin` nor `transferAdmin` can zero one — which is exactly why
-/// it is the right thing to point the guard at in a test.)
+/// it is the right thing to point the backstop at in a test.)
 ///
-/// A debug build must panic inside the call with the assertion's own text (caught here): if the
-/// barrier is ever moved back above a reject, or the `debug_assert!` is downgraded to a counter
-/// bump again, THIS test fails. A release build (the production profile) has no assertion, so
-/// there the call must revert instead. In BOTH profiles the counter production keeps must then
-/// have ticked exactly once, naming `placeOrder` — the shell bumps it before the assertion.
+/// In BOTH profiles: no panic (the strict check is opted out of with `call::allow_backstop()`),
+/// the call reverts, the counter production keeps ticks exactly once naming `placeOrder`, and the
+/// world is exactly what it was — the economic snapshot, the block's whole perp delta, the logs,
+/// the journal depth. Without the guard the strict check would panic; that half is pinned by
+/// [`without_the_opt_out_a_backstop_rollback_panics_in_tests`].
 #[test]
-fn the_tripwire_still_bites_on_a_real_write_then_revert() {
+fn the_backstop_rolls_back_a_real_write_then_revert() {
     let _guard = lock_tripwire_counter();
+    let mut ctx = backstop_vehicle();
+    let before = snapshot_perp_state(&mut ctx, &[ALICE, BOB], &[]);
+    let delta_before = ctx.journal_ref().inner.clone().take_perp_delta();
+    let writes_before = ctx.perp_write_count();
+    let (trips_before, _) = crate::call::last_perp_write_then_revert();
+
+    let out = {
+        let _allow = crate::call::allow_backstop();
+        run_perp_dex_call(&backstop_vehicle_input(), 1_000_000, ALICE, U256::ZERO, false, &mut ctx)
+            .expect("a revert, not a hard failure")
+    };
+    assert!(out.reverted, "the post-barrier fee failure must revert");
+    assert!(ctx.perp_write_count() > writes_before, "the call really wrote before it failed");
+
+    let (trips_after, sel) = crate::call::last_perp_write_then_revert();
+    assert_eq!(trips_after, trips_before + 1, "the counter ticks exactly once, in both profiles");
+    assert_eq!(sel, u32::from_be_bytes(placeOrderCall::SELECTOR), "naming the writing selector");
+
+    assert_eq!(snapshot_perp_state(&mut ctx, &[ALICE, BOB], &[]), before, "economic state");
+    assert_eq!(
+        ctx.journal_ref().inner.clone().take_perp_delta(),
+        delta_before,
+        "the block's perp delta is exactly what it was"
+    );
+    assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty(), "no log survives the revert");
+    assert_eq!(ctx.journal_ref().depth(), 0, "the shell's checkpoint is closed");
+}
+
+/// The strict half of the witness: without `call::allow_backstop()`, the same write-then-revert
+/// panics inside the shell under `cfg(test)` (both profiles), with the explanatory text.
+#[test]
+fn without_the_opt_out_a_backstop_rollback_panics_in_tests() {
+    let _guard = lock_tripwire_counter();
+    let mut ctx = backstop_vehicle();
+    let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_perp_dex_call(&backstop_vehicle_input(), 1_000_000, ALICE, U256::ZERO, false, &mut ctx)
+    }));
+    let payload = call.expect_err("the strict check must panic without the opt-out");
+    let text = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    assert!(text.contains("validate-then-apply VIOLATED"), "panicked with the wrong text: {text:?}");
+}
+
+/// The world of the backstop tests: a resting BOB ask for ALICE to cross, a non-zero taker fee
+/// for ALICE, and the fee recipient (the admin) unset.
+fn backstop_vehicle() -> TestCtx {
     let mut ctx = make_ctx();
     setup(&mut ctx);
     storage::save_user_fee_rates(
@@ -1493,8 +1548,12 @@ fn the_tripwire_still_bites_on_a_real_write_then_revert() {
     place(&mut ctx, BOB, 1, PRICE, QTY, 0, 0);
     storage::save_admin(&mut ctx, Address::ZERO).unwrap();
     let _ = JournalTr::take_logs(ctx.journal_mut());
+    ctx
+}
 
-    let input = placeOrderCall {
+/// ALICE's crossing buy for [`backstop_vehicle`].
+fn backstop_vehicle_input() -> Vec<u8> {
+    placeOrderCall {
         marketId: MARKET_ID,
         side: 0,
         price: PRICE,
@@ -1502,31 +1561,9 @@ fn the_tripwire_still_bites_on_a_real_write_then_revert() {
         orderType: 0,
         tif: 0,
         clientOrderId: FixedBytes::default(),
-            flags: 0,
+        flags: 0,
     }
-    .abi_encode();
-    let (trips_before, _) = crate::call::last_perp_write_then_revert();
-    let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_perp_dex_call(&input, 1_000_000, ALICE, U256::ZERO, false, &mut ctx)
-    }));
-    if cfg!(debug_assertions) {
-        let payload = call.expect_err("a debug build must trip the write-then-revert assertion");
-        let text = payload
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| payload.downcast_ref::<&str>().copied())
-            .unwrap_or_default();
-        assert!(
-            text.contains("commit-only #23 VIOLATED"),
-            "panicked with the wrong text: {text:?}"
-        );
-    } else {
-        let out = call.expect("a release build has no assertion to panic on").unwrap();
-        assert!(out.reverted, "the post-barrier fee failure must revert");
-    }
-    let (trips_after, sel) = crate::call::last_perp_write_then_revert();
-    assert_eq!(trips_after, trips_before + 1, "the counter ticks exactly once, in both profiles");
-    assert_eq!(sel, u32::from_be_bytes(placeOrderCall::SELECTOR), "naming the leaking selector");
+    .abi_encode()
 }
 
 /// The zero-fill half of the same fork STILL rejects, and must: `match_order` never flushed, so a
@@ -5675,7 +5712,7 @@ mod commit_only_conservation;
 // Covers the batch SHELL that `batchPlaceOrders` (Phase 2) reuses: pre-decode length validation,
 // dynamic gas, the numeric reason codes, the index-aligned 34-byte status blob, the abort-forward
 // driver's runtime genuine-vs-abort classification, and the one-signature-per-batch replay guard.
-mod batch_cancel;
+pub(crate) mod batch_cancel;
 
 // ── Batch place (Phase 2) ──────────────────────────────────────────────────
 //

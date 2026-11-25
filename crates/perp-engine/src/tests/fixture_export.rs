@@ -336,14 +336,26 @@ impl Recorder {
     fn send(&mut self, from: Address, input: &[u8]) -> Result<Vec<Log>, String> {
         let _ = call_name(input[..4].try_into().unwrap());
         let n = self.h.logs.len();
-        let out = run_perp_dex_call(input, GAS, from, U256::ZERO, false, &mut self.h)
-            .unwrap_or_else(|e| panic!("hard failure (not a revert) from {from}: {e:?}"));
+        let out = {
+            // validate-then-apply, pinned per call: a reverted call must not have needed the undo
+            // backstop (the strict check in the shell panics on it too; the counter is what a
+            // sweep holding `call::allow_backstop()` still sees).
+            let _tripwire = crate::trading::tests::lock_tripwire_counter();
+            let (trips_before, _) = crate::call::last_perp_write_then_revert();
+            let out = run_perp_dex_call(input, GAS, from, U256::ZERO, false, &mut self.h)
+                .unwrap_or_else(|e| panic!("hard failure (not a revert) from {from}: {e:?}"));
+            let (trips_after, sel) = crate::call::last_perp_write_then_revert();
+            assert_eq!(
+                trips_after, trips_before,
+                "a reverted call from {from} wrote perp state before deciding (selector {sel:#010x})"
+            );
+            out
+        };
         // The receipt's logs, then the transaction boundary (one call is one transaction).
         let logs = self.h.logs.split_off(n);
         self.h.commit_tx();
         let (revert, logs) = if out.reverted {
-            // A reverted frame keeps no logs on chain. The engine emits none before a reject
-            // (validate-then-apply), which this pins.
+            // A reverted frame keeps no logs on chain (the shell's backstop truncated them).
             assert!(logs.is_empty(), "a reverted call emitted logs");
             (Some(revert_reason(&out.bytes)), Vec::new())
         } else {

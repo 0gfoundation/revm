@@ -270,6 +270,20 @@ fn flagged(ctx: &mut TestCtx, user: Address) -> bool {
 // ── The scenario ───────────────────────────────────────────────────────────────────────────
 
 fn run_cross_golden_scenario() -> (B256, CrossSnapshot) {
+    // No call of the scenario may rely on the undo backstop (every revert in it is write-clean);
+    // the strict check in the shell enforces it per call, the counter for the whole run.
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    let (trips_before, _) = crate::call::last_perp_write_then_revert();
+    let out = run_cross_golden_scenario_inner();
+    let (trips_after, sel) = crate::call::last_perp_write_then_revert();
+    assert_eq!(
+        trips_after, trips_before,
+        "the cross golden relied on the undo backstop (last selector {sel:#010x})"
+    );
+    out
+}
+
+fn run_cross_golden_scenario_inner() -> (B256, CrossSnapshot) {
     let mut ctx = fresh_chain();
     let ctx = &mut ctx;
 

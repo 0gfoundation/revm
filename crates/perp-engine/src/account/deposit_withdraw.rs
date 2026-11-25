@@ -240,9 +240,9 @@ fn transfer_from_perp_core<H: PerpHost>(
 /// wallet without the owner reaching for the master key.
 ///
 /// Both follow the shape every signed entrypoint now shares: decode → load key → recv window →
-/// key expiry → verify → seen-check → **burn unconditionally** → measure the burn → core, with the
-/// core's reject tagged by that measurement so the commit-only #23 guard exempts the burn and
-/// nothing else. See `trading::run_place_order_signed`'s burn site for the full argument.
+/// key expiry → verify → seen-check → **burn unconditionally** (a sticky write) → core. A core
+/// reject is rolled back by the call shell's backstop except for the burn, which survives it. See
+/// `trading::run_place_order_signed`'s burn site for the full argument.
 ///
 /// # The two directions MUST NOT share a domain prefix
 ///
@@ -316,13 +316,10 @@ pub fn run_transfer_to_perp_signed<H: PerpHost>(
 
     // ── last pre-write fault has passed; the first write happens here ──
     let block_ts: u64 = context.timestamp();
-    let writes_before_burn = context.perp_write_count();
     storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
     gc_seen_buckets_best_effort(context, block_ts)?;
-    let burn_writes = context.perp_write_count().saturating_sub(writes_before_burn);
 
     transfer_to_perp_core(context, args.account, args.amount)
-        .map_err(|e| e.after_retained_writes(burn_writes))
 }
 
 /// `transferFromPerpSigned(address account, uint64 amount, uint64 timestamp, uint64 recvWindow,
@@ -367,13 +364,10 @@ pub fn run_transfer_from_perp_signed<H: PerpHost>(
 
     // ── last pre-write fault has passed; the first write happens here ──
     let block_ts: u64 = context.timestamp();
-    let writes_before_burn = context.perp_write_count();
     storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
     gc_seen_buckets_best_effort(context, block_ts)?;
-    let burn_writes = context.perp_write_count().saturating_sub(writes_before_burn);
 
     transfer_from_perp_core(context, args.account, args.amount)
-        .map_err(|e| e.after_retained_writes(burn_writes))
 }
 
 /// `getAccount(address user)` — spot USDC plus the whole account-level margin roll-up, driven by

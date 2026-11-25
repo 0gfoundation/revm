@@ -680,8 +680,9 @@ const ADL_BUDGET_PER_UPDATE: u32 = 128;
 /// never an `Err`. An `Err` that either still returns before writing is the storage layer's (or,
 /// for an isolated position, a funding payment its `i64` silo cannot hold — the account header is
 /// `i128` and total since the T1 widening); that, or any
-/// `Err` after the first write (a commit-only invariant failure), aborts the node rather than
-/// allowing a partial write set.
+/// `Err` after the first write, still panics here rather than continuing the sweep past a
+/// half-applied candidate. (The call shell's undo backstop would roll such a write set back;
+/// turning these panics into a per-candidate rollback is a later step.)
 fn run_liquidation_sweep<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -723,11 +724,15 @@ fn run_liquidation_sweep<H: PerpHost>(
                 && crate::margin::margin_type::effective_margin_type(&pos)
                     == crate::types::MarginType::Crossed
         };
-        // commit-only (#23): healthy candidates are write-free (funding is computed in memory
-        // and only applied when liquidatable), so the checkpoint only balances EVM-side state.
-        // A liquidation that FAILS mid-apply would leave partial perp writes with no undo — a
-        // corruption-anyway condition: halt loudly rather than skip silently. An `Err` before the
-        // first write is never a valuation fault (the check phases are total, J4): halted on too.
+        // Healthy candidates are write-free (funding is computed in memory and only applied when
+        // liquidatable), so reverting their checkpoint is a no-op for perp state by construction —
+        // it only balances the EVM side (warm marks); the `cfg(test)` guard below pins that. A
+        // liquidation that FAILS mid-apply still halts loudly rather than skip silently (the
+        // panics below — a per-candidate rollback that continues the sweep is a later step). An
+        // `Err` before the first write is never a valuation fault (the check phases are total,
+        // J4): halted on too.
+        #[cfg(test)]
+        let undo_before = context.perp_undo_len();
         let cp = context.checkpoint();
         let wrote = if crossed {
             let caller = cross_liquidation::EpisodeCaller {
@@ -783,6 +788,17 @@ fn run_liquidation_sweep<H: PerpHost>(
         if wrote {
             context.checkpoint_commit();
         } else {
+            // The revert below must be a no-op for perp state: no write on either tier and no
+            // touched/settle mark since the checkpoint (all of those push undo records, which a
+            // rollback would undo — silently changing what this outcome left behind). Undo
+            // lengths, not write counts, so the call-scoped marks are covered too.
+            #[cfg(test)]
+            assert_eq!(
+                context.perp_undo_len(),
+                undo_before,
+                "no-write liquidation outcome for {user} left perp undo records: its revert \
+                 would roll back state the outcome claims it never touched"
+            );
             context.checkpoint_revert(cp);
         }
     }

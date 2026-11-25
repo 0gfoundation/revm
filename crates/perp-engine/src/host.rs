@@ -3,8 +3,9 @@
 //! Everything the matching engine needs from its execution environment is behind
 //! [`PerpHost`]: the typed live store, the byte-tier off-trie overlay with committed
 //! fall-through, event emission, the block timestamp, the external (ERC20) balance
-//! bridge used by deposit/withdraw, scoped checkpoints that roll back perp writes on both tiers,
-//! logs and the external balances, and the write witnesses.
+//! bridge used by deposit/withdraw, scoped checkpoints (the call shell's undo backstop and the
+//! liquidation sweep's per-candidate scope) that roll back perp writes on both tiers, logs and
+//! the external balances, and the write witnesses.
 //!
 //! Two host implementations ship here:
 //!
@@ -94,8 +95,9 @@ pub trait PerpHost {
     /// truncates the logs, and reverts the external side: the EVM journal for the blanket host
     /// (ERC-20 slots, warmed accounts), the external balances for [`InMemoryHost`].
     ///
-    /// Used by the liquidation sweep (one per candidate; a no-write candidate is reverted, a no-op
-    /// for perp state by construction). Checkpoints nest; each must be closed by exactly one
+    /// Used by the call shell (its own savepoint, the undo backstop of every failed call) and the
+    /// liquidation sweep (one per candidate; a no-write candidate is reverted, a no-op for perp
+    /// state by construction). Checkpoints nest; each must be closed by exactly one
     /// commit/revert, innermost first.
     fn checkpoint(&mut self) -> Self::Checkpoint;
     /// Closes the innermost checkpoint, keeping its changes (an enclosing revert still undoes
@@ -120,8 +122,9 @@ pub trait PerpHost {
     /// stats only.
     fn perp_undo_len(&self) -> usize;
 
-    /// Call-frame depth of the current execution. The entry shell rejects `> 1` (EOA-direct calls
-    /// only): a contract-mediated call is refused before it can write.
+    /// Call-frame depth of the current execution, read once by the entry shell BEFORE it opens
+    /// its own checkpoint. The shell rejects `> 1` (EOA-direct calls only): a contract-mediated
+    /// call is refused before it can write.
     fn call_depth(&self) -> usize;
 }
 

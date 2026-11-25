@@ -200,16 +200,20 @@ pub(crate) fn emit_position_changed_at_mark<H: PerpHost>(
 // `checkpoint_revert` truncates a SUFFIX of the log vector, so a `PositionChanged` that survives a
 // revert keeps the header immediately before it (headers are adjacent to their rows by construction).
 // The only way stale state could produce a FALSE failure is a reverted range that both opens/closes a
-// group and is followed by more logs inside the same group — and the one production `checkpoint_revert`
-// (`risk::run_liquidation_sweep`) only reverts `AboveMaintenance` / `NoPosition` candidates, which
-// return before `apply_funding_settlement` and therefore emit ZERO logs. Belt-and-braces,
-// `storage::begin_perp_call` resets the state, so no group can ever span two calls; that is strictly
-// STRICTER (a call whose first `PositionChanged` is an orphan still fails).
+// group and is followed by more logs inside the same group. There are two production reverts. The
+// call shell's undo backstop reverts the WHOLE call on failure and then resets this state
+// (`reset_log_group_guard`), so nothing of a failed call carries into the next one. The liquidation
+// sweep (`risk::run_liquidation_sweep`) reverts only `AboveMaintenance` / `NoPosition` candidates,
+// which return before `apply_funding_settlement` and therefore emit ZERO logs, and execution
+// continues. Belt-and-braces, `storage::begin_perp_call` resets the state, so no group can ever span
+// two calls; that is strictly STRICTER (a call whose first `PositionChanged` is an orphan still
+// fails).
 //
 // Non-PerpDEX logs are ignored entirely rather than treated as terminators: an indexer filters this
 // stream by address, so a foreign log cannot end a group it cannot see.
 
-/// Resets the streaming log guards at a call boundary. Called by `storage::begin_perp_call`.
+/// Resets the streaming log guards at a call boundary. Called by `storage::begin_perp_call`, and by
+/// the call shell after it reverts a failed call.
 #[inline]
 pub(crate) fn reset_log_group_guard() {
     #[cfg(debug_assertions)]
@@ -354,7 +358,8 @@ mod group_guard {
 //
 // `checkpoint_revert` truncates a SUFFIX of the log vector. A surviving `OrderCancelled` keeps every
 // log emitted before it, so its `OrderRested` survives too; a reverted range can only leave this
-// guard holding ids for logs that no longer exist, which makes it more permissive, never wrong.
+// guard holding ids for logs that no longer exist, which makes it more permissive, never wrong. (The
+// call shell resets it after reverting a failed call anyway — `reset_log_group_guard`.)
 //
 // ## Two more legs, both about the order lifecycle around an expiry and a self-trade
 //

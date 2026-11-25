@@ -42,8 +42,8 @@ pub use perp_engine::{CANCEL_ORDER_GAS, PLACE_ORDER_GAS};
 
 /// Thin adapter over [`perp_engine::run_perp_dex_call`]: converts the engine's output and
 /// error shapes into the revm precompile ABI (`PrecompileResult`). All perp logic — the
-/// selector table, gas, the EOA depth gate, dispatch, and revert encoding — lives in the
-/// engine crate; the revm context participates through the blanket `PerpHost` impl.
+/// selector table, gas, the EOA depth gate, the undo backstop, dispatch, and revert encoding —
+/// lives in the engine crate; the revm context participates through the blanket `PerpHost` impl.
 pub fn run_perp_dex_call<CTX: ContextTr>(
     input_bytes: &[u8],
     gas_limit: u64,
@@ -60,8 +60,9 @@ pub fn run_perp_dex_call<CTX: ContextTr>(
     }
 }
 
-/// Re-exported diagnostics for the commit-only write-then-revert tripwire — the query
-/// function AND the two atomics themselves (both were `pub` at this path historically).
+/// Re-exported diagnostics of the engine's undo backstop: the count (and last selector) of failed
+/// calls whose non-sticky perp writes the backstop rolled back (validate-then-apply violations) —
+/// the query function AND the two atomics themselves (both were `pub` at this path historically).
 pub use perp_engine::call::{
     last_perp_write_then_revert, LAST_WRITE_THEN_REVERT_SELECTOR, PERP_WRITE_THEN_REVERT_COUNT,
 };

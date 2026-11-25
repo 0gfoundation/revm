@@ -450,7 +450,7 @@ fn signed_at(sk: &SigningKey, market_id: u64, margin_type: u8, ts: u64) -> Vec<u
 }
 
 /// A signed call refused AFTER its signature burn: reverts with `expect`, keeps ONLY the burn's
-/// writes (sanctioned), logs nothing — and the same bytes are then a duplicate.
+/// writes (sticky), logs nothing — and the same bytes are then a duplicate.
 fn rejects_after_burn(ctx: &mut TestCtx, input: &[u8], expect: &str) {
     let _ = JournalTr::take_logs(ctx.journal_mut());
     let writes = JournalTr::perp_write_count(ctx.journal_mut());

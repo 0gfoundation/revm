@@ -157,7 +157,7 @@ fn the_signed_path_validates_and_stores_the_stp_mode() {
 /// The closePosition-parity refusals reach the signed path too, AFTER the burn: both read
 /// what can change under an unchanged message — "would immediately trigger" the stored mark,
 /// the position binding the owner's position — so both are checked in `place_core` beside the
-/// caps. Each is a sanctioned reject after the burn: the signature is spent and a replay is a
+/// caps. Each is a reject after the (sticky) burn: the signature is spent and a replay is a
 /// duplicate. (The static RO|CP refusal stays a validation failure before the burn.)
 #[test]
 fn the_signed_path_applies_the_close_position_parity_refusals() {
@@ -178,7 +178,7 @@ fn the_signed_path_applies_the_close_position_parity_refusals() {
     // A SELL stop AT the $100.00 mark would fire on the next tick.
     let e = submit(&mut ctx, ENTRY_PRICE, QTY as u64, RO).unwrap_err();
     assert!(
-        matches!(e, PerpError::RejectAfterRetainedWrite { .. })
+        matches!(e, PerpError::Reject(_))
             && format!("{e:?}").contains("order would immediately trigger"),
         "got {e:?}"
     );
@@ -199,7 +199,7 @@ fn the_signed_path_applies_the_close_position_parity_refusals() {
     // closePosition with ALICE flat.
     let e = submit(&mut ctx, 9_000, 0, CP).unwrap_err();
     assert!(
-        matches!(e, PerpError::RejectAfterRetainedWrite { .. })
+        matches!(e, PerpError::Reject(_))
             && format!("{e:?}").contains("closePosition requires an open position"),
         "got {e:?}"
     );

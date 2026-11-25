@@ -970,6 +970,21 @@ fn signed_leverage_input(sk: &SigningKey, leverage: u64) -> Vec<u8> {
 /// Plays the fixed script on a fresh context and returns the final
 /// commitment-slot value plus the business end-state.
 fn run_golden_scenario() -> (B256, BusinessSnapshot) {
+    // No call of the scenario may rely on the undo backstop: every revert in it (the expected
+    // rejects, the signed reject after its sticky burn) is write-clean. The strict check in the
+    // shell enforces that per call under `cfg(test)`; the counter pins it for the whole run.
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    let (trips_before, _) = crate::call::last_perp_write_then_revert();
+    let out = run_golden_scenario_inner();
+    let (trips_after, sel) = crate::call::last_perp_write_then_revert();
+    assert_eq!(
+        trips_after, trips_before,
+        "the golden relied on the undo backstop (last selector {sel:#010x})"
+    );
+    out
+}
+
+fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
     // Pin the consensus-visible slot LOCATIONS against the production
     // derivations: if either derivation ever changes, fail loudly here
     // rather than tautologically reading/writing a silently moved slot.

@@ -242,12 +242,13 @@ fn unverified_signature_writes_nothing() {
 }
 
 
-/// The #23 allowance must stay NARROW. A rejected signed placement is now a deliberate
-/// write-then-revert, so the guard has to exempt the burn — but only the burn. If the exemption
-/// were per-call rather than per-write-count, a genuine leak inside `place_order_core` (the val0
-/// bug class) would be masked on exactly this path. `perp_write_count` is monotonic and
-/// revert-blind, so the burn's cost is observable from outside: it must be the WHOLE delta of a
-/// rejected call, with nothing added by the rejecting code.
+/// The sticky exemption must stay NARROW. A rejected signed placement is a deliberate
+/// write-then-revert, so the burn has to survive the rollback — but only the burn. If anything
+/// else the rejecting code wrote were exempt too, a genuine validate-then-apply violation inside
+/// `place_order_core` (the val0 bug class) would be masked on exactly this path.
+/// `perp_write_count` is revert-blind (a rollback never decrements it), so the burn's cost is
+/// observable from outside: it must be the WHOLE delta of a rejected call, with nothing added by
+/// the rejecting code.
 #[test]
 fn rejected_signed_placement_writes_only_the_burn() {
     let (mut ctx, sk) = fixture();
@@ -266,6 +267,49 @@ fn rejected_signed_placement_writes_only_the_burn() {
         delta, 2,
         "a rejected signed placement must write the replay burn and nothing else"
     );
+}
+
+/// Through the shell and the journal: a rejected signed placement is rolled back by the undo
+/// backstop EXCEPT its replay guard. The block's perp delta moves only in `seen` / `snbk` keys,
+/// the backstop's validate-then-apply witness stays silent (the burn is sticky, not a violation),
+/// and the replay is refused as a duplicate. A DISCARDED transaction loses even the burn.
+#[test]
+fn a_rejected_signed_call_keeps_only_its_replay_guard_writes() {
+    let _tripwire = lock_tripwire_counter();
+    let (mut ctx, sk) = fixture();
+    ctx.journal_mut().commit_tx();
+    let before = ctx.journal_ref().inner.clone().take_perp_delta();
+    let (trips_before, _) = crate::call::last_perp_write_then_revert();
+
+    // FOK against an empty book: rejected after the burn.
+    let input = signed_place_input(&sk, 0, PRICE, QTY, 0, 2, false);
+    let (reverted, reason) = call(&mut ctx, &input);
+    assert!(reverted && !reason.contains("duplicate signature"), "got {reason}");
+    assert_eq!(crate::call::last_perp_write_then_revert().0, trips_before, "no violation");
+
+    let after = ctx.journal_ref().inner.clone().take_perp_delta();
+    let moved: Vec<primitives::B256> = after
+        .iter()
+        .filter(|(k, e)| before.get(*k) != Some(*e))
+        .map(|(k, _)| *k)
+        .chain(before.keys().filter(|k| !after.contains_key(*k)).copied())
+        .collect();
+    assert!(!moved.is_empty(), "the burn landed");
+    for key in &moved {
+        assert!(
+            key[..4] == *b"seen" || key[..4] == *b"snbk",
+            "a non-replay-guard key moved under a rejected call: {key}"
+        );
+    }
+
+    // A discarded transaction (a `Fatal`, a handler error) loses the burn too…
+    let mut discarded = ctx.journal_ref().inner.clone();
+    discarded.discard_tx();
+    assert_eq!(discarded.take_perp_delta(), before, "discard_tx drops the sticky burn");
+
+    // …but this one was not discarded: the replay is a duplicate.
+    let (reverted, reason) = call(&mut ctx, &input);
+    assert!(reverted && reason.contains("duplicate signature"), "got {reason}");
 }
 
 // ── setLeverageSigned ────────────────────────────────────────────────────

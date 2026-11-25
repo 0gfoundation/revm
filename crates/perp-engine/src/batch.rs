@@ -7,14 +7,13 @@
 //!
 //! # Why the driver always returns `Ok` once the loop has begun
 //!
-//! Perp state is **commit-only** (#23): there is no perp undo. If item 0 has already committed and
-//! item 3 propagates an `Err`, the frame revert does **not** roll back item 0's perp writes, but it
-//! **does** truncate all logs (`checkpoint_revert` → `logs.truncate`) and returns `new_reverted`.
-//! That is the worst possible outcome: item 0's state change is live with no events at all, and the
-//! user is told the transaction failed — ghost orders. So "propagate → whole-batch revert" is
-//! literally unimplementable here; the batch must never rely on frame revert once any item may have
-//! committed. Hence abort-forward: mark the offending item `Aborted`, mark the tail `NotAttempted`,
-//! stop, and return `Ok` so the committed prefix keeps its logs and stays consistent with state.
+//! Abort-forward: an item that errors AFTER writing perp state is marked `Aborted`, the tail
+//! `NotAttempted`, and the driver stops and returns `Ok`, so the committed prefix keeps its logs
+//! and stays consistent with state. It was born under commit-only perp state (#23), when a
+//! propagated `Err` would have truncated item 0's logs while its perp writes stayed live (ghost
+//! orders), so a whole-batch revert was unimplementable. The call shell's undo backstop now rolls
+//! back every failed call exactly, so a whole-batch revert would be sound; the batch contract is
+//! unchanged for now (a later step revisits it), and this driver opens no per-item savepoint.
 //!
 //! Only a true [`PerpError::Fatal`] propagates. Note that `perp_invariant_err` is
 //! `PerpError::Reject` with an `[INVARIANT] ` prefix (`errors.rs:11`), **not** `Fatal` — an
@@ -478,8 +477,9 @@ impl BatchStatusBlob {
 // ── Abort tripwire ────────────────────────────────────────────────────────────
 
 /// Process-wide count of abort-forward events (an item that errored **after** writing perp state).
-/// Diagnostic only — the same class of leak the commit-only `PERP_WRITE_THEN_REVERT_COUNT` tripwire
-/// watches, except a batch abort returns `Ok` so that counter cannot see it.
+/// Diagnostic only — the same class of validate-then-apply violation the call shell's
+/// `PERP_WRITE_THEN_REVERT_COUNT` watches, except a batch abort returns `Ok` (its writes are kept,
+/// not rolled back), so that counter cannot see it.
 pub static PERP_BATCH_ABORT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Reads [`PERP_BATCH_ABORT_COUNT`].
@@ -511,11 +511,11 @@ pub struct BatchRun {
 /// * `Ok((tag, id))` → that tag, reason `None`.
 /// * `Err(Fatal)` → propagated untouched (node/infra bug; block-level).
 /// * `Err(e)` with the perp write counter **unchanged** → genuine reject; record `Rejected` and
-///   continue. `perp_write_count` is monotonic and is never decremented by a revert
-///   (`inner.rs:260`), which is what makes the delta a sound witness: a reject that wrote nothing
+///   continue. `perp_write_count` is never decremented by a revert, and nothing inside an item
+///   rolls back, which is what makes the delta a sound witness: a reject that wrote nothing
 ///   contributes zero keys to the block delta and is invisible to the commitment.
-/// * `Err(e)` with the counter **bumped** → the item wrote and then failed. Under commit-only that
-///   write cannot be undone, so record `Aborted`, fill the tail with `NotAttempted`, stop, and
+/// * `Err(e)` with the counter **bumped** → the item wrote and then failed. Its writes are KEPT
+///   (no per-item rollback), so record `Aborted`, fill the tail with `NotAttempted`, stop, and
 ///   still return `Ok` (see the module docs).
 ///
 /// `echo_id(k, tag)` supplies the id recorded for items that produce no id of their own — `tag` is
@@ -589,10 +589,11 @@ where
     debug_assert_eq!(blob.len(), n, "status blob must stay index-aligned");
     // Reached on BOTH the normal-completion and abort-forward (`break`) paths: flush the initiator's
     // working-set into the main store before returning. On abort-forward the aborted item's partial
-    // writes are KEPT (commit-only has no undo — replicating today's leave-committed behaviour is
-    // what keeps the commitment byte-identical). Genuine rejects are write-clean, so nothing to
-    // restore. The Fatal early-return above intentionally skips this: the folded `tx_dirty` keeps
-    // the `discard_tx` commit-only guard armed for the halt.
+    // writes are KEPT (the abort-forward contract — what keeps the commitment byte-identical).
+    // Genuine rejects are write-clean, so nothing to restore. The Fatal early-return above
+    // intentionally skips this: the call shell rolls the whole call back to its savepoint, taken
+    // before `begin_batch_ws`, which detaches the unflushed working set (the store's `BatchBegin`
+    // record), and the handler then discards the transaction.
     storage::flush_batch_ws(context);
     Ok(BatchRun {
         statuses: blob.into_bytes(),

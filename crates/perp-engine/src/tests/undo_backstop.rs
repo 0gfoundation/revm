@@ -1,15 +1,48 @@
-//! [`InMemoryHost`]'s rollback: its checkpoints, `commit_tx` and `discard_tx` behave like the
-//! journal's on every tier (byte overlay with sticky writes, typed store, external balances, logs).
+//! The call shell's undo backstop on the standalone host ([`InMemoryHost`]).
+//!
+//! A host-level failpoint ([`Faulty`]) fails the `n`-th fallible host access of ONE call — a byte
+//! or decoded cold read, an ERC-20 read, or an ERC-20 write (failing AFTER the write landed) — for
+//! every `n` the call reaches, once as a `Reject` and once as a `Fatal`. Whatever the call had
+//! written by then, the outcome must be exact:
+//!
+//! * a `Reject` → a reverted call, and the host (the block's whole perp delta on both tiers, the
+//!   ERC-20 balances, the log stream, the batch working set) is exactly what it was;
+//! * a `Fatal` → `Err(Fatal)` (never swallowed), the host exactly what it was even before the
+//!   transaction is discarded, and still after `discard_tx`;
+//! * in both cases the transaction CONTINUES identically: the same call, un-armed, on the trial
+//!   host and on an untouched copy gives the same output, logs and state.
+//!
+//! Batch selectors may also absorb an injected `Reject` (a per-item reject or abort-forward — the
+//! batch contract, unchanged by T3), so `Ok(!reverted)` is accepted there and only there.
+//!
+//! The InMemoryHost unit test at the top pins the host's own checkpoint semantics (every tier,
+//! nesting, sticky writes, the tx boundaries) without the engine.
 
-use primitives::{address, Address, Log, B256, U256};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use alloy_sol_types::SolCall;
+use context_interface::journaled_state::PerpBlob;
+use perp_core::{error::perp_err, typed_store::TypedPerpStore};
+use primitives::{address, Address, FixedBytes, Log, B256, U256};
 
 use crate::{
-    host::{InMemoryHost, PerpHost},
-    USDC_ADDRESS,
+    host::{InMemoryHost, MemCheckpoint, PerpHost},
+    interface::IPerpDex::{
+        asSubAccountCall, batchPlaceOrdersCall, createSubAccountCall, depositCall, placeOrderCall,
+        withdrawCall, PlaceItem,
+    },
+    run_perp_dex_call, storage,
+    types::{AccountUpdateReason, MarginTiers, Market},
+    PerpError, PerpOutput, USDC_ADDRESS,
 };
 
+const ADMIN: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
 const ALICE: Address = address!("2000000000000000000000000000000000000001");
 const BOB: Address = address!("2000000000000000000000000000000000000002");
+const MARKET_ID: u64 = 1;
+const PRICE: u64 = 50_000;
+const GAS: u64 = 30_000_000;
 
 fn k(n: u8) -> B256 {
     B256::repeat_byte(n)
@@ -71,4 +104,383 @@ fn in_memory_host_checkpoints_roll_back_every_tier() {
     h.discard_tx();
     assert_eq!(h.overlay.get(&k(5)), Some(&[5u8][..]));
     assert_eq!(PerpStore::undo_len(&h.live), 0);
+}
+
+// ── The failpoint host ──────────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Reject,
+    Fatal,
+}
+
+/// What the call had done when the failpoint fired.
+#[derive(Clone, Copy, Debug)]
+struct Trip {
+    /// A batch working set was attached.
+    attached: bool,
+    /// The call had written perp state.
+    wrote: bool,
+    /// The call had moved an ERC-20 balance.
+    balances_moved: bool,
+}
+
+/// An [`InMemoryHost`] whose `at`-th fallible host access fails with `kind`.
+struct Faulty {
+    inner: InMemoryHost,
+    arm: Option<(u64, Kind)>,
+    hits: u64,
+    writes_at_arm: u64,
+    balances_at_arm: HashMap<(Address, Address), U256>,
+    trip: Option<Trip>,
+}
+
+impl Faulty {
+    fn new(inner: InMemoryHost, at: u64, kind: Kind) -> Self {
+        let writes_at_arm = inner.perp_write_count();
+        let balances_at_arm = inner.balances.clone();
+        Self { inner, arm: Some((at, kind)), hits: 0, writes_at_arm, balances_at_arm, trip: None }
+    }
+
+    fn hit(&mut self) -> Result<(), PerpError> {
+        self.hits += 1;
+        match self.arm {
+            Some((at, kind)) if self.hits == at => {
+                self.arm = None;
+                self.trip = Some(Trip {
+                    attached: self.inner.live.batch_attached(),
+                    wrote: self.inner.perp_write_count() != self.writes_at_arm,
+                    balances_moved: self.inner.balances != self.balances_at_arm,
+                });
+                Err(match kind {
+                    Kind::Reject => perp_err("perpdex: fault-inject"),
+                    Kind::Fatal => PerpError::Fatal("fault-inject".into()),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl PerpHost for Faulty {
+    type Checkpoint = MemCheckpoint;
+
+    fn live(&mut self) -> &mut TypedPerpStore {
+        self.inner.live()
+    }
+    fn perp_load(&mut self, key: B256) -> Result<Vec<u8>, PerpError> {
+        self.hit()?;
+        self.inner.perp_load(key)
+    }
+    fn perp_store(&mut self, key: B256, value: Vec<u8>) {
+        self.inner.perp_store(key, value)
+    }
+    fn perp_store_sticky(&mut self, key: B256, value: Vec<u8>) {
+        self.inner.perp_store_sticky(key, value)
+    }
+    fn perp_load_arc(&mut self, key: B256) -> Result<Option<Arc<PerpBlob>>, PerpError> {
+        self.hit()?;
+        self.inner.perp_load_arc(key)
+    }
+    fn log(&mut self, log: Log) {
+        self.inner.log(log)
+    }
+    fn timestamp(&self) -> u64 {
+        self.inner.timestamp()
+    }
+    fn chain_id(&self) -> u64 {
+        self.inner.chain_id()
+    }
+    fn external_balance(&mut self, token: Address, owner: Address) -> Result<U256, PerpError> {
+        self.hit()?;
+        self.inner.external_balance(token, owner)
+    }
+    /// Fails AFTER the write landed (a host whose bookkeeping errs once the slot is written), so
+    /// the rollback has a real ERC-20 write to undo.
+    fn set_external_balance(
+        &mut self,
+        token: Address,
+        owner: Address,
+        value: U256,
+    ) -> Result<(), PerpError> {
+        self.inner.set_external_balance(token, owner, value)?;
+        self.hit()
+    }
+    fn checkpoint(&mut self) -> MemCheckpoint {
+        self.inner.checkpoint()
+    }
+    fn checkpoint_commit(&mut self) {
+        self.inner.checkpoint_commit()
+    }
+    fn checkpoint_revert(&mut self, cp: MemCheckpoint) {
+        self.inner.checkpoint_revert(cp)
+    }
+    fn perp_write_count(&self) -> u64 {
+        self.inner.perp_write_count()
+    }
+    fn perp_sticky_write_count(&self) -> u64 {
+        self.inner.perp_sticky_write_count()
+    }
+    fn perp_undo_len(&self) -> usize {
+        self.inner.perp_undo_len()
+    }
+    fn call_depth(&self) -> usize {
+        self.inner.call_depth()
+    }
+}
+
+/// Everything a failed call must leave untouched.
+#[derive(Debug, PartialEq)]
+struct Print {
+    /// The block's net perp delta so far (both tiers), sorted.
+    delta: Vec<(B256, Vec<u8>)>,
+    balances: Vec<((Address, Address), U256)>,
+    logs: Vec<Log>,
+    attached: bool,
+}
+
+fn print(h: &InMemoryHost) -> Print {
+    let mut delta: Vec<_> = h.clone().end_block().into_iter().map(|(k, e)| (k, e.bytes)).collect();
+    delta.sort();
+    let mut balances: Vec<_> = h.balances.iter().map(|(k, v)| (*k, *v)).collect();
+    balances.sort();
+    Print { delta, balances, logs: h.logs.clone(), attached: h.live.batch_attached() }
+}
+
+/// One un-armed call as its own transaction: the output and the call's logs.
+fn tx(h: &mut InMemoryHost, caller: Address, input: &[u8]) -> (PerpOutput, Vec<Log>) {
+    let n = h.logs.len();
+    let out = run_perp_dex_call(input, GAS, caller, U256::ZERO, false, h)
+        .unwrap_or_else(|e| panic!("hard failure: {e:?}"));
+    let logs = h.logs[n..].to_vec();
+    h.commit_tx();
+    (out, logs)
+}
+
+#[derive(Debug, Default)]
+struct Stats {
+    trips: u32,
+    /// Trips after the call had written perp state (the backstop had work to do).
+    after_writes: u32,
+    /// Fatal trips with an attached batch working set that the call had already written.
+    fatal_mid_batch: u32,
+    /// Trips after the call had moved an ERC-20 balance.
+    after_erc20_write: u32,
+    /// Faults the call absorbed (a batch's per-item reject / abort-forward, or a read the call's
+    /// result does not depend on).
+    absorbed: u32,
+}
+
+/// Sweeps every host access of `caller`'s call `input` on `base`, with both kinds (module docs).
+fn sweep(base: &InMemoryHost, caller: Address, input: &[u8], batch: bool) -> Stats {
+    let mut base = base.clone();
+    base.commit_tx();
+    let pre = print(&base);
+    let mut reference = base.clone();
+    let (ref_out, ref_logs) = tx(&mut reference, caller, input);
+    assert!(!ref_out.reverted, "the un-armed call must succeed");
+    let ref_print = print(&reference);
+
+    let mut stats = Stats::default();
+    for kind in [Kind::Reject, Kind::Fatal] {
+        for at in 1u64.. {
+            assert!(at < 10_000, "runaway sweep");
+            let mut trial = Faulty::new(base.clone(), at, kind);
+            let out = run_perp_dex_call(input, GAS, caller, U256::ZERO, false, &mut trial);
+            let Some(trip) = trial.trip else {
+                // `at` is past the call's last host access.
+                assert_eq!(trial.hits, at - 1);
+                break;
+            };
+            stats.trips += 1;
+            stats.after_writes += trip.wrote as u32;
+            stats.after_erc20_write += trip.balances_moved as u32;
+            let mut h = trial.inner;
+            let what = format!("{kind:?} at host access {at} ({trip:?})");
+            match (kind, out) {
+                (Kind::Reject, Ok(o)) if o.reverted => {
+                    assert_eq!(print(&h), pre, "{what}: the reverted call left a trace");
+                }
+                (_, Ok(o)) if !o.reverted => {
+                    // Absorbed. A batch may absorb an injected REJECT by its own contract (a
+                    // per-item reject, or abort-forward), with its own outcome. Anything else may
+                    // only be a read the call's result does not depend on — today exactly one: the
+                    // debug-build cross-check in `margin::view::index_account_wallet_balances`
+                    // (`if let Ok(wide) = index_account_scalars(..)`, compiled out in release) —
+                    // and then the call must be EXACTLY the un-armed one. A swallowed `Fatal`
+                    // that changed anything fails here.
+                    stats.absorbed += 1;
+                    let logs = h.logs[base.logs.len()..].to_vec();
+                    h.commit_tx();
+                    if !(batch && kind == Kind::Reject) {
+                        assert_eq!(o, ref_out, "{what}: an absorbed fault changed the output");
+                        assert_eq!(logs, ref_logs, "{what}: an absorbed fault changed the logs");
+                        assert_eq!(print(&h), ref_print, "{what}: an absorbed fault moved state");
+                    }
+                    continue;
+                }
+                (Kind::Fatal, Err(PerpError::Fatal(_))) => {
+                    stats.fatal_mid_batch += (trip.attached && trip.wrote) as u32;
+                    assert!(!h.live.batch_attached(), "{what}: the working set is still attached");
+                    assert_eq!(print(&h), pre, "{what}: the shell's revert left a trace");
+                    h.discard_tx();
+                    assert_eq!(print(&h), pre, "{what}: discard_tx moved state");
+                }
+                (_, other) => panic!("{what}: unexpected outcome {other:?}"),
+            }
+            // The transaction continues identically.
+            h.commit_tx();
+            let (out, logs) = tx(&mut h, caller, input);
+            assert_eq!(out, ref_out, "{what}: the continuation's output differs");
+            assert_eq!(logs, ref_logs, "{what}: the continuation's logs differ");
+            assert_eq!(print(&h), ref_print, "{what}: the continuation's state differs");
+        }
+    }
+    stats
+}
+
+// ── The world ───────────────────────────────────────────────────────────────────────────────────
+
+fn market() -> Market {
+    Market {
+        market_id: MARKET_ID,
+        base_decimals: 5,
+        price_decimals: 2,
+        tick_size: 10,
+        step_size: 1,
+        min_quantity: 1,
+        max_quantity: 100_000_000,
+        max_price: 1_000_000_000,
+        price_update_interval: 15,
+        active: true,
+        funding_interval: 0,
+        interest_rate: 0,
+        liquidation_fee_rate_bps: 0,
+        price_band_bps: 1_000_000, // disabled
+        mark_price: 0,
+        tiers: MarginTiers::default(),
+        basis_mode: 0,
+        deferred_work: 0,
+        cumulative_funding_index: 0,
+    }
+}
+
+fn fund(h: &mut InMemoryHost, user: Address, amount: u64) {
+    let mut acc = storage::load_account(h, user).unwrap();
+    acc.credit_perp(amount).unwrap();
+    storage::save_account(h, user, acc, AccountUpdateReason::Adjustment).unwrap();
+}
+
+fn place_input(side: u8, price: u64, qty: u64) -> Vec<u8> {
+    placeOrderCall {
+        marketId: MARKET_ID,
+        side,
+        price,
+        quantity: qty,
+        orderType: 0,
+        tif: 0,
+        clientOrderId: FixedBytes::default(),
+        flags: 0,
+    }
+    .abi_encode()
+}
+
+fn item(side: u8, price: u64, qty: u64) -> PlaceItem {
+    PlaceItem {
+        marketId: MARKET_ID,
+        side,
+        price,
+        quantity: qty,
+        orderType: 0,
+        tif: 0,
+        clientOrderId: FixedBytes::default(),
+        flags: 0,
+    }
+}
+
+/// A market with a resting BOB ask at `PRICE` and a BOB bid below it, ALICE funded on both
+/// wallets, and the block ended — so the calls under test start from cold reads, the way a
+/// block's first touches do.
+fn world() -> InMemoryHost {
+    let mut h = InMemoryHost::new(1_700_000_000);
+    storage::save_admin(&mut h, ADMIN).unwrap();
+    storage::save_market(&mut h, &market()).unwrap();
+    fund(&mut h, ALICE, 1_000_000_000_000);
+    fund(&mut h, BOB, 1_000_000_000_000);
+    h.set_external_balance(USDC_ADDRESS, ALICE, U256::from(5_000_000_000u64)).unwrap();
+    h.commit_tx();
+    let (o, _) = tx(&mut h, BOB, &place_input(1, PRICE, 3));
+    assert!(!o.reverted);
+    let (o, _) = tx(&mut h, BOB, &place_input(0, PRICE - 100, 2));
+    assert!(!o.reverted);
+    let (o, _) = tx(&mut h, ALICE, &depositCall { amount: U256::from(1_000_000u64) }.abi_encode());
+    assert!(!o.reverted);
+    h.end_block();
+    h
+}
+
+// ── The sweeps ──────────────────────────────────────────────────────────────────────────────────
+
+/// Runs `f` with the strict backstop check opted out and the process-wide counter serialised.
+fn swept<R>(f: impl FnOnce() -> R) -> R {
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    let _allow = crate::call::allow_backstop();
+    f()
+}
+
+#[test]
+fn deposit_and_withdraw_roll_back_the_erc20_leg_with_the_perp_leg() {
+    let base = world();
+    let d = swept(|| {
+        sweep(&base, ALICE, &depositCall { amount: U256::from(7_000u64) }.abi_encode(), false)
+    });
+    let w = swept(|| {
+        sweep(&base, ALICE, &withdrawCall { amount: U256::from(5_000u64) }.abi_encode(), false)
+    });
+    println!("deposit {d:?}\nwithdraw {w:?}");
+    assert!(d.trips > 0 && w.trips > 0, "deposit {d:?}, withdraw {w:?}");
+    assert!(
+        d.after_erc20_write + w.after_erc20_write > 0,
+        "no fault after an ERC-20 write: deposit {d:?}, withdraw {w:?}"
+    );
+    assert!(d.after_writes + w.after_writes > 0, "deposit {d:?}, withdraw {w:?}");
+}
+
+#[test]
+fn a_crossing_placement_rolls_back_from_every_host_fault() {
+    let base = world();
+    let s = swept(|| sweep(&base, ALICE, &place_input(0, PRICE, 2), false));
+    println!("placeOrder {s:?}");
+    assert!(s.after_writes > 0, "no fault after a write: {s:?}");
+}
+
+#[test]
+fn a_fatal_mid_batch_detaches_the_working_set_and_rolls_back() {
+    let base = world();
+    let input = batchPlaceOrdersCall {
+        orders: vec![item(0, PRICE - 200, 1), item(0, PRICE, 2), item(1, PRICE + 100, 1)],
+    }
+    .abi_encode();
+    let s = swept(|| sweep(&base, ALICE, &input, true));
+    println!("batchPlaceOrders {s:?}");
+    assert!(s.fatal_mid_batch > 0, "no Fatal landed inside a written batch: {s:?}");
+}
+
+#[test]
+fn as_sub_account_batch_place_rolls_back_like_a_direct_batch() {
+    let mut base = world();
+    let (out, _) = tx(&mut base, ALICE, &createSubAccountCall { name: "s1".into() }.abi_encode());
+    assert!(!out.reverted);
+    let sub = createSubAccountCall::abi_decode_returns(&out.bytes).unwrap();
+    fund(&mut base, sub, 1_000_000_000_000);
+    base.commit_tx();
+    base.end_block();
+    let inner = batchPlaceOrdersCall {
+        orders: vec![item(0, PRICE - 200, 1), item(0, PRICE, 2), item(1, PRICE + 100, 1)],
+    }
+    .abi_encode();
+    let input = asSubAccountCall { subAccount: sub, data: inner.into() }.abi_encode();
+    let s = swept(|| sweep(&base, ALICE, &input, true));
+    println!("asSubAccount(batchPlaceOrders) {s:?}");
+    assert!(s.fatal_mid_batch > 0, "no Fatal landed inside a written batch: {s:?}");
 }

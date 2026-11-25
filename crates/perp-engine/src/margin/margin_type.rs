@@ -245,13 +245,10 @@ pub fn run_set_margin_type_signed<H: PerpHost>(
 
     // ── last pre-write fault has passed; the first write happens here ──
     let block_ts: u64 = context.timestamp();
-    let writes_before_burn = context.perp_write_count();
     storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
     gc_seen_buckets_best_effort(context, block_ts)?;
-    let burn_writes = context.perp_write_count().saturating_sub(writes_before_burn);
 
     set_margin_type_core(context, args.account, args.marketId, requested)
-        .map_err(|e| e.after_retained_writes(burn_writes))
 }
 
 /// The switch, shared by both entry points: Binance's refusal order (cross report §3.6), every

@@ -822,7 +822,7 @@ pub fn run_place_algo_order_signed<H: PerpHost>(
     // are PERMANENT for this message belong there; everything that reads the mark or the owner's
     // state (would-immediately-trigger, the position binding, the caps) is in `place_core`, after
     // the burn, because it can lift a tick later. Everything after this point either succeeds or
-    // is a sanctioned reject-after-write.
+    // is a reject after the (sticky) burn: the shell rolls the rest back, the burn survives.
     let market = storage::load_market_ref(context, a.marketId)?
         .ok_or_else(|| perp_err("placeAlgoOrderSigned: unknown market"))?;
     if !market.active {
@@ -848,21 +848,12 @@ pub fn run_place_algo_order_signed<H: PerpHost>(
     // Burning only on success leaves a REJECTED signature replayable for the rest of its recv
     // window, which is reachable whenever the rejection was transient.
     let block_ts: u64 = context.timestamp();
-    let writes_before_burn = context.perp_write_count();
     storage::mark_signature_seen(context, &algo_id, a.timestamp)?;
     // On the BLOCK clock, like every other signed selector. Best-effort inside: an ordinary error
     // is dropped there; only a `Fatal` (a node / DB fault) propagates.
     crate::account::signing::gc_seen_buckets_best_effort(context, block_ts)?;
-    let burn_writes = context.perp_write_count().saturating_sub(writes_before_burn);
 
     place_core(context, a.account, a.marketId, &market, algo_id, v, a.clientAlgoId, a.flags)
-        .map_err(|e| match e {
-            PerpError::Reject(msg) => PerpError::RejectAfterRetainedWrite {
-                message: msg,
-                sanctioned_writes: burn_writes,
-            },
-            other => other,
-        })
 }
 
 /// `cancelAlgoOrderSigned(...)`
@@ -918,13 +909,10 @@ pub fn run_cancel_algo_order_signed<H: PerpHost>(
 
     // ── last pre-write fault has passed; the first write happens here ──
     let block_ts: u64 = context.timestamp();
-    let writes_before_burn = context.perp_write_count();
     storage::mark_signature_seen(context, &sig_hash, a.timestamp)?;
     crate::account::signing::gc_seen_buckets_best_effort(context, block_ts)?;
-    let burn_writes = context.perp_write_count().saturating_sub(writes_before_burn);
 
-    cancel_core(context, a.account, a.algoId.0, a.marketId)
-        .map_err(|e| e.after_retained_writes(burn_writes))?;
+    cancel_core(context, a.account, a.algoId.0, a.marketId)?;
     Ok(Bytes::new())
 }
 

@@ -31,11 +31,11 @@ pub(super) const SIGNED_RECV: u64 = 60;
 ///
 /// Poisoning is ignored: a panic in one of these tests is already a test failure, and
 /// propagating the poison would turn it into a cascade of unrelated failures.
-pub(super) static ABORT_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static ABORT_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Takes [`ABORT_COUNTER_LOCK`], ignoring poisoning. Hold the guard for the whole
 /// read-run-read window.
-pub(super) fn lock_abort_counter() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn lock_abort_counter() -> std::sync::MutexGuard<'static, ()> {
     ABORT_COUNTER_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
