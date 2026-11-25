@@ -41,7 +41,7 @@ fn make_ctx(alice_usdc: U256) -> TestCtx {
 /// twelve scalars plus `positions[]` (which replaced the `marketIds` array), so word 1 is
 /// `totalWalletBalance` and hand-slicing would silently read the wrong field. The full roll-up is
 /// exercised in `margin::view::tests`.
-fn decode_get_account(bytes: &Bytes) -> (U256, i64) {
+fn decode_get_account(bytes: &Bytes) -> (U256, i128) {
     let ret = getAccountCall::abi_decode_returns(bytes).expect("getAccount returns must decode");
     (ret.usdcBalance, ret.availableBalance)
 }
@@ -275,7 +275,7 @@ fn transfer_to_and_from_perp_wallet() {
     let ret = run_get_account(&getAccountCall { user: ALICE }.abi_encode(), &mut ctx).unwrap();
     let (usdc, available) = decode_get_account(&ret);
     assert_eq!(usdc, U256::from(1_000_000u64));
-    assert_eq!(available, transfer_amt as i64);
+    assert_eq!(available, i128::from(transfer_amt));
 
     run_transfer_from_perp(
         &transferFromPerpCall {
@@ -462,8 +462,8 @@ fn get_account_on_a_bare_account_reports_a_negative_cross_wallet_unclamped() {
         ),
         (
             a.usdcBalance,
-            i128::from(a.totalWalletBalance),
-            i128::from(a.totalCrossWalletBalance),
+            a.totalWalletBalance,
+            a.totalCrossWalletBalance,
         )
     );
     // What a CLAMPED reading would have said — no published surface uses it any more.
@@ -780,7 +780,7 @@ mod signed_transfers {
         (ctx, sk)
     }
 
-    fn balances(ctx: &mut TestCtx) -> (U256, i64) {
+    fn balances(ctx: &mut TestCtx) -> (U256, i128) {
         let ret = run_get_account(&getAccountCall { user: ALICE }.abi_encode(), ctx).unwrap();
         decode_get_account(&ret)
     }
@@ -954,7 +954,7 @@ mod signed_transfers {
             (NOW - 61, 10_000, Some(STALE)),       // ... so age 61 is still stale
             (NOW - 61, u64::MAX, Some(STALE)),
         ];
-        let mut perp = 1_000_000i64;
+        let mut perp = 1_000_000i128;
         for &(ts, recv, refusal) in cases {
             let writes_before = JournalTr::perp_write_count(ctx.journal_mut());
             let (reverted, reason) = call(&mut ctx, &from_input_at(&sk, 1, ts, recv));

@@ -184,7 +184,8 @@ pub struct UserAccount {
     /// The true signed value is readable through EVERY published surface — there is no clamped one
     /// left. Both account views (`getAccount(address)`, index-driven, and
     /// `getAccountMargin(address, uint64[])`) return `totalCrossWalletBalance` and
-    /// `availableBalance` unclamped (for an account holding cross positions `getAccount`'s
+    /// `availableBalance` unclamped and unnarrowed (`int128`, like this field), so no balance makes
+    /// either view revert (for an account holding cross positions `getAccount`'s
     /// `totalCrossWalletBalance` is `cWB`, i.e. this field plus the cross funding accrued and not yet
     /// settled), AND so does the `AccountBalanceChanged` event, whose `int128 totalCrossWalletBalance`
     /// is this field verbatim. (The event carries only the three BALANCES — the account-level margin
@@ -410,8 +411,8 @@ impl UserAccount {
     /// uses it any more.**
     ///
     /// It used to be the projection behind `AccountBalanceChanged.perpWalletBalance` (a `uint64`).
-    /// That field is now `int64 totalCrossWalletBalance`, so nothing the precompile publishes
-    /// clamps: both account views and the event all report the signed value. Binance clamps its
+    /// That field is now the signed `int128 totalCrossWalletBalance`, so nothing the precompile
+    /// publishes clamps: both account views and the event all report the signed value. Binance clamps its
     /// analogous `availableBalance` — measured reporting `0.00000000` against a true `−0.00085981`
     /// (`misc/binance-v3-account-balance-field-reference.md`, the `availableBalance` row / R5) — and
     /// its own reference doc's verdict is that the field therefore cannot be used to detect

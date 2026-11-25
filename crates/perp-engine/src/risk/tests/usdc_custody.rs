@@ -608,7 +608,7 @@ fn custodied_usdc_still_equals_all_claims_when_a_short_silo_position_is_liquidat
     // event stream could not see a deficit accumulate. Under M1 there is nothing to hide on this
     // path, so this asserts the two views land on the same number from the two different market
     // sets (the index holds MARKET_ID, which is what the list below passes).
-    let expected = MK_TOP_UP as i64 - 1; // the 1 unit transferred out just above
+    let expected = i128::from(MK_TOP_UP) - 1; // the 1 unit transferred out just above
     let index_view = getAccountCall::abi_decode_returns(
         &run_get_account(&getAccountCall { user: MK }.abi_encode(), &mut ctx).unwrap(),
     )
@@ -1005,7 +1005,7 @@ fn assert_cross_view_pending(ctx: &mut TestCtx, ledger: &FundingLedger, expected
         )
         .unwrap();
         let w = storage::load_account(ctx, user).unwrap().perp_wallet_balance;
-        let pending = i64::try_from(i128::from(view.totalCrossWalletBalance) - w).unwrap();
+        let pending = i64::try_from(view.totalCrossWalletBalance - w).unwrap();
         assert_eq!(pending, ledger.pending(user, index), "{user}: the view prices what settles");
         got.push(pending);
     }

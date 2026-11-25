@@ -860,7 +860,8 @@ impl World {
     fn check_view(&mut self, u: Address) {
         let a = self.acct(u);
         let v = self.account_view(u);
-        assert_eq!(v.crossMarginBalance as i128, a.e.clamp(i64::MIN as i128, i64::MAX as i128));
+        // `int128` since T1: the view reports the model's `E` exactly, with no `int64` clamp.
+        assert_eq!(v.crossMarginBalance, a.e, "{u} crossMarginBalance");
         assert_eq!(v.totalCrossMaintMargin as i128, a.cmm, "{u} totalCrossMaintMargin");
     }
 
@@ -1103,7 +1104,7 @@ fn rows(logs: &[Log], u: Address) -> Vec<(u8, i128)> {
     evs::<AccountBalanceChanged>(logs)
         .into_iter()
         .filter(|r| r.user == u)
-        .map(|r| (r.reason, r.totalWalletBalance as i128))
+        .map(|r| (r.reason, r.totalWalletBalance))
         .collect()
 }
 
@@ -1908,7 +1909,7 @@ fn rest_an_opening_order_rests_only_at_cross_maintenance() {
     let a = w.acct(ALICE);
     assert_eq!((a.e, a.cmm), (d(4_925), d(5_125)));
     let v = w.account_view(ALICE);
-    assert_eq!(v.availableBalance as i128, d(175), "A ≥ 0 under maintenance");
+    assert_eq!(v.availableBalance, d(175), "A ≥ 0 under maintenance");
 
     w.rejected(ALICE, &gtc(M5, BUY, 1_500, 1), E_J1);
     w.ok(ALICE, &gtc_ro(M5, SELL, 2_600, 1));
@@ -2549,7 +2550,7 @@ impl Fuzz {
             }
             13 => {
                 // Money out, decided by X (maxWithdrawAmount).
-                let x = self.w.account_view(u).maxWithdrawAmount as i128;
+                let x = i128::try_from(self.w.account_view(u).maxWithdrawAmount).unwrap();
                 let amount = match self.rng.below(3) {
                     0 => x,
                     1 => x + 1,
@@ -2722,7 +2723,7 @@ impl Fuzz {
             if !a.has_cross || a.flagged {
                 continue;
             }
-            let avail = self.w.account_view(u).availableBalance as i128;
+            let avail = self.w.account_view(u).availableBalance;
             if past && avail <= (a.e - a.cmm).max(0) {
                 continue;
             }

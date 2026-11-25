@@ -727,8 +727,8 @@ fn the_third_withdrawal_term_binds_when_cross_maintenance_exceeds_initial_margin
     assert_eq!(f.x, d(800), "X = E − Σ_I ooIM − Σ_C MM, below both of Binance's terms");
     assert!(!f.below_cross_maintenance());
     let a = get_account(&mut ctx, ALICE);
-    assert_eq!(a.maxWithdrawAmount, 800 * usd);
-    assert_eq!(a.availableBalance, 1_350 * USD);
+    assert_eq!(a.maxWithdrawAmount, u128::from(800 * usd));
+    assert_eq!(a.availableBalance, i128::from(1_350 * USD));
 }
 
 /// A cross leg in a market with NO mark (`0`, a fixture-only state): `uPnL`, `PIM` and `MM` are 0 —
@@ -905,11 +905,11 @@ fn get_account_reports_the_cross_quantities() {
     let want = model(&legs, &markets, 5_000 * USD);
 
     let a = get_account(&mut ctx, ALICE);
-    assert_eq!(a.totalCrossWalletBalance as i128, want.cwb);
-    assert_eq!(a.availableBalance as i128, want.a);
-    assert_eq!(a.maxWithdrawAmount as i128, want.x);
+    assert_eq!(a.totalCrossWalletBalance, want.cwb);
+    assert_eq!(a.availableBalance, want.a);
+    assert_eq!(i128::try_from(a.maxWithdrawAmount).unwrap(), want.x);
     assert_eq!(a.totalCrossUnPnl as i128, want.cross_upnl);
-    assert_eq!(a.crossMarginBalance as i128, want.e);
+    assert_eq!(a.crossMarginBalance, want.e);
     assert_eq!(a.totalCrossMaintMargin as i128, want.cross_mm);
     assert_eq!(a.totalOpenOrderInitialMargin as i128, want.oo_im_all);
     // Gross: the cross wallet plus the one silo; equity adds EVERY position's PnL.
@@ -917,8 +917,11 @@ fn get_account_reports_the_cross_quantities() {
     assert_eq!(rows.iter().map(|r| r.marketId).collect::<Vec<_>>(), vec![M1, M2, M3]);
     let silos: i64 = rows.iter().map(|r| r.isolatedWallet).sum();
     assert_eq!(silos, 200 * USD);
-    assert_eq!(a.totalWalletBalance, a.totalCrossWalletBalance + silos);
-    assert_eq!(a.totalMarginBalance, a.totalWalletBalance + a.totalUnrealizedProfit);
+    assert_eq!(a.totalWalletBalance, a.totalCrossWalletBalance + i128::from(silos));
+    assert_eq!(
+        a.totalMarginBalance,
+        a.totalWalletBalance + i128::from(a.totalUnrealizedProfit)
+    );
     assert_eq!(
         a.totalCrossUnPnl,
         rows.iter().filter(|r| r.marginType == 0).map(|r| r.unrealizedProfit).sum::<i64>()
@@ -936,7 +939,7 @@ fn get_account_reports_the_cross_quantities() {
     );
     assert_ne!(
         am.crossMarginBalance,
-        a.totalCrossWalletBalance + a.totalUnrealizedProfit,
+        a.totalCrossWalletBalance + i128::from(a.totalUnrealizedProfit),
         "the isolated leg's PnL is not in E"
     );
 
@@ -1082,7 +1085,7 @@ fn the_cross_liquidation_price_is_binances_lp1() {
     // The figures the formula used, as the account reports them.
     assert_eq!(a.totalCrossUnPnl, (-4_000 - 1_000) * USD);
     assert_eq!(a.totalCrossMaintMargin, (230 + 160) * usd);
-    assert_eq!(a.crossMarginBalance, (10_000 - 5_000) * USD);
+    assert_eq!(a.crossMarginBalance, i128::from((10_000 - 5_000) * USD));
 }
 
 // ── Byte identity for isolated-only accounts ──────────────────────────────────
@@ -1162,9 +1165,9 @@ fn every_getter_is_byte_identical_for_an_isolated_only_account() {
 
         let a = getAccountCall::abi_decode_returns(&g[0]).unwrap();
         let w = storage::load_account(&mut gated, u).unwrap().perp_wallet_balance;
-        assert_eq!(i128::from(a.totalCrossWalletBalance), w, "the stored wallet, no funding added");
-        assert_eq!(i128::from(a.availableBalance), w - a.totalOpenOrderInitialMargin as i128);
-        assert_eq!(a.maxWithdrawAmount, a.availableBalance.max(0) as u64);
+        assert_eq!(a.totalCrossWalletBalance, w, "the stored wallet, no funding added");
+        assert_eq!(a.availableBalance, w - i128::from(a.totalOpenOrderInitialMargin));
+        assert_eq!(a.maxWithdrawAmount, a.availableBalance.max(0).unsigned_abs());
         assert_eq!((a.totalCrossUnPnl, a.totalCrossMaintMargin), (0, 0));
         assert_eq!(a.crossMarginBalance, a.totalCrossWalletBalance);
         assert!(a.positions.iter().all(|r| r.marginType == 1));

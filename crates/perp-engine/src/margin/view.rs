@@ -1736,19 +1736,25 @@ impl AccountMarginTotals {
     }
 }
 
-/// Every account-level scalar either view reports, narrowed to the ABI's widths with the balance
-/// identities applied. Computed ONCE by [`account_margin_scalars`], so the two entry points can
-/// only differ in which of these fields they encode.
+/// Every account-level scalar either view reports, at the ABI's widths with the balance identities
+/// applied. Computed ONCE by [`account_margin_scalars`], so the two entry points can only differ in
+/// which of these fields they encode.
+///
+/// The fields derived from the wallet `W` or `Σ pos.margin` (both `i128` in storage, T1) are
+/// `i128` / `u128` here and `int128` / `uint128` in the ABI: they are carried exactly, never
+/// narrowed, so no balance an account can reach makes either view revert. The rest — the
+/// unrealized-profit and margin sums over at most `MAX_USER_MARKETS` legs, none of which involves
+/// the wallet — keep their `int64` / `uint64` widths and their checked narrowing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AccountMarginScalars {
     /// Binance `totalWalletBalance` — the GROSS wallet: `totalCrossWalletBalance + Σ isolatedWallet`.
     /// Complete only when the market set is the whole index (see [`MarketSetSource`]).
-    pub total_wallet_balance: i64,
+    pub total_wallet_balance: i128,
     /// Binance `totalCrossWalletBalance` — `cWB = perp_wallet_balance + Σ_C PF_k`: the stored
     /// cross wallet plus the funding every position CROSSED in force has accrued and not yet
     /// settled (cross P2; see [`CrossFold::cwb`]). Exactly the stored wallet for an account with no
     /// cross position. Signed and unclamped.
-    pub total_cross_wallet_balance: i64,
+    pub total_cross_wallet_balance: i128,
     /// The stored `perp_wallet_balance` (`W`), verbatim — what `AccountBalanceChanged` publishes as
     /// its `totalCrossWalletBalance`, which carries no unsettled funding (the event reports the
     /// ledger, the views report Binance's instant-settlement number). Equal to
@@ -1757,13 +1763,13 @@ pub struct AccountMarginScalars {
     pub perp_wallet_balance: i128,
     /// Binance `totalMarginBalance` = `totalWalletBalance + totalUnrealizedProfit` — total account
     /// EQUITY. Note this is GROSS-based, so it is NOT `total_cross_wallet_balance + upnl`.
-    pub total_margin_balance: i64,
+    pub total_margin_balance: i128,
     /// `E = totalCrossWalletBalance + Σ_C uPnL_k` — the CROSS margin balance, Binance's
     /// account-level "margin balance" of the cross positions, the left side of the cross
     /// liquidation condition `E < Σ_C MM_k`. Only CROSSED positions' unrealized profit is in it
     /// (cross P2, G16: it used to add every position's, isolated ones included); for an account
     /// with no cross position it is the cross wallet itself.
-    pub cross_margin_balance: i64,
+    pub cross_margin_balance: i128,
     /// Binance `totalCrossUnPnl` = `Σ_C uPnL_k`.
     pub total_cross_unrealized_profit: i64,
     /// `Σ_C MM_k` — the maintenance margin of the positions CROSSED in force.
@@ -1771,8 +1777,8 @@ pub struct AccountMarginScalars {
     /// Binance `maxWithdrawAmount` = `max(0, min(cWB − Σ_I ooIM − Σ_C MM, availableBalance))`, held
     /// to cross maintenance by a third term of ours (`E − Σ_I ooIM − Σ_C MM`, [`CrossFold::x`]);
     /// `max(0, availableBalance)` for an account with no cross position.
-    pub max_withdraw_amount: u64,
-    /// The whole cross fold these fields were narrowed from, in `i128`.
+    pub max_withdraw_amount: u128,
+    /// The whole cross fold these fields were taken from, in `i128`.
     pub cross: CrossFold,
     /// Binance `totalUnrealizedProfit` = Σ `unrealizedProfit`.
     pub total_unrealized_profit: i64,
@@ -1789,7 +1795,7 @@ pub struct AccountMarginScalars {
     /// position, and deliberately **NOT clamped at zero** (Binance's is; see
     /// [`run_get_account_margin`]). Cross-based, not gross: the silos are already out of the cross
     /// wallet.
-    pub available_balance: i64,
+    pub available_balance: i128,
 }
 
 /// The [`CrossLeg`] of a row the wide fold has just priced — off the same `(market, position)`
@@ -2012,6 +2018,9 @@ pub fn account_margin_scalars<H: PerpHost, I: IntoIterator<Item = u64>>(
         }
     }
 
+    // Narrowing only for the sums that do not involve the wallet: unrealized profit and the margin
+    // requirements, over at most `MAX_USER_MARKETS` legs. A state that trips one of these makes the
+    // view revert (a reverted `eth_call`: no write, no halt) rather than report a wrong number.
     let narrow_u64 = |v: u128, what: &str| {
         u64::try_from(v).map_err(|_| perp_err(format!("{who}: {what} exceeds u64")))
     };
@@ -2025,21 +2034,19 @@ pub fn account_margin_scalars<H: PerpHost, I: IntoIterator<Item = u64>>(
         totals.total_open_order_initial_margin,
         "total open-order initial margin",
     )?;
-    let total_cross_wallet_balance = narrow_i64(cross.cwb, "total cross wallet balance")?;
-    let total_wallet_balance = narrow_i64(
-        i128::from(total_cross_wallet_balance) + totals.total_position_margin,
-        "total wallet balance",
-    )?;
+    // The wallet-derived fields are carried in `i128` / `u128` exactly as the fold produced them —
+    // `int128` / `uint128` in the ABI — so no reachable balance makes the view revert. Each sum is
+    // plain `i128` arithmetic and cannot leave `i128`: `W` moves by at most about `2^64` per
+    // operation (so `2^127` is about `2^63` operations away), `Σ pos.margin` and every per-leg sum
+    // here are over at most `MAX_USER_MARKETS` legs of `i64`-bounded terms (`< 2^68`).
+    let total_wallet_balance = cross.cwb + totals.total_position_margin;
 
     Ok(AccountMarginScalars {
         total_wallet_balance,
-        total_cross_wallet_balance,
+        total_cross_wallet_balance: cross.cwb,
         perp_wallet_balance,
-        total_margin_balance: narrow_i64(
-            i128::from(total_wallet_balance) + i128::from(total_unrealized_profit),
-            "total margin balance",
-        )?,
-        cross_margin_balance: narrow_i64(cross.e, "cross margin balance")?,
+        total_margin_balance: total_wallet_balance + totals.total_unrealized_profit,
+        cross_margin_balance: cross.e,
         total_cross_unrealized_profit: narrow_i64(
             cross.cross_upnl,
             "total cross unrealized profit",
@@ -2050,7 +2057,8 @@ pub fn account_margin_scalars<H: PerpHost, I: IntoIterator<Item = u64>>(
             cross.cross_mm.max(0) as u128,
             "total cross maintenance margin",
         )?,
-        max_withdraw_amount: narrow_u64(cross.x as u128, "max withdraw amount")?,
+        // `X = max(0, …)` (`CrossSums::finish`), so `unsigned_abs` is the value itself.
+        max_withdraw_amount: cross.x.unsigned_abs(),
         cross,
         total_unrealized_profit,
         total_initial_margin: narrow_u64(totals.total_initial_margin, "total initial margin")?,
@@ -2060,7 +2068,7 @@ pub fn account_margin_scalars<H: PerpHost, I: IntoIterator<Item = u64>>(
         )?,
         total_open_order_initial_margin,
         total_maint_margin: narrow_u64(totals.total_maint_margin, "total maintenance margin")?,
-        available_balance: narrow_i64(cross.a, "available balance")?,
+        available_balance: cross.a,
     })
 }
 
@@ -2265,7 +2273,7 @@ pub fn index_account_scalars<H: PerpHost>(
     {
         let gate = derived_available_balance_with(context, user, None, override_market)?;
         debug_assert_eq!(
-            gate, scalars.available_balance as i128,
+            gate, scalars.available_balance,
             "{who}: availableBalance must equal the admission gate's own basis"
         );
         // And every cross quantity, not just `A`: the lean fold (the gates, and the liquidation
@@ -2299,7 +2307,7 @@ pub fn index_account_scalars<H: PerpHost>(
         let (stored, stored_count) = (account.total_position_margin, account.open_position_count);
         debug_assert_eq!(
             stored,
-            i128::from(scalars.total_wallet_balance) - i128::from(scalars.total_cross_wallet_balance),
+            scalars.total_wallet_balance - scalars.total_cross_wallet_balance,
             "{who}: stored total_position_margin for {user} diverged from Σ pos.margin walked over \
              the per-user market index — a pos.margin write bypassed save_position's maintenance"
         );
@@ -2466,7 +2474,8 @@ pub(crate) fn total_wallet_balance(
 /// down would have preserved the payload and thrown all of that away.
 ///
 /// It also has strictly FEWER ways to fail than the wide fold, which matters because it runs on a
-/// WRITE path: the six narrowing guards, the per-market `compute_margin_info` rejects and the
+/// WRITE path: the wide fold's narrowing guards (on its unrealized-profit and margin sums), the
+/// per-market `compute_margin_info` rejects and the
 /// "user market index holds unknown market" invariant are all gone from here (`getAccount` still
 /// checks every one of them). The sum itself is `i128` and TOTAL (the event field is `int128`), so
 /// the only `Err` left is the storage layer's own account load.
@@ -2509,8 +2518,9 @@ pub fn index_account_wallet_balances<H: PerpHost>(
     // in debug it runs on EVERY published snapshot rather than only where a test happens to call
     // `getAccount`.
     //
-    // `Ok(..)` guard, not `unwrap`: the wide fold has narrowing guards and per-market rejects this
-    // one does not need, and a state that trips them is exactly a state in which `getAccount` itself
+    // `Ok(..)` guard, not `unwrap`: the wide fold has narrowing guards (on its unrealized-profit and
+    // margin sums; its wallet fields are `i128` like these) and per-market rejects this one does not
+    // need, and a state that trips them is exactly a state in which `getAccount` itself
     // reverts — there is then no published number to disagree with.
     //
     // The event reports the LEDGER — the stored wallet — while `getAccount`'s cross wallet also
@@ -2520,8 +2530,7 @@ pub fn index_account_wallet_balances<H: PerpHost>(
     // the two pairs are the published fields themselves.
     #[cfg(debug_assertions)]
     if let Ok(wide) = index_account_scalars(context, user, who, None, None) {
-        let silos =
-            i128::from(wide.total_wallet_balance) - i128::from(wide.total_cross_wallet_balance);
+        let silos = wide.total_wallet_balance - wide.total_cross_wallet_balance;
         debug_assert_eq!(
             (total_wallet_balance, total_cross_wallet_balance),
             (wide.perp_wallet_balance + silos, wide.perp_wallet_balance),

@@ -483,11 +483,14 @@ fn take_snapshot(ctx: &mut TestCtx) -> CrossSnapshot {
             positions[i][j] = (p.amount, p.vQuoteBalance, p.margin);
         }
         let a = view(ctx, &getAccountCall { user });
+        // The balance fields are `int128` / `uint128` on the wire since T1; the snapshot keeps its
+        // `i64` / `u64` shape (it pins business semantics, which the widening does not change), so
+        // a balance past those widths fails loudly here.
         accounts[i] = (
-            a.totalCrossWalletBalance,
-            a.crossMarginBalance,
-            a.availableBalance,
-            a.maxWithdrawAmount,
+            i64::try_from(a.totalCrossWalletBalance).unwrap(),
+            i64::try_from(a.crossMarginBalance).unwrap(),
+            i64::try_from(a.availableBalance).unwrap(),
+            u64::try_from(a.maxWithdrawAmount).unwrap(),
             a.totalCrossMaintMargin,
         );
         in_liquidation[i] = flagged(ctx, user);
@@ -500,7 +503,9 @@ fn take_snapshot(ctx: &mut TestCtx) -> CrossSnapshot {
         // `uint128` on the wire since T1; the snapshot keeps its `u64` shape (it pins business
         // semantics, which the widening does not change), so a fund past `u64` fails loudly here.
         insurance_fund: u64::try_from(view(ctx, &getInsuranceFundCall {})).unwrap(),
-        admin_wallet: view(ctx, &getAccountCall { user: ADMIN }).totalCrossWalletBalance,
+        // `int128` on the wire since T1, like `accounts` above.
+        admin_wallet: i64::try_from(view(ctx, &getAccountCall { user: ADMIN }).totalCrossWalletBalance)
+            .unwrap(),
         marks: MARKETS.map(|m| view(ctx, &getMarkPriceCall { marketId: m })),
         // `uint128` on the wire since T1; the snapshot keeps its `u64` shape (it pins business
         // semantics, which the widening does not change), so a total past `u64` fails loudly here.

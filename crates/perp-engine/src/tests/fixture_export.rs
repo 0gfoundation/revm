@@ -1769,7 +1769,8 @@ mod random_trace {
                 g.r.actor(sub, &label);
                 g.subs.push((master, sub));
                 g.traders.push(sub);
-                let x = g.r.view(&getAccountCall { user: master }).maxWithdrawAmount;
+                let x = u64::try_from(g.r.view(&getAccountCall { user: master }).maxWithdrawAmount)
+                    .unwrap();
                 let amount = ((10_000 + g.rng.below(20_000)) * USD).min(x / 2);
                 let to_sub = internalTransferCall {
                     to: sub,
@@ -2067,7 +2068,9 @@ mod random_trace {
             let is_sub = self.master_of(u).is_some();
             match self.rng.below(4) {
                 0 => {
-                    let x = self.r.view(&getAccountCall { user: u }).maxWithdrawAmount;
+                    let x =
+                        u64::try_from(self.r.view(&getAccountCall { user: u }).maxWithdrawAmount)
+                            .unwrap();
                     let amount = if self.rng.chance(2, 3) { (x / 3).max(1) } else { x + 1 };
                     let _ = self.call(u, transferFromPerpCall { amount }.abi_encode());
                 }
@@ -2378,7 +2381,8 @@ mod random_trace {
                 assert!(self.tick(k, next), "the catch-up tick");
             }
             let u = trader(1 + self.rng.below(6) as u8);
-            let x = self.r.view(&getAccountCall { user: u }).maxWithdrawAmount;
+            let x =
+                u64::try_from(self.r.view(&getAccountCall { user: u }).maxWithdrawAmount).unwrap();
             if x > 0 {
                 let amount = (x / 4).max(1);
                 self.r.ok(u, &transferFromPerpCall { amount }.abi_encode());
@@ -2688,7 +2692,7 @@ mod cross_scenes {
         r.ok(winner, &limit(M21, SELL, px(10), 40, RO));
         r.ok(LP, &market(M21, BUY, 40));
         let e = r.view(&getAccountCall { user: winner }).crossMarginBalance;
-        assert_eq!(e, -2_600 * USD as i64, "the winner is under water before the spike");
+        assert_eq!(e, -2_600 * i128::from(USD), "the winner is under water before the spike");
         r.next_block(t + 15);
         tick(r, m, 116);
         let w = r.view(&getAccountCall { user: winner });
@@ -3275,7 +3279,7 @@ mod cross_adl_window {
     }
 
     /// A CROSSED account's stored wallet `W` and its `E`.
-    fn w_e(r: &mut Recorder, u: Address) -> (i64, i64) {
+    fn w_e(r: &mut Recorder, u: Address) -> (i128, i128) {
         let a = r.view(&getAccountCall { user: u });
         (a.totalCrossWalletBalance, a.crossMarginBalance)
     }
@@ -3306,7 +3310,7 @@ mod cross_adl_window {
         open(r, MW, loser, side, winner, 10, 3);
         tick(r, MW);
         realize_loss(r, loser, 10, px(10));
-        assert_eq!(w_e(r, loser), (100 * USD as i64, 100 * USD as i64));
+        assert_eq!(w_e(r, loser), (100 * i128::from(USD), 100 * i128::from(USD)));
         set_max(r, max_price, fee_bps);
         let a = liquidate(r, loser);
         set_max(r, MAXP, 0);
@@ -3403,7 +3407,7 @@ mod cross_adl_window {
         // S1 / S2: a long loser held at $95, and at $85 (Q8).
         let a = one_on_one(r, T0 + 15, A1, B1, BUY, px(95), 0);
         assert_eq!(a, [(B1, MW, 10, px(95))]);
-        assert_eq!(w_e(r, A1).0, 50 * USD as i64);
+        assert_eq!(w_e(r, A1).0, 50 * i128::from(USD));
         let a = one_on_one(r, T0 + 30, A2, B2, BUY, px(85), 0);
         assert_eq!(a, [(B2, MW, 10, px(85))]);
         assert_eq!(w_e(r, A2).0, 0, "−$50 cleared by the fund");
@@ -3411,7 +3415,7 @@ mod cross_adl_window {
         // S3: a short loser held at $95 in its favour.
         let a = one_on_one(r, T0 + 45, A3, B3, SELL, px(95), 0);
         assert_eq!(a, [(B3, MW, 10, px(95))]);
-        assert_eq!(w_e(r, A3).0, 150 * USD as i64);
+        assert_eq!(w_e(r, A3).0, 150 * i128::from(USD));
         // S4: a short loser at $60, the clean 1x winner first, the 3x one fallback.
         r.next_block(T0 + 60);
         open(r, MW, A4, SELL, B4, 5, 3);
@@ -3422,7 +3426,7 @@ mod cross_adl_window {
         let a = liquidate(r, A4);
         set_max(r, MAXP, 0);
         assert_eq!(a, [(C4, MW, 5, px(60)), (B4, MW, 5, px(60))]);
-        assert_eq!(w_e(r, A4).0, 500 * USD as i64);
+        assert_eq!(w_e(r, A4).0, 500 * i128::from(USD));
         assert_eq!(r.view(&getInsuranceFundCall {}), u128::from(950 * USD - 33_333_334));
         r.checkpoint("S1-S4: long and short losers held at maxPrice; a fallback long winner");
 
@@ -3433,7 +3437,7 @@ mod cross_adl_window {
         tick(r, MW);
         tick(r, MG);
         realize_loss(r, A5, 10, px(10));
-        assert_eq!(w_e(r, A5), (200 * USD as i64, 200 * USD as i64));
+        assert_eq!(w_e(r, A5), (200 * i128::from(USD), 200 * i128::from(USD)));
         set_max(r, px(70), 0);
         let a = liquidate(r, A5);
         set_max(r, MAXP, 0);
@@ -3449,12 +3453,12 @@ mod cross_adl_window {
         tick(r, MG);
         realize_loss(r, A6, 10, px(10));
         realize_loss(r, D6, 10, px(2));
-        assert_eq!(w_e(r, D6), (20 * USD as i64, 20 * USD as i64));
+        assert_eq!(w_e(r, D6), (20 * i128::from(USD), 20 * i128::from(USD)));
         set_max(r, px(60), 0);
         let a = liquidate(r, A6);
         set_max(r, MAXP, 0);
         assert_eq!(a, [(D6, MW, 10, px(60))]);
-        assert_eq!(w_e(r, A6).0, 500 * USD as i64);
+        assert_eq!(w_e(r, A6).0, 500 * i128::from(USD));
         assert_eq!(w_e(r, D6), (0, 0), "held to min(E, 0)");
         assert_eq!(r.view(&getPositionCall { user: D6, marketId: MG }).amount, 1);
         // S7: a CROSSED short winner under the slippage, served last.
@@ -3470,7 +3474,7 @@ mod cross_adl_window {
         let a = liquidate(r, A7);
         set_max(r, MAXP, 0);
         assert_eq!(a, [(B7, MW, 5, px(95)), (D7, MW, 5, px(95))]);
-        assert_eq!(w_e(r, D7).0, 45 * USD as i64);
+        assert_eq!(w_e(r, D7).0, 45 * i128::from(USD));
         assert_eq!(r.view(&getInsuranceFundCall {}), fund, "order only: no cover");
         // S8: E < 0 with a stale leg: the mark held at $70, MS left open.
         r.next_block(T0 + 120);
@@ -3478,12 +3482,12 @@ mod cross_adl_window {
         open(r, MS, A8, BUY, B8, 10, 3);
         tick(r, MW);
         realize_loss(r, A8, 20, 2_250);
-        assert_eq!(w_e(r, A8), (-50 * USD as i64, -50 * USD as i64));
+        assert_eq!(w_e(r, A8), (-50 * i128::from(USD), -50 * i128::from(USD)));
         set_max(r, px(70), 0);
         let a = liquidate(r, A8);
         set_max(r, MAXP, 0);
         assert_eq!(a, [(B8, MW, 10, px(70))]);
-        assert_eq!(w_e(r, A8).0, -350 * USD as i64);
+        assert_eq!(w_e(r, A8).0, -350 * i128::from(USD));
         assert_eq!(r.view(&getPositionCall { user: A8, marketId: MS }).amount, 10);
         r.checkpoint("S5-S8: the next leg, CROSSED winners, a stale leg");
 

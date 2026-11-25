@@ -594,7 +594,7 @@ fn internal_transfer_events_are_the_transfer_then_both_after_images_in_address_o
         (a.usdcBalance, a.totalCrossWalletBalance)
     };
     assert_eq!(after(&mut ctx, MASTER), (U256::from(3 * USDC), 0));
-    assert_eq!(after(&mut ctx, sub), (U256::ZERO, 2 * USDC as i64));
+    assert_eq!(after(&mut ctx, sub), (U256::ZERO, 2 * i128::from(USDC)));
 }
 
 /// EXTERNAL: SPOT → SPOT ≥ 1 USDC between two non-subs is the only shape allowed; every other
@@ -668,7 +668,7 @@ fn a_perp_source_is_gated_on_derived_available() {
         getAccountCall::abi_decode_returns(&out.bytes).unwrap().availableBalance
     };
     assert!(
-        available > 0 && available < 3 * USDC as i64,
+        available > 0 && available < 3 * i128::from(USDC),
         "the resting bid holds part of the wallet: {available}"
     );
     rejects(

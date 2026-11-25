@@ -595,24 +595,24 @@ fn check_views(ctx: &mut TestCtx, u: Address) {
     let md = model(ctx, u);
     let got = account(ctx, u);
     let t = format!("{u}");
-    let i = |v: i64| v as i128;
-    let w = |v: u64| v as i128;
+    let i = |v: i64| i128::from(v);
+    let w = |v: u64| i128::from(v);
     let wallet_total = md.cwb + md.i_wallet;
     let upnl_total: i128 = md.legs.iter().map(|l| l.n + l.vq as i128).sum();
     assert_eq!(got.usdcBalance, U256::from(md.spot as u128), "{t} usdcBalance");
-    assert_eq!(i(got.totalCrossWalletBalance), md.cwb, "{t} totalCrossWalletBalance = cWB");
-    assert_eq!(i(got.totalWalletBalance), wallet_total, "{t} totalWalletBalance = cWB + Σ iw");
+    assert_eq!(got.totalCrossWalletBalance, md.cwb, "{t} totalCrossWalletBalance = cWB");
+    assert_eq!(got.totalWalletBalance, wallet_total, "{t} totalWalletBalance = cWB + Σ iw");
     assert_eq!(i(got.totalUnrealizedProfit), upnl_total, "{t} totalUnrealizedProfit");
-    assert_eq!(i(got.totalMarginBalance), wallet_total + upnl_total, "{t} totalMarginBalance");
+    assert_eq!(got.totalMarginBalance, wallet_total + upnl_total, "{t} totalMarginBalance");
     let sum = |f: fn(&Leg) -> i128| md.legs.iter().map(f).sum::<i128>();
     assert_eq!(w(got.totalInitialMargin), sum(|l| l.im), "{t} totalInitialMargin");
     assert_eq!(w(got.totalPositionInitialMargin), sum(|l| l.pim), "{t} totalPIM");
     assert_eq!(w(got.totalOpenOrderInitialMargin), md.oo_all, "{t} totalOpenOrderIM");
     assert_eq!(w(got.totalMaintMargin), sum(|l| l.mm), "{t} totalMaintMargin");
-    assert_eq!(i(got.availableBalance), md.a, "{t} availableBalance = A");
+    assert_eq!(got.availableBalance, md.a, "{t} availableBalance = A");
     assert_eq!(i(got.totalCrossUnPnl), md.c_upnl, "{t} totalCrossUnPnl = Σ_C uPnL");
-    assert_eq!(w(got.maxWithdrawAmount), md.x, "{t} maxWithdrawAmount = X");
-    assert_eq!(i(got.crossMarginBalance), md.e, "{t} crossMarginBalance = E");
+    assert_eq!(i128::try_from(got.maxWithdrawAmount).unwrap(), md.x, "{t} maxWithdrawAmount = X");
+    assert_eq!(got.crossMarginBalance, md.e, "{t} crossMarginBalance = E");
     assert_eq!(w(got.totalCrossMaintMargin), md.c_mm, "{t} totalCrossMaintMargin = Σ_C MM");
     let active: Vec<Leg> = md.legs.iter().copied().filter(|l| l.active).collect();
     let ids: Vec<u64> = got.positions.iter().map(|r| r.marketId).collect();
@@ -1456,8 +1456,8 @@ fn f_an_isolated_only_account_reads_the_isolated_basis() {
     assert_eq!(md.x, md.a.max(0));
     let got = account(ctx, CAROL);
     assert_eq!((got.totalCrossUnPnl, got.totalCrossMaintMargin), (0, 0));
-    assert_eq!(got.crossMarginBalance as i128, md.w);
-    assert_eq!(got.maxWithdrawAmount as i128, (got.availableBalance as i128).max(0));
+    assert_eq!(got.crossMarginBalance, md.w);
+    assert_eq!(i128::try_from(got.maxWithdrawAmount).unwrap(), got.availableBalance.max(0));
 }
 
 /// Cross unrealized profit opens but never withdraws (§1.2, F2–F4): with $1,000 of cross profit and
@@ -1502,7 +1502,7 @@ fn f_pending_funding_is_in_cwb_and_settling_it_moves_no_account_number() {
     let before = model(ctx, ALICE);
     assert_eq!(before.cwb, before.w + pf, "cWB carries the pending funding");
     let got = account(ctx, ALICE);
-    assert_eq!(got.totalCrossWalletBalance as i128, before.w + pf);
+    assert_eq!(got.totalCrossWalletBalance, before.w + pf);
     let carol = model(ctx, CAROL);
     assert_eq!(carol.leg(M1).pf, pf);
     assert_eq!(carol.cwb, carol.w, "an isolated position's funding is not the cross wallet's");
@@ -1760,7 +1760,7 @@ fn fund_cross_funding_is_a_balance_only_push_into_w() {
     );
     let h: AccountBalanceChanged = decode(&c.logs[i + 1]);
     assert_eq!((h.user, h.reason), (ALICE, AccountUpdateReason::FundingFee.code()));
-    assert_eq!(h.totalCrossWalletBalance as i128, 10 * USD + pf, "the header: W after funding");
+    assert_eq!(h.totalCrossWalletBalance, 10 * USD + pf, "the header: W after funding");
     assert!(h.totalCrossWalletBalance < 0, "the charge took W negative");
     assert!(!is::<PositionChanged>(&c.logs[i + 2]), "a cross funding settle has no position row");
     assert_eq!(pos(ctx, ALICE, M1).margin, 0);

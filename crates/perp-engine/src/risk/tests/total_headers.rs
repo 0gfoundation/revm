@@ -12,13 +12,17 @@
 //! * **the fee sink** — the fee recipient near `i64::MAX`: its credit refused every fee-bearing
 //!   trade on the chain after the match had written.
 //!
-//! Each checks the value it moves is conserved, to the unit.
+//! Each checks the value it moves is conserved, to the unit. And the two account VIEWS, which carry
+//! the same wallet-derived numbers at `int128` / `uint128`, read such an account exactly instead of
+//! reverting (the last test).
 
 use super::*;
-use crate::account::{run_transfer_from_perp, run_transfer_to_perp};
+use crate::account::{run_get_account, run_transfer_from_perp, run_transfer_to_perp};
 use crate::interface::IPerpDex::{
-    transferFromPerpCall, transferToPerpCall, AccountBalanceChanged, Liquidation,
+    getAccountCall, getAccountMarginCall, transferFromPerpCall, transferToPerpCall,
+    AccountBalanceChanged, Liquidation,
 };
+use crate::margin::view::run_get_account_margin;
 
 /// `(totalWalletBalance, totalCrossWalletBalance)` of every `AccountBalanceChanged` row of `user`
 /// with `reason`.
@@ -247,5 +251,78 @@ fn the_fee_recipient_past_i64_does_not_refuse_a_trade() {
         headers(&logs, ADMIN, AccountUpdateReason::Order).last(),
         Some(&(admin_wallet + fee, admin_wallet + fee)),
         "the fee recipient's row, unclamped"
+    );
+}
+
+/// **The views.** `getAccount` and `getAccountMargin` carry every field derived from the wallet at
+/// `int128` / `uint128`. An account whose wallet is past `i64::MAX` — the fee sink, realized PnL and
+/// funding all credit it uncapped — made both views REVERT (`… exceeds i64`) while they narrowed
+/// those fields, so the account that most needed watching could not be read; past `u64::MAX`,
+/// `maxWithdrawAmount` could not be published either. Now each field is the stored number to the
+/// unit, the identities between them hold past both widths, and the event agrees.
+#[test]
+fn the_account_views_report_a_wallet_past_i64_and_u64_exactly() {
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    let wallet = i128::from(u64::MAX) + 1_000;
+    storage::save_account(
+        &mut ctx,
+        ALICE,
+        UserAccount { perp_wallet_balance: wallet, ..UserAccount::default() },
+        AccountUpdateReason::Adjustment,
+    )
+    .unwrap();
+    // An ISOLATED silo beside it, so the gross wallet differs from the cross one.
+    storage::save_position(
+        &mut ctx,
+        ALICE,
+        MARKET_ID,
+        &PerpPosition {
+            amount: QTY,
+            v_quote_balance: -ENTRY_VALUE,
+            margin: MARGIN,
+            leverage: 5,
+            margin_type: crate::types::MarginType::Isolated.code(),
+            ..crate::margin::margin_type::never_set_position()
+        },
+        AccountUpdateReason::Adjustment,
+    )
+    .unwrap();
+    storage::flush_account_snapshots(&mut ctx).unwrap();
+    let logs = JournalTr::take_logs(ctx.journal_mut());
+    let gross = wallet + i128::from(MARGIN);
+
+    let a = getAccountCall::abi_decode_returns(
+        &run_get_account(&getAccountCall { user: ALICE }.abi_encode(), &mut ctx).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(a.totalCrossWalletBalance, wallet, "the stored wallet, no cross funding");
+    assert_eq!(a.totalWalletBalance, gross, "cross + the silo");
+    assert_eq!(a.totalMarginBalance, gross + i128::from(a.totalUnrealizedProfit));
+    assert_eq!(a.crossMarginBalance, wallet, "no cross position: E is the cross wallet");
+    assert_eq!(a.availableBalance, wallet - i128::from(a.totalOpenOrderInitialMargin));
+    assert_eq!(a.maxWithdrawAmount, a.availableBalance.unsigned_abs(), "X = A ≥ 0");
+    assert!(a.maxWithdrawAmount > u128::from(u64::MAX), "past both old widths");
+    assert_eq!(a.positions.len(), 1);
+    assert_eq!(a.positions[0].isolatedWallet, MARGIN);
+
+    let m = getAccountMarginCall::abi_decode_returns(
+        &run_get_account_margin(
+            &getAccountMarginCall { user: ALICE, marketIds: vec![MARKET_ID] }.abi_encode(),
+            &mut ctx,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        (m.totalCrossWalletBalance, m.crossMarginBalance, m.availableBalance),
+        (a.totalCrossWalletBalance, a.crossMarginBalance, a.availableBalance),
+        "getAccountMargin over the index's one market: the same three numbers"
+    );
+
+    // And the event the seeding published says the same.
+    assert_eq!(
+        headers(&logs, ALICE, AccountUpdateReason::Adjustment).last(),
+        Some(&(a.totalWalletBalance, a.totalCrossWalletBalance))
     );
 }

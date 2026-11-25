@@ -1774,15 +1774,20 @@ fn take_snapshot(ctx: &mut TestCtx, ids: &ScenarioOrderIds) -> BusinessSnapshot 
     .unwrap();
     let bob_erc20 = storage::load_erc20_balance(ctx, USDC_ADDRESS, BOB).unwrap();
 
+    // `availableBalance` is `int128` on the wire since T1; the snapshot keeps its `i64` fields
+    // (business semantics are unchanged), so a balance past `i64` fails loudly here.
+    let available = |a: &crate::interface::IPerpDex::getAccountReturn| {
+        i64::try_from(a.availableBalance).unwrap()
+    };
     BusinessSnapshot {
         alice_position: (alice_pos.amount, alice_pos.vQuoteBalance, alice_pos.margin),
         bob_position: (bob_pos.amount, bob_pos.vQuoteBalance, bob_pos.margin),
         carol_position: (carol_pos.amount, carol_pos.vQuoteBalance, carol_pos.margin),
-        alice_account: (alice_acct.usdcBalance, alice_acct.availableBalance),
-        bob_account: (bob_acct.usdcBalance, bob_acct.availableBalance),
-        carol_account: (carol_acct.usdcBalance, carol_acct.availableBalance),
+        alice_account: (alice_acct.usdcBalance, available(&alice_acct)),
+        bob_account: (bob_acct.usdcBalance, available(&bob_acct)),
+        carol_account: (carol_acct.usdcBalance, available(&carol_acct)),
         bob_erc20,
-        admin_perp_wallet: admin_acct.availableBalance,
+        admin_perp_wallet: available(&admin_acct),
         // `uint128` on the wire since T1; the snapshot keeps its `u64` fields (business semantics
         // are unchanged), so a value past `u64` fails loudly here rather than being narrowed.
         insurance_fund: u64::try_from(insurance_fund).unwrap(),

@@ -308,7 +308,7 @@ fn a_resting_placement_publishes_no_account_snapshot() {
     );
     assert_eq!(
         after.availableBalance,
-        available_before - after.totalOpenOrderInitialMargin as i64,
+        available_before - i128::from(after.totalOpenOrderInitialMargin),
         "availableBalance fell by exactly the new order's requirement — unannounced"
     );
 }

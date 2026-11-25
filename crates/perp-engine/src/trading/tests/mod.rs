@@ -169,8 +169,8 @@ fn assert_event_matches_get_account(ctx: &mut TestCtx, event: &AccountBalanceCha
         ),
         (
             a.usdcBalance,
-            i128::from(a.totalWalletBalance),
-            i128::from(a.totalCrossWalletBalance),
+            a.totalWalletBalance,
+            a.totalCrossWalletBalance,
         ),
         "AccountBalanceChanged and getAccount disagree for {:?}",
         event.user
@@ -195,8 +195,8 @@ fn assert_event_matches_get_account(ctx: &mut TestCtx, event: &AccountBalanceCha
         })
         .sum();
     assert_eq!(
-        event.totalWalletBalance as i128,
-        event.totalCrossWalletBalance as i128 + sigma_margin,
+        event.totalWalletBalance,
+        event.totalCrossWalletBalance + sigma_margin,
         "totalWalletBalance is GROSS: cross + Σ pos.margin over the per-user index, for {:?}",
         event.user
     );

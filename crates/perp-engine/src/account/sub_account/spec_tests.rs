@@ -611,7 +611,7 @@ fn get_master(ctx: &mut TestCtx, account: Address) -> Address {
 }
 
 /// `getAccount(user).availableBalance` through the shell — the derived `wallet − Σ ooIM`.
-fn available(ctx: &mut TestCtx, user: Address) -> i64 {
+fn available(ctx: &mut TestCtx, user: Address) -> i128 {
     let out = view(ctx, &getAccountCall { user }.abi_encode());
     getAccountCall::abi_decode_returns(&out.bytes)
         .unwrap()

@@ -1066,7 +1066,7 @@ fn route_cross_episode_closes_and_adl_both_sides() {
     w.set_type(erin, M4, ISOLATED);
     w.fill(erin, M4, -10, 1_000);
     w.fill(BOB, M4, 10, 1_000);
-    let x = w.account_view(BOB).maxWithdrawAmount;
+    let x = u64::try_from(w.account_view(BOB).maxWithdrawAmount).unwrap();
     w.ok(BOB, &transferFromPerpCall { amount: x }.abi_encode());
     let logs = w.tick(M4, 700);
     assert!(evs::<Adl>(&logs).iter().any(|a| a.liquidatedUser == BOB && a.adlUser == erin));
@@ -1082,7 +1082,7 @@ fn route_cross_episode_closes_and_adl_both_sides() {
 fn route_negative_wallet_clearance_deletes_the_legs() {
     let mut w = std_world();
     w.fill(ALICE, M1, 10, 1_000);
-    let x = w.account_view(ALICE).maxWithdrawAmount;
+    let x = u64::try_from(w.account_view(ALICE).maxWithdrawAmount).unwrap();
     w.ok(ALICE, &transferFromPerpCall { amount: x }.abi_encode());
     assert!(w.wallet(ALICE) < d(2_000), "the maker loss below takes more than the wallet");
     w.end_block();
@@ -1104,7 +1104,7 @@ fn route_keeper_liquidate_and_drain() {
     // ALICE: long 10 on M1 and M2, then an M2 maker loss with no tick.
     w.fill(ALICE, M1, 10, 1_000);
     w.fill(ALICE, M2, 10, 1_000);
-    let x = w.account_view(ALICE).maxWithdrawAmount;
+    let x = u64::try_from(w.account_view(ALICE).maxWithdrawAmount).unwrap();
     w.ok(ALICE, &transferFromPerpCall { amount: x }.abi_encode());
     assert_eq!(w.wallet(ALICE), d(2_000), "PIM = $2,000 at leverage 10");
     w.make(ALICE, M2, -10, 840, RO);
@@ -1162,7 +1162,7 @@ fn route_sixteen_markets_mixed_account() {
     assert_eq!(w.stored_legs(ALICE).len(), 12);
     w.end_block();
     // Thin her out, then crash market 9 (a long of 3).
-    let x = w.account_view(ALICE).maxWithdrawAmount;
+    let x = u64::try_from(w.account_view(ALICE).maxWithdrawAmount).unwrap();
     w.ok(ALICE, &transferFromPerpCall { amount: x }.abi_encode());
     for m in 1..=16 {
         w.rest(BOB, m, BUY, 600, 10);
@@ -1193,7 +1193,7 @@ fn route_adl_ranks_each_cross_winner_on_its_own_leg() {
     // `E = $90` against `MM_M1 = $100`.
     w.fill(ALICE, M1, 2, 1_000);
     w.fill(ALICE, M2, 10, 1_000);
-    let x = w.account_view(ALICE).maxWithdrawAmount;
+    let x = u64::try_from(w.account_view(ALICE).maxWithdrawAmount).unwrap();
     w.ok(ALICE, &transferFromPerpCall { amount: x }.abi_encode());
     assert_eq!(w.wallet(ALICE), d(1_200));
     w.make(ALICE, M2, -10, 889, RO);
@@ -1222,7 +1222,7 @@ fn route_episode_partial_stop_is_judged_after_the_fee() {
         w.set_lev(u, M1, 10);
     }
     w.fill(ALICE, M1, 10, 1_000);
-    let x = w.account_view(ALICE).maxWithdrawAmount;
+    let x = u64::try_from(w.account_view(ALICE).maxWithdrawAmount).unwrap();
     w.ok(ALICE, &transferFromPerpCall { amount: x }.abi_encode());
     assert_eq!(w.wallet(ALICE), d(1_000));
     w.rest(BOB, M1, BUY, 940, 2);
@@ -1250,7 +1250,7 @@ fn route_episode_partial_stop_is_judged_after_the_fee() {
 fn route_a_faulted_leg_keeps_the_deficit_off_the_adl_price() {
     let mut w = std_world();
     w.fill(ALICE, M1, 10, 1_000);
-    let x = w.account_view(ALICE).maxWithdrawAmount;
+    let x = u64::try_from(w.account_view(ALICE).maxWithdrawAmount).unwrap();
     w.ok(ALICE, &transferFromPerpCall { amount: x }.abi_encode());
     w.checked = false;
     let phantom = CrossLegState {
@@ -1304,7 +1304,7 @@ fn refused_calls_leave_the_legs_untouched() {
     let mut w = std_world();
     w.fill(ALICE, M1, 10, 1_000);
     w.fill(ALICE, M2, 10, 1_000);
-    let x = w.account_view(ALICE).maxWithdrawAmount;
+    let x = u64::try_from(w.account_view(ALICE).maxWithdrawAmount).unwrap();
     w.ok(ALICE, &transferFromPerpCall { amount: x }.abi_encode());
     assert_eq!(w.wallet(ALICE), d(2_000), "PIM = $2,000 at leverage 10");
     w.rest(DAVE, M3, SELL, 1_000, 1_000);
@@ -1594,7 +1594,7 @@ impl Fuzz {
             }
             14 => {
                 // Money out at X or a little past it; money in.
-                let x = self.w.account_view(u).maxWithdrawAmount;
+                let x = u64::try_from(self.w.account_view(u).maxWithdrawAmount).unwrap();
                 let amount = if self.rng.chance(1, 2) { x.max(1) } else { x + 1 };
                 let _ = self.call(u, transferFromPerpCall { amount }.abi_encode());
                 if self.rng.chance(1, 2) && !self.subs.iter().any(|(_, s)| *s == u) {

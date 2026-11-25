@@ -335,9 +335,18 @@ sol! {
         ///
         /// This is the `GET /fapi/v3/account` account-level scalar set, less two fields we
         /// deliberately do not have (see the end of this comment). Every balance-like field is
-        /// `int64` and **UNCLAMPED**.
+        /// signed and **UNCLAMPED**.
         ///
-        /// ⚠️ THE OLD `uint64 availablePerpBalance` IS GONE, replaced by `int64 availableBalance`.
+        /// ⚠️ ABI CHANGE (overflow → tx fails, never halt; T1): the six fields derived from the
+        /// wallet — `totalWalletBalance`, `totalCrossWalletBalance`, `totalMarginBalance`,
+        /// `availableBalance`, `crossMarginBalance` (`int128`, were `int64`) and
+        /// `maxWithdrawAmount` (`uint128`, was `uint64`) — are carried exactly like the stored
+        /// `i128` wallet and `Σ pos.margin` they come from, so no balance an account can reach
+        /// makes this call revert. The unrealized-profit and margin totals, which never involve the
+        /// wallet, keep their widths. The selector and, for every value that fits the old width,
+        /// every return word are unchanged.
+        ///
+        /// ⚠️ THE OLD `uint64 availablePerpBalance` IS GONE, replaced by the signed `availableBalance`.
         /// It floored at 0, which made a deficit invisible through this call: an operator polling
         /// only `getAccount` could not distinguish "exactly covered" from "under-covered by any
         /// amount". That is the identical trap Binance's own clamped `availableBalance` has, and
@@ -565,19 +574,19 @@ sol! {
         ///   `margin::view::tests::get_account_positions_agree_with_get_position_risk_field_for_field`.
         function getAccount(address user) external view returns (
             uint256  usdcBalance,
-            int64    totalWalletBalance,
-            int64    totalCrossWalletBalance,
-            int64    totalMarginBalance,
+            int128   totalWalletBalance,
+            int128   totalCrossWalletBalance,
+            int128   totalMarginBalance,
             int64    totalUnrealizedProfit,
             uint64   totalInitialMargin,
             uint64   totalPositionInitialMargin,
             uint64   totalOpenOrderInitialMargin,
             uint64   totalMaintMargin,
-            int64    availableBalance,
+            int128   availableBalance,
             int64    totalCrossUnPnl,
-            uint64   maxWithdrawAmount,
+            uint128  maxWithdrawAmount,
             AccountPosition[] positions,
-            int64    crossMarginBalance,
+            int128   crossMarginBalance,
             uint64   totalCrossMaintMargin
         );
         /// Set per-user trading fee rates in PARTS PER MILLION of notional (1 ppm = 0.0001%;
@@ -1941,7 +1950,7 @@ sol! {
         /// cancelled at fill time" (pre-escrow-removal behaviour), the next said the shortfall lands
         /// on the cross wallet (model M1′, a conjecture R11 refuted).)
         ///
-        /// `totalCrossWalletBalance` is `int64`, and a negative value is a NORMAL state for an
+        /// `totalCrossWalletBalance` is signed, and a negative value is a NORMAL state for an
         /// account holding CROSSED positions (cross margin P2): their realized losses, funding and
         /// fees all settle into the cross wallet whatever its sign, backed by the account's other
         /// cross positions. For an isolated-only account one narrow case remains: a maker commission
@@ -1961,16 +1970,21 @@ sol! {
         /// REST-only, on this selector and `getAccount`; see the note on `AccountBalanceChanged` for
         /// why a stream cannot keep them fresh.
         ///
+        /// ⚠️ ABI CHANGE (overflow → tx fails, never halt; T1): `totalCrossWalletBalance`,
+        /// `crossMarginBalance` and `availableBalance` are `int128` (were `int64`), exactly as on
+        /// `getAccount`: derived from the `i128` wallet, carried unnarrowed. The selector and, for
+        /// every value that fits `int64`, every return word are unchanged.
+        ///
         /// Like every selector in this section this is a pure read: it stores nothing and moves no money.
         function getAccountMargin(address user, uint64[] marketIds) external view returns (
-            int64  totalCrossWalletBalance,
-            int64  crossMarginBalance,
+            int128 totalCrossWalletBalance,
+            int128 crossMarginBalance,
             uint64 totalInitialMargin,
             uint64 totalPositionInitialMargin,
             uint64 totalOpenOrderInitialMargin,
             uint64 totalMaintMargin,
             int64  totalUnrealizedProfit,
-            int64  availableBalance
+            int128 availableBalance
         );
 
         /// Add isolated margin from the caller's perp wallet to an open position. Capped by the

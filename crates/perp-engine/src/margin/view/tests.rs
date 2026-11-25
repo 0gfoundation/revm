@@ -368,7 +368,7 @@ fn market_ids(a: &getAccountReturn) -> Vec<u64> {
 
 /// `getAccountMarginReturn` as a comparable tuple (the `sol!`-generated struct derives neither
 /// `PartialEq` nor `Debug`).
-fn as_tuple(a: &getAccountMarginReturn) -> (i64, i64, u64, u64, u64, u64, i64, i64) {
+fn as_tuple(a: &getAccountMarginReturn) -> (i128, i128, u64, u64, u64, u64, i64, i128) {
     (
         a.totalCrossWalletBalance,
         a.crossMarginBalance,
@@ -432,20 +432,20 @@ fn flat_account_reads_back_zero_and_sane() {
     assert_eq!(i.isolatedWallet, 0);
 
     let a = account_margin(&mut ctx, ALICE, &[MARKET_A]);
-    assert_eq!(a.totalCrossWalletBalance, (500 * USD) as i64);
-    assert_eq!(a.crossMarginBalance, (500 * USD) as i64);
+    assert_eq!(a.totalCrossWalletBalance, i128::from(500 * USD));
+    assert_eq!(a.crossMarginBalance, i128::from(500 * USD));
     assert_eq!(a.totalInitialMargin, 0);
     assert_eq!(a.totalPositionInitialMargin, 0);
     assert_eq!(a.totalOpenOrderInitialMargin, 0);
     assert_eq!(a.totalMaintMargin, 0);
     assert_eq!(a.totalUnrealizedProfit, 0);
     // No resting orders ⇒ Σ ooIM is 0 ⇒ available == wallet.
-    assert_eq!(a.availableBalance, (500 * USD) as i64);
+    assert_eq!(a.availableBalance, i128::from(500 * USD));
 
     // An empty market list is legal and yields the pure ledger view.
     let empty = account_margin(&mut ctx, ALICE, &[]);
-    assert_eq!(empty.totalCrossWalletBalance, (500 * USD) as i64);
-    assert_eq!(empty.availableBalance, (500 * USD) as i64);
+    assert_eq!(empty.totalCrossWalletBalance, i128::from(500 * USD));
+    assert_eq!(empty.availableBalance, i128::from(500 * USD));
 }
 
 // ── 2. Long, no orders ─────────────────────────────────────────────────────
@@ -853,13 +853,13 @@ fn available_balance_is_reported_negative_not_clamped() {
     let a = account_margin(&mut ctx, ALICE, &[MARKET_A]);
     assert_eq!(
         a.totalCrossWalletBalance,
-        500 * USD as i64,
+        500 * i128::from(USD),
         "resting an order debits nothing"
     );
     assert_eq!(a.totalOpenOrderInitialMargin, 400 * USD);
     assert_eq!(
         a.availableBalance,
-        100 * USD as i64,
+        100 * i128::from(USD),
         "spendable headroom = wallet - ooIM, charged exactly once"
     );
 
@@ -880,7 +880,7 @@ fn available_balance_is_reported_negative_not_clamped() {
     )
     .unwrap();
     let a2 = account_margin(&mut ctx2, ALICE, &[MARKET_A]);
-    assert_eq!(a2.availableBalance, -(3 * USD as i64));
+    assert_eq!(a2.availableBalance, -(3 * i128::from(USD)));
     assert!(a2.availableBalance < 0, "must not be clamped at zero");
 }
 
@@ -905,9 +905,9 @@ fn cross_wallet_and_margin_balance_are_signed_where_a_clamped_reading_would_not_
     .unwrap();
 
     let a = account_margin(&mut ctx, ALICE, &[MARKET_A]);
-    assert_eq!(a.totalCrossWalletBalance, -(7 * USD as i64));
-    assert_eq!(a.crossMarginBalance, -(7 * USD as i64));
-    assert_eq!(a.availableBalance, -(7 * USD as i64));
+    assert_eq!(a.totalCrossWalletBalance, -(7 * i128::from(USD)));
+    assert_eq!(a.crossMarginBalance, -(7 * i128::from(USD)));
+    assert_eq!(a.availableBalance, -(7 * i128::from(USD)));
     assert_eq!(
         storage::load_account_ref(&mut ctx, ALICE)
             .unwrap()
@@ -994,12 +994,12 @@ fn a_resting_order_that_can_flip_the_position_is_charged_the_joint_max() {
 
     // And in the wallet: $10 000 - $200 (the position, physically debited at open). The $100.75
     // ooIM is NOT debited — it is subtracted on read.
-    assert_eq!(a.totalCrossWalletBalance, 9_800 * USD as i64);
-    assert_eq!(a.availableBalance, 9_800 * USD as i64 - 100_750_000);
+    assert_eq!(a.totalCrossWalletBalance, 9_800 * i128::from(USD));
+    assert_eq!(a.availableBalance, 9_800 * i128::from(USD) - 100_750_000);
     // The escrow basis left only $9 500 spendable on this same book (it debited $200 + $300).
     assert_eq!(
-        a.availableBalance - 9_500 * USD as i64,
-        200 * USD as i64 - 750_000,
+        a.availableBalance - 9_500 * i128::from(USD),
+        200 * i128::from(USD) - 750_000,
         "the flip's released position margin, no longer charged twice, less the $0.75 markup"
     );
 }
@@ -1125,7 +1125,7 @@ fn outputs_are_recomputable_from_the_reported_inputs() {
     // nowhere else.
     assert_eq!(
         acc.availableBalance,
-        acc.totalCrossWalletBalance - acc.totalOpenOrderInitialMargin as i64
+        acc.totalCrossWalletBalance - i128::from(acc.totalOpenOrderInitialMargin)
     );
     assert!(
         acc.totalOpenOrderInitialMargin > 0,
@@ -1159,10 +1159,10 @@ fn get_account_on_an_empty_index_is_all_zero_and_does_not_revert() {
     let a = get_account(&mut ctx, ALICE);
     assert!(a.positions.is_empty(), "no positions, no resting orders");
     // The wallet is the only non-zero thing, and gross == cross with no silos.
-    assert_eq!(a.totalCrossWalletBalance, (500 * USD) as i64);
-    assert_eq!(a.totalWalletBalance, (500 * USD) as i64);
-    assert_eq!(a.totalMarginBalance, (500 * USD) as i64);
-    assert_eq!(a.availableBalance, (500 * USD) as i64);
+    assert_eq!(a.totalCrossWalletBalance, i128::from(500 * USD));
+    assert_eq!(a.totalWalletBalance, i128::from(500 * USD));
+    assert_eq!(a.totalMarginBalance, i128::from(500 * USD));
+    assert_eq!(a.availableBalance, i128::from(500 * USD));
     assert_eq!(a.totalUnrealizedProfit, 0);
     assert_eq!(a.totalInitialMargin, 0);
     assert_eq!(a.totalPositionInitialMargin, 0);
@@ -1218,10 +1218,10 @@ fn get_account_walks_the_index_at_the_sixteen_market_cap() {
     let n = MAX_USER_MARKETS as i64;
     // Σ over 16 identical markets: silo $100 each, mark == entry so no uPnL.
     assert_eq!(a.totalUnrealizedProfit, 0);
-    assert_eq!(a.totalCrossWalletBalance, (100_000 * USD) as i64);
+    assert_eq!(a.totalCrossWalletBalance, i128::from(100_000 * USD));
     assert_eq!(
         a.totalWalletBalance,
-        (100_000 * USD) as i64 + n * 100 * USD as i64
+        i128::from(100_000 * USD) + i128::from(n) * 100 * i128::from(USD)
     );
     assert_eq!(a.totalMarginBalance, a.totalWalletBalance);
     assert_eq!(
@@ -1238,7 +1238,7 @@ fn get_account_walks_the_index_at_the_sixteen_market_cap() {
     );
     assert_eq!(
         a.availableBalance,
-        a.totalCrossWalletBalance - a.totalOpenOrderInitialMargin as i64
+        a.totalCrossWalletBalance - i128::from(a.totalOpenOrderInitialMargin)
     );
 }
 
@@ -1279,17 +1279,17 @@ fn get_account_reports_a_negative_cross_wallet_unclamped() {
     let a = get_account(&mut ctx, ALICE);
     assert_eq!(
         a.totalCrossWalletBalance,
-        -(7 * USD as i64),
+        -(7 * i128::from(USD)),
         "the sign survives"
     );
-    assert_eq!(a.availableBalance, -(7 * USD as i64), "no orders ⇒ ooIM 0");
+    assert_eq!(a.availableBalance, -(7 * i128::from(USD)), "no orders ⇒ ooIM 0");
     // The silo is real money and is ADDED to the negative cross wallet: gross = −$7 + $100 = $93.
-    assert_eq!(a.totalWalletBalance, 93 * USD as i64);
-    assert_eq!(a.totalMarginBalance, 93 * USD as i64);
+    assert_eq!(a.totalWalletBalance, 93 * i128::from(USD));
+    assert_eq!(a.totalMarginBalance, 93 * i128::from(USD));
     // And the deficit is NOT hidden inside the gross figure — the two differ by exactly the silo.
     assert_eq!(
         a.totalWalletBalance - a.totalCrossWalletBalance,
-        100 * USD as i64,
+        100 * i128::from(USD),
         "totalWalletBalance − totalCrossWalletBalance == Σ isolatedWallet, Binance's identity"
     );
 }
@@ -1351,22 +1351,22 @@ fn get_account_reflects_a_short_under_funded_silo_at_its_actual_value() {
 
     let a = get_account(&mut ctx, ALICE);
     assert_eq!(market_ids(&a), vec![MARKET_A]);
-    assert_eq!(a.totalCrossWalletBalance, 500 * USD as i64);
+    assert_eq!(a.totalCrossWalletBalance, 500 * i128::from(USD));
     // Gross wallet carries the short's ACTUAL silo ($100), not its requirement ($120) — using the
     // requirement would mint $20 in the view.
     assert_eq!(
         a.totalWalletBalance,
-        600 * USD as i64,
+        600 * i128::from(USD),
         "$500 cross + $100 silo"
     );
     assert_eq!(a.totalUnrealizedProfit, 80 * USD as i64);
     // Equity is GROSS-based: $600 + $80. Note it is NOT cross + uPnL ($580) — the confusion that
     // renamed `getAccountMargin`'s `marginBalance` to `crossMarginBalance` (today the cross margin
     // balance `E`, $500 here: the silo's position is ISOLATED).
-    assert_eq!(a.totalMarginBalance, 680 * USD as i64);
+    assert_eq!(a.totalMarginBalance, 680 * i128::from(USD));
     assert_eq!(
         a.totalMarginBalance,
-        a.totalCrossWalletBalance + i.isolatedMargin,
+        a.totalCrossWalletBalance + i128::from(i.isolatedMargin),
         "equity == cross wallet + Σ isolatedMargin (silo + uPnL), the per-market cross-check"
     );
 }
@@ -1459,28 +1459,28 @@ fn get_account_totals_equal_the_sum_of_per_market_position_risk() {
     // ── the four balance identities ──
     assert_eq!(
         a.totalWalletBalance,
-        a.totalCrossWalletBalance + sum_silo,
+        a.totalCrossWalletBalance + i128::from(sum_silo),
         "totalWalletBalance = totalCrossWalletBalance + Σ isolatedWallet"
     );
     assert_eq!(
         a.totalMarginBalance,
-        a.totalWalletBalance + a.totalUnrealizedProfit,
+        a.totalWalletBalance + i128::from(a.totalUnrealizedProfit),
         "totalMarginBalance = totalWalletBalance + totalUnrealizedProfit (GROSS-based)"
     );
     assert_eq!(
         a.totalMarginBalance,
-        a.totalCrossWalletBalance + sum_isolated_margin,
+        a.totalCrossWalletBalance + i128::from(sum_isolated_margin),
         "…which is also cross + Σ isolatedMargin, reached from the other direction"
     );
     assert_eq!(
         a.availableBalance,
-        a.totalCrossWalletBalance - a.totalOpenOrderInitialMargin as i64,
+        a.totalCrossWalletBalance - i128::from(a.totalOpenOrderInitialMargin),
         "availableBalance = totalCrossWalletBalance − totalOpenOrderInitialMargin, unclamped"
     );
     // And `availableBalance` is the admission basis itself, not a parallel reporting number.
     assert_eq!(
         derived_available_balance(&mut ctx, ALICE).unwrap(),
-        a.availableBalance as i128,
+        a.availableBalance,
         "the reported headroom IS the one the engine's gates enforce"
     );
 
@@ -2034,12 +2034,12 @@ fn the_wallet_balance_identity_closes_inside_one_get_account_response() {
 
     assert_eq!(
         a.totalWalletBalance,
-        a.totalCrossWalletBalance + sigma_silo,
+        a.totalCrossWalletBalance + i128::from(sigma_silo),
         "totalWalletBalance == totalCrossWalletBalance + Σ row.isolatedWallet, WITHIN one response"
     );
     assert_eq!(
         a.totalMarginBalance,
-        a.totalCrossWalletBalance + sigma_isolated_margin,
+        a.totalCrossWalletBalance + i128::from(sigma_isolated_margin),
         "…and equity reached the other way: cross + Σ row.isolatedMargin (silo + row uPnL)"
     );
     assert_eq!(
@@ -2050,10 +2050,12 @@ fn the_wallet_balance_identity_closes_inside_one_get_account_response() {
     assert_eq!(
         a.availableBalance,
         a.totalCrossWalletBalance
-            - a.positions
-                .iter()
-                .map(|p| p.openOrderInitialMargin)
-                .sum::<u64>() as i64,
+            - i128::from(
+                a.positions
+                    .iter()
+                    .map(|p| p.openOrderInitialMargin)
+                    .sum::<u64>()
+            ),
         "availableBalance == cross − Σ row.openOrderInitialMargin, unclamped"
     );
 
@@ -2166,8 +2168,8 @@ fn the_event_and_get_account_agree_field_for_field_on_the_same_state() {
         (
             ALICE,
             a.usdcBalance,
-            i128::from(a.totalWalletBalance),
-            i128::from(a.totalCrossWalletBalance),
+            a.totalWalletBalance,
+            a.totalCrossWalletBalance,
         ),
         "the event and getAccount must be the same numbers on every field they share — two folds \
          (`index_account_wallet_balances` and `index_account_scalars`) over one market set (the \
@@ -2261,7 +2263,8 @@ fn get_account_and_get_account_margin_agree_on_the_same_market_set() {
     // Σ isolatedWallet + Σ uPnL.
     assert_eq!(
         idx.totalMarginBalance - list.crossMarginBalance,
-        idx.totalWalletBalance - idx.totalCrossWalletBalance + idx.totalUnrealizedProfit,
+        idx.totalWalletBalance - idx.totalCrossWalletBalance
+            + i128::from(idx.totalUnrealizedProfit),
         "the two 'margin balance' figures differ by Σ isolatedWallet + Σ isolated uPnL"
     );
     assert_ne!(
