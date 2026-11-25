@@ -293,10 +293,11 @@ fn set_margin_type_core<H: PerpHost>(
         ));
     }
 
-    // 5. The account is in liquidation (`UserAccount::in_liquidation`, the
-    //    `LIQ_FLAG_IN_LIQUIDATION` bit of `liq_flags`): Binance's `-2023`. One account `_ref`
-    //    load. Set and cleared by cross liquidation (`risk::cross_liquidation`).
-    if storage::load_account_ref(context, account)?.in_liquidation() {
+    // 5. The account is in liquidation or its liquidation is quarantined
+    //    (`UserAccount::has_liq_flags`: bit 0 set and cleared by cross liquidation,
+    //    `risk::cross_liquidation`; bit 1 the T4 quarantine): Binance's `-2023`. One account `_ref`
+    //    load. (The position here is flat, so it carries no isolated quarantine.)
+    if storage::load_account_ref(context, account)?.has_liq_flags() {
         return Err(perp_err("setMarginType: -2023 User in liquidation mode now."));
     }
 

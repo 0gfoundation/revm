@@ -276,6 +276,8 @@ impl TakerSettlement {
         reg: &mut MatchRegistry,
         taker_side: Side,
         market: &crate::types::Market,
+        // The order is reduce-only (or a liquidation close): exempt from the quarantine gate.
+        taker_reduces_only: bool,
     ) -> Result<Option<TakerPlan>, PerpError> {
         // ── An EMPTY fill set has nothing to gate, and no longer pre-validates the REST ─────────
         //
@@ -311,6 +313,15 @@ impl TakerSettlement {
         let i = reg.get_or_load(context, self.user, self.market_id, market, Joins::AsTaker)?;
         let mark = market.mark_price; // field of the threaded Market — no storage read
         let w = &mut reg.users[i].1;
+        // ── A QUARANTINED isolated position trades reduce-only (T4, amendment A1) ──
+        //
+        // `-2023`'s rule for the order's market, where the place path first holds the taker's
+        // position — this working copy, already loaded: no extra read. Pre-write (nothing of the
+        // walk is flushed yet), so the refusal is write-clean. See
+        // `order::refuse_unless_reducing_in_liquidation`.
+        if w.pos.liq_quarantined && !taker_reduces_only {
+            return Err(perp_err(crate::trading::IN_LIQUIDATION_REJECT));
+        }
 
         let core = finalize_core(
             &mut w.pos,
@@ -1822,7 +1833,15 @@ pub(super) fn settle_maker_fill_registry<H: PerpHost>(
     // position (the reduce-only eviction keeps every such order within it, so it cannot flip), which
     // lowers `Σ MM`, and a pure reduce on a cross wallet is not margin-gated anyway (`FillsGate`).
     // Everything else of a flagged account — the orders that can open — stays frozen.
-    if w.account.in_liquidation() && !maker_reduces_only {
+    //
+    // ── …and a QUARANTINED maker the same way (T4, amendment A1) ──
+    //
+    // Either flag of the account (`has_liq_flags`: bit 1 is the cross quarantine), or this
+    // market's ISOLATED position quarantined (`w.pos` is this market's position, in the working
+    // copy already: no extra load). A quarantined position can never be liquidated until it
+    // closes, so an order that can open must not fill against it: it is cancelled at first touch
+    // like a frozen maker's (reason `Liquidation`), and its reduce-only orders still fill.
+    if (w.account.has_liq_flags() || w.pos.liq_quarantined) && !maker_reduces_only {
         return Ok(MakerFillOutcome::Rejected {
             reason: crate::types::CancelReason::Liquidation,
         });

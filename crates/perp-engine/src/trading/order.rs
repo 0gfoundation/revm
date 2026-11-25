@@ -514,16 +514,30 @@ pub(crate) fn place_order_core<H: PerpHost>(
     })
 }
 
-/// `placeOrder`'s refusal for an account in liquidation (owner decision Q11) — Binance's `-2023`.
+/// `placeOrder`'s refusal for an account in liquidation (owner decision Q11) — Binance's `-2023` —
+/// and, the same rule, for one whose liquidation is QUARANTINED (T4): the account's cross
+/// quarantine, or the order's market's quarantined ISOLATED position.
 pub(crate) const IN_LIQUIDATION_REJECT: &str =
     "placeOrder: -2023 User in liquidation mode now. Only reduce-only and closePosition orders \
      are accepted";
 
-/// Owner decision Q11 / Binance `-2023 User in liquidation mode now.`: while the account's
-/// liquidation flag is set ([`crate::types::UserAccount::in_liquidation`] — set and cleared by
-/// cross liquidation, P3) only a REDUCING order is accepted — reduce-only, or closePosition (which
-/// is reduce-only by construction). `reducing` is the caller's verdict on the order; `reject` its
-/// entrypoint's string.
+/// Owner decision Q11 / Binance `-2023 User in liquidation mode now.`: while either of the
+/// account's liquidation flags is set ([`crate::types::UserAccount::has_liq_flags`]) only a
+/// REDUCING order is accepted — reduce-only, or closePosition (which is reduce-only by
+/// construction). `reducing` is the caller's verdict on the order; `reject` its entrypoint's
+/// string. The flags:
+///
+/// * bit 0, in liquidation — set and cleared by cross liquidation (P3);
+/// * bit 1, QUARANTINED (T4, amendment A1) — the sweep's attempt on the account's cross positions
+///   faulted and was rolled back, so they can never be liquidated until the account's last cross
+///   position closes. Reduce-only is what stops that exposure growing meanwhile, and it guarantees
+///   the quarantine can end: by the user closing out. It is the same byte, so this costs nothing.
+///
+/// An ISOLATED position's own quarantine (`PerpPosition::liq_quarantined`) is the same rule for its
+/// market, applied where the place path holds the position anyway — at no extra load: the taker's
+/// fills gate (`settlement::TakerSettlement::finalize_compute`) and the rest gate
+/// (`resting::rest_in_book`). An order of it that neither fills nor rests changes nothing and
+/// expires as usual.
 ///
 /// The ONE rule every placement entrypoint applies: `placeOrder`, `placeOrderSigned` and both
 /// batch selectors through [`place_order_core`] (a fired conditional reaches that too, always
@@ -540,7 +554,7 @@ pub(crate) fn refuse_unless_reducing_in_liquidation<H: PerpHost>(
     reducing: bool,
     reject: &'static str,
 ) -> Result<(), PerpError> {
-    if !reducing && storage::load_account_ref(context, account)?.in_liquidation() {
+    if !reducing && storage::load_account_ref(context, account)?.has_liq_flags() {
         return Err(perp_err(reject));
     }
     Ok(())

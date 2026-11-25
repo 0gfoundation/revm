@@ -240,6 +240,14 @@ pub(super) fn rest_in_book<H: PerpHost>(
             },
         ),
     };
+    // ── A QUARANTINED isolated position rests reduce-only orders only (T4, amendment A1) ──
+    //
+    // The rest gate's half of `-2023` for the order's market (the fills gate is
+    // `TakerSettlement::finalize_compute`): on the position this decision already holds — no extra
+    // read. Write-clean: the deferred match, if any, is dropped with the refusal.
+    if pos_basis.liq_quarantined && !flags.reduce_only {
+        return Err(perp_err(crate::trading::IN_LIQUIDATION_REJECT));
+    }
     // ONE BBO resolve for the band gate. On the deferred path this is the PRE-barrier BBO; see
     // `may_become_best` for why that is sound, and PHASE 2 for the post-barrier re-read the two
     // cache writes use.

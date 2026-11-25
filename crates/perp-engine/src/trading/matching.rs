@@ -799,7 +799,16 @@ pub(super) fn match_order<H: PerpHost>(
     //    reuses the evolved copies) and its fill effects are flushed with everyone else's, by the
     //    caller. It no longer takes a `RestReq`: the REST is decided once, by `rest_in_book`, also
     //    above the barrier.
-    let taker_plan = taker_settlement.finalize_compute(context, &mut registry, side, market)?;
+    // A liquidation close reduces by construction (and never meets a quarantined position: the
+    // check refuses one before any close).
+    let taker_reduces_only = taker_order.reduce_only || liquidation_close;
+    let taker_plan = taker_settlement.finalize_compute(
+        context,
+        &mut registry,
+        side,
+        market,
+        taker_reduces_only,
+    )?;
 
     // ── THE MATCH IS DECIDED, AND NOTHING IS WRITTEN ──
     // The registry, the taker plan and the last trade price are handed BACK, unflushed. The caller

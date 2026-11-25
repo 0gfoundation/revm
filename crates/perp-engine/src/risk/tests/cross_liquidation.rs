@@ -3140,3 +3140,95 @@ fn adl_passes_over_a_quarantined_cross_holder() {
     assert_eq!(winners, vec![BOB], "the quarantined account is passed over");
     assert_eq!(after, before);
 }
+
+// ── T4 amendment A1: a quarantine restricts trading to reduce-only ──────────────────────────────
+
+const OPEN_REFUSED: &str = crate::trading::IN_LIQUIDATION_REJECT;
+
+/// **A1, cross.** A quarantined ACCOUNT (`liq_flags` bit 1) can neither open nor increase any
+/// position — through any market, as `-2023` — nor switch a margin type, and its resting orders
+/// that could open are cancelled when the book reaches them; it can reduce and close. Closing its
+/// last cross position ends the quarantine, and trading is free again.
+#[test]
+fn a_quarantined_cross_account_trades_reduce_only_until_its_last_cross_position_closes() {
+    let mut ctx = make_ctx();
+    long_10_on_m1(&mut ctx, usd(10_000));
+    // Resting before the quarantine: a bid that could open more.
+    rest(&mut ctx, ALICE, M1, BUY, px(95), 1);
+    storage::mutate_account(&mut ctx, ALICE, |a| a.liq_flags |= crate::types::LIQ_FLAG_QUARANTINED)
+        .unwrap();
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+
+    rejects(&mut ctx, ALICE, &order(M1, BUY, px(100), 1, GTC), OPEN_REFUSED);
+    rejects(&mut ctx, ALICE, &order(M2, BUY, px(100), 1, GTC), OPEN_REFUSED);
+    rejects(&mut ctx, ALICE, &order(M1, SELL, px(200), 1, GTC), OPEN_REFUSED);
+    rejects(
+        &mut ctx,
+        ALICE,
+        &setMarginTypeCall { marketId: M3, marginType: ISOLATED }.abi_encode(),
+        "setMarginType: -2023 User in liquidation mode now.",
+    );
+    // The frozen bid is cancelled at first touch, not filled.
+    let logs = ok(&mut ctx, BOB, &order(M1, SELL, px(95), 1, IOC));
+    assert!(evs::<Trade>(&logs).is_empty(), "a quarantined account's opening bid filled");
+    let c = evs::<OrderCancelled>(&logs);
+    assert_eq!((c.len(), c[0].user, c[0].reason), (1, ALICE, CANCEL_LIQUIDATION));
+
+    // Reduce, then close, reduce-only.
+    rest(&mut ctx, MAKER, M1, BUY, px(100), 10);
+    ok(&mut ctx, ALICE, &order_flags(M1, SELL, px(100), 4, IOC, RO));
+    assert_eq!(pos(&mut ctx, ALICE, M1).amount, 6);
+    assert_eq!(liq_flags(&mut ctx, ALICE), crate::types::LIQ_FLAG_QUARANTINED, "still held");
+    let logs = ok(&mut ctx, ALICE, &order_flags(M1, SELL, px(100), 6, IOC, RO));
+    assert_eq!(pos(&mut ctx, ALICE, M1).amount, 0);
+    assert_eq!(liq_flags(&mut ctx, ALICE), 0, "the last cross close ends the quarantine");
+    assert!(evs::<CrossLiquidationEnded>(&logs).is_empty(), "silently");
+    // Free again.
+    rest(&mut ctx, ALICE, M2, BUY, px(90), 1);
+}
+
+/// **A1, isolated.** A quarantined ISOLATED position can only be reduced or closed: an order in its
+/// market that is not reduce-only is refused whether it would fill (the fills gate) or rest (the
+/// rest gate) — even one on the closing side; its resting orders that could open are cancelled
+/// when the book reaches them, while its reduce-only ones fill; a full close removes the flag. The
+/// account itself is not restricted elsewhere.
+#[test]
+fn a_quarantined_isolated_position_can_only_be_reduced_or_closed() {
+    let mut ctx = make_ctx();
+    set_type(&mut ctx, ALICE, M2, ISOLATED);
+    trade(&mut ctx, M2, ALICE, CAROL, BUY, px(100), 10);
+    // Resting before the quarantine: a plain ask and a reduce-only one.
+    rest(&mut ctx, ALICE, M2, SELL, px(105), 1);
+    rest_flags(&mut ctx, ALICE, M2, SELL, px(106), 1, RO);
+    storage::quarantine_position(&mut ctx, ALICE, M2).unwrap();
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+
+    // Would fill: refused at the fills gate.
+    rest(&mut ctx, MAKER, M2, SELL, px(101), 1);
+    rejects(&mut ctx, ALICE, &order(M2, BUY, px(101), 1, IOC), OPEN_REFUSED);
+    // Would rest: refused at the rest gate — even on the closing side.
+    rejects(&mut ctx, ALICE, &order(M2, BUY, px(90), 1, GTC), OPEN_REFUSED);
+    rejects(&mut ctx, ALICE, &order(M2, SELL, px(150), 1, GTC), OPEN_REFUSED);
+    // Elsewhere ALICE trades freely (her account carries no flag).
+    rest(&mut ctx, ALICE, M3, BUY, px(90), 1);
+
+    // BOB lifts the ask side up to $106 (MAKER's, then both of ALICE's): ALICE's plain ask is
+    // cancelled, her reduce-only one fills.
+    let logs = ok(&mut ctx, BOB, &order(M2, BUY, px(106), 3, IOC));
+    let t: Vec<(Address, u64)> = evs::<Trade>(&logs).iter().map(|t| (t.maker, t.price)).collect();
+    assert_eq!(t, vec![(MAKER, px(101)), (ALICE, px(106))], "only ALICE's reduce-only ask filled");
+    let c = evs::<OrderCancelled>(&logs);
+    assert_eq!((c.len(), c[0].user, c[0].reason), (1, ALICE, CANCEL_LIQUIDATION));
+    assert_eq!(pos(&mut ctx, ALICE, M2).amount, 9);
+    assert!(pos(&mut ctx, ALICE, M2).liq_quarantined);
+
+    // Reduce, then close, reduce-only: the flag goes with the position.
+    rest(&mut ctx, MAKER, M2, BUY, px(100), 9);
+    ok(&mut ctx, ALICE, &order_flags(M2, SELL, px(100), 4, IOC, RO));
+    assert_eq!((pos(&mut ctx, ALICE, M2).amount, pos(&mut ctx, ALICE, M2).liq_quarantined), (5, true));
+    ok(&mut ctx, ALICE, &order_flags(M2, SELL, px(100), 5, IOC, RO));
+    let p = pos(&mut ctx, ALICE, M2);
+    assert_eq!((p.amount, p.liq_quarantined), (0, false), "a full close removes the flag");
+    // Free again in M2.
+    rest(&mut ctx, ALICE, M2, BUY, px(90), 1);
+}

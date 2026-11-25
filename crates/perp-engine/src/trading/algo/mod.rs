@@ -370,11 +370,13 @@ fn place_core<H: PerpHost>(
 ) -> Result<Bytes, PerpError> {
     // ── -2023: an account in liquidation places only reducing orders (owner decision Q11) ────────
     //
-    // The shared rule (`trading::refuse_unless_reducing_in_liquidation`). Every conditional this
-    // build accepts IS reducing — `validate` admits only reduceOnly or closePosition, and a
-    // trailing stop must be reduceOnly — so it passes all of them today, at no cost; it is here so
-    // that relaxing `validate` cannot open a back door past the freeze. Transient, so after the
-    // signed path's burn, like the `-2021` check below.
+    // The shared rule (`trading::refuse_unless_reducing_in_liquidation`; either liquidation flag,
+    // the T4 quarantine included). Every conditional this build accepts IS reducing — `validate`
+    // admits only reduceOnly or closePosition, and a trailing stop must be reduceOnly — so it
+    // passes all of them today, at no cost; it is here so that relaxing `validate` cannot open a
+    // back door past the freeze. For the same reason a quarantined ISOLATED position needs no
+    // check here: every conditional on it is reducing, and the order it fires is placed
+    // reduce-only. Transient, so after the signed path's burn, like the `-2021` check below.
     crate::trading::refuse_unless_reducing_in_liquidation(
         context,
         account,

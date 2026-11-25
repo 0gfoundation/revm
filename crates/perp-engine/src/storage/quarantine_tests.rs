@@ -252,8 +252,9 @@ fn save_position_keeps_the_flag_while_the_position_lives() {
     bob_short_10(&mut ctx, M1);
     storage::quarantine_position(&mut ctx, BOB, M1).unwrap();
 
-    // A partial reduce: BOB buys 4 back.
-    trade(&mut ctx, M1, BOB, ALICE, BUY, 4);
+    // A partial reduce: BOB buys 4 back (reduce-only: a quarantined position trades nothing else,
+    // T4 amendment A1).
+    trade_reduce_only(&mut ctx, M1, BOB, ALICE, BUY, 4);
     let p = pos(&mut ctx, BOB, M1);
     assert_eq!((p.amount, p.liq_quarantined), (-6, true), "partial reduce");
 
@@ -271,8 +272,8 @@ fn save_position_keeps_the_flag_while_the_position_lives() {
     let p = pos(&mut ctx, BOB, M1);
     assert_eq!((p.last_funding_index, p.liq_quarantined), (7_000, true), "funding re-anchor");
 
-    // An order rests (aggregates-only route) and is cancelled.
-    ok(&mut ctx, BOB, &order(M1, BUY, px(50), 1, GTC));
+    // An order rests (aggregates-only route; reduce-only, A1) and is cancelled.
+    ok(&mut ctx, BOB, &order_flags(M1, BUY, px(50), 1, GTC, REDUCE_ONLY));
     let id = storage::load_buy_orders(&mut ctx, BOB, M1).unwrap()[0].order_id;
     assert!(pos(&mut ctx, BOB, M1).liq_quarantined, "resting order");
     ok(&mut ctx, BOB, &cancelOrderCall { orderId: id.into(), marketId: M1 }.abi_encode());
@@ -289,8 +290,8 @@ fn save_position_clears_the_flag_when_the_life_ends() {
     storage::quarantine_position(&mut ctx, BOB, M1).unwrap();
     let g0 = pos(&mut ctx, BOB, M1).generation;
 
-    // A full close, by a real fill.
-    trade(&mut ctx, M1, BOB, ALICE, BUY, 10);
+    // A full close, by a real fill (reduce-only: A1).
+    trade_reduce_only(&mut ctx, M1, BOB, ALICE, BUY, 10);
     let p = pos(&mut ctx, BOB, M1);
     assert_eq!((p.amount, p.liq_quarantined, p.generation), (0, false, g0 + 1), "close");
 
@@ -298,7 +299,9 @@ fn save_position_clears_the_flag_when_the_life_ends() {
     bob_short_10(&mut ctx, M1);
     assert!(!pos(&mut ctx, BOB, M1).liq_quarantined, "a reopened position starts clean");
 
-    // A flip, through `save_position` directly: short 10 → long 5.
+    // A flip, through `save_position` directly: short 10 → long 5. (No trading route flips a
+    // quarantined position any more — it trades reduce-only, A1 — but `save_position` clears the
+    // flag on any life end whoever writes it.)
     storage::quarantine_position(&mut ctx, BOB, M1).unwrap();
     let g1 = pos(&mut ctx, BOB, M1).generation;
     set_amount(&mut ctx, BOB, M1, 5);
