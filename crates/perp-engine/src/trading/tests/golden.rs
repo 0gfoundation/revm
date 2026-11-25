@@ -493,6 +493,15 @@ const NEW_ADMIN: Address = address!("6666666666666666666666666666666666666666");
 /// stamps. `BusinessSnapshot` UNCHANGED. Prior value
 /// 0xfdf928b54c849a832e948e32d20b951490ebdc33c54c38254a13f10351a147d4 (39, P3 flip).
 ///
+/// RE-PIN for T1 (overflow never halts) + `BLOCK_COMMITMENT_VERSION` 39→40: the perp wallet, `Σ
+/// pos.margin` and the lifetime realized PnL are `i128`, the fee total and the insurance fund
+/// `u128`, all encoded compactly (a plain msgpack int while the value fits 64 bits). No value this
+/// scenario writes leaves 64 bits, so its write set is byte-identical — VERIFIED: at 39 the whole
+/// series (umi 4728248d..ae934895) reproduced the previous pin. Only the version byte moves it.
+/// `BusinessSnapshot` UNCHANGED (its fields keep their widths; `take_snapshot` converts the
+/// widened view returns with `try_from`). Prior value
+/// 0x1cfcca6b4e4814a503025dbcc2f028bd3ea062a2c77aff758f6013b69548463f (39, Q2).
+///
 /// Prior values 0x7deaa0263925b95e203cf08b43fbf93b34f7af725d19933d6e72510cd6c86637 (39, P1
 /// margin type), 0xafd826451ed6c8e356b03def92beb67c4e2431333141b39bfc21aeef4f057b48 (39, P0
 /// maintenance-rate column), 0x37a18141947ba3bb4fe923fe0e05a07d4dc0a8d1987096250991ed7d0f3f79de (38,
@@ -512,7 +521,7 @@ const NEW_ADMIN: Address = address!("6666666666666666666666666666666666666666");
 /// 0xe533ca6b378b7819b0f45def0fe712a6c8449805cb09888d0466cfd8b33e0e20,
 /// 0xd1c1019a950f855852ea7ee35373c88a48cba0679de161c5e5f0ae5787c1c765.
 pub(crate) const GOLDEN_COMMITMENT: B256 =
-    b256!("0x1cfcca6b4e4814a503025dbcc2f028bd3ea062a2c77aff758f6013b69548463f");
+    b256!("0x82701ef4f641dbe74a0636b49750311bc079985e3bf281b4733ff99c5f8e54e9");
 
 /// Business end-state read back through view calls after the scenario.
 /// Pins semantics independently of the commitment hash construction.

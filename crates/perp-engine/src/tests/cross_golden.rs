@@ -101,8 +101,16 @@ const fn px(dollars: u64) -> u64 {
 /// every "xleg" value's bytes change and nothing else does — VERIFIED: with the "xleg" keys kept
 /// out of the block delta the scenario still reproduces 0x9c7be213…4132. `CrossSnapshot`
 /// UNCHANGED. Previous pin 0x3c401b0086975d55a76f24c4bdea8fb637fb5114c93b7ff9cc1a56bedb5173b9.
+///
+/// RE-PIN for T1 (overflow never halts) + `BLOCK_COMMITMENT_VERSION` 39→40: the perp wallet, `Σ
+/// pos.margin` and the lifetime realized PnL are `i128`, the fee total and the insurance fund
+/// `u128`, all encoded compactly (a plain msgpack int while the value fits 64 bits). No value this
+/// scenario writes leaves 64 bits, so its write set is byte-identical — VERIFIED: at 39 the whole
+/// series (umi 4728248d..ae934895) reproduced the previous pin. Only the version byte moves it.
+/// `CrossSnapshot` UNCHANGED. Previous pin
+/// 0x60470df0b8c7f002d65d94138759b0bba11c791b1446a49ab64e8e2714504b3f (39, P4 review).
 pub(crate) const CROSS_GOLDEN_COMMITMENT: B256 =
-    b256!("0x60470df0b8c7f002d65d94138759b0bba11c791b1446a49ab64e8e2714504b3f");
+    b256!("0xa2f30baea593d32ea366830b62f3ece182451573a66cd6a963b0e5c1124e88eb");
 
 /// The business end state, read back through the views (and the liquidation flag, which no view
 /// reports, from the account record). Pins cross margin's semantics independently of the hash.

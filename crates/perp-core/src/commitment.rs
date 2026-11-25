@@ -509,7 +509,30 @@ use primitives::{B256, U256};
 //     signed message's timestamp) and the mid-price samples' stamps. Isolated pin re-pinned
 //     0xfdf928b5…47d4 → 0x1cfcca6b…463f; the CROSS pin 0x60470df0…4b3f is unchanged.
 //     BusinessSnapshot UNCHANGED.
-pub const BLOCK_COMMITMENT_VERSION: u8 = 39;
+// ── 40 ───────────────────────────────────────────────────────────────────────────────────
+// T1 — overflow never halts (owner rule 2026-11-24: an arithmetic overflow may only fail its own
+// tx, never halt the chain, wrap silently or leave a partial perp write). The aggregates that sat
+// on paths which cannot refuse are WIDENED so their arithmetic has no failure path:
+//   * LAYOUT: `UserAccount` "PB" (`perp_wallet_balance`) and "PM" (`total_position_margin`) and
+//     `PerpPosition` "cr" (`cumulative_realized_pnl`) are `i128`; the per-market fee total and the
+//     insurance fund blobs are `u128`. All five encode COMPACTLY (`as_bin::compact_i128` /
+//     `compact_u128`, `codec::encode_compact_u128`): a plain msgpack int while the value fits 64
+//     bits — byte-identical to the old `i64` / `u64` encoding — and rmp's 16-byte `bin` past it.
+//   * EXECUTION, at the extremes only (> 9.2e12 USD): the `W + Σ` headers (the end-of-call drain,
+//     funding, the maker trial, ADL) are total, so a holder, maker or ADL winner whose header
+//     passes `i64` is settled / filled instead of passed over or cancelled; a close credit lands
+//     exactly (an isolated solvent one saturated at `i64::MAX`, a cross one refused); the fee
+//     sink's credit is uncapped (`credit_perp_total`) while user money-in keeps its `i64::MAX`
+//     ceiling; the clearance fee is no longer waived near a `u64::MAX` fund or an `i64::MIN`
+//     wallet; the realized-PnL, fee-total and fund adds are exact. Five event topic0s move
+//     (`AccountBalanceChanged`, `PositionChanged`, `InsuranceFundChanged`,
+//     `CrossLiquidationStarted` / `Ended`); logs are not committed.
+// No value either golden writes leaves 64 bits, so the in-range write set did not move —
+// VERIFIED: at 39 both goldens reproduced their pins (0x1cfcca6b…463f, 0x60470df0…4b3f)
+// through the whole series (umi 4728248d..ae934895). Only this byte moves them: isolated pin
+// re-pinned 0x1cfcca6b…463f → 0x82701ef4…54e9, CROSS pin 0x60470df0…4b3f → 0xa2f30bae…88eb.
+// BusinessSnapshot and CrossSnapshot UNCHANGED. CHAIN change: a coordinated wipe on deploy.
+pub const BLOCK_COMMITMENT_VERSION: u8 = 40;
 
 /// Computes the per-BLOCK off-trie commitment over the block's NET delta (catalog #16d).
 ///
