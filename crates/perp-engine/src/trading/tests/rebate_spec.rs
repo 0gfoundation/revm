@@ -267,7 +267,7 @@ fn snap(ctx: &mut TestCtx) -> Snap {
         .collect();
     Snap {
         rows,
-        fee_total: storage::load_market_fee_total(ctx, MARKET_ID).unwrap(),
+        fee_total: u64::try_from(storage::load_market_fee_total(ctx, MARKET_ID).unwrap()).unwrap(),
         insurance: storage::load_insurance_fund(ctx).unwrap(),
     }
 }
@@ -525,7 +525,7 @@ fn get_rates(ctx: &mut TestCtx, user: Address) -> (i64, u64) {
 
 fn get_fee_total(ctx: &mut TestCtx) -> u64 {
     let out = view(ctx, &getMarketFeeTotalCall { marketId: MARKET_ID }.abi_encode());
-    getMarketFeeTotalCall::abi_decode_returns(&out.bytes).unwrap()
+    u64::try_from(getMarketFeeTotalCall::abi_decode_returns(&out.bytes).unwrap()).unwrap()
 }
 
 /// A resting order that crossed nothing.

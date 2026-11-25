@@ -237,7 +237,7 @@ fn admin_wallet(ctx: &mut TestCtx) -> i64 {
 }
 
 fn fee_total(ctx: &mut TestCtx) -> u64 {
-    storage::load_market_fee_total(ctx, MARKET_ID).unwrap()
+    u64::try_from(storage::load_market_fee_total(ctx, MARKET_ID).unwrap()).unwrap()
 }
 
 fn wallet(ctx: &mut TestCtx, user: Address) -> i64 {

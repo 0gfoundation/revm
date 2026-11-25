@@ -608,7 +608,12 @@ sol! {
         /// Query total trading fees collected for one market, NET of maker rebates: it rises by
         /// `Σ (Trade.takerFee + Trade.makerFee)` per match, exactly the fee recipient's intake,
         /// and never falls.
-        function getMarketFeeTotal(uint64 marketId) external view returns (uint64 totalFee);
+        ///
+        /// ⚠️ ABI CHANGE (overflow → tx fails, never halt; T1): `uint128` (was `uint64`). The
+        /// stored total is a `u128` added to exactly. As a `u64` its `checked_add` could refuse
+        /// after the match's writes, a liquidation's book leg inside the sweep included. The
+        /// selector and, for every value that fits `uint64`, the return word are unchanged.
+        function getMarketFeeTotal(uint64 marketId) external view returns (uint128 totalFee);
         /// Set the maker-rebate bound `R`, in ppm: the most negative maker rate `setUserFeeRates`
         /// accepts is `−R`. Admin only; `R ≤ 10_000` (1%). Default 0 = rebates disabled.
         ///

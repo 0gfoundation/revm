@@ -2802,6 +2802,37 @@ fn market_fee_total_tracks_collected_maker_and_taker_fees() {
     assert_eq!(wallet(&mut ctx, ADMIN), expected_total);
 }
 
+/// The fee total is a `u128` added to EXACTLY. A match whose fees take it past `u64::MAX`
+/// settles, and `getMarketFeeTotal` (`uint128`) reports the exact sum. Both of the total's write
+/// paths run here: the maker fee through the match flush's `FeeCredit` replay, the taker fee
+/// through `credit_fee_recipient`. As a `u64` `checked_add` ("fee total overflow") this match was
+/// refused after its writes.
+#[test]
+fn a_market_fee_total_past_u64_is_exact_and_the_match_settles() {
+    let mut ctx = make_ctx();
+    setup(&mut ctx);
+    for (user, maker_fee_ppm, taker_fee_ppm) in [(ALICE, 0, 10_000), (BOB, 20_000, 0)] {
+        storage::save_user_fee_rates(&mut ctx, user, UserFeeRates { maker_fee_ppm, taker_fee_ppm })
+            .unwrap();
+    }
+    // The total one unit short of `u64::MAX + 1`, so any fee takes it past `u64`.
+    storage::add_market_fee_total(&mut ctx, MARKET_ID, u64::MAX).unwrap();
+
+    place(&mut ctx, BOB, 1, PRICE, QTY, 0, 0);
+    place(&mut ctx, ALICE, 0, PRICE, QTY, 0, 0);
+
+    let fees = FILL_VALUE * 100 / 10_000 + FILL_VALUE * 200 / 10_000;
+    let ret = run_get_market_fee_total(
+        &getMarketFeeTotalCall { marketId: MARKET_ID }.abi_encode(),
+        &mut ctx,
+    )
+    .unwrap();
+    let total = getMarketFeeTotalCall::abi_decode_returns(&ret).unwrap();
+    assert_eq!(total, u128::from(u64::MAX) + u128::from(fees), "past u64::MAX, exactly");
+    assert_eq!(wallet(&mut ctx, ADMIN), fees, "the fee recipient is credited as ever");
+    assert_eq!(pos(&mut ctx, ALICE).amount, i64::try_from(QTY).unwrap(), "the match settled");
+}
+
 // ── Fee funding: charged from the margin the fill funds, never escrowed at placement ────────
 // One test per path of `fee_from_margin = min(fee, opening_margin)`.
 

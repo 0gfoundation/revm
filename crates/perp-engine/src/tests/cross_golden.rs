@@ -500,7 +500,10 @@ fn take_snapshot(ctx: &mut TestCtx) -> CrossSnapshot {
         insurance_fund: view(ctx, &getInsuranceFundCall {}),
         admin_wallet: view(ctx, &getAccountCall { user: ADMIN }).totalCrossWalletBalance,
         marks: MARKETS.map(|m| view(ctx, &getMarkPriceCall { marketId: m })),
-        market_fee_totals: MARKETS.map(|m| view(ctx, &getMarketFeeTotalCall { marketId: m })),
+        // `uint128` on the wire since T1; the snapshot keeps its `u64` shape (it pins business
+        // semantics, which the widening does not change), so a total past `u64` fails loudly here.
+        market_fee_totals: MARKETS
+            .map(|m| u64::try_from(view(ctx, &getMarketFeeTotalCall { marketId: m })).unwrap()),
         m1_funding: (funding.fundingRate, funding.nextFundingTime),
     }
 }

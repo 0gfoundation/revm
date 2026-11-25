@@ -35,7 +35,7 @@ use keys::{
 
 // Canonical codec + block commitment live in `perp_core`; re-exported so in-crate callers
 // (and the bench harness) keep their `storage::encode`-style paths.
-pub use perp_core::codec::{encode, decode, pack_level, unpack_level, unpack_order_ids, LevelBlob};
+pub use perp_core::codec::{encode, encode_compact_u128, decode, pack_level, unpack_level, unpack_order_ids, LevelBlob};
 pub use perp_core::commitment::{compute_block_commitment, BLOCK_COMMITMENT_VERSION};
 
 /// Test-only instrumentation wrapped around the single off-trie blob read/write choke
@@ -1091,10 +1091,12 @@ pub fn save_max_maker_rebate<H: PerpHost>(context: &mut H, ppm: u64) -> Result<(
     store_blob(context, max_maker_rebate_key(), &buf)
 }
 
+/// The per-market fee total (`getMarketFeeTotal`): a `u128`, read from either compact form (see
+/// [`add_market_fee_total`]).
 pub fn load_market_fee_total<H: PerpHost>(
     context: &mut H,
     market_id: u64,
-) -> Result<u64, PerpError> {
+) -> Result<u128, PerpError> {
     // Byte tier (the write side `add_market_fee_total` already uses store_blob) — off the Struct tier.
     let buf = load_blob(context, market_fee_total_key(market_id))?;
     if buf.is_empty() {
@@ -1103,6 +1105,15 @@ pub fn load_market_fee_total<H: PerpHost>(
     decode(&buf)
 }
 
+/// Adds `amount` to the market's fee total, EXACTLY: the total is a `u128`, so this cannot fail
+/// (beyond the storage layer). It runs after writes on both of its paths: `credit_fee_recipient`
+/// in `finalize_apply`, and the match flush's `FeeCredit` replay, which also runs on a
+/// liquidation's book leg inside the sweep. As a `u64` `checked_add` ("fee total overflow") it was
+/// an `Err` after writes there. It only ever grows, by at most `u64::MAX` per credit, so `2^128`
+/// needs `2^64` credits.
+///
+/// Encoded with [`encode_compact_u128`]: byte-identical to the former `u64` blob
+/// while the total fits a `u64`.
 pub fn add_market_fee_total<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -1111,10 +1122,8 @@ pub fn add_market_fee_total<H: PerpHost>(
     if amount == 0 {
         return Ok(());
     }
-    let total = load_market_fee_total(context, market_id)?
-        .checked_add(amount)
-        .ok_or_else(|| perp_err("fee total overflow"))?;
-    let buf = encode(&total)?;
+    let total = load_market_fee_total(context, market_id)? + u128::from(amount);
+    let buf = encode_compact_u128(total)?;
     store_blob(context, market_fee_total_key(market_id), &buf)
 }
 

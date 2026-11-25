@@ -76,7 +76,7 @@ pub fn run_get_open_orders<H: PerpHost>(
     )))
 }
 
-/// `getMarketFeeTotal(uint64 marketId) returns (uint64 totalFee)`
+/// `getMarketFeeTotal(uint64 marketId) returns (uint128 totalFee)`
 pub fn run_get_market_fee_total<H: PerpHost>(
     input_bytes: &[u8],
     context: &mut H,
