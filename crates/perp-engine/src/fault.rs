@@ -79,7 +79,9 @@ pub(crate) fn check() -> Result<(), PerpError> {
 
 /// Every write site in `storage.rs` carries its failpoint: a mutator call on the typed store, or a
 /// host write, with no `after_write` hook before the function's next write or its end is a site a
-/// fault sweep cannot reach. Compiled with or without the feature (it reads the source).
+/// fault sweep cannot reach. "Next write" skips only an exclusive branch's (past an `} else`, or a
+/// sibling `match` arm), so a fast path's dropped hook is not masked by its fallback's. Compiled
+/// with or without the feature (it reads the source).
 #[cfg(test)]
 mod hook_coverage {
     #[test]
@@ -87,6 +89,12 @@ mod hook_coverage {
         let src = include_str!("storage.rs");
         // Call-scoped scratch, not perp state: never in the delta (a rollback clears it).
         const NOT_STATE: [&str; 1] = ["cross_health_memo_mut("];
+        // The typed store's narrow field mutators. Their names fit no prefix rule (only
+        // `account_totals_mut` ends in `_mut`), so they are matched by name and by their `_set`
+        // shape, and each must be FOUND as a write site below: a rename that escapes both rules
+        // fails the scan instead of silently dropping its sites from it.
+        const FIELD_WRITES: [&str; 4] =
+            ["account_set_nonce", "account_totals_mut", "position_set_sides", "cross_legs_set"];
         let lines: Vec<&str> = src.lines().collect();
         let is_write = |l: &str| {
             let typed = l.find("typed_store_mut(context).").map(|at| {
@@ -99,13 +107,17 @@ mod hook_coverage {
                         || name.starts_with("prices_")
                         || name.starts_with("level_")
                         || name.starts_with("orders_")
-                        || name == "flush_batch")
+                        || name == "flush_batch"
+                        || FIELD_WRITES.contains(&name)
+                        || name.contains("_set_")
+                        || name.ends_with("_set"))
             });
             typed == Some(true)
                 || l.contains("context.perp_store(")
                 || l.contains("context.perp_store_sticky(")
                 || l.contains("context.set_external_balance(")
         };
+        let indent = |s: &str| s.len() - s.trim_start().len();
         let mut sites = 0;
         let mut missing = Vec::new();
         for (i, l) in lines.iter().enumerate() {
@@ -113,19 +125,42 @@ mod hook_coverage {
                 continue;
             }
             sites += 1;
-            let hooked = lines[i..]
-                .iter()
-                .take(12)
-                .take_while(|n| {
-                    let n = n.trim_start();
-                    !n.starts_with("pub fn ") && !n.starts_with("fn ")
-                })
-                .any(|n| n.contains("crate::fault::after_write"));
+            // The hook must come before the function ends and before any other write — except
+            // one in an exclusive branch: past an `} else` (where only a hook after the whole
+            // if/else covers this write, not the else branch's own) or in a sibling match arm.
+            let mut hooked = false;
+            let mut else_at: Option<usize> = None;
+            for n in lines[i + 1..].iter().take(11) {
+                let t = n.trim_start();
+                if t.starts_with("pub fn ") || t.starts_with("fn ") {
+                    break;
+                }
+                if n.contains("crate::fault::after_write") {
+                    if else_at.is_none_or(|e| indent(n) <= e) {
+                        hooked = true;
+                        break;
+                    }
+                } else if t.starts_with("} else") {
+                    else_at = Some(indent(n));
+                } else if is_write(n) {
+                    let sibling_arm = l.contains("=>") && n.contains("=>");
+                    if else_at.is_none() && !sibling_arm {
+                        break; // another write first: this one has no failpoint of its own
+                    }
+                }
+            }
             if !hooked {
                 missing.push(format!("storage.rs:{}: {}", i + 1, l.trim()));
             }
         }
         assert!(sites > 40, "the scan found only {sites} write sites — did the pattern rot?");
+        for name in FIELD_WRITES {
+            let call = format!("typed_store_mut(context).{name}(");
+            assert!(
+                lines.iter().any(|l| l.contains(&call) && is_write(l)),
+                "no write site of the field mutator `{name}` in storage.rs — renamed?"
+            );
+        }
         assert!(missing.is_empty(), "write sites without a failpoint:\n{}", missing.join("\n"));
     }
 }
