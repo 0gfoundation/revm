@@ -26,6 +26,8 @@ serde.workspace = true
 # Engine tests drive the real revm Journal through the blanket ContextTr host impl.
 context.workspace = true
 database = { workspace = true, features = ["std"] }
+# `AccountInfo` / `Bytecode` for the perf harness's committed-store `Database` (tests/tx_frame.rs).
+state = { workspace = true, features = ["std"] }
 rstest.workspace = true
 blake3 = { workspace = true, features = ["std"] }
 

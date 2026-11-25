@@ -521,37 +521,86 @@ fn order_matched(ctx: &mut BenchCtx, oid: &[u8; 32]) -> bool {
     }
 }
 
+/// Times ONE engine op, optionally framed like a real transaction — the T3 A/B `--tx` mode.
+///
+/// Framed (`tx_framed`), the op runs exactly as the revm handler runs a precompile call: the
+/// frame's journal checkpoint, the op, commit on success / revert on a reject (`ok` false), then
+/// the transaction boundary (`commit_tx`). ALL of it is inside the timed region, so a cost that
+/// moves from write time to the tx boundary (T3's undo-log release) is measured, not hidden.
+///
+/// A hard failure (`Err` through the envelope: Fatal / OOG) is reverted and committed like a
+/// reject. On chain a Fatal aborts the tx (`discard_tx`), but before T3 that asserts on any perp
+/// write and the replay never produces one, so the bench treats it as a revert.
+///
+/// Unframed (`tx_framed = false`) times the bare op exactly as before.
+#[inline(always)]
+fn timed_op<CTX: ContextTr, R>(
+    ctx: &mut CTX,
+    tx_framed: bool,
+    op: impl FnOnce(&mut CTX) -> R,
+    ok: impl FnOnce(&R) -> bool,
+) -> (u64, R) {
+    let t0 = Instant::now();
+    let r = if tx_framed {
+        let cp = ctx.journal_mut().checkpoint();
+        let r = op(ctx);
+        if ok(&r) {
+            ctx.journal_mut().checkpoint_commit();
+        } else {
+            ctx.journal_mut().checkpoint_revert(cp);
+        }
+        ctx.journal_mut().commit_tx();
+        r
+    } else {
+        op(ctx)
+    };
+    (t0.elapsed().as_nanos() as u64, r)
+}
+
+/// Whether an envelope call succeeded (neither a revert nor a hard failure).
+fn envelope_ok(r: &crate::PrecompileResult) -> bool {
+    matches!(r, Ok(o) if !o.reverted)
+}
+
 /// Time a place either directly (engine fn) or through the full precompile envelope
-/// (`run_perp_dex_call`: selector dispatch + gas + calldata + revert-encoding). Returns
-/// (ns, Some(order_id) if accepted / None if rejected).
-fn timed_place(ctx: &mut BenchCtx, u: Address, input: &[u8], via_envelope: bool) -> (u64, Option<[u8; 32]>) {
+/// (`run_perp_dex_call`: selector dispatch + gas + calldata + revert-encoding), optionally
+/// tx-framed ([`timed_op`]). Returns (ns, Some(order_id) if accepted / None if rejected).
+fn timed_place(
+    ctx: &mut BenchCtx, u: Address, input: &[u8], via_envelope: bool, tx_framed: bool,
+) -> (u64, Option<[u8; 32]>) {
     if via_envelope {
-        let t0 = Instant::now();
-        let res = crate::perp_dex::run_perp_dex_call(input, u64::MAX, u, U256::ZERO, false, ctx);
-        let dt = t0.elapsed().as_nanos() as u64;
+        let (dt, res) = timed_op(
+            ctx,
+            tx_framed,
+            |ctx| crate::perp_dex::run_perp_dex_call(input, u64::MAX, u, U256::ZERO, false, ctx),
+            envelope_ok,
+        );
         let oid = match res {
             Ok(o) if !o.reverted => o.bytes.get(..32).and_then(|s| s.try_into().ok()),
             _ => None,
         };
         (dt, oid)
     } else {
-        let t0 = Instant::now();
-        let res = run_place_order(input, u, ctx);
-        let dt = t0.elapsed().as_nanos() as u64;
+        let (dt, res) =
+            timed_op(ctx, tx_framed, |ctx| run_place_order(input, u, ctx), Result::is_ok);
         (dt, res.ok().map(|r| r[..32].try_into().unwrap()))
     }
 }
-fn timed_cancel(ctx: &mut BenchCtx, u: Address, input: &[u8], via_envelope: bool) -> (u64, bool) {
+fn timed_cancel(
+    ctx: &mut BenchCtx, u: Address, input: &[u8], via_envelope: bool, tx_framed: bool,
+) -> (u64, bool) {
     if via_envelope {
-        let t0 = Instant::now();
-        let res = crate::perp_dex::run_perp_dex_call(input, u64::MAX, u, U256::ZERO, false, ctx);
-        let dt = t0.elapsed().as_nanos() as u64;
-        (dt, matches!(res, Ok(ref o) if !o.reverted))
+        let (dt, res) = timed_op(
+            ctx,
+            tx_framed,
+            |ctx| crate::perp_dex::run_perp_dex_call(input, u64::MAX, u, U256::ZERO, false, ctx),
+            envelope_ok,
+        );
+        (dt, envelope_ok(&res))
     } else {
-        let t0 = Instant::now();
-        let ok = run_cancel_order(input, u, ctx).is_ok();
-        let dt = t0.elapsed().as_nanos() as u64;
-        (dt, ok)
+        let (dt, res) =
+            timed_op(ctx, tx_framed, |ctx| run_cancel_order(input, u, ctx), Result::is_ok);
+        (dt, res.is_ok())
     }
 }
 
@@ -563,6 +612,17 @@ fn pct(sorted: &[u64], q: f64) -> u64 {
 
 /// Replay book0 + the first `max_ops` window ops; return a per-op-type exec-time report.
 pub fn faithful_replay(book0_path: &str, ops_path: &str, max_ops: usize, via_envelope: bool) -> String {
+    faithful_replay_framed(book0_path, ops_path, max_ops, via_envelope, false)
+}
+
+/// [`faithful_replay`], with every timed op optionally tx-framed (see [`timed_op`]).
+pub fn faithful_replay_framed(
+    book0_path: &str,
+    ops_path: &str,
+    max_ops: usize,
+    via_envelope: bool,
+    tx_framed: bool,
+) -> String {
     let mut ctx = hl_ctx_faithful();
     let mut funded: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let user = user_addr;
@@ -645,7 +705,7 @@ pub fn faithful_replay(book0_path: &str, ops_path: &str, max_ops: usize, via_env
                 if prof_on {
                     crate::perp_dex::prof::clear();
                 }
-                let (dt, outcome) = timed_place(&mut ctx, u, &input, via_envelope);
+                let (dt, outcome) = timed_place(&mut ctx, u, &input, via_envelope, tx_framed);
                 let snap = if prof_on { Some(crate::perp_dex::prof::snapshot()) } else { None };
                 match outcome {
                     None => t.get_mut("place_reject").unwrap().push(dt),
@@ -673,7 +733,7 @@ pub fn faithful_replay(book0_path: &str, ops_path: &str, max_ops: usize, via_env
                 if prof_on {
                     crate::perp_dex::prof::clear();
                 }
-                let (dt, hit) = timed_cancel(&mut ctx, u, &cin, via_envelope);
+                let (dt, hit) = timed_cancel(&mut ctx, u, &cin, via_envelope, tx_framed);
                 if hit {
                     t.get_mut("cancel_hit").unwrap().push(dt);
                     if prof_on {
@@ -891,21 +951,23 @@ std::thread_local! {
 }
 
 fn timed_place_g<CTX: ContextTr>(
-    ctx: &mut CTX, u: Address, input: &[u8], via_envelope: bool,
+    ctx: &mut CTX, u: Address, input: &[u8], via_envelope: bool, tx_framed: bool,
 ) -> (u64, Option<[u8; 32]>) {
     if via_envelope {
-        let t0 = Instant::now();
-        let res = crate::perp_dex::run_perp_dex_call(input, u64::MAX, u, U256::ZERO, false, ctx);
-        let dt = t0.elapsed().as_nanos() as u64;
+        let (dt, res) = timed_op(
+            ctx,
+            tx_framed,
+            |ctx| crate::perp_dex::run_perp_dex_call(input, u64::MAX, u, U256::ZERO, false, ctx),
+            envelope_ok,
+        );
         let oid = match res {
             Ok(o) if !o.reverted => o.bytes.get(..32).and_then(|s| s.try_into().ok()),
             _ => None,
         };
         (dt, oid)
     } else {
-        let t0 = Instant::now();
-        let res = run_place_order(input, u, ctx);
-        let dt = t0.elapsed().as_nanos() as u64;
+        let (dt, res) =
+            timed_op(ctx, tx_framed, |ctx| run_place_order(input, u, ctx), Result::is_ok);
         match res {
             Ok(r) => (dt, Some(r[..32].try_into().unwrap())),
             Err(e) => {
@@ -918,18 +980,20 @@ fn timed_place_g<CTX: ContextTr>(
     }
 }
 fn timed_cancel_g<CTX: ContextTr>(
-    ctx: &mut CTX, u: Address, input: &[u8], via_envelope: bool,
+    ctx: &mut CTX, u: Address, input: &[u8], via_envelope: bool, tx_framed: bool,
 ) -> (u64, bool) {
     if via_envelope {
-        let t0 = Instant::now();
-        let res = crate::perp_dex::run_perp_dex_call(input, u64::MAX, u, U256::ZERO, false, ctx);
-        let dt = t0.elapsed().as_nanos() as u64;
-        (dt, matches!(res, Ok(ref o) if !o.reverted))
+        let (dt, res) = timed_op(
+            ctx,
+            tx_framed,
+            |ctx| crate::perp_dex::run_perp_dex_call(input, u64::MAX, u, U256::ZERO, false, ctx),
+            envelope_ok,
+        );
+        (dt, envelope_ok(&res))
     } else {
-        let t0 = Instant::now();
-        let ok = run_cancel_order(input, u, ctx).is_ok();
-        let dt = t0.elapsed().as_nanos() as u64;
-        (dt, ok)
+        let (dt, res) =
+            timed_op(ctx, tx_framed, |ctx| run_cancel_order(input, u, ctx), Result::is_ok);
+        (dt, res.is_ok())
     }
 }
 
@@ -1003,6 +1067,10 @@ pub struct HlReplayOpts {
     pub via_envelope: bool,
     /// Simulated block size in rows; 0 = no block boundaries (one giant block, warm store).
     pub block_rows: usize,
+    /// `--tx`: frame every engine call like a real transaction — checkpoint, call, commit/revert,
+    /// `commit_tx` — inside the timed region ([`timed_op`]); the untimed setup writes (funding,
+    /// book0 seeding) get their own tx boundary. The T3 A/B gate runs in this mode.
+    pub tx_framed: bool,
 }
 
 #[derive(Default)]
@@ -1059,11 +1127,16 @@ fn exec_window_op(
     funded: &mut std::collections::HashSet<u64>,
     t: &mut HashMap<&'static str, Vec<u64>>,
     via_envelope: bool,
+    tx_framed: bool,
 ) -> u32 {
     macro_rules! ensure {
         ($u:expr) => {
             if funded.insert($u) {
                 fund_g(ctx, user_addr($u), FAITHFUL_WALLET);
+                if tx_framed {
+                    // The funding write is its own (untimed) transaction.
+                    ctx.journal_mut().commit_tx();
+                }
             }
         };
     }
@@ -1074,7 +1147,7 @@ fn exec_window_op(
                      oid: &str, cloid: &str,
                      k_match: &'static str, k_rest: &'static str, k_rej: &'static str| {
         let input = place_input(side, praw, qty, ot, tif);
-        let (dt, outcome) = timed_place_g(ctx, user_addr(uidx), &input, via_envelope);
+        let (dt, outcome) = timed_place_g(ctx, user_addr(uidx), &input, via_envelope, tx_framed);
         match outcome {
             None => t.get_mut(k_rej).unwrap().push(dt),
             Some(engine_oid) => {
@@ -1107,7 +1180,7 @@ fn exec_window_op(
         let mapped = target.is_some();
         let oid = target.unwrap_or([0x55u8; 32]); // never-seen id → genuine miss path
         let cin = cancel_input(oid);
-        let (dt, ok) = timed_cancel_g(ctx, user_addr(uidx), &cin, via_envelope);
+        let (dt, ok) = timed_cancel_g(ctx, user_addr(uidx), &cin, via_envelope, tx_framed);
         let k = if ok { k_hit } else if mapped { k_stale } else { k_miss };
         t.get_mut(k).unwrap().push(dt);
         ok
@@ -1190,6 +1263,10 @@ pub fn hl_window_replay(book0_path: &str, warmup_path: Option<&str>, ops_path: &
             }
             None => b_skip += 1,
         }
+        if o.tx_framed {
+            // Each seed (funding + rest) is its own untimed transaction.
+            ctx.journal_mut().commit_tx();
+        }
     }
     out.push_str(&format!("book0: {b_ok} rested, {b_skip} skipped (shift {shift})\n"));
 
@@ -1203,7 +1280,7 @@ pub fn hl_window_replay(book0_path: &str, warmup_path: Option<&str>, ops_path: &
         for line in w.lines() {
             if line.is_empty() { continue; }
             if let Some(op) = parse_window_op(line) {
-                exec_window_op(&mut ctx, &op, &mut maps, &mut funded, &mut t, o.via_envelope);
+                exec_window_op(&mut ctx, &op, &mut maps, &mut funded, &mut t, o.via_envelope, o.tx_framed);
                 wn += 1;
             }
         }
@@ -1245,7 +1322,7 @@ pub fn hl_window_replay(book0_path: &str, warmup_path: Option<&str>, ops_path: &
     let mut engine_calls: u64 = 0;
     let wall0 = Instant::now();
     for (i, op) in ops.iter().enumerate() {
-        engine_calls += exec_window_op(&mut ctx, op, &mut maps, &mut funded, &mut t, o.via_envelope) as u64;
+        engine_calls += exec_window_op(&mut ctx, op, &mut maps, &mut funded, &mut t, o.via_envelope, o.tx_framed) as u64;
         if o.block_rows > 0 && (i + 1) % o.block_rows == 0 {
             blocks.push(simulate_block_boundary(&mut ctx, &mut prev_c));
         }
@@ -1266,10 +1343,11 @@ pub fn hl_window_replay(book0_path: &str, warmup_path: Option<&str>, ops_path: &
 
     // ---- report ----
     out.push_str(&format!(
-        "window: {} rows replayed, {} engine calls, mode {}\n\n",
+        "window: {} rows replayed, {} engine calls, mode {}{}\n\n",
         ops.len(),
         engine_calls,
-        if o.via_envelope { "ENVELOPE" } else { "DIRECT" }
+        if o.via_envelope { "ENVELOPE" } else { "DIRECT" },
+        if o.tx_framed { "+TX" } else { "" }
     ));
     out.push_str("op_type          n         mean_us  p50    p90    p99\n");
     let mut engine_ns: u64 = 0;

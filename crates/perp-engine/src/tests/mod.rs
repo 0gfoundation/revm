@@ -16,3 +16,9 @@ mod cross_golden;
 /// entry point on an `InMemoryHost`, recorded as receipts plus getter reads (`#[ignore]`d tool).
 #[cfg(test)]
 mod fixture_export;
+
+/// The tx-framed perf harness behind the T3 undo-log A/B gate (`perf_tx_*`): every call framed
+/// like the revm handler runs it (checkpoint, call, commit/revert, `commit_tx`), block boundaries
+/// over a committed store.
+#[cfg(test)]
+pub(crate) mod tx_frame;

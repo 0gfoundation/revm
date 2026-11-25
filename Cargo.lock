@@ -3380,6 +3380,7 @@ dependencies = [
  "revm-context-interface",
  "revm-database",
  "revm-primitives",
+ "revm-state",
  "rstest",
  "serde",
 ]

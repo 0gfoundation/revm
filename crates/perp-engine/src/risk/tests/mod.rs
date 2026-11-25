@@ -6185,6 +6185,8 @@ fn an_ewma_markets_basis_cannot_exceed_the_clamp() {
 // behaviour nothing exercised.
 #[cfg(test)]
 mod liquidation_cap;
+/// The tx-framed liquidation-tick bench of the T3 A/B (`perf_tx_update_index_liq`).
+mod perf_tx;
 
 mod algo;
 

@@ -14,6 +14,10 @@
 //!   DIRECT (default)  times `run_place_order` / `run_cancel_order` — the engine itself.
 //!   --envelope        times `run_perp_dex_call` — adds the call shell (selector dispatch,
 //!                     gas table, depth gate, revert encoding).
+//!
+//! Every timed call is one transaction: `InMemoryHost::commit_tx` runs after it INSIDE the timed
+//! region (both modes), so a per-tx cost (T3's undo-log release) is measured. The untimed setup
+//! writes (funding, book0 seeding) each get their own tx boundary.
 //!   --block-rows N    simulates a block boundary every N rows: `InMemoryHost::end_block`
 //!                     (delta harvest + canonical merge + live-store reset) plus the
 //!                     chained commitment fold, both timed. NOTE: unlike the journal-host
@@ -146,6 +150,7 @@ fn timed_place(
     if envelope {
         let t0 = Instant::now();
         let res = run_perp_dex_call(input, u64::MAX, u, U256::ZERO, false, host);
+        host.commit_tx();
         let dt = t0.elapsed().as_nanos() as u64;
         let oid = match res {
             Ok(o) if !o.reverted => o.bytes.get(..32).and_then(|s| s.try_into().ok()),
@@ -155,6 +160,7 @@ fn timed_place(
     } else {
         let t0 = Instant::now();
         let res = run_place_order(input, u, host);
+        host.commit_tx();
         let dt = t0.elapsed().as_nanos() as u64;
         match res {
             Ok(r) => (dt, Some(r[..32].try_into().unwrap())),
@@ -170,11 +176,13 @@ fn timed_cancel(host: &mut InMemoryHost, u: Address, input: &[u8], envelope: boo
     if envelope {
         let t0 = Instant::now();
         let res = run_perp_dex_call(input, u64::MAX, u, U256::ZERO, false, host);
+        host.commit_tx();
         let dt = t0.elapsed().as_nanos() as u64;
         (dt, matches!(res, Ok(ref o) if !o.reverted))
     } else {
         let t0 = Instant::now();
         let ok = run_cancel_order(input, u, host).is_ok();
+        host.commit_tx();
         let dt = t0.elapsed().as_nanos() as u64;
         (dt, ok)
     }
@@ -253,6 +261,8 @@ impl Replayer {
             let mut acc = storage::load_account(&mut self.host, u).unwrap();
             acc.credit_perp(WALLET).unwrap();
             storage::save_account(&mut self.host, u, acc, AccountUpdateReason::Adjustment).unwrap();
+            // The funding write is its own (untimed) transaction.
+            self.host.commit_tx();
         }
     }
 
@@ -419,6 +429,7 @@ fn main() {
             }
             Err(_) => b_skip += 1,
         }
+        r.host.commit_tx();
     }
     println!("book0: {b_ok} rested, {b_skip} skipped (shift {shift})");
 

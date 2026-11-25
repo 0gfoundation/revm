@@ -1,7 +1,11 @@
 use super::*;
 use crate::{
-    interface::IPerpDex::{placeOrderSignedCall, updateIndexPriceCall},
+    interface::IPerpDex::{
+        batchCancelOrdersCall, batchPlaceOrdersCall, placeOrderSignedCall, updateIndexPriceCall,
+        OrderPlaced, PlaceItem,
+    },
     risk::run_update_index_price,
+    tests::tx_frame::{self as txf, order_id, TxCtx, TxFramer},
     types::ApiKey,
 };
 use std::time::{Duration, Instant};
@@ -646,4 +650,310 @@ fn perf_blake3_by_size() {
         }
         report(&format!("blake3 over {size} B"), t0.elapsed(), iters);
     }
+}
+
+// ── Tx-framed benches: the T3 undo-log A/B gate ─────────────────────────────────────────────
+//
+// Every call below goes through `run_perp_dex_call` framed exactly like the revm handler runs it
+// (journal checkpoint, call, commit/revert, `commit_tx`) with a block boundary every
+// `PERP_TX_BLOCK` (default 400) calls over a committed store — see `crate::tests::tx_frame`. The
+// `perf_block_*` benches above call handlers directly with no shell, checkpoint or tx boundary,
+// so they cannot see a per-call savepoint or a per-tx undo release; do not gate T3 on them.
+//
+// Gated (median(B)/median(A) <= 1.05): bbo_churn, rest_heavy, mixed, mm_cap_churn. Reported only:
+// batch, signed, and `risk::tests::perf_tx::perf_tx_update_index_liq`.
+//
+// `cargo test -p perp-engine --release --lib perf_tx_ -- --ignored --nocapture --test-threads=1`
+// (`PERP_TX_SMOKE=1` for a ~20x smaller debug smoke run).
+
+/// A tx-perf maker address (clear of the precompile range and the named actors).
+fn tx_maker(i: u64) -> Address {
+    user_addr(0x0001_0000 + i)
+}
+
+/// A [`TxCtx`] with the default market, ALICE and BOB funded `BIG`, every `makers` funded `BIG`,
+/// the setup committed as its own tx and harvested into the committed store — so the timed calls
+/// start from a block start and cold-fill like chain execution does.
+fn tx_world(makers: &[Address]) -> TxCtx {
+    let mut accounts = vec![ALICE, BOB, CAROL, ADMIN];
+    accounts.extend_from_slice(makers);
+    let mut ctx = txf::make_tx_ctx(&accounts);
+    setup_on(&mut ctx);
+    fund_on(&mut ctx, ALICE, BIG);
+    fund_on(&mut ctx, BOB, BIG);
+    for &m in makers {
+        fund_on(&mut ctx, m, BIG);
+    }
+    ctx.journal_mut().commit_tx();
+    txf::end_block(&mut ctx);
+    ctx
+}
+
+fn cancel_input(id: [u8; 32]) -> Vec<u8> {
+    cancelOrderCall { orderId: id.into(), marketId: MARKET_ID }.abi_encode()
+}
+
+/// The ids of the `OrderPlaced` events in `logs`, in emission order.
+fn placed_ids(logs: &[primitives::Log]) -> Vec<[u8; 32]> {
+    logs.iter()
+        .filter(|l| l.data.topics().first() == Some(&OrderPlaced::SIGNATURE_HASH))
+        .map(|l| OrderPlaced::decode_raw_log(l.data.topics(), &l.data.data).unwrap().orderId.0)
+        .collect()
+}
+
+/// `perf_block_bbo_churn`'s workload through the shell: one maker holds a resting bid and ask
+/// (never crossing) and churns place+cancel at exactly those two prices — no match, two levels.
+#[test]
+#[ignore = "T3 A/B tx-framed perf; run with --release --ignored --nocapture"]
+fn perf_tx_bbo_churn() {
+    let rounds = txf::size(10_000, 5); // 4 calls per round
+    let m = tx_maker(1);
+    let mut ctx = tx_world(&[m]);
+    let (bid_px, ask_px) = (PRICE - TICK, PRICE + TICK);
+    let (bid, ask) = (place_input(0, bid_px, QTY, 0, 0), place_input(1, ask_px, QTY, 0, 0));
+    let mut seed = TxFramer::new(0);
+    seed.call_ok(&mut ctx, m, &bid);
+    seed.call_ok(&mut ctx, m, &ask);
+    txf::end_block(&mut ctx);
+
+    let mut f = TxFramer::new(txf::block_calls());
+    for _ in 0..rounds {
+        let (o, _) = f.call_blk(&mut ctx, m, &bid);
+        f.call_blk(&mut ctx, m, &cancel_input(order_id(&o)));
+        let (o, _) = f.call_blk(&mut ctx, m, &ask);
+        f.call_blk(&mut ctx, m, &cancel_input(order_id(&o)));
+    }
+    f.finish(&mut ctx);
+    f.report("bbo_churn (place+cancel @ best bid/ask, no match, 2 levels)");
+}
+
+/// Resting-only flow: 64 makers post GTC buys across an 8-level band below `PRICE` (no asks, so
+/// every buy rests). 120 rounds keep each maker at 120 open orders, inside the 200-order cap that
+/// `perf_block_rest_heavy`'s 500-per-maker shape now trips — so the workload scales by MAKERS.
+#[test]
+#[ignore = "T3 A/B tx-framed perf; run with --release --ignored --nocapture"]
+fn perf_tx_rest_heavy() {
+    const N_LEVELS: u64 = 8;
+    let n_makers = txf::size(64, 4);
+    let rounds: u64 = if txf::smoke() { 6 } else { 120 };
+    let makers: Vec<Address> = (1..=n_makers).map(tx_maker).collect();
+    let mut ctx = tx_world(&makers);
+    let mut f = TxFramer::new(txf::block_calls());
+    for r in 0..rounds {
+        for (mi, &m) in makers.iter().enumerate() {
+            let lvl = (r + mi as u64) % N_LEVELS;
+            f.call_blk(&mut ctx, m, &place_input(0, PRICE - (lvl + 1) * TICK, QTY, 0, 0));
+        }
+    }
+    f.finish(&mut ctx);
+    f.report(&format!("rest_heavy ({n_makers} makers x {rounds} GTC buys over 8 levels, all rest)"));
+}
+
+/// Mixed flow: makers rest bids over 8 levels; every 20 rounds ALICE's IOC sell sweeps exactly the
+/// orders resting on the top two levels (multi-fill match); the deep bids are cancelled FIFO
+/// whenever more than 32 are open. Every account stays far inside the open-order cap.
+#[test]
+#[ignore = "T3 A/B tx-framed perf; run with --release --ignored --nocapture"]
+fn perf_tx_mixed() {
+    const N_MAKERS: u64 = 4;
+    const N_LEVELS: u64 = 8;
+    const SWEEP_EVERY: u64 = 20;
+    const MAX_DEEP: usize = 32;
+    let rounds = txf::size(3_000, 40);
+    let makers: Vec<Address> = (1..=N_MAKERS).map(tx_maker).collect();
+    let mut ctx = tx_world(&makers);
+    let mut f = TxFramer::new(txf::block_calls());
+    // Shallow = levels 0/1 (PRICE-TICK, PRICE-2*TICK): swept. Deep = level >= 2: never crossed by
+    // a sweep limited at PRICE-2*TICK, so they stay open until cancelled.
+    let mut shallow = 0u64;
+    let mut deep: std::collections::VecDeque<([u8; 32], Address)> = Default::default();
+    for r in 0..rounds {
+        for (mi, &m) in makers.iter().enumerate() {
+            let lvl = (r + mi as u64) % N_LEVELS;
+            let (o, _) =
+                f.call_blk(&mut ctx, m, &place_input(0, PRICE - (lvl + 1) * TICK, QTY, 0, 0));
+            if lvl >= 2 {
+                deep.push_back((order_id(&o), m));
+            } else {
+                shallow += 1;
+            }
+        }
+        if r % SWEEP_EVERY == SWEEP_EVERY - 1 && shallow > 0 {
+            // IOC sell for exactly the shallow volume: fills every top-two-level bid, nothing deeper.
+            let (_, logs) = f.call_blk(
+                &mut ctx,
+                ALICE,
+                &place_input(1, PRICE - 2 * TICK, QTY * shallow, 0, 1),
+            );
+            let trades = logs
+                .iter()
+                .filter(|l| l.data.topics().first() == Some(&crate::interface::IPerpDex::Trade::SIGNATURE_HASH))
+                .count() as u64;
+            assert_eq!(trades, shallow, "the sweep must fill exactly the shallow bids");
+            shallow = 0;
+        }
+        while deep.len() > MAX_DEEP {
+            let (id, owner) = deep.pop_front().unwrap();
+            f.call_blk(&mut ctx, owner, &cancel_input(id));
+        }
+    }
+    f.finish(&mut ctx);
+    f.report("mixed (rests + IOC sweeps + FIFO cancels)");
+}
+
+/// One market maker AT the 200-order per-market cap doing cancel-oldest + place-new: every call
+/// edits a 200-entry order list (binary-search remove / partition-point insert) — the list-op
+/// stress that shows whether an undo records the list op or snapshots the list.
+#[test]
+#[ignore = "T3 A/B tx-framed perf; run with --release --ignored --nocapture"]
+fn perf_tx_mm_cap_churn() {
+    use crate::trading::algo::MAX_OPEN_ORDERS_PER_MARKET;
+    const LEVELS: u64 = 50;
+    let cap = MAX_OPEN_ORDERS_PER_MARKET as u64;
+    let rounds = txf::size(10_000, 10); // 2 calls per round
+    let mm = tx_maker(1);
+    let mut ctx = tx_world(&[mm]);
+    let price = |i: u64| PRICE - (1 + i % LEVELS) * TICK;
+    let mut open: std::collections::VecDeque<[u8; 32]> = Default::default();
+    let mut seed = TxFramer::new(0);
+    for i in 0..cap {
+        let (o, _) = seed.call_ok(&mut ctx, mm, &place_input(0, price(i), QTY, 0, 0));
+        open.push_back(order_id(&o));
+    }
+    let (o, _) = seed.call(&mut ctx, mm, &place_input(0, price(0), QTY, 0, 0));
+    assert!(
+        o.reverted && txf::reason(&o).contains("max open orders"),
+        "the maker must sit exactly at the cap"
+    );
+    txf::end_block(&mut ctx);
+
+    let mut f = TxFramer::new(txf::block_calls());
+    for j in 0..rounds {
+        let oldest = open.pop_front().unwrap();
+        f.call_blk(&mut ctx, mm, &cancel_input(oldest));
+        let (o, _) = f.call_blk(&mut ctx, mm, &place_input(0, price(cap + j), QTY, 0, 0));
+        open.push_back(order_id(&o));
+    }
+    f.finish(&mut ctx);
+    f.report("mm_cap_churn (MM at the 200 cap: cancel-oldest + place-new)");
+}
+
+/// batchPlaceOrders of 20 PostOnly buys, then batchCancelOrders of those 20 — the batch
+/// working-set path.
+#[test]
+#[ignore = "T3 A/B tx-framed perf; run with --release --ignored --nocapture"]
+fn perf_tx_batch() {
+    const N: u64 = 20;
+    let rounds = txf::size(1_000, 3); // 2 calls per round
+    let actor = tx_maker(1);
+    let mut ctx = tx_world(&[actor]);
+    let place = batchPlaceOrdersCall {
+        orders: (0..N)
+            .map(|i| PlaceItem {
+                marketId: MARKET_ID,
+                side: 0,
+                price: PRICE - (1 + i) * TICK,
+                quantity: QTY,
+                orderType: 0,
+                tif: 3, // PostOnly
+                clientOrderId: FixedBytes::default(),
+                flags: 0,
+            })
+            .collect(),
+    }
+    .abi_encode();
+    let mut f = TxFramer::new(txf::block_calls());
+    for _ in 0..rounds {
+        let (_, logs) = f.call_blk(&mut ctx, actor, &place);
+        let ids = placed_ids(&logs);
+        assert_eq!(ids.len() as u64, N, "every batch item must rest");
+        let cancel = batchCancelOrdersCall { orderIds: ids.iter().map(|id| (*id).into()).collect() }
+            .abi_encode();
+        f.call_blk(&mut ctx, actor, &cancel);
+    }
+    f.finish(&mut ctx);
+    assert!(
+        storage::load_buy_orders_ref(&mut ctx, actor, MARKET_ID).unwrap().is_empty(),
+        "every batch cancel must have cleared the batch it follows"
+    );
+    f.report("batch (batchPlace 20 + batchCancel 20)");
+}
+
+/// placeOrderSigned (the sticky replay-guard path): ALICE's signed GTC buy fills BOB's resting
+/// sell. Signatures are made outside the timed region. The block clock advances one seen-bucket
+/// width (15 s) per block, so each GC bucket holds one block of signatures and the lazy GC runs —
+/// with a frozen clock `mark_signature_seen`'s O(bucket) repack would drown the call.
+#[test]
+#[ignore = "T3 A/B tx-framed perf; run with --release --ignored --nocapture"]
+fn perf_tx_signed() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use crate::account::signing::{put, write_signed_header};
+    let iters = txf::size(2_000, 10); // 2 calls per iteration (maker rest + signed taker)
+    let mut ctx = tx_world(&[]);
+    let sk = SigningKey::from_bytes(&[7u8; 32]);
+    storage::save_api_key(
+        &mut ctx,
+        ALICE,
+        0,
+        ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 },
+    )
+    .unwrap();
+    ctx.journal_mut().commit_tx();
+    txf::end_block(&mut ctx);
+
+    let block = txf::block_calls();
+    let recv_window: u64 = 60;
+    let maker = place_input(1, PRICE, QTY, 0, 0);
+    let mut m = TxFramer::new(0);
+    // `block` is only reported here: the boundary below counts BOTH legs' calls.
+    let mut f = TxFramer::new(block);
+    f.ts_step = crate::storage::SEEN_BUCKET_WIDTH_SECS;
+    let mut since_block = 0u64;
+    for i in 0..iters {
+        m.call_ok(&mut ctx, BOB, &maker);
+        // Sign for the CURRENT block clock (untimed).
+        let ts: u64 = ctx.block.timestamp.saturating_to();
+        let mut client_id = [0u8; 16];
+        client_id[8..].copy_from_slice(&i.to_be_bytes());
+        let mut msg = [0u8; 105];
+        let mut c = write_signed_header(&mut msg, b"perpdex_v1_order", PerpHost::chain_id(&ctx));
+        c = put(&mut msg, c, ALICE.as_slice());
+        c = put(&mut msg, c, &MARKET_ID.to_be_bytes());
+        c = put(&mut msg, c, &[0]); // side: buy
+        c = put(&mut msg, c, &PRICE.to_be_bytes());
+        c = put(&mut msg, c, &QTY.to_be_bytes());
+        c = put(&mut msg, c, &[0, 0]); // orderType limit, tif GTC
+        c = put(&mut msg, c, &client_id);
+        c = put(&mut msg, c, &ts.to_be_bytes());
+        c = put(&mut msg, c, &recv_window.to_be_bytes());
+        c = put(&mut msg, c, &[0, 0]); // keyId, flags
+        assert_eq!(c, msg.len());
+        let input = placeOrderSignedCall {
+            account: ALICE,
+            marketId: MARKET_ID,
+            side: 0,
+            price: PRICE,
+            quantity: QTY,
+            orderType: 0,
+            tif: 0,
+            clientOrderId: FixedBytes(client_id),
+            timestamp: ts,
+            recvWindow: recv_window,
+            keyId: 0,
+            flags: 0,
+            signature: sk.sign(&msg).to_bytes().to_vec().into(),
+        }
+        .abi_encode();
+        f.call_ok(&mut ctx, ALICE, &input);
+        since_block += 2;
+        if since_block >= block && block > 0 {
+            f.end_block(&mut ctx);
+            since_block = 0;
+        }
+    }
+    if since_block > 0 {
+        f.end_block(&mut ctx);
+    }
+    m.report("signed_maker (BOB's resting sell before each signed taker)");
+    f.report("signed (placeOrderSigned taker, 1 fill, sticky burn)");
 }

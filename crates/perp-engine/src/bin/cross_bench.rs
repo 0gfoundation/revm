@@ -47,8 +47,10 @@
 //!   cross_bench all [--quick] [--reps R] [--s3-reps R]
 //!
 //! Every command also takes `--seed S`. Times are µs of wall clock around the one call (release
-//! profile); "block-end" is `InMemoryHost::end_block` (delta harvest, committed-map merge, the
-//! resident-cache drop) plus the commitment fold, timed separately.
+//! profile) and its transaction boundary (`InMemoryHost::commit_tx`, inside the timed region so a
+//! per-tx cost such as T3's undo-log release is measured); "block-end" is
+//! `InMemoryHost::end_block` (delta harvest, committed-map merge, the resident-cache drop) plus the
+//! commitment fold, timed separately. Setup calls each get an untimed tx boundary.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -196,9 +198,10 @@ fn reason(out: &PerpOutput) -> String {
     alloy_sol_types::Revert::abi_decode(&out.bytes).map(|r| r.reason).unwrap_or_default()
 }
 
-/// A setup call that must succeed; its logs are dropped.
+/// A setup call that must succeed; its logs are dropped. One transaction (untimed boundary).
 fn ok(h: &mut InMemoryHost, caller: Address, input: &[u8]) -> PerpOutput {
     let out = call(h, caller, input);
+    h.commit_tx();
     assert!(!out.reverted, "setup call by {caller} reverted: {}", reason(&out));
     h.logs.clear();
     out
@@ -295,6 +298,7 @@ fn shot(h: &mut InMemoryHost, caller: Address, input: &[u8]) -> Shot {
     h.logs.clear();
     let t = Instant::now();
     let out = call(h, caller, input);
+    h.commit_tx();
     let us = t.elapsed().as_nanos() as f64 / 1e3;
     assert!(!out.reverted, "timed call reverted: {}", reason(&out));
     let logs = std::mem::take(&mut h.logs);
@@ -641,6 +645,7 @@ fn run_s1(
         let names = namespaces(&w.users, k);
         let mut c = Counting { inner: &mut h, names: &names, loads: BTreeMap::new() };
         let out = call(&mut c, ADMIN, &tick(1, NOLIQ_PX, T1));
+        c.inner.commit_tx();
         assert!(!out.reverted);
         let loads = std::mem::take(&mut c.loads);
         let label = format!("s1 {} N={n} k={k} noliq tick", mode.name());
@@ -1080,6 +1085,7 @@ impl Blocks {
 fn timed_call(h: &mut InMemoryHost, input: &[u8], trades: usize) -> (u64, PerpOutput) {
     let t = Instant::now();
     let out = call(h, TRADER, input);
+    h.commit_tx();
     let ns = t.elapsed().as_nanos() as u64;
     assert!(!out.reverted, "s3 call reverted: {}", reason(&out));
     assert_eq!(count::<Trade>(&h.logs), trades, "s3: unexpected fill count");

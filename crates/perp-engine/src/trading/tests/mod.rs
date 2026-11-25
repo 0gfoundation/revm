@@ -84,6 +84,11 @@ fn take_position_changes(
 
 /// Register the default BTC-perp market and fund ALICE + BOB with WALLET.
 fn setup(ctx: &mut TestCtx) {
+    setup_on(ctx);
+}
+
+/// [`setup`] on any host (the tx-framed perf harness runs on a context with a committed store).
+fn setup_on<H: PerpHost>(ctx: &mut H) {
     storage::save_admin(ctx, ADMIN).unwrap();
     storage::save_market(
         ctx,
@@ -110,12 +115,17 @@ fn setup(ctx: &mut TestCtx) {
         },
     )
     .unwrap();
-    fund(ctx, ALICE, WALLET);
-    fund(ctx, BOB, WALLET);
+    fund_on(ctx, ALICE, WALLET);
+    fund_on(ctx, BOB, WALLET);
 }
 
 /// Directly credit a user's perp wallet (bypasses deposit/transfer flow).
 fn fund(ctx: &mut TestCtx, user: Address, amount: u64) {
+    fund_on(ctx, user, amount);
+}
+
+/// [`fund`] on any host.
+fn fund_on<H: PerpHost>(ctx: &mut H, user: Address, amount: u64) {
     let mut acc = storage::load_account(ctx, user).unwrap();
     acc.credit_perp(amount).unwrap();
     storage::save_account(ctx, user, acc, AccountUpdateReason::Adjustment).unwrap();
