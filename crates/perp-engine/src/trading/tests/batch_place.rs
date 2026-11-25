@@ -1,5 +1,5 @@
 use super::batch_cancel::{
-    decode_statuses, expect, lock_abort_counter, register_key, Status, SIGNED_RECV, SIGNED_TS,
+    decode_statuses, expect, register_key, revert_reason, Status, SIGNED_RECV, SIGNED_TS,
 };
 use super::*;
 use crate::{
@@ -69,8 +69,8 @@ fn batch_place(ctx: &mut TestCtx, caller: Address, items: &[PlaceItem]) -> Vec<u
     .expect("batch must not hard-fail");
     assert!(
         !out.reverted,
-        "batch must return Ok once the loop has begun (reverted with {:?})",
-        String::from_utf8_lossy(&out.bytes)
+        "a batch whose items all ran must not revert (reverted with {:?})",
+        revert_reason(&out)
     );
     assert_eq!(
         out.gas_used,
@@ -1034,7 +1034,7 @@ fn batch_place_selectors_are_not_static_callable() {
     );
 }
 
-// ── 8. abort-forward on the PLACE path ─────────────────────────────────
+// ── 8. a post-write item failure reverts the whole call (T4) ──────────
 
 /// Arms the one post-write error the place path still has: the fee recipient is cleared while the
 /// taker still owes a taker fee, so `credit_fee_recipient` — which runs in `finalize_apply`,
@@ -1043,10 +1043,15 @@ fn batch_place_selectors_are_not_static_callable() {
 /// ALICE pays a 1% taker fee; BOB (the maker) pays none, which is what keeps the walk's own
 /// admin check (`settle_maker_fill_registry`, only reached when `maker_fee > 0`) from catching it
 /// pre-flush. Leaves a resting ask at PRICE for the crossing item to consume.
-fn arm_post_write_place_abort(ctx: &mut TestCtx) {
+fn arm_post_write_place_failure(ctx: &mut TestCtx) {
+    arm_post_write_place_failure_for(ctx, ALICE);
+}
+
+/// [`arm_post_write_place_failure`] with `taker` paying the taker fee.
+fn arm_post_write_place_failure_for(ctx: &mut TestCtx, taker: Address) {
     storage::save_user_fee_rates(
         ctx,
-        ALICE,
+        taker,
         UserFeeRates {
             maker_fee_ppm: 0,
             taker_fee_ppm: 10_000,
@@ -1057,75 +1062,186 @@ fn arm_post_write_place_abort(ctx: &mut TestCtx) {
     storage::save_admin(ctx, Address::ZERO).unwrap();
 }
 
-/// End-to-end abort-forward on `batchPlaceOrders` (the cancel-path analogue is
-/// `batch_cancel_aborts_forward_on_a_post_write_invariant`): the crossing item writes and THEN
-/// fails, so it is `Aborted`, the tail is `NotAttempted`, the call still returns `Ok`, the
-/// committed prefix keeps its order — and the nonce advances PAST the aborted item, so its id can
-/// never be re-derived (`save_order` has no collision guard). The aborted record reports that
-/// burned id, which is the only way a caller can learn which one was consumed.
+/// What a whole-call revert must leave: the call reverted with `reason`, charged `gas` (the full
+/// pre-decode batch charge), and NOTHING of it survives — no order of any item (`ids`), no fill (ALICE and BOB flat), no
+/// log, the nonce at `base`, the economic snapshot and the block's perp delta exactly as before,
+/// the working set detached, the depth 0 — and the shell counted one write-then-revert naming
+/// `selector` (the INNER one under `asSubAccount`).
+#[allow(clippy::too_many_arguments)]
+fn assert_reverted_whole(
+    ctx: &mut TestCtx,
+    out: &crate::PerpOutput,
+    reason: &str,
+    gas: u64,
+    taker: Address,
+    base: u64,
+    ids: &[[u8; 32]],
+    before: (&PerpStateSnapshot, &context_interface::journaled_state::PerpDelta, u64),
+    selector: [u8; 4],
+) {
+    use crate::host::PerpHost as _;
+    let (snap_before, delta_before, trips_before) = before;
+    assert!(out.reverted, "a post-write item failure must revert the whole call");
+    assert_eq!(revert_reason(out), reason);
+    assert_eq!(out.gas_used, gas, "the full pre-decode charge");
+    for id in ids {
+        assert!(storage::load_order(ctx, id).unwrap().is_none(), "an item's order survived");
+    }
+    assert_eq!((pos(ctx, taker).amount, pos(ctx, BOB).amount), (0, 0), "no fill survives");
+    assert_eq!(nonce(ctx, taker), base, "the nonce is untouched");
+    assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty(), "no log survives the revert");
+    assert_eq!(&snapshot_perp_state(ctx, &[taker, BOB], ids), snap_before, "economic state");
+    assert_eq!(
+        &ctx.journal_ref().inner.clone().take_perp_delta(),
+        delta_before,
+        "the block's perp delta is exactly what it was"
+    );
+    assert!(!ctx.live().batch_attached(), "the working set is detached");
+    assert_eq!(ctx.journal_ref().depth(), 0, "the shell's checkpoint is closed");
+    let (trips_after, sel) = crate::call::last_perp_write_then_revert();
+    assert_eq!(trips_after, trips_before + 1, "the shell counts it once");
+    assert_eq!(sel, u32::from_be_bytes(selector), "naming the (inner) batch selector");
+}
+
+/// End-to-end whole revert on `batchPlaceOrders` (the cancel-path analogue is
+/// `batch_cancel_reverts_whole_on_a_post_write_invariant`): the crossing item writes and THEN
+/// fails, so the WHOLE call reverts (owner decision 4) with `batch item 1: …` (A8) — item 0's
+/// resting order is undone, item 2 never runs, no fill survives, the nonce is untouched, and the
+/// next placement derives `direct_id(base, 0)` again: nothing written under that id survived, so
+/// re-deriving it is safe. Until T4 this was abort-forward (`Aborted`, the id burned, `Ok`).
 #[test]
-fn aborts_forward_on_a_post_write_place_error() {
+fn a_post_write_place_error_reverts_the_whole_batch() {
+    let _guard = lock_tripwire_counter();
     let mut ctx = make_ctx();
     setup(&mut ctx);
-    arm_post_write_place_abort(&mut ctx);
+    arm_post_write_place_failure(&mut ctx);
     let _ = JournalTr::take_logs(ctx.journal_mut());
     let base = nonce(&mut ctx, ALICE);
-    let _abort_guard = lock_abort_counter();
-    let aborts_before = batch::perp_batch_abort_count();
 
     let items = [
-        gtc(0, PRICE - TICK, QTY),     // rests → the committed prefix
+        gtc(0, PRICE - TICK, QTY),     // rests
         gtc(0, PRICE, QTY),            // crosses BOB's ask → writes, then the fee reject
         gtc(0, PRICE - 2 * TICK, QTY), // never attempted
     ];
-    // `batch_place` asserts the call did NOT revert.
-    let blob = batch_place(&mut ctx, ALICE, &items);
-
-    let (id0, id1) = (direct_id(ALICE, base, 0), direct_id(ALICE, base, 1));
-    assert_eq!(
-        decode_statuses(&blob),
-        vec![
-            expect(PerpBatchTag::Accepted, id0, PerpBatchReason::None),
-            expect(
-                PerpBatchTag::Aborted,
-                id1,
-                PerpBatchReason::FeeRecipientNotSet
-            ),
-            expect(PerpBatchTag::NotAttempted, ZERO_ID, PerpBatchReason::None),
-        ]
+    let ids = [direct_id(ALICE, base, 0), direct_id(ALICE, base, 1)];
+    let snap = snapshot_perp_state(&mut ctx, &[ALICE, BOB], &ids);
+    let delta = ctx.journal_ref().inner.clone().take_perp_delta();
+    let (trips, _) = crate::call::last_perp_write_then_revert();
+    let out = {
+        let _allow = crate::call::allow_backstop();
+        run_perp_dex_call(&direct_calldata(&items), 30_000_000, ALICE, U256::ZERO, false, &mut ctx)
+            .expect("a revert, not a hard failure")
+    };
+    assert_reverted_whole(
+        &mut ctx,
+        &out,
+        "batch item 1: placeOrder: fee recipient not initialised",
+        BASE_BATCH_GAS + items.len() as u64 * PLACE_ORDER_GAS,
+        ALICE,
+        base,
+        &ids,
+        (&snap, &delta, trips),
+        batchPlaceOrdersCall::SELECTOR,
     );
-    assert_eq!(batch::perp_batch_abort_count(), aborts_before + 1);
-    assert!(
-        storage::load_order(&mut ctx, &id0).unwrap().is_some(),
-        "the committed prefix must survive the abort, with its order intact"
-    );
-    assert_eq!(
-        nonce(&mut ctx, ALICE),
-        base + 2,
-        "consumed = 1 accepted + 1 aborted: the aborted id must be BURNED, not reusable"
-    );
-    // The next placement continues past the burned id rather than re-deriving it.
+    // The next placement derives the SAME first id again: nothing survived under it.
+    storage::save_admin(&mut ctx, ADMIN).unwrap();
     let next = place(&mut ctx, ALICE, 0, PRICE - 5 * TICK, QTY, 0, 0);
-    assert_ne!(next, id1, "an aborted item's id must never be re-derived");
-    assert_eq!(next, direct_id(ALICE, base, 2));
+    assert_eq!(next, direct_id(ALICE, base, 0));
+}
+
+/// The revert string names the failed item, 0-based, in front of the item's own error, EXACTLY
+/// (amendment A8): a caller that gets no statuses blob can still tell which item failed. Here the
+/// FIRST item is the one that fails.
+#[test]
+fn the_batch_revert_reason_names_the_item() {
+    let _guard = lock_tripwire_counter();
+    let mut ctx = make_ctx();
+    setup(&mut ctx);
+    arm_post_write_place_failure(&mut ctx);
+    let out = {
+        let _allow = crate::call::allow_backstop();
+        run_perp_dex_call(
+            &direct_calldata(&[gtc(0, PRICE, QTY), gtc(0, PRICE - TICK, QTY)]),
+            30_000_000,
+            ALICE,
+            U256::ZERO,
+            false,
+            &mut ctx,
+        )
+        .unwrap()
+    };
+    assert!(out.reverted);
+    assert_eq!(revert_reason(&out), "batch item 0: placeOrder: fee recipient not initialised");
+}
+
+/// The same failure under `asSubAccount`: the inner batch reverts the whole envelope, the reason
+/// passes through unwrapped, and the shell's write-then-revert diagnostic names the INNER
+/// selector (`batchPlaceOrders`), not the envelope's.
+#[test]
+fn as_sub_account_batch_post_write_failure_reverts_whole_and_names_the_inner_selector() {
+    use crate::interface::IPerpDex::{asSubAccountCall, createSubAccountCall};
+    let _guard = lock_tripwire_counter();
+    let mut ctx = make_ctx();
+    setup(&mut ctx);
+    let out = run_perp_dex_call(
+        &createSubAccountCall { name: "s1".into() }.abi_encode(),
+        30_000_000,
+        ALICE,
+        U256::ZERO,
+        false,
+        &mut ctx,
+    )
+    .unwrap();
+    assert!(!out.reverted, "{}", revert_reason(&out));
+    let sub = createSubAccountCall::abi_decode_returns(&out.bytes).unwrap();
+    fund(&mut ctx, sub, WALLET);
+    arm_post_write_place_failure_for(&mut ctx, sub);
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    let base = nonce(&mut ctx, sub);
+
+    let items = [gtc(0, PRICE - TICK, QTY), gtc(0, PRICE, QTY), gtc(0, PRICE - 2 * TICK, QTY)];
+    let ids = [direct_id(sub, base, 0), direct_id(sub, base, 1)];
+    let snap = snapshot_perp_state(&mut ctx, &[sub, BOB], &ids);
+    let delta = ctx.journal_ref().inner.clone().take_perp_delta();
+    let (trips, _) = crate::call::last_perp_write_then_revert();
+    let input = asSubAccountCall { subAccount: sub, data: direct_calldata(&items).into() }
+        .abi_encode();
+    let out = {
+        let _allow = crate::call::allow_backstop();
+        run_perp_dex_call(&input, 30_000_000, ALICE, U256::ZERO, false, &mut ctx)
+            .expect("a revert, not a hard failure")
+    };
+    assert_reverted_whole(
+        &mut ctx,
+        &out,
+        "batch item 1: placeOrder: fee recipient not initialised",
+        BASE_BATCH_GAS
+            + items.len() as u64 * PLACE_ORDER_GAS
+            + crate::account::sub_account::AS_SUB_ACCOUNT_OVERHEAD_GAS,
+        sub,
+        base,
+        &ids,
+        (&snap, &delta, trips),
+        batchPlaceOrdersCall::SELECTOR,
+    );
 }
 
 /// A zero-fill GTC whose rest is unaffordable is a ROUTINE user reject, and must stay one: the
 /// match walk enters the crossing level (its only queued id is stale, so nothing fills) and
 /// records a `SaveLevel`, but that write must not commit — otherwise the driver's write-counter
-/// witness sees movement and mis-classifies the reject as an `Aborted`, dropping the rest of the
-/// batch. Third-party influenceable (anyone can leave a stale id at the victim's price), which is
-/// why it is pinned end-to-end.
+/// witness sees movement and treats the reject as a post-write failure, reverting the WHOLE batch
+/// (abort-forward dropped the rest of it until T4). Third-party influenceable (anyone can leave a
+/// stale id at the victim's price), which is why it is pinned end-to-end.
 #[test]
-fn zero_fill_rest_reject_is_a_reject_not_an_abort() {
+fn zero_fill_rest_reject_is_a_reject_not_a_whole_revert() {
+    let _guard = lock_tripwire_counter();
     let mut ctx = make_ctx();
     setup(&mut ctx);
     let stale = place(&mut ctx, BOB, 1, PRICE, QTY, 0, 0);
     storage::delete_order(&mut ctx, &stale).unwrap();
     let _ = JournalTr::take_logs(ctx.journal_mut());
     let base = nonce(&mut ctx, ALICE);
-    let _abort_guard = lock_abort_counter();
-    let aborts_before = batch::perp_batch_abort_count();
+    let (trips_before, _) = crate::call::last_perp_write_then_revert();
 
     let blob = batch_place(
         &mut ctx,
@@ -1150,10 +1266,11 @@ fn zero_fill_rest_reject_is_a_reject_not_an_abort() {
             expect(PerpBatchTag::Accepted, id1, PerpBatchReason::None),
         ]
     );
+    // `batch_place` asserts the call did not revert; nor did the shell roll anything back.
     assert_eq!(
-        batch::perp_batch_abort_count(),
-        aborts_before,
-        "the reject is write-clean, so nothing may be counted as an abort"
+        crate::call::last_perp_write_then_revert().0,
+        trips_before,
+        "the reject is write-clean, so nothing may be counted as a write-then-revert"
     );
     assert_eq!(nonce(&mut ctx, ALICE), base + 1);
 }
@@ -1164,7 +1281,7 @@ fn zero_fill_rest_reject_is_a_reject_not_an_abort() {
 fn nonce_overflow_is_rejected_rather_than_clamped() {
     let mut ctx = make_ctx();
     setup(&mut ctx);
-    let err = commit_batch_order_nonce(&mut ctx, ALICE, u64::MAX, 1, None).unwrap_err();
+    let err = commit_batch_order_nonce(&mut ctx, ALICE, u64::MAX, 1).unwrap_err();
     assert!(err.to_string().contains("order nonce overflow"), "{err}");
     assert_eq!(nonce(&mut ctx, ALICE), 0, "and nothing was written");
 }
@@ -1195,7 +1312,7 @@ fn over_cap_batch_is_billed_only_the_envelope_floor() {
     );
 }
 
-// ── 9. signed: header tampering + the burn under an abort ──────────────
+// ── 9. signed: header tampering + the burn under a whole revert ─────────
 
 /// Every HEADER field is inside the digest, not just the items: `account`, `keyId`, `timestamp`
 /// and `recvWindow` (item fields / N / permutation live in `signed_batch_rejects_tampered_content`).
@@ -1269,52 +1386,42 @@ fn signed_batch_rejects_tampered_header_fields() {
     }
 }
 
-/// The signature is burned BEFORE the loop, unconditionally — so a batch that ABORTS mid-way
-/// (returning `Ok`, with committed writes) can never be replayed to re-run its tail.
+/// The signature is burned BEFORE the loop, unconditionally, and the burn is STICKY — so a batch
+/// whose post-write item failure reverts the whole call keeps it burned (owner decision 4): the
+/// call has zero effects except the replay guard's keys, and the same signature can never be
+/// replayed to re-run the batch.
 #[test]
-fn signed_batch_abort_still_burns_the_signature() {
-    // Produces an abort (bumps the global counter) without asserting a delta — same
-    // reason as `driver_classifies_by_write_count_not_by_message`: it must hold the lock.
-    let _abort_guard = lock_abort_counter();
+fn signed_batch_post_write_failure_still_burns_the_signature() {
+    let _guard = lock_tripwire_counter();
     let mut ctx = make_ctx();
     setup(&mut ctx);
     let sk = SigningKey::from_bytes(&[7u8; 32]);
     register_key(&mut ctx, ALICE, &sk);
-    arm_post_write_place_abort(&mut ctx);
+    arm_post_write_place_failure(&mut ctx);
     let _ = JournalTr::take_logs(ctx.journal_mut());
 
     let items = [
         gtc(0, PRICE, QTY),        // crosses BOB's ask → writes, then the fee reject
         gtc(0, PRICE - TICK, QTY), // never attempted
     ];
-    let input = signed_calldata(&sk, ALICE, SIGNED_TS, SIGNED_RECV, &items, None);
-    let out =
-        run_perp_dex_call(&input, 30_000_000, CAROL, U256::ZERO, false, &mut ctx).unwrap();
-    assert!(!out.reverted, "an abort must still return Ok");
-    let blob = batchPlaceOrdersSignedCall::abi_decode_returns(&out.bytes).unwrap();
-    let st = decode_statuses(&blob);
     let sig = sign(&items, &sk, ALICE, SIGNED_TS, SIGNED_RECV);
-    assert_eq!(
-        st,
-        vec![
-            // The signed path reports the aborted item's derived id too.
-            expect(
-                PerpBatchTag::Aborted,
-                expected_signed_id(&sig, 0),
-                PerpBatchReason::FeeRecipientNotSet
-            ),
-            expect(PerpBatchTag::NotAttempted, ZERO_ID, PerpBatchReason::None),
-        ]
-    );
+    let ids = [expected_signed_id(&sig, 0), expected_signed_id(&sig, 1)];
+    let snap = snapshot_perp_state(&mut ctx, &[ALICE, BOB], &ids);
+    let input = signed_calldata(&sk, ALICE, SIGNED_TS, SIGNED_RECV, &items, None);
+    let out = {
+        let _allow = crate::call::allow_backstop();
+        run_perp_dex_call(&input, 30_000_000, CAROL, U256::ZERO, false, &mut ctx).unwrap()
+    };
+    assert!(out.reverted, "a post-write item failure must revert the whole call");
+    assert_eq!(revert_reason(&out), "batch item 0: placeOrder: fee recipient not initialised");
+    assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty(), "no log survives the revert");
+    assert_eq!(snapshot_perp_state(&mut ctx, &[ALICE, BOB], &ids), snap, "economic state");
 
-    // Replay of the very same signature reverts the whole call.
+    // Replay of the very same signature reverts the whole call: the burn survived.
     let out =
         run_perp_dex_call(&input, 30_000_000, CAROL, U256::ZERO, false, &mut ctx).unwrap();
-    assert!(
-        out.reverted,
-        "an aborted batch must still burn its signature"
-    );
-    assert!(String::from_utf8_lossy(&out.bytes).contains("duplicate signature"));
+    assert!(out.reverted, "a reverted batch must still burn its signature");
+    assert!(revert_reason(&out).contains("duplicate signature"), "{}", revert_reason(&out));
 }
 
 // ── 10. batch single-user working-set equivalence (this PR) ─────────────
@@ -1323,8 +1430,9 @@ fn signed_batch_abort_still_burns_the_signature() {
 // local, flushed to the main store ONCE at end-of-batch. These three tests pin the property
 // that makes it a pure perf refactor: the net state — and the off-trie perp delta / block
 // commitment — a batch produces is IDENTICAL to the same operations run as separate
-// single-order txs, including the abort-forward no-undo case and a same-initiator self-match
-// (maker == taker == the working-set owner), which is the split-copy double-spend risk.
+// single-order txs, including a post-write item failure (a whole revert: the working set is
+// dropped, never flushed) and a same-initiator self-match (maker == taker == the working-set
+// owner), which is the split-copy double-spend risk.
 
 /// Places one order through the SAME entry point a batch uses (`run_perp_dex_call`), so a
 /// batch-vs-per-item comparison differs only in the batching, never in the entry path.
@@ -1520,65 +1628,48 @@ fn initiator_self_cross_within_batch_is_prevented_like_two_txs() {
     }
 }
 
-/// A post-write abort on the INITIATOR inside a batch (reusing `arm_post_write_place_abort`):
-/// the crossing item fills ALICE against BOB — writing ALICE's working-set position/account —
-/// and THEN the fee-recipient reject fires. It must be `Aborted`, the tail `NotAttempted`, the
-/// call still `Ok`, the committed prefix present, and — the working-set-specific angle — the
-/// aborted item's PARTIAL writes must be flushed and KEPT (abort-forward: an item opens no
-/// savepoint, so the ws is flushed on the abort path, never restored).
+/// A post-write failure on the INITIATOR inside a batch (reusing `arm_post_write_place_failure`):
+/// the crossing item fills ALICE against BOB — writing ALICE's working-set position/account, and
+/// BOB straight to main — and THEN the fee-recipient reject fires. The whole call reverts, and —
+/// the working-set-specific angle — the item's partial writes are DROPPED, not flushed: the
+/// shell's rollback past the attach (`Undo::BatchBegin`) detaches the unflushed working set, so
+/// ALICE's half of the fill is gone along with BOB's main-store half. Until T4 (abort-forward) the
+/// working set was flushed on the abort path and the partial fill KEPT.
 #[test]
-fn batch_post_write_abort_still_caught() {
+fn batch_post_write_failure_drops_the_working_set() {
+    let _guard = lock_tripwire_counter();
     let mut ctx = make_ctx();
     setup(&mut ctx);
-    arm_post_write_place_abort(&mut ctx); // ALICE taker-fee 100bps, BOB rests ask @ PRICE, admin=ZERO
+    arm_post_write_place_failure(&mut ctx); // ALICE taker-fee 100bps, BOB rests ask @ PRICE, admin=ZERO
     let _ = JournalTr::take_logs(ctx.journal_mut());
     let base = nonce(&mut ctx, ALICE);
-    let _abort_guard = lock_abort_counter();
-    let aborts_before = batch::perp_batch_abort_count();
 
     let items = [
-        gtc(0, PRICE - TICK, QTY),     // item 0: rests → the committed prefix
+        gtc(0, PRICE - TICK, QTY),     // item 0: rests
         gtc(0, PRICE, QTY),            // item 1: crosses BOB, writes, then fee reject
         gtc(0, PRICE - 2 * TICK, QTY), // item 2: never attempted
     ];
-    // `batch_place` asserts the call did NOT revert (abort-forward returns Ok).
-    let blob = batch_place(&mut ctx, ALICE, &items);
-
-    let (id0, id1) = (direct_id(ALICE, base, 0), direct_id(ALICE, base, 1));
-    assert_eq!(
-        decode_statuses(&blob),
-        vec![
-            expect(PerpBatchTag::Accepted, id0, PerpBatchReason::None),
-            expect(
-                PerpBatchTag::Aborted,
-                id1,
-                PerpBatchReason::FeeRecipientNotSet
-            ),
-            expect(PerpBatchTag::NotAttempted, ZERO_ID, PerpBatchReason::None),
-        ],
-        "post-write error on the initiator → Aborted, tail NotAttempted"
+    let ids = [direct_id(ALICE, base, 0), direct_id(ALICE, base, 1)];
+    let snap = snapshot_perp_state(&mut ctx, &[ALICE, BOB], &ids);
+    let delta = ctx.journal_ref().inner.clone().take_perp_delta();
+    let (trips, _) = crate::call::last_perp_write_then_revert();
+    let out = {
+        let _allow = crate::call::allow_backstop();
+        run_perp_dex_call(&direct_calldata(&items), 30_000_000, ALICE, U256::ZERO, false, &mut ctx)
+            .expect("a revert, not a hard failure")
+    };
+    // ALICE / BOB flat, the working set detached, the nonce untouched — all asserted here.
+    assert_reverted_whole(
+        &mut ctx,
+        &out,
+        "batch item 1: placeOrder: fee recipient not initialised",
+        BASE_BATCH_GAS + items.len() as u64 * PLACE_ORDER_GAS,
+        ALICE,
+        base,
+        &ids,
+        (&snap, &delta, trips),
+        batchPlaceOrdersCall::SELECTOR,
     );
-    assert_eq!(batch::perp_batch_abort_count(), aborts_before + 1);
-
-    // Committed prefix (item 0's resting bid) survives with its order intact.
-    assert!(
-        storage::load_order(&mut ctx, &id0).unwrap().is_some(),
-        "committed prefix order must survive the abort"
-    );
-    // The ABORTED item's partial writes are KEPT, not restored: item 1's fill opened ALICE +QTY
-    // long in the working-set, which the abort path flushed to the main store.
-    assert_eq!(
-        pos(&mut ctx, ALICE).amount,
-        QTY as i64,
-        "the aborted item's partial fill must remain committed (flushed, not restored)"
-    );
-    assert_eq!(
-        pos(&mut ctx, BOB).amount,
-        -(QTY as i64),
-        "BOB (non-initiator maker, written straight to main) took the other side"
-    );
-    // Nonce advanced past the burned aborted id (1 accepted + 1 aborted both consume an id).
-    assert_eq!(nonce(&mut ctx, ALICE), base + 2);
 }
 
 /// A fully-accepted multi-item batch (one crossing a maker, two resting) must produce the

@@ -23,8 +23,6 @@ const ALLOWLIST: &[(&str, usize, &str)] = &[
     ("perp-engine/src/host.rs", 2, "db_err + its unit test"),
     // The shell's Err arm (a pattern: Fatal propagates) and the dispatch-table mismatch.
     ("perp-engine/src/call.rs", 2, "shell Err arm + dispatch mismatch"),
-    // The batch driver's propagate arm (a pattern and its re-construction).
-    ("perp-engine/src/batch.rs", 2, "match pattern"),
     // The best-effort GC re-raises a Fatal (pattern + re-construction).
     ("perp-engine/src/account/signing.rs", 2, "match patterns"),
     // The test-only failpoint (`fault-inject`) and its unit test.

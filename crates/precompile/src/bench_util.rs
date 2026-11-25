@@ -355,7 +355,7 @@ pub fn batch_cancel_input(order_ids: &[[u8; 32]]) -> Vec<u8> {
 pub fn run_batch_place(ctx: &mut BenchCtx, user: Address, input: &[u8]) {
     run_batch_place_orders(input, user, ctx).unwrap();
 }
-/// Batch cancel; returns Ok even when most ids miss (abort-forward per-item reject). Ignores the
+/// Batch cancel; returns Ok even when most ids miss (a miss is a write-clean per-item reject). Ignores the
 /// status blob — the point is the per-item cost (81.6% of real cancels miss = cheap not-found).
 pub fn run_batch_cancel(ctx: &mut BenchCtx, user: Address, input: &[u8]) {
     let _ = run_batch_cancel_orders(input, user, ctx);

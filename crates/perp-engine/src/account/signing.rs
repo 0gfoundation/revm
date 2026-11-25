@@ -15,7 +15,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 /// half-done sweep is harmless by the same retention argument (`storage::gc_seen_buckets`): the
 /// markers it drops can no longer cause a false reject, and a bucket it fails to finish is
 /// re-visited or simply leaks stale markers until a wipe. (The fault sweeps list this as one of the
-/// two places a reject is absorbed by contract.)
+/// places a reject is absorbed by contract.)
 ///
 /// A [`PerpError::Fatal`] still propagates — that is a node/DB fault, not a housekeeping
 /// failure, and it must not be masked (same rule `drive_batch` applies to per-item errors).

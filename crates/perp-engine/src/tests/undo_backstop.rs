@@ -12,9 +12,10 @@
 //! * in both cases the transaction CONTINUES identically: the same call, un-armed, on the trial
 //!   host and on an untouched copy gives the same output, logs and state.
 //!
-//! Batch selectors may also absorb an injected `Reject` (a per-item reject or abort-forward — the
-//! batch contract, unchanged by T3), so `Ok(!reverted)` is accepted there and only there, with
-//! exactly the status records that contract gives ([`assert_batch_absorbed`]).
+//! Batch selectors may also absorb an injected `Reject` — but only as a write-clean per-item
+//! `Rejected` (a fault at a read BEFORE the item's first write), so `Ok(!reverted)` is accepted
+//! there and only there, with exactly the status records that contract gives
+//! ([`assert_batch_absorbed`]). One after the item's first write reverts the whole call (T4).
 //!
 //! The InMemoryHost unit test at the top pins the host's own checkpoint semantics (every tier,
 //! nesting, sticky writes, the tx boundaries) without the engine.
@@ -317,35 +318,15 @@ pub(super) fn batch_statuses(out: &PerpOutput) -> Vec<(u8, [u8; 32], u8)> {
 }
 
 /// An injected `Reject` a batch absorbed (`batch::drive_batch`), against the un-armed
-/// `reference`: every item before the faulted one reports exactly what it did there, and the
-/// faulted one reports the injected error (reason `Other`: it is in no reason table) —
-///
-/// * `Aborted`, with every later item `NotAttempted` and the process-wide abort counter ticked
-///   once (`aborts`), when the item had written (abort-forward); returns `true`;
-/// * else `Rejected`, the counter untouched (a write-clean item: the batch carried on); returns
-///   `false`. No record need differ from the reference then — the faulted item may have been
-///   rejected there too, with reason `Other`.
-pub(super) fn assert_batch_absorbed(
-    what: &str,
-    out: &PerpOutput,
-    reference: &PerpOutput,
-    aborts: u64,
-) -> bool {
+/// `reference`: the only absorption the batch contract has left (T4) is a write-clean per-item
+/// `Rejected` — every item before the faulted one reports exactly what it did there, and the
+/// faulted one is `Rejected` with the injected error's reason (`Other`: it is in no reason table).
+/// No record need differ from the reference — the faulted item may have been rejected there too,
+/// with reason `Other`. (A fault after the item's first write reverts the whole call instead.)
+pub(super) fn assert_batch_absorbed(what: &str, out: &PerpOutput, reference: &PerpOutput) {
     use crate::batch::{PerpBatchReason, PerpBatchTag};
     let (got, want) = (batch_statuses(out), batch_statuses(reference));
     assert_eq!(got.len(), want.len(), "{what}: the status blob lost its index alignment");
-    if let Some(at) = got.iter().position(|r| r.0 == PerpBatchTag::Aborted as u8) {
-        assert_eq!(got[..at], want[..at], "{what}: the items before the aborted one changed");
-        assert_eq!(got[at].2, PerpBatchReason::Other as u8, "{what}: the aborted item's reason");
-        assert!(
-            got[at + 1..].iter().all(|r| (r.0, r.2)
-                == (PerpBatchTag::NotAttempted as u8, PerpBatchReason::None as u8)),
-            "{what}: the tail after the aborted item ran: {got:?}"
-        );
-        assert_eq!(aborts, 1, "{what}: one abort, but the abort counter ticked {aborts} times");
-        return true;
-    }
-    assert_eq!(aborts, 0, "{what}: no item aborted, but the abort counter ticked {aborts} times");
     if let Some(at) = got.iter().zip(&want).position(|(g, w)| g != w) {
         assert_eq!(
             (got[at].0, got[at].2),
@@ -353,7 +334,6 @@ pub(super) fn assert_batch_absorbed(
             "{what}: the first item off the reference is not the faulted one, rejected: {got:?}"
         );
     }
-    false
 }
 
 /// One un-armed call as its own transaction: the output and the call's logs.
@@ -373,9 +353,12 @@ struct Stats {
     after_writes: u32,
     /// Fatal trips with an attached batch working set that the call had already written.
     fatal_mid_batch: u32,
+    /// Reject trips with an attached batch working set that reverted the WHOLE call (T4): a fault
+    /// after an item's first write.
+    reject_mid_batch: u32,
     /// Trips after the call had moved an ERC-20 balance.
     after_erc20_write: u32,
-    /// Faults the call absorbed (a batch's per-item reject / abort-forward, or a read the call's
+    /// Faults the call absorbed (a batch's write-clean per-item reject, or a read the call's
     /// result does not depend on).
     absorbed: u32,
 }
@@ -395,7 +378,6 @@ fn sweep(base: &InMemoryHost, caller: Address, input: &[u8], batch: bool) -> Sta
         for at in 1u64.. {
             assert!(at < 10_000, "runaway sweep");
             let mut trial = Faulty::new(base.clone(), at, kind);
-            let aborts_before = crate::batch::perp_batch_abort_count();
             let out = run_perp_dex_call(input, GAS, caller, U256::ZERO, false, &mut trial);
             let Some(trip) = trial.trip else {
                 // `at` is past the call's last host access.
@@ -409,13 +391,16 @@ fn sweep(base: &InMemoryHost, caller: Address, input: &[u8], batch: bool) -> Sta
             let what = format!("{kind:?} at host access {at} ({trip:?})");
             match (kind, out) {
                 (Kind::Reject, Ok(o)) if o.reverted => {
+                    // Inside the item loop: only a fault after an item's first write reverts.
+                    stats.reject_mid_batch += trip.attached as u32;
+                    assert!(!h.live.batch_attached(), "{what}: the working set is still attached");
                     assert_eq!(print(&h), pre, "{what}: the reverted call left a trace");
                 }
                 (Kind::Reject, Ok(o)) if !o.reverted => {
                     // Absorbed — a `Reject` only: `Fatal` is caught nowhere (T4 P0), so a
                     // swallowed one lands in the unexpected-outcome arm below. A batch may absorb
-                    // an injected REJECT by its own contract (a per-item reject, or abort-forward:
-                    // `assert_batch_absorbed`). Anything else may only be a read the call's result
+                    // an injected REJECT by its own contract — a write-clean per-item reject only
+                    // (`assert_batch_absorbed`). Anything else may only be a read the call's result
                     // does not depend on — today exactly one: the debug-build cross-check in
                     // `margin::view::index_account_wallet_balances` (its `Reject` guard around
                     // `index_account_scalars(..)`, compiled out in release; it re-raises a
@@ -423,9 +408,8 @@ fn sweep(base: &InMemoryHost, caller: Address, input: &[u8], batch: bool) -> Sta
                     stats.absorbed += 1;
                     let logs = h.logs[base.logs.len()..].to_vec();
                     h.commit_tx();
-                    if batch && kind == Kind::Reject {
-                        let aborts = crate::batch::perp_batch_abort_count() - aborts_before;
-                        assert_batch_absorbed(&what, &o, &ref_out, aborts);
+                    if batch {
+                        assert_batch_absorbed(&what, &o, &ref_out);
                     } else {
                         assert_eq!(o, ref_out, "{what}: an absorbed fault changed the output");
                         assert_eq!(logs, ref_logs, "{what}: an absorbed fault changed the logs");
@@ -535,12 +519,11 @@ pub(super) fn world() -> InMemoryHost {
 
 // ── The sweeps ──────────────────────────────────────────────────────────────────────────────────
 
-/// Runs `f` with the strict backstop check opted out and the process-wide counters serialised:
-/// the backstop's, and the batch abort counter, which a fault inside a batch item ticks
-/// (abort-forward) while `batch_place` / `batch_cancel` tests assert exact deltas of it.
+/// Runs `f` with the strict backstop check opted out and the process-wide backstop counter
+/// serialised (a fault after a write ticks it — inside a batch item too, which reverts the whole
+/// call since T4 — while other tests assert exact deltas of it).
 fn swept<R>(f: impl FnOnce() -> R) -> R {
     let _tripwire = crate::trading::tests::lock_tripwire_counter();
-    let _abort = crate::trading::tests::batch_cancel::lock_abort_counter();
     let _allow = crate::call::allow_backstop();
     f()
 }
@@ -581,6 +564,7 @@ fn a_fatal_mid_batch_detaches_the_working_set_and_rolls_back() {
     let s = swept(|| sweep(&base, ALICE, &input, true));
     println!("batchPlaceOrders {s:?}");
     assert!(s.fatal_mid_batch > 0, "no Fatal landed inside a written batch: {s:?}");
+    assert!(s.reject_mid_batch > 0, "no Reject reverted a written batch whole: {s:?}");
 }
 
 #[test]
@@ -600,4 +584,5 @@ fn as_sub_account_batch_place_rolls_back_like_a_direct_batch() {
     let s = swept(|| sweep(&base, ALICE, &input, true));
     println!("asSubAccount(batchPlaceOrders) {s:?}");
     assert!(s.fatal_mid_batch > 0, "no Fatal landed inside a written batch: {s:?}");
+    assert!(s.reject_mid_batch > 0, "no Reject reverted a written batch whole: {s:?}");
 }

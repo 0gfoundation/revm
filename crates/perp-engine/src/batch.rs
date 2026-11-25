@@ -1,25 +1,32 @@
 //! Batch-call shell shared by every `batch*` selector: pre-decode array-length reading, the
 //! up-front dynamic gas bound, the numeric reason-code / tag vocabulary, the index-aligned status
-//! blob encoder, and the abort-forward driver.
+//! blob encoder, and the item driver.
 //!
 //! Everything here is selector-agnostic on purpose — Phase 1 (`batchCancelOrders`) and Phase 2
 //! (`batchPlaceOrders`) share it verbatim; only the per-item closure differs.
 //!
-//! # Why the driver always returns `Ok` once the loop has begun
+//! # The batch contract (T4, owner decision 4)
 //!
-//! Abort-forward: an item that errors AFTER writing perp state is marked `Aborted`, the tail
-//! `NotAttempted`, and the driver stops and returns `Ok`, so the committed prefix keeps its logs
-//! and stays consistent with state. It was born under commit-only perp state (#23), when a
-//! propagated `Err` would have truncated item 0's logs while its perp writes stayed live (ghost
-//! orders), so a whole-batch revert was unimplementable. The call shell's undo backstop now rolls
-//! back every failed call exactly, so a whole-batch revert would be sound; the batch contract is
-//! unchanged for now (a later step revisits it), and this driver opens no per-item savepoint.
+//! * An item that fails BEFORE its first write — a genuine business reject, decided
+//!   validate-then-apply — is a per-item `Rejected` record, and the loop carries on.
+//! * An item that fails AFTER it started writing — an engine fault: an `[INVARIANT]`, an
+//!   arithmetic guard, a post-write failure — reverts the WHOLE transaction: [`drive_batch`]
+//!   returns the item's error, and the call shell's checkpoint (taken before the working set is
+//!   attached) rolls back every item and detaches the unflushed working set. The revert string
+//!   names the item ([`batch_item_error`]). No statuses, no logs.
+//! * A `Fatal` propagates, as everywhere.
 //!
-//! Only a true [`PerpError::Fatal`] propagates. Note that `perp_invariant_err` is
-//! `PerpError::Reject` with an `[INVARIANT] ` prefix (`errors.rs:11`), **not** `Fatal` — an
-//! invariant is an abort, not a propagate.
-
-use core::sync::atomic::{AtomicU64, Ordering};
+//! Until T4 the second case was ABORT-FORWARD: the item was recorded `Aborted` (tag 3), the tail
+//! `NotAttempted` (tag 4), and the call returned `Ok` with the faulted item's partial writes kept.
+//! That was born under commit-only perp state (#23), when a propagated `Err` would have truncated
+//! item 0's logs while its perp writes stayed live, so a whole-batch revert was unimplementable.
+//! The undo backstop (T3) made it sound, and T4 adopted it. Both tags are retired.
+//!
+//! No per-item savepoint is opened (the folded working-set count is not monotonic across a flush,
+//! T3), so a post-write failure cannot be confined to its item: it is the whole call or nothing.
+//! Note that `perp_invariant_err` is `PerpError::Reject` with an `[INVARIANT] ` prefix, **not**
+//! `Fatal`: a write-clean invariant is a per-item `Rejected` (reason 254), a post-write one a
+//! whole revert.
 
 use crate::host::PerpHost;
 use primitives::Address;
@@ -235,10 +242,14 @@ pub fn check_batch_len(n: usize, max: usize, what: &str) -> Result<(), PerpError
 // ── Status vocabulary ─────────────────────────────────────────────────────────
 
 /// Byte 0 of a status record.
+///
+/// 3 and 4 were `Aborted` / `NotAttempted` until T4 (abort-forward); retired, never reused. A
+/// post-write item failure now reverts the whole call, so no record is written for it.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PerpBatchTag {
-    /// Genuine per-item reject — write-clean, the loop continued.
+    /// Genuine per-item reject — decided before the item's first write (write-clean and
+    /// log-clean), the loop continued.
     Rejected = 0,
     /// Accepted and still LIVE: the cancel removed the order, or the placement **rests** in the book
     /// (`Open` / `PartiallyFilled`). For a placement the `orderId` field is the id it rests under.
@@ -251,14 +262,6 @@ pub enum PerpBatchTag {
     /// terminal order is deleted from the order map, so `getOrder` cannot answer it). Never
     /// produced by `batchCancelOrders`.
     Filled = 2,
-    /// The item errored **after** writing perp state (invariant / arithmetic / post-write). Its
-    /// writes are KEPT — the driver opens no per-item savepoint (abort-forward) — so the loop stops
-    /// here and the call still returns `Ok`. For a
-    /// placement the `orderId` field is the id the abort BURNED (the nonce advances past it, so it
-    /// is never re-derived) — the only way a caller can tell which id the aborted item consumed.
-    Aborted = 3,
-    /// Never run: an earlier item aborted.
-    NotAttempted = 4,
 }
 
 /// Byte 33 of a status record — the numeric reason. **Never** an error string: batch results must
@@ -273,7 +276,7 @@ pub enum PerpBatchTag {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PerpBatchReason {
-    /// No reason — the item was accepted, or was never attempted.
+    /// No reason — the item was accepted.
     None = 0,
     /// `cancelOrder: order not found`
     OrderNotFound = 1,
@@ -342,8 +345,9 @@ pub enum PerpBatchReason {
     /// structurally because the engine has ~30 of them and they are all
     /// unreachable-by-construction. Path-independent, hence the engine band.
     ArithmeticGuard = 253,
-    /// An `[INVARIANT] `-prefixed error (`perp_invariant_err`). Always paired with
-    /// [`PerpBatchTag::Aborted`] in practice.
+    /// An `[INVARIANT] `-prefixed error (`perp_invariant_err`) raised BEFORE the item's first
+    /// write, so it is a per-item [`PerpBatchTag::Rejected`]. One raised after a write reverts the
+    /// whole call instead (no record), which is where most invariants fire.
     Invariant = 254,
     /// Anything not in the table above.
     Other = 255,
@@ -352,8 +356,8 @@ pub enum PerpBatchReason {
 /// Maps an item error onto its numeric reason code.
 ///
 /// This is a **reporting-only** mapping: it never decides control flow. Whether an item is a
-/// genuine reject or an abort is decided at runtime from the perp write counter (see
-/// [`drive_batch`]), exactly so that this table cannot silently change semantics. An unrecognised
+/// per-item reject or reverts the whole call is decided at runtime from the perp write counter
+/// (see [`drive_batch`]), exactly so that this table cannot silently change semantics. An unrecognised
 /// message degrades to [`PerpBatchReason::Other`]; `reason_code_table_is_pinned` in the trading
 /// tests pins each mapping so a message rename fails loudly instead of silently.
 pub fn reason_code(err: &PerpError) -> PerpBatchReason {
@@ -476,57 +480,59 @@ impl BatchStatusBlob {
     }
 }
 
-// ── Abort tripwire ────────────────────────────────────────────────────────────
-
-/// Process-wide count of abort-forward events (an item that errored **after** writing perp state).
-/// Diagnostic only — the same class of validate-then-apply violation the call shell's
-/// `PERP_WRITE_THEN_REVERT_COUNT` watches, except a batch abort returns `Ok` (its writes are kept,
-/// not rolled back), so that counter cannot see it.
-pub static PERP_BATCH_ABORT_COUNT: AtomicU64 = AtomicU64::new(0);
-
-/// Reads [`PERP_BATCH_ABORT_COUNT`].
-pub fn perp_batch_abort_count() -> u64 {
-    PERP_BATCH_ABORT_COUNT.load(Ordering::Relaxed)
-}
-
-// ── Abort-forward driver ──────────────────────────────────────────────────────
+// ── Driver ────────────────────────────────────────────────────────────────────
 
 /// What [`drive_batch`] observed, on top of the encoded blob.
 ///
-/// The two counters exist for callers that must reconcile a resource against "how many items really
-/// happened" — `batchPlaceOrders` advances the per-user order nonce by exactly the number of ids the
-/// batch consumed (`accepted` + an aborted item, which may have written under its id). Cancel
-/// ignores them.
+/// `accepted` exists for callers that must reconcile a resource against "how many items really
+/// happened": `batchPlaceOrders` advances the per-user order nonce by exactly the number of ids
+/// the batch consumed, which is the accepted count. Cancel ignores it.
 #[derive(Debug)]
 pub struct BatchRun {
     /// The index-aligned status blob, `n * BATCH_STATUS_RECORD_LEN` bytes.
     pub statuses: Vec<u8>,
     /// How many items returned `Ok` (tags [`PerpBatchTag::Accepted`] / [`PerpBatchTag::Filled`]).
     pub accepted: usize,
-    /// Index of the item that aborted (errored **after** writing perp state), if any. When set, the
-    /// items after it were never attempted.
-    pub aborted_at: Option<usize>,
+}
+
+/// The error the whole call reverts with when item `k` (0-based, calldata order) failed with
+/// `Reject(msg)` after it had started writing (amendment A8): `batch item {k}: {msg}`, so a caller
+/// can tell WHICH item failed (there is no statuses blob on a revert). An `[INVARIANT] ` prefix
+/// stays first — `[INVARIANT] batch item {k}: {rest}` — because that prefix is how a revert reads
+/// as an engine bug. Any other variant passes through untouched.
+pub(crate) fn batch_item_error(k: usize, e: PerpError) -> PerpError {
+    const INVARIANT: &str = "[INVARIANT] ";
+    match e {
+        PerpError::Reject(msg) => PerpError::Reject(match msg.strip_prefix(INVARIANT) {
+            Some(rest) => format!("{INVARIANT}batch item {k}: {rest}"),
+            None => format!("batch item {k}: {msg}"),
+        }),
+        other => other,
+    }
 }
 
 /// Runs `n` items in strict calldata order and encodes an index-aligned status blob.
 ///
 /// * `Ok((tag, id))` → that tag, reason `None`.
-/// * `Err(Fatal)` → propagated untouched (node/infra bug; block-level).
-/// * `Err(e)` with the perp write counter **unchanged** → genuine reject; record `Rejected` and
-///   continue. `perp_write_count` is never decremented by a revert, and nothing inside an item
-///   rolls back, which is what makes the delta a sound witness: a reject that wrote nothing
-///   contributes zero keys to the block delta and is invisible to the commitment.
-/// * `Err(e)` with the counter **bumped** → the item wrote and then failed. Its writes are KEPT
-///   (no per-item rollback), so record `Aborted`, fill the tail with `NotAttempted`, stop, and
-///   still return `Ok` (see the module docs).
+/// * `Err(Reject)` with the perp write counter **unchanged** → a genuine per-item reject: record
+///   `Rejected` (with `echo_id(k)` and the numeric reason) and continue. Nothing inside an item
+///   rolls back and `perp_write_count` is never decremented within an item, which is what makes
+///   the delta a sound witness: a reject that wrote nothing contributes zero keys to the block
+///   delta and is invisible to the commitment.
+/// * `Err(Reject)` with the counter **bumped** → the item wrote and then failed: return
+///   [`batch_item_error`]`(k, e)` at once, with no flush. The call shell's checkpoint, taken
+///   before [`storage::begin_batch_ws`], reverts every item of the call and detaches the unflushed
+///   working set (the store's `Undo::BatchBegin`); a signed batch's sticky signature burn is
+///   re-applied and survives (owner decision 4). The shell counts it as a write-then-revert
+///   (`PERP_WRITE_THEN_REVERT_COUNT`, naming the batch selector).
+/// * Any other `Err` (`Fatal`, a shell-only variant) → propagated untouched, the same no-flush exit.
 ///
-/// `echo_id(k, tag)` supplies the id recorded for items that produce no id of their own — `tag` is
-/// the one about to be written ([`PerpBatchTag::Rejected`], [`PerpBatchTag::Aborted`] or
-/// [`PerpBatchTag::NotAttempted`]), because the right answer differs per tag.
-/// `batchCancelOrders` echoes the input `orderIds[k]` for all three. `batchPlaceOrders` returns
-/// **zero** for `Rejected`/`NotAttempted` (no id was consumed, so none exists) but the item's
-/// DERIVED id for `Aborted`: that id was consumed — the nonce advances past it and the item may have
-/// written under it — so the caller has to be told which one was burned.
+/// `echo_id(k)` supplies the id recorded for a `Rejected` item: `batchCancelOrders` echoes the
+/// input `orderIds[k]`, `batchPlaceOrders` zero (a rejected placement consumed no id).
+///
+/// The witness is `perp_write_count`, NOT `perp_undo_len`: the latter misses working-set writes
+/// (recorded only at the attach), dedups snapshot keys within the shared epoch, and counts
+/// touched / settle marks, which are not writes.
 pub fn drive_batch<H, EchoFn, ItemFn>(
     context: &mut H,
     initiator: Address,
@@ -536,7 +542,7 @@ pub fn drive_batch<H, EchoFn, ItemFn>(
 ) -> Result<BatchRun, PerpError>
 where
     H: PerpHost,
-    EchoFn: Fn(usize, PerpBatchTag) -> [u8; 32],
+    EchoFn: Fn(usize) -> [u8; 32],
     ItemFn: FnMut(&mut H, usize) -> Result<(PerpBatchTag, [u8; 32]), PerpError>,
 {
     // A batch acts for exactly ONE initiator: hold its account/position/order-lists in a
@@ -546,60 +552,28 @@ where
     storage::begin_batch_ws(context, initiator);
     let mut blob = BatchStatusBlob::with_capacity(n);
     let mut accepted = 0usize;
-    let mut aborted_at = None;
-    let mut k = 0usize;
-    while k < n {
-        // Runtime genuine-vs-abort witness, snapshotted per item (NOT a string match on the error).
+    for k in 0..n {
+        // Runtime write-clean witness, snapshotted per item (NOT a string match on the error).
         let writes_before = context.perp_write_count();
         match run_item(context, k) {
             Ok((tag, order_id)) => {
                 accepted += 1;
                 blob.push(tag, &order_id, PerpBatchReason::None);
             }
-            Err(PerpError::Fatal(e)) => return Err(PerpError::Fatal(e)),
-            Err(e) => {
-                let wrote = context.perp_write_count() != writes_before;
-                let code = reason_code(&e);
-                if !wrote {
-                    // Write-clean: HL-style per-item reject, the batch carries on.
-                    blob.push(
-                        PerpBatchTag::Rejected,
-                        &echo_id(k, PerpBatchTag::Rejected),
-                        code,
-                    );
-                } else {
-                    PERP_BATCH_ABORT_COUNT.fetch_add(1, Ordering::Relaxed);
-                    aborted_at = Some(k);
-                    blob.push(
-                        PerpBatchTag::Aborted,
-                        &echo_id(k, PerpBatchTag::Aborted),
-                        code,
-                    );
-                    for tail in (k + 1)..n {
-                        blob.push(
-                            PerpBatchTag::NotAttempted,
-                            &echo_id(tail, PerpBatchTag::NotAttempted),
-                            PerpBatchReason::None,
-                        );
-                    }
-                    break;
-                }
+            // Write-clean: HL-style per-item reject, the batch carries on.
+            Err(e @ PerpError::Reject(_)) if context.perp_write_count() == writes_before => {
+                blob.push(PerpBatchTag::Rejected, &echo_id(k), reason_code(&e));
             }
+            // After its first write (or not a Reject at all): the WHOLE call reverts. No flush —
+            // see the doc above.
+            Err(e) => return Err(batch_item_error(k, e)),
         }
-        k += 1;
     }
     debug_assert_eq!(blob.len(), n, "status blob must stay index-aligned");
-    // Reached on BOTH the normal-completion and abort-forward (`break`) paths: flush the initiator's
-    // working-set into the main store before returning. On abort-forward the aborted item's partial
-    // writes are KEPT (the abort-forward contract — what keeps the commitment byte-identical).
-    // Genuine rejects are write-clean, so nothing to restore. The Fatal early-return above
-    // intentionally skips this: the call shell rolls the whole call back to its savepoint, taken
-    // before `begin_batch_ws`, which detaches the unflushed working set (the store's `BatchBegin`
-    // record), and the handler then discards the transaction.
+    // Reached only when EVERY item ran to an outcome (accepted, or rejected write-clean): flush the
+    // initiator's working-set into the main store. Rejected items are write-clean, so nothing to
+    // restore. The early return above skips this on purpose: the shell rolls the call back to its
+    // savepoint, taken before `begin_batch_ws`, which detaches the unflushed working set.
     storage::flush_batch_ws(context);
-    Ok(BatchRun {
-        statuses: blob.into_bytes(),
-        accepted,
-        aborted_at,
-    })
+    Ok(BatchRun { statuses: blob.into_bytes(), accepted })
 }

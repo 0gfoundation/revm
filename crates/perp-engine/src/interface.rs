@@ -1610,18 +1610,23 @@ sol! {
         function cancelOrder(bytes32 orderId, uint64 marketId) external;
         /// Cancel up to MAX_BATCH_CANCEL (256) open orders in one call (caller must be the owner of each).
         ///
-        /// Atomicity is **abort-forward**, not all-or-nothing: each id is attempted in calldata order
-        /// and a per-item genuine reject (not found / not owner / not cancellable / unknown market)
-        /// does NOT undo the items before it. The call returns Ok once the loop has begun.
+        /// Each id is attempted in calldata order. A per-item reject decided BEFORE the item writes
+        /// (not found / not owner / not cancellable / unknown market) is a tag-0 record and does NOT
+        /// undo the items before it: the batch continues. An item that fails AFTER it started
+        /// writing — an engine fault (an invariant, an overflow), never a market condition —
+        /// reverts the WHOLE transaction (T4) with `Error("batch item {k}: <the item's error>")`
+        /// (`k` 0-based; an `[INVARIANT] ` prefix stays first), with no statuses and no logs.
         ///
         /// `statuses` = N concatenated 34-byte records, index-aligned to `orderIds`:
-        ///   byte 0     tag       0 = Rejected, 1 = Accepted (cancelled), 3 = Aborted, 4 = NotAttempted
+        ///   byte 0     tag       0 = Rejected, 1 = Accepted (cancelled)
+        ///                        (3 / 4 were Aborted / NotAttempted until T4; retired, never reused)
         ///   bytes 1..33 orderId  the input id, echoed
         ///   byte 33    reason    numeric reason code; 0 when accepted
         /// Reason codes are NUMERIC (never strings) — see `PerpBatchReason` in `crate::batch`.
         ///
         /// Gas: BASE_BATCH + N * cancelOrder-cost, charged up front from the pre-decode array length.
-        /// Reverts as a whole (zero writes) for: bad calldata, N == 0, N > 256, insufficient gas.
+        /// Reverts as a whole (zero writes) for: bad calldata, N == 0, N > 256, insufficient gas, and
+        /// an item that fails after writing (above).
         function batchCancelOrders(bytes32[] orderIds) external returns (bytes statuses);
         /// One order of a batch placement — the same eight arguments `placeOrder` takes. All fields
         /// are STATIC, so `PlaceItem[]` encodes as an offset word, a length word, then N * 256
@@ -1641,16 +1646,21 @@ sol! {
     }
         /// Place up to MAX_BATCH_PLACE (64) orders in one call, on behalf of the caller.
         ///
-        /// Atomicity is **abort-forward**, not all-or-nothing: items run in strict calldata order and
-        /// a per-item genuine reject (unknown/inactive market, bad side/orderType/tif, an illegal
+        /// Items run in strict calldata order. A per-item reject decided BEFORE the item writes
+        /// (unknown/inactive market, bad side/orderType/tif, an illegal
         /// (orderType, tif) pair, qty or price
         /// out of range, the open-order cap (counting the items before it that rested), the
         /// reduce-only cap (likewise; reason 255 — see `placeOrder` flags bit 0), PostOnly
         /// would cross, FOK unfillable, insufficient margin, K9
         /// open-into-insolvency, and — cross P2 — the cross margin refusals listed on `placeOrder`
-        /// (reasons 29 / 30) and `-2023` for an account in liquidation (reason 35)) does NOT undo
-        /// the items before it. The call returns Ok once the loop has begun. A rejected item is
-        /// write-clean AND log-clean — it emits no `OrderPlaced`.
+        /// (reasons 29 / 30) and `-2023` for an account in liquidation (reason 35)) is a tag-0
+        /// record and does NOT undo the items before it: the batch continues. A rejected item is
+        /// write-clean AND log-clean — it emits no `OrderPlaced`. An item that fails AFTER it
+        /// started writing — an engine fault (an invariant, an overflow, a post-write failure),
+        /// never a market condition — reverts the WHOLE transaction (T4) with
+        /// `Error("batch item {k}: <the item's error>")` (`k` 0-based; an `[INVARIANT] ` prefix
+        /// stays first), with no statuses and no logs: the earlier items' fills and orders are
+        /// undone too.
         ///
         /// Items execute in order, and each matches the book **as left by the previous item**: a
         /// later item is the TAKER against earlier ones, exactly as if the items were separate
@@ -1676,11 +1686,11 @@ sol! {
         ///                            Expired — an IOC / market remainder, or any order self-trade
         ///                            prevention STOPPED, a GTC included; `OrderExpired.reason`
         ///                            tells which — no resting record is left),
-        ///                        0 = Rejected, 3 = Aborted, 4 = NotAttempted
-        ///   bytes 1..33 orderId  tags 1/2: the id the order was placed under; tag 3: the id the
-        ///                        aborted item BURNED (it consumed one, and the nonce moves past
-        ///                        it); ZERO for tags 0/4 (a rejected or never-attempted item
-        ///                        consumed no id, so none exists)
+        ///                        0 = Rejected
+        ///                        (3 / 4 were Aborted / NotAttempted until T4; retired, never
+        ///                        reused)
+        ///   bytes 1..33 orderId  tags 1/2: the id the order was placed under; ZERO for tag 0 (a
+        ///                        rejected item consumed no id, so none exists)
         ///   byte 33     reason   numeric reason code; 0 when accepted
         /// Reason codes are NUMERIC (never strings) — see `PerpBatchReason` in `crate::batch`;
         /// place-path rejects occupy the 16..=63 band. `statuses` is the outcome AT THE TIME the item
@@ -1689,11 +1699,12 @@ sol! {
         /// `OrderCancelled` / `PositionChanged`) are the authority on final state.
         ///
         /// orderId derivation is the SAME per-user nonce chain `placeOrder` uses —
-        /// keccak256(account || nonce) — and the nonce advances by exactly the number of items that
-        /// consumed an id (accepted, plus an aborted item). A rejected item consumes nothing.
+        /// keccak256(account || nonce) — and the nonce advances by exactly the number of accepted
+        /// items. A rejected item consumes nothing; a whole revert leaves the nonce untouched.
         ///
         /// Gas: BASE_BATCH + N * placeOrder-cost, charged up front from the pre-decode array length.
-        /// Reverts as a whole (zero writes) for: bad calldata, N == 0, N > 64, insufficient gas.
+        /// Reverts as a whole (zero writes) for: bad calldata, N == 0, N > 64, insufficient gas, and
+        /// an item that fails after writing (above).
         function batchPlaceOrders(PlaceItem[] orders) external returns (bytes statuses);
         /// Query order details.
         /// marketId is accepted for ABI compatibility but ignored — orders are looked up globally by orderId.
@@ -2263,9 +2274,12 @@ sol! {
         ///
         /// Replay protection, as on every signed selector: the signature is burned in the
         /// seen-signature set after verification, unconditionally — including a batch in which
-        /// every item was rejected. Resubmitting the same signature reverts the whole call.
+        /// every item was rejected, and a batch whose post-write item failure reverted the whole
+        /// transaction (the burn is sticky: it survives the revert). Resubmitting the same
+        /// signature reverts the whole call.
         ///
-        /// Returns the same index-aligned 34-byte-per-item `statuses` blob as batchCancelOrders.
+        /// Returns the same index-aligned 34-byte-per-item `statuses` blob as batchCancelOrders,
+        /// under the same per-item / whole-transaction contract.
         function batchCancelOrdersSigned(
             address account,
             uint8 keyId,
@@ -2292,10 +2306,13 @@ sol! {
         ///
         /// Replay protection, as on every signed selector: the signature is burned in the
         /// seen-signature set right after verification, unconditionally — including a batch in
-        /// which every item was rejected, which matters here because a batch returns Ok and could
-        /// otherwise be resubmitted and partly re-execute. Resubmitting reverts the whole call.
+        /// which every item was rejected, which matters here because a batch returns Ok on partial
+        /// acceptance; and the burn survives a whole-transaction revert too (sticky), so a batch
+        /// whose post-write item failure reverted cannot be replayed either. Resubmitting reverts
+        /// the whole call.
         ///
-        /// Returns the same index-aligned 34-byte-per-item `statuses` blob as batchPlaceOrders.
+        /// Returns the same index-aligned 34-byte-per-item `statuses` blob as batchPlaceOrders,
+        /// under the same per-item / whole-transaction contract.
         function batchPlaceOrdersSigned(
             address account,
             uint8 keyId,

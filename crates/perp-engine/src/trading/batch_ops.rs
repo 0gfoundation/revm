@@ -3,8 +3,8 @@ use super::*;
 // ── Batch cancel (Phase 1) ───────────────────────────────────────────────────
 //
 // The shell lives in `crate::batch`: pre-decode length reading, the up-front gas bound, the
-// numeric reason codes, the 34-byte status records and the abort-forward driver — all selector-
-// agnostic, so `batchPlaceOrders` (Phase 2) reuses them with a different per-item closure.
+// numeric reason codes, the 34-byte status records and the item driver — all selector-agnostic,
+// so `batchPlaceOrders` (Phase 2) reuses them with a different per-item closure.
 //
 // `cancel_order_core` is reused VERBATIM: no forked matching, settlement or margin logic. All four
 // of its genuine rejects (order not found / not owner / not cancellable / unknown market) are pure
@@ -12,11 +12,13 @@ use super::*;
 // typed-store key dirty, contributes zero keys to the block delta, and is invisible to the
 // commitment.
 //
-// Atomicity is abort-forward (see the `batch` module docs for why it was born under commit-only and
-// why it stays for now). Everything that can revert the WHOLE call is checked before the loop and
-// is pre-write (validate-then-apply), so the call's undo backstop has nothing to roll back:
-// bad calldata, `N == 0`, `N > MAX_BATCH_CANCEL`, gas (in `run_perp_dex_call`), `depth() > 1`
-// (likewise), and — for the signed variant — signature/recvWindow/api-key/replay failures.
+// The batch contract (see the `batch` module docs; T4): a per-item reject decided before the item
+// writes is a `Rejected` record and the loop carries on; an item that fails after it started
+// writing (an engine fault — the cancel path's `[INVARIANT]` stale-BBO guard, say) reverts the
+// WHOLE call, `batch item {k}: …`, with no statuses and no logs. Everything else that reverts the
+// whole call is checked before the loop and is pre-write (validate-then-apply): bad calldata,
+// `N == 0`, `N > MAX_BATCH_CANCEL`, gas (in `run_perp_dex_call`), `depth() > 1` (likewise), and —
+// for the signed variant — signature/recvWindow/api-key/replay failures.
 
 /// `batchCancelOrders(bytes32[] orderIds) returns (bytes statuses)`
 ///
@@ -42,7 +44,7 @@ pub fn run_batch_cancel_orders<H: PerpHost>(
         context,
         caller,
         ids.len(),
-        |k, _| ids[k].0,
+        |k| ids[k].0,
         |ctx, k| {
             cancel_order_core(caller, ids[k].0, ctx).map(|_| (PerpBatchTag::Accepted, ids[k].0))
         },
@@ -99,11 +101,12 @@ pub fn run_batch_cancel_orders_signed<H: PerpHost>(
     verify_ed25519(&pubkey, &msg, &args.signature)
         .map_err(|e| perp_err(format!("batchCancelOrdersSigned: {e}")))?;
 
-    // Replay guard is MANDATORY here. The single-order rule — "a rejected signature stays replayable
-    // inside its recv window" — must NOT carry over: a batch returns Ok, so leaving the signature
-    // unburned would let a partially-accepted (or even all-rejected) batch be resubmitted and partly
-    // re-execute. Hence: check before the loop (duplicate → whole-call revert, pre-write) and burn
-    // immediately after verification, UNCONDITIONALLY, before the first item runs.
+    // Replay guard is MANDATORY here, as on every signed selector: check before the loop
+    // (duplicate → whole-call revert, pre-write) and burn immediately after verification,
+    // UNCONDITIONALLY, before the first item runs. A batch needs it the most, because it returns
+    // Ok on PARTIAL acceptance — an unburned signature would let a partially-accepted (or even an
+    // all-rejected) batch be resubmitted and partly re-execute. The burn is a sticky write, so it
+    // also survives a whole-transaction revert (a post-write item failure).
     let sig_hash: [u8; 32] = keccak256(args.signature.as_ref()).0;
     if storage::is_signature_seen(context, &sig_hash)? {
         return Err(perp_err(
@@ -120,7 +123,7 @@ pub fn run_batch_cancel_orders_signed<H: PerpHost>(
         context,
         account,
         ids.len(),
-        |k, _| ids[k].0,
+        |k| ids[k].0,
         |ctx, k| {
             cancel_order_core(account, ids[k].0, ctx).map(|_| (PerpBatchTag::Accepted, ids[k].0))
         },
@@ -162,9 +165,9 @@ pub(crate) fn batch_cancel_message(
 
 // ── Batch place (Phase 2) ────────────────────────────────────────────────────
 //
-// Same shell as batch cancel (`crate::batch`), same abort-forward semantics, and
-// `place_order_core` is reused unchanged — no forked matching, margin or settlement logic. Two
-// things are specific to placement:
+// Same shell as batch cancel (`crate::batch`), same contract (a write-clean reject is per item, a
+// post-write failure reverts the whole call), and `place_order_core` is reused unchanged — no
+// forked matching, margin or settlement logic. Two things are specific to placement:
 //
 // 1. **orderId / nonce.** `save_order` has NO collision guard, so the id rule must be exact. The
 //    direct path keeps using the per-user nonce chain, but it cannot call `peek_order_id` per item:
@@ -172,11 +175,13 @@ pub(crate) fn batch_cancel_message(
 //    base nonce is read once, item `k` derives from `base + ids_consumed_before_k`
 //    ([`derive_order_id`], byte-identical math to the single-order path), and the nonce is committed
 //    ONCE, advanced by exactly the number of items that consumed an id. **An id is consumed iff the
-//    item was accepted** (an aborted item counts too — it wrote state, possibly under its id). A
-//    rejected item consumes nothing, so ids come out gapless and no later batch can re-derive a live
-//    one. The signed path never touches the nonce at all: `orderId[k] =
+//    item was accepted.** A rejected item consumes nothing, so ids come out gapless and no later
+//    batch can re-derive a live one. An item that fails after writing reverts the whole call, nonce
+//    included, so the id it derived is free again — and safe to re-derive later, because nothing
+//    written under it survived. The signed path never touches the nonce at all: `orderId[k] =
 //    keccak256(signature || u32BE(k))`, distinct per index and bound to the one signature (the
-//    single-order `keccak256(signature)` would collide across the N items).
+//    single-order `keccak256(signature)` would collide across the N items); a signed id never
+//    re-derives, because the signature stays burned.
 //
 // 2. **Two accepted tags.** `place_order_core` returns the taker order's final status:
 //    `Open`/`PartiallyFilled` ⇒ it rests ⇒ [`PerpBatchTag::Accepted`]; anything terminal (fully
@@ -190,9 +195,8 @@ pub(crate) fn batch_cancel_message(
 ///
 /// Places each item in strict calldata order on behalf of `caller`; each item matches the book as
 /// left by the previous one. Returns the index-aligned status blob; see [`batch`] for the record
-/// layout. The `orderId` field is the placed id for an accepted item, the BURNED id for an aborted
-/// one (it consumed an id and the nonce advances past it), and ZERO for a rejected /
-/// never-attempted one (no id was consumed, so none exists).
+/// layout. The `orderId` field is the placed id for an accepted item and ZERO for a rejected one
+/// (no id was consumed, so none exists).
 pub fn run_batch_place_orders<H: PerpHost>(
     input_bytes: &[u8],
     caller: Address,
@@ -212,39 +216,28 @@ pub fn run_batch_place_orders<H: PerpHost>(
     // and no liquidation can run from a placement (the auto-liq sweep lives in
     // `run_update_index_price`).
     let base_nonce = storage::load_user_nonce(context, caller)?;
-    // `Cell` because both closures need it: `run_item` advances it, `echo_id` reads the id of the
-    // item that is failing. Single-threaded, no borrow conflict.
-    let ids_consumed = core::cell::Cell::new(0u64);
-    // The id the CURRENT item derived, published before anything can fail under it.
-    let item_id = core::cell::Cell::new([0u8; 32]);
+    let mut ids_consumed = 0u64;
     // Q1: the batch-wide maker-touch budget (`batch::MAX_BATCH_MAKER_TOUCHES`).
     let mut touch_left = batch::MAX_BATCH_MAKER_TOUCHES;
     let run = batch::drive_batch(
         context,
         caller,
         orders.len(),
-        // A rejected / never-attempted placement consumed no id (report zero). An ABORTED one did:
-        // it wrote — possibly under that id — and `commit_batch_order_nonce` advances the nonce past
-        // it, so the caller must be told which id was burned.
-        |_, tag| match tag {
-            PerpBatchTag::Aborted => item_id.get(),
-            _ => [0u8; 32],
-        },
+        // A rejected placement consumed no id: report zero.
+        |_| [0u8; 32],
         |ctx, k| {
             let nonce = base_nonce
-                .checked_add(ids_consumed.get())
+                .checked_add(ids_consumed)
                 .ok_or_else(|| perp_err("placeOrder: order nonce overflow"))?;
             let order_id = derive_order_id(caller, nonce);
-            item_id.set(order_id);
             let tag = place_batch_item(ctx, caller, order_id, &orders[k], &mut touch_left)?;
             // Reached only on acceptance — a reject returned above and consumed no id.
-            ids_consumed.set(ids_consumed.get() + 1);
+            ids_consumed += 1;
             Ok((tag, order_id))
         },
     )?;
-    let ids_consumed = ids_consumed.get();
     debug_assert_eq!(run.accepted as u64, ids_consumed);
-    commit_batch_order_nonce(context, caller, base_nonce, ids_consumed, run.aborted_at)?;
+    commit_batch_order_nonce(context, caller, base_nonce, ids_consumed)?;
     Ok(Bytes::from(batchPlaceOrdersCall::abi_encode_returns(
         &Bytes::from(run.statuses),
     )))
@@ -307,10 +300,11 @@ pub fn run_batch_place_orders_signed<H: PerpHost>(
         .try_into()
         .map_err(|_| perp_err("batchPlaceOrdersSigned: signature must be 64 bytes"))?;
 
-    // Replay guard is MANDATORY (see `run_batch_cancel_orders_signed`): a batch returns Ok, so an
-    // unburned signature would let a partially-accepted batch be resubmitted and partly re-execute.
-    // It is also what keeps the signed id derivation collision-free across calls — the same
-    // signature can never run twice.
+    // Replay guard is MANDATORY (see `run_batch_cancel_orders_signed`): a batch returns Ok on
+    // partial acceptance, so an unburned signature would let a partially-accepted batch be
+    // resubmitted and partly re-execute; the burn is sticky, so it survives a whole revert too. It
+    // is also what keeps the signed id derivation collision-free across calls — the same signature
+    // can never run twice.
     let sig_hash: [u8; 32] = keccak256(signature).0;
     if storage::is_signature_seen(context, &sig_hash)? {
         return Err(perp_err(
@@ -329,12 +323,8 @@ pub fn run_batch_place_orders_signed<H: PerpHost>(
         context,
         account,
         orders.len(),
-        // An ABORTED item's id was consumed (it wrote, possibly under that id), so report it; a
-        // rejected / never-attempted item consumed none. Derivation is a pure function of `k`.
-        |k, tag| match tag {
-            PerpBatchTag::Aborted => signed_batch_order_id(&signature, k as u32),
-            _ => [0u8; 32],
-        },
+        // A rejected placement reports zero, as on the direct path.
+        |_| [0u8; 32],
         |ctx, k| {
             let order_id = signed_batch_order_id(&signature, k as u32);
             let tag = place_batch_item(ctx, account, order_id, &orders[k], &mut touch_left)?;
@@ -399,12 +389,11 @@ fn place_batch_item<H: PerpHost>(
     })
 }
 
-/// Persists the batch's single nonce advance: `base + (accepted ids) + (1 if an item aborted)`.
+/// Persists the batch's single nonce advance: `base + accepted`.
 ///
-/// The aborted item is counted because it WROTE perp state before failing, possibly under its
-/// derived id (a book entry / level FIFO slot). Burning that id is the safe side of the trade:
-/// re-deriving it in a later batch would let `save_order` — which has no collision guard — silently
-/// overwrite live state.
+/// Only accepted items consumed an id. A rejected item wrote nothing under its derived id, and an
+/// item that failed after writing reverted the whole call — this advance included — so nothing
+/// written under its id survives and a later batch may safely re-derive it.
 ///
 /// Skips the write entirely when nothing was consumed, so an all-rejected batch contributes zero
 /// keys to the block delta (a redundant same-value write would still mark the key dirty).
@@ -413,10 +402,8 @@ pub(super) fn commit_batch_order_nonce<H: PerpHost>(
     account: Address,
     base_nonce: u64,
     accepted: u64,
-    aborted_at: Option<usize>,
 ) -> Result<(), PerpError> {
-    let consumed = accepted + u64::from(aborted_at.is_some());
-    if consumed == 0 {
+    if accepted == 0 {
         return Ok(());
     }
     // checked, NOT saturating: at `base_nonce == u64::MAX` a saturating add would clamp and leave
@@ -424,7 +411,7 @@ pub(super) fn commit_batch_order_nonce<H: PerpHost>(
     // `save_order` (no collision guard) would silently overwrite it. Same guard the per-item
     // derivation in the loop uses, same message.
     let next = base_nonce
-        .checked_add(consumed)
+        .checked_add(accepted)
         .ok_or_else(|| perp_err("placeOrder: order nonce overflow"))?;
     commit_order_nonce(context, account, next)
 }

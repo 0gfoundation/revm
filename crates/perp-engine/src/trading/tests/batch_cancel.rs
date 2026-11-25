@@ -20,28 +20,15 @@ use ed25519_dalek::{Signer, SigningKey};
 pub(super) const SIGNED_TS: u64 = 1; // == BlockEnv::default() timestamp
 pub(super) const SIGNED_RECV: u64 = 60;
 
-/// Serialises every test that asserts an exact delta on `PERP_BATCH_ABORT_COUNT`.
-///
-/// That counter is deliberately PROCESS-WIDE (it is a diagnostic tripwire, not per-call
-/// state), and cargo runs tests in parallel — so two tests that each abort once can
-/// interleave between one test's `before` read and its `after` read, making a
-/// `before + 1` assertion observe `+2`. Holding this lock across the read-run-read
-/// window keeps the exact-delta assertion (which is the property worth pinning: the
-/// call aborted exactly once) instead of weakening it to "the counter moved".
-///
-/// Poisoning is ignored: a panic in one of these tests is already a test failure, and
-/// propagating the poison would turn it into a cascade of unrelated failures.
-pub(crate) static ABORT_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Takes [`ABORT_COUNTER_LOCK`], ignoring poisoning. Hold the guard for the whole
-/// read-run-read window.
-pub(crate) fn lock_abort_counter() -> std::sync::MutexGuard<'static, ()> {
-    ABORT_COUNTER_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 // ── helpers ────────────────────────────────────────────────────────────
+
+/// The `Error(string)` reason a reverted call returned.
+pub(super) fn revert_reason(out: &crate::PerpOutput) -> String {
+    use alloy_sol_types::SolError as _;
+    alloy_sol_types::Revert::abi_decode(&out.bytes)
+        .map(|r| r.reason)
+        .unwrap_or_else(|_| format!("<not an Error(string)>: {:?}", out.bytes))
+}
 
 fn direct_calldata(ids: &[[u8; 32]]) -> Vec<u8> {
     batchCancelOrdersCall {
@@ -94,8 +81,8 @@ fn batch_cancel(ctx: &mut TestCtx, caller: Address, ids: &[[u8; 32]]) -> Vec<u8>
     .expect("batch must not hard-fail");
     assert!(
         !out.reverted,
-        "batch must return Ok once the loop has begun (reverted with {:?})",
-        out.bytes
+        "a batch whose items all ran must not revert (reverted with {:?})",
+        revert_reason(&out)
     );
     assert_eq!(
         out.gas_used,
@@ -304,14 +291,20 @@ fn every_genuine_cancel_reject_is_write_clean() {
     }
 }
 
-// ── 3. abort-forward ───────────────────────────────────────────────────
+// ── 3. a post-write item failure reverts the whole call (T4) ───────────
 
 /// Real post-write error: an order whose price level is absent from the book. `decr_level_count`
 /// WRITES the (materialised, count-0) level, and only then does the sell-side stale-BBO guard in
 /// `remove_from_book_after_cancel` raise `[INVARIANT]` because the cached best_ask is 0. A batch
-/// item opens no savepoint, so that write is kept → abort-forward.
+/// item opens no savepoint, so the failure cannot be confined to the item: the WHOLE call reverts
+/// (owner decision 4) — the item before it (`good`, cancelled) is undone too, the item after it
+/// never runs, no log survives, and the block's perp delta is exactly what it was. The revert
+/// string names the item and keeps the `[INVARIANT] ` prefix first (A8). Until T4 this was
+/// abort-forward: `[Accepted, Aborted, NotAttempted]`, the call `Ok`, the partial write kept.
 #[test]
-fn batch_cancel_aborts_forward_on_a_post_write_invariant() {
+fn batch_cancel_reverts_whole_on_a_post_write_invariant() {
+    use crate::host::PerpHost as _;
+    let _guard = lock_tripwire_counter();
     let mut ctx = make_ctx();
     setup(&mut ctx);
     // Bids only, so best_ask stays 0.
@@ -328,45 +321,55 @@ fn batch_cancel_aborts_forward_on_a_post_write_invariant() {
         OrderStatus::Open,
     );
     let _ = JournalTr::take_logs(ctx.journal_mut());
-    let _abort_guard = lock_abort_counter();
-    let aborts_before = batch::perp_batch_abort_count();
-
     let ids = [good, orphan, untouched];
-    // batch_cancel() already asserts the call did NOT revert.
-    let blob = batch_cancel(&mut ctx, ALICE, &ids);
+    let before = snapshot_perp_state(&mut ctx, &[ALICE], &ids);
+    let delta_before = ctx.journal_ref().inner.clone().take_perp_delta();
+    let (trips_before, _) = crate::call::last_perp_write_then_revert();
 
-    assert_eq!(
-        decode_statuses(&blob),
-        vec![
-            expect(PerpBatchTag::Accepted, good, PerpBatchReason::None),
-            expect(PerpBatchTag::Aborted, orphan, PerpBatchReason::Invariant),
-            expect(PerpBatchTag::NotAttempted, untouched, PerpBatchReason::None),
-        ]
+    let out = {
+        let _allow = crate::call::allow_backstop();
+        run_perp_dex_call(&direct_calldata(&ids), 30_000_000, ALICE, U256::ZERO, false, &mut ctx)
+            .expect("a revert, not a hard failure")
+    };
+    assert!(out.reverted, "a post-write item failure must revert the whole call");
+    let reason = revert_reason(&out);
+    assert!(
+        reason.starts_with("[INVARIANT] batch item 1: cancel: ask level"),
+        "the reason names the item, [INVARIANT] first: {reason}"
     );
-    assert_eq!(batch::perp_batch_abort_count(), aborts_before + 1);
-    // The committed prefix survives WITH its logs (the whole point of abort-forward).
-    assert_eq!(cancelled_ids(&mut ctx), vec![good]);
-    assert_terminal(&mut ctx, good);
-    // The tail was never attempted: still resting.
-    assert!(storage::load_order(&mut ctx, &untouched).unwrap().is_some());
+    assert_eq!(out.gas_used, BASE_BATCH_GAS + ids.len() as u64 * CANCEL_ORDER_GAS);
+
+    // Nothing of the call survives: `good` rests again, the tail was never touched.
+    for id in [good, untouched] {
+        let o = storage::load_order(&mut ctx, &id).unwrap().expect("still resting");
+        assert_eq!(o.status, OrderStatus::Open);
+    }
+    assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty(), "no log survives the revert");
+    assert_eq!(snapshot_perp_state(&mut ctx, &[ALICE], &ids), before, "economic state");
+    assert_eq!(
+        ctx.journal_ref().inner.clone().take_perp_delta(),
+        delta_before,
+        "the block's perp delta is exactly what it was"
+    );
+    assert!(!ctx.live().batch_attached(), "the working set is detached");
+    assert_eq!(ctx.journal_ref().depth(), 0, "the shell's checkpoint is closed");
+    // The shell counted it once, naming the batch selector.
+    let (trips_after, sel) = crate::call::last_perp_write_then_revert();
+    assert_eq!(trips_after, trips_before + 1);
+    assert_eq!(sel, u32::from_be_bytes(batchCancelOrdersCall::SELECTOR));
 }
 
-/// Driver-level pin of the three classification branches, fed synthetic errors so the mapping
-/// from "did this item bump the perp write counter?" to Rejected/Aborted is tested in isolation
-/// (no reliance on any error string).
+/// Driver-level pin of the three branches, fed synthetic errors so the mapping from "did this
+/// item bump the perp write counter?" to a per-item `Rejected` or a whole-call error is tested in
+/// isolation (no reliance on any error string).
 #[test]
 fn driver_classifies_by_write_count_not_by_message() {
-    // Produces aborts (so it bumps the global counter) even though it asserts no delta —
-    // it must still hold the lock or it corrupts a concurrent test's exact-delta assertion.
-    let _abort_guard = lock_abort_counter();
+    use crate::host::PerpHost as _;
     let echo = |k: usize| [k as u8; 32];
-    // `drive_batch` now asks for (index, tag) — the tag lets the place path report the id an
-    // ABORT burned; the cancel path (and this driver test) is tag-agnostic.
-    let echo_at = |k: usize, _tag: PerpBatchTag| echo(k);
 
     // (a) write-clean error → Rejected, loop continues.
     let mut ctx = make_ctx();
-    let run = batch::drive_batch(&mut ctx, ALICE, 3, echo_at, |_ctx, k| {
+    let run = batch::drive_batch(&mut ctx, ALICE, 3, echo, |_ctx, k| {
         if k == 1 {
             Err(perp_invariant_err("write-clean invariant"))
         } else {
@@ -374,7 +377,7 @@ fn driver_classifies_by_write_count_not_by_message() {
         }
     })
     .unwrap();
-    assert_eq!((run.accepted, run.aborted_at), (2, None));
+    assert_eq!(run.accepted, 2);
     assert_eq!(
         decode_statuses(&run.statuses),
         vec![
@@ -385,9 +388,13 @@ fn driver_classifies_by_write_count_not_by_message() {
         "an error that wrote NOTHING is a genuine reject even when it is an [INVARIANT]"
     );
 
-    // (b) error AFTER a perp write → Aborted + NotAttempted tail, still Ok.
+    // (b) error AFTER a perp write → the driver returns it (naming the item), with the working set
+    // still ATTACHED and unflushed: the caller's checkpoint owns the revert (here there is none —
+    // the shell's is what detaches it on chain). Item 2 and 3 never run.
     let mut ctx = make_ctx();
-    let run = batch::drive_batch(&mut ctx, ALICE, 4, echo_at, |ctx, k| {
+    let mut ran = Vec::new();
+    let err = batch::drive_batch(&mut ctx, ALICE, 4, echo, |ctx, k| {
+        ran.push(k);
         if k == 1 {
             storage::save_user_nonce(ctx, ALICE, 7)?;
             Err(perp_err("plain reject, but it wrote first"))
@@ -395,23 +402,31 @@ fn driver_classifies_by_write_count_not_by_message() {
             Ok((PerpBatchTag::Accepted, [k as u8; 32]))
         }
     })
-    .unwrap();
-    // The place path advances the order nonce by `accepted` + the aborted item's own id.
-    assert_eq!((run.accepted, run.aborted_at), (1, Some(1)));
+    .unwrap_err();
     assert_eq!(
-        decode_statuses(&run.statuses),
-        vec![
-            expect(PerpBatchTag::Accepted, echo(0), PerpBatchReason::None),
-            expect(PerpBatchTag::Aborted, echo(1), PerpBatchReason::Other),
-            expect(PerpBatchTag::NotAttempted, echo(2), PerpBatchReason::None),
-            expect(PerpBatchTag::NotAttempted, echo(3), PerpBatchReason::None),
-        ],
-        "a plain perp_err that WROTE is an abort, regardless of its message"
+        err,
+        perp_err("batch item 1: plain reject, but it wrote first"),
+        "a plain perp_err that WROTE fails the whole call, regardless of its message"
     );
+    assert_eq!(ran, [0, 1], "nothing runs after the failed item");
+    assert!(ctx.live().batch_attached(), "no flush on the error path");
+
+    // (b') the same with an `[INVARIANT]` error: the prefix stays first (A8).
+    let mut ctx = make_ctx();
+    let err = batch::drive_batch(&mut ctx, ALICE, 3, echo, |ctx, k| {
+        if k == 2 {
+            storage::save_user_nonce(ctx, ALICE, 7)?;
+            Err(perp_invariant_err("wrote, then broke"))
+        } else {
+            Ok((PerpBatchTag::Accepted, [k as u8; 32]))
+        }
+    })
+    .unwrap_err();
+    assert_eq!(err, perp_err("[INVARIANT] batch item 2: wrote, then broke"));
 
     // (c) Fatal propagates untouched, even though the loop had already begun.
     let mut ctx = make_ctx();
-    let err = batch::drive_batch(&mut ctx, ALICE, 3, echo_at, |_ctx, k| {
+    let err = batch::drive_batch(&mut ctx, ALICE, 3, echo, |_ctx, k| {
         if k == 1 {
             Err(perp_fatal_invariant_err("node-level"))
         } else {
@@ -747,9 +762,10 @@ fn signed_batch_rejects_tampered_content() {
     }
 }
 
-/// The single-order rule "a rejected signature stays replayable in-window" must NOT carry over:
-/// a batch returns Ok, so the signature is burned unconditionally after verification — even for
-/// a batch in which EVERY item was rejected.
+/// Every signed selector burns its signature unconditionally after verification; a batch
+/// additionally NEEDS it, because it returns Ok on partial acceptance (and a whole revert keeps
+/// the burn too — `batch_place::signed_batch_post_write_failure_still_burns_the_signature`). So
+/// the signature is burned even for a batch in which EVERY item was rejected.
 #[test]
 fn signed_batch_signature_is_burned_even_when_every_item_was_rejected() {
     let mut ctx = make_ctx();
@@ -1031,10 +1047,9 @@ fn reason_code_table_is_pinned() {
             PerpBatchTag::Rejected as u8,
             PerpBatchTag::Accepted as u8,
             PerpBatchTag::Filled as u8,
-            PerpBatchTag::Aborted as u8,
-            PerpBatchTag::NotAttempted as u8,
         ],
-        [0, 1, 2, 3, 4]
+        // 3 / 4 were Aborted / NotAttempted until T4: retired, never reused.
+        [0, 1, 2]
     );
     assert_eq!(BATCH_STATUS_RECORD_LEN, 34);
     assert_eq!(MAX_BATCH_CANCEL, 256);

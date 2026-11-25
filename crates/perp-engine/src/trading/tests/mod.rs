@@ -847,9 +847,9 @@ fn a_refused_crossing_gtc_remainder_rolls_back_its_own_fills() {
 /// Serialises every test that touches `call::PERP_WRITE_THEN_REVERT_COUNT` (the undo backstop's
 /// validate-then-apply witness).
 ///
-/// Same reason as `batch_cancel::ABORT_COUNTER_LOCK`: the counter is deliberately PROCESS-WIDE and
-/// cargo runs tests in parallel, so a test that ticks it on purpose
-/// (`the_backstop_rolls_back_a_real_write_then_revert`, the fault sweeps — every holder of
+/// The counter is deliberately PROCESS-WIDE and cargo runs tests in parallel, so a test that ticks
+/// it on purpose (`the_backstop_rolls_back_a_real_write_then_revert`, the fault sweeps, the batch
+/// tests whose post-write item failure reverts the whole call — every holder of
 /// `call::allow_backstop()`) can land between another test's `before` and `after` reads. Every test
 /// that ticks or asserts the counter holds this lock. Poisoning is ignored — a panic in one of
 /// these tests is already a failure, and `#[should_panic]` unwinds through this guard by design.
@@ -1472,7 +1472,7 @@ mod pre_walk_early_out;
 /// write-then-revert through the shell.
 ///
 /// The vehicle is the one genuine post-barrier failure the engine still has, the same one
-/// `batch_place::arm_post_write_place_abort` uses: a non-zero taker fee with the fee recipient
+/// `batch_place::arm_post_write_place_failure` uses: a non-zero taker fee with the fee recipient
 /// UNSET, so `credit_fee_recipient` fails INSIDE `MatchOutcome::apply`, after
 /// `MatchRegistry::flush`. (It is unreachable on a live chain — a market cannot be added without a
 /// non-zero admin and neither `initAdmin` nor `transferAdmin` can zero one — which is exactly why
@@ -4933,8 +4933,9 @@ fn rejected_rest_in_book_margin_emits_no_logs() {
 /// the walk with its live count intact because its only queued id is stale (lazy-queue sweep), so
 /// nothing fills. Those writes used to be committed by `registry.flush` and only afterwards did
 /// `rest_in_book` raise the perfectly ordinary margin reject: under commit-only they LEAKED (the
-/// frame revert did not roll perp state back then) and inside a batch they faked an `Aborted`. The
-/// rest is now validated in `finalize_compute` before the flush, so the reject writes nothing.
+/// frame revert did not roll perp state back then), inside a batch they faked an abort-forward
+/// `Aborted` (and since T4 would revert the whole batch). The rest is now validated in
+/// `finalize_compute` before the flush, so the reject writes nothing.
 #[test]
 fn zero_fill_rest_margin_reject_is_write_clean() {
     let mut ctx = make_ctx();
@@ -5712,14 +5713,16 @@ mod commit_only_conservation;
 // ── Batch cancel (Phase 1) ─────────────────────────────────────────────────
 //
 // Covers the batch SHELL that `batchPlaceOrders` (Phase 2) reuses: pre-decode length validation,
-// dynamic gas, the numeric reason codes, the index-aligned 34-byte status blob, the abort-forward
-// driver's runtime genuine-vs-abort classification, and the one-signature-per-batch replay guard.
+// dynamic gas, the numeric reason codes, the index-aligned 34-byte status blob, the driver's
+// runtime write-clean classification (a write-clean reject is per item, a post-write failure
+// reverts the whole call — T4), and the one-signature-per-batch replay guard.
 pub(crate) mod batch_cancel;
 
 // ── Batch place (Phase 2) ──────────────────────────────────────────────────
 //
 // Reuses the Phase 1 shell verbatim (pre-decode length validation, dynamic gas, the 34-byte
-// index-aligned status blob, abort-forward). What is NEW and therefore what these tests hammer:
+// index-aligned status blob, the per-item / whole-call contract). What is NEW and therefore what
+// these tests hammer:
 // the orderId/nonce rule (`save_order` has no collision guard, so a wrong rule is silent state
 // corruption), the Accepted-vs-Filled tag split, the place-path reason codes, the 256-byte element
 // stride, and the Phase 0 synergy that makes a batch safe at all — a rejected item emits no

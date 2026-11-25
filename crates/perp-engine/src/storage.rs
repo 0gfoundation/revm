@@ -1039,8 +1039,10 @@ pub fn begin_batch_ws<H: PerpHost>(context: &mut H, owner: Address) {
 }
 
 /// Flushes the batch working-set into the main store and detaches it (see
-/// [`crate::typed_store::TypedPerpStore::flush_batch`]). Called by `drive_batch` on both
-/// the normal-completion and abort-forward paths, before the driver returns.
+/// [`crate::typed_store::TypedPerpStore::flush_batch`]). Called by `drive_batch` once every item
+/// ran to an outcome (accepted, or rejected write-clean), before the driver returns. An item that
+/// fails after writing never reaches it: the driver returns the error unflushed, and the shell's
+/// rollback past the attach (`Undo::BatchBegin`) drops the working set.
 pub fn flush_batch_ws<H: PerpHost>(context: &mut H) {
     typed_store_mut(context).flush_batch();
     crate::fault::note_batch(false);
@@ -1288,11 +1290,13 @@ pub fn save_position<H: PerpHost>(
     // allowed kind.
     //
     // BEFORE the position write, not after it: what follows that write can still return an `Err`
-    // (the per-user index's cap), and inside a batch an
-    // item that fails there is abort-forward — `drive_batch` KEEPS its writes. A leg set after
-    // them would then be missing under a stored non-zero CROSSED position, which the sweep, ADL
-    // and the flag's end judge by the legs alone. Set first, the leg and the position are written
-    // together or not at all.
+    // (the per-user index's cap). Every caller of a failed write is rolled back whole today — the
+    // call shell's checkpoint, a batch's whole-transaction revert (T4), the sweep's per-candidate
+    // checkpoint — so this order is belt-and-braces now: it was load-bearing under abort-forward,
+    // when a batch KEPT a failed item's writes. A leg set after them would then be missing under a
+    // stored non-zero CROSSED position, which the sweep, ADL and the flag's end judge by the legs
+    // alone. Set first, the leg and the position are written together or not at all, whatever a
+    // future caller keeps.
     let new_leg = crate::margin::margin_type::cross_leg_of(market_id, pos);
     if new_leg != old_leg {
         set_cross_leg(context, user, market_id, new_leg)?;

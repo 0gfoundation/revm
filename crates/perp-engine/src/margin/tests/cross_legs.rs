@@ -369,10 +369,12 @@ fn a_silent_match_flush_carries_a_zero_payment_funding_re_anchor_into_the_leg() 
 
 /// `save_position` sets the leg BEFORE it writes the position: a write that fails AFTER the
 /// position write — here the per-user index's cap, which no call reaches (the placement gate
-/// refuses a 17th market first), so the full index is planted — keeps both or neither. Inside a
-/// batch it matters: an aborted item's writes are kept (`drive_batch` flushes the working set
-/// either way), and a position stored without its leg would be invisible to the sweep, ADL and
-/// the flag's end, which judge an account by its legs alone.
+/// refuses a 17th market first), so the full index is planted — keeps both or neither. Every
+/// caller of a failed write is rolled back whole today (the call shell, a batch's whole-transaction
+/// revert since T4, the sweep's per-candidate checkpoint), so this is belt-and-braces: it mattered
+/// under abort-forward, when a batch KEPT a failed item's writes, and a position stored without
+/// its leg would be invisible to the sweep, ADL and the flag's end, which judge an account by its
+/// legs alone.
 #[test]
 fn a_position_write_that_fails_after_storing_keeps_its_leg() {
     use crate::host::PerpHost as _;
