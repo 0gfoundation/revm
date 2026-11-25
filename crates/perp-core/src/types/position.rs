@@ -235,6 +235,44 @@ impl PerpPosition {
     }
 }
 
+/// A position's per-side resting-order aggregates — `Bid` (`total_buy_{qty,notional}`) and `Ask`
+/// (`total_sell_{qty,notional}`), the terms derived `ooIM` is computed from — and NOTHING else of
+/// it: what `perp_engine::storage::save_position_reservation_only` takes and writes, and what the
+/// typed store's `position_set_sides` records (exactly these four fields) for its undo log.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SideAggregates {
+    /// `PerpPosition::total_buy_qty`.
+    pub buy_qty: u64,
+    /// `PerpPosition::total_buy_notional`.
+    pub buy_notional: u64,
+    /// `PerpPosition::total_sell_qty`.
+    pub sell_qty: u64,
+    /// `PerpPosition::total_sell_notional`.
+    pub sell_notional: u64,
+}
+
+impl SideAggregates {
+    /// `pos`'s four aggregates.
+    #[inline]
+    pub fn of(pos: &PerpPosition) -> Self {
+        Self {
+            buy_qty: pos.total_buy_qty,
+            buy_notional: pos.total_buy_notional,
+            sell_qty: pos.total_sell_qty,
+            sell_notional: pos.total_sell_notional,
+        }
+    }
+
+    /// Writes the four aggregates into `pos`, leaving every other field as it is.
+    #[inline]
+    pub fn apply(self, pos: &mut PerpPosition) {
+        pos.total_buy_qty = self.buy_qty;
+        pos.total_buy_notional = self.buy_notional;
+        pos.total_sell_qty = self.sell_qty;
+        pos.total_sell_notional = self.sell_notional;
+    }
+}
+
 impl Default for PerpPosition {
     fn default() -> Self {
         Self {

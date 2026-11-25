@@ -391,12 +391,51 @@ impl Default for UserAccount {
 /// `perp_engine::risk::cross_liquidation`).
 pub const LIQ_FLAG_IN_LIQUIDATION: u8 = 1;
 
+/// The bit test behind both [`UserAccount::in_liquidation`] and [`AccountTotals::in_liquidation`].
+#[inline]
+fn flags_in_liquidation(liq_flags: u8) -> bool {
+    liq_flags & LIQ_FLAG_IN_LIQUIDATION != 0
+}
+
+/// A narrowed `&mut` view of a [`UserAccount`]: the two fields `save_position` maintains —
+/// [`UserAccount::total_position_margin`] and [`UserAccount::open_position_count`] — writable, and
+/// [`UserAccount::liq_flags`] readable, and nothing else. What the typed store's
+/// `account_totals_mut` hands out: it records exactly these two fields' previous values for its
+/// undo log, which is only exact because no other field is reachable through this view.
+#[derive(Debug)]
+pub struct AccountTotals<'a> {
+    /// [`UserAccount::total_position_margin`].
+    pub total_position_margin: &'a mut i128,
+    /// [`UserAccount::open_position_count`].
+    pub open_position_count: &'a mut u8,
+    /// [`UserAccount::liq_flags`], read-only.
+    liq_flags: u8,
+}
+
+impl AccountTotals<'_> {
+    /// [`UserAccount::in_liquidation`] of the account this view is of.
+    #[inline]
+    pub fn in_liquidation(&self) -> bool {
+        flags_in_liquidation(self.liq_flags)
+    }
+}
+
 impl UserAccount {
     /// Whether [`LIQ_FLAG_IN_LIQUIDATION`] is set — the ONE reader every `-2023` check goes
     /// through. Total (a bit test).
     #[inline]
     pub fn in_liquidation(&self) -> bool {
-        self.liq_flags & LIQ_FLAG_IN_LIQUIDATION != 0
+        flags_in_liquidation(self.liq_flags)
+    }
+
+    /// The [`AccountTotals`] view of this account.
+    #[inline]
+    pub fn totals_mut(&mut self) -> AccountTotals<'_> {
+        AccountTotals {
+            total_position_margin: &mut self.total_position_margin,
+            open_position_count: &mut self.open_position_count,
+            liq_flags: self.liq_flags,
+        }
     }
 
     /// The root of this account's family: its master if it is a sub, itself otherwise. Two accounts

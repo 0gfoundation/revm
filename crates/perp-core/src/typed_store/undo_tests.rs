@@ -113,6 +113,128 @@ fn writes(s: &TypedPerpStore) -> u64 {
     PerpStore::write_count(s)
 }
 
+fn sides(n: u64) -> SideAggregates {
+    SideAggregates { buy_qty: n, buy_notional: 10 * n, sell_qty: n + 1, sell_notional: 10 * n + 7 }
+}
+
+// The field writes as the engine drives them (`perp_engine::storage`): the narrow mutator on a
+// live resident entry, else load (here: the resident value or the default — no cold path) → edit
+// → whole-value `set_*`. The `old_*` twins are the `&mut`-accessor paths they replaced.
+
+/// `save_user_nonce`.
+fn save_nonce(s: &mut TypedPerpStore, user: Address, nonce: u64) {
+    if !s.account_set_nonce(user, nonce) {
+        let mut a = s.account(user).hit().cloned().unwrap_or_default();
+        a.nonce = nonce;
+        s.set_account(user, a);
+    }
+}
+
+fn old_save_nonce(s: &mut TypedPerpStore, user: Address, nonce: u64) {
+    match s.account_mut(user) {
+        Some(a) => a.nonce = nonce,
+        None => {
+            let mut a = s.account(user).hit().cloned().unwrap_or_default();
+            a.nonce = nonce;
+            s.set_account(user, a);
+        }
+    }
+}
+
+/// `save_position`'s account-totals update; returns what its edit returns (`in_liquidation`).
+fn bump_totals(s: &mut TypedPerpStore, user: Address, dm: i128, dc: i8) -> bool {
+    let edit = |t: AccountTotals<'_>| {
+        *t.total_position_margin += dm;
+        match dc {
+            1 => *t.open_position_count = t.open_position_count.saturating_add(1),
+            -1 => *t.open_position_count = t.open_position_count.saturating_sub(1),
+            _ => {}
+        }
+        t.in_liquidation()
+    };
+    match s.account_totals_mut(user) {
+        Some(t) => edit(t),
+        None => {
+            let mut a = s.account(user).hit().cloned().unwrap_or_default();
+            let r = edit(a.totals_mut());
+            s.set_account(user, a);
+            r
+        }
+    }
+}
+
+fn old_bump_totals(s: &mut TypedPerpStore, user: Address, dm: i128, dc: i8) -> bool {
+    let edit = |a: &mut UserAccount| {
+        a.total_position_margin += dm;
+        match dc {
+            1 => a.open_position_count = a.open_position_count.saturating_add(1),
+            -1 => a.open_position_count = a.open_position_count.saturating_sub(1),
+            _ => {}
+        }
+        a.in_liquidation()
+    };
+    match s.account_mut(user) {
+        Some(a) => edit(a),
+        None => {
+            let mut a = s.account(user).hit().cloned().unwrap_or_default();
+            let r = edit(&mut a);
+            s.set_account(user, a);
+            r
+        }
+    }
+}
+
+/// `save_position_reservation_only`.
+fn save_sides(s: &mut TypedPerpStore, user: Address, m: u64, sd: SideAggregates) {
+    if !s.position_set_sides(user, m, sd) {
+        let mut p = s.position(user, m).hit().cloned().unwrap_or_default();
+        sd.apply(&mut p);
+        s.set_position(user, m, p);
+    }
+}
+
+fn old_save_sides(s: &mut TypedPerpStore, user: Address, m: u64, sd: SideAggregates) {
+    match s.position_mut(user, m) {
+        Some(p) => sd.apply(p),
+        None => {
+            let mut p = s.position(user, m).hit().cloned().unwrap_or_default();
+            sd.apply(&mut p);
+            s.set_position(user, m, p);
+        }
+    }
+}
+
+/// `set_cross_leg`.
+fn set_leg(s: &mut TypedPerpStore, user: Address, m: u64, l: Option<CrossLegState>) {
+    match s.cross_legs_set(user, m, l) {
+        Some(true) => s.remove_cross_legs(user),
+        Some(false) => {}
+        None => set_leg_slow(s, user, m, l),
+    }
+}
+
+fn old_set_leg(s: &mut TypedPerpStore, user: Address, m: u64, l: Option<CrossLegState>) {
+    match s.cross_legs_mut(user) {
+        Some(legs) => {
+            legs.set(m, l);
+            if legs.is_empty() {
+                s.remove_cross_legs(user);
+            }
+        }
+        None => set_leg_slow(s, user, m, l),
+    }
+}
+
+fn set_leg_slow(s: &mut TypedPerpStore, user: Address, m: u64, l: Option<CrossLegState>) {
+    let mut legs = s.cross_legs(user).hit().cloned().unwrap_or_default();
+    legs.set(m, l);
+    if legs.is_empty() {
+        s.remove_cross_legs(user);
+    } else {
+        s.set_cross_legs(user, legs);
+    }
+}
+
 // ── Whole-store fingerprint ─────────────────────────────────────────────────────
 
 /// Every resident sub-map entry, by canonical key: `None` = resident tombstone / cold-absent,
@@ -382,6 +504,53 @@ fn ops() -> Vec<Op> {
         }),
         ("set_cross_legs", |s| s.set_cross_legs(u(), legs(&[2, 4]))),
         ("remove_cross_legs", |s| s.remove_cross_legs(u())),
+        ("account_set_nonce", |s| save_nonce(s, u(), 77)),
+        ("account_totals_mut", |s| {
+            bump_totals(s, u(), -40, 1);
+        }),
+        ("position_set_sides", |s| save_sides(s, u(), M, sides(3))),
+        ("cross_legs_set_add", |s| set_leg(s, u(), 3, Some(leg(3)))),
+        ("cross_legs_set_replace", |s| {
+            set_leg(s, u(), M, Some(CrossLegState { amount: -9, ..leg(M) }))
+        }),
+        ("cross_legs_set_remove_last", |s| set_leg(s, u(), M, None)),
+        ("field_then_snapshot", |s| {
+            save_nonce(s, u(), 5);
+            bump_totals(s, u(), 7, -1);
+            if let Some(a) = s.account_mut(u()) {
+                a.nonce += 1;
+                a.perp_wallet_balance -= 3;
+            }
+            save_nonce(s, u(), 6);
+            save_sides(s, u(), M, sides(1));
+            s.set_position(u(), M, position(8));
+            save_sides(s, u(), M, sides(2));
+            set_leg(s, u(), 4, Some(leg(4)));
+            s.set_cross_legs(u(), legs(&[2]));
+            set_leg(s, u(), 2, None);
+        }),
+        ("snapshot_then_field", |s| {
+            if let Some(a) = s.account_mut(u()) {
+                a.perp_wallet_balance += 11;
+            }
+            save_nonce(s, u(), 8);
+            bump_totals(s, u(), 1, 1);
+            if let Some(p) = s.position_mut(u(), M) {
+                p.amount += 2;
+            }
+            save_sides(s, u(), M, sides(5));
+            if let Some(l) = s.cross_legs_mut(u()) {
+                l.set(6, Some(leg(6)));
+            }
+            set_leg(s, u(), 6, None);
+            if let Some(h) = s.market_hot_mut(M) {
+                h.last_traded = 4;
+            }
+            s.set_market_hot(M, hot(6));
+            if let Some(h) = s.market_hot_mut(M) {
+                h.open_interest = 2;
+            }
+        }),
         ("mark_touched_new", |s| s.mark_account_touched(addr(0x22), AccountUpdateReason::Deposit)),
         ("mark_touched_merge", |s| s.mark_account_touched(u(), AccountUpdateReason::Withdraw)),
         ("mark_touched_same", |s| s.mark_account_touched(u(), AccountUpdateReason::Order)),
@@ -398,7 +567,24 @@ fn ops() -> Vec<Op> {
             s.orders_insert(Side::Buy, u(), M, &|_| 0, entry(104, 6));
             s.remove_position(u(), 2);
             s.set_sell_orders(u(), 2, list(&[entry(111, 5)]));
+            // The owner's field writes go to the working set; a non-owner's to main.
+            save_nonce(s, u(), 31);
+            save_sides(s, u(), M, sides(4));
+            bump_totals(s, u(), 2, 0);
+            save_nonce(s, addr(0x22), 3);
             s.flush_batch();
+        }),
+        ("field_writes_before_a_batch", |s| {
+            save_nonce(s, u(), 12);
+            save_sides(s, u(), M, sides(6));
+            s.begin_batch(u());
+            save_nonce(s, u(), 13);
+            if let Some(p) = s.position_mut(u(), M) {
+                p.amount -= 4;
+            }
+            s.flush_batch();
+            save_nonce(s, u(), 14);
+            save_sides(s, u(), M, sides(7));
         }),
     ]
 }
@@ -553,6 +739,250 @@ fn snapshots_and_inverse_ops_on_one_key_in_one_epoch() {
     s.level_decr(Side::Buy, M, P, 1);
     s.rollback_to(pos);
     assert_eq!(state(&s), before);
+}
+
+// ── Field writes ──────────────────────────────────────────────────────────────────
+
+/// The stamp of `k`'s dirty entry.
+fn stamp(s: &TypedPerpStore, k: B256) -> u64 {
+    s.log.dirty[&k].stamp
+}
+
+#[test]
+fn a_field_write_records_its_fields_in_place_and_leaves_the_stamp() {
+    let mut s = world(Start::LiveCold);
+    let before = (state(&s), delta(&s));
+    let (ak, pk) = (keys::account_key(u()), keys::position_key(u(), M));
+    let acct = Arc::as_ptr(&s.account_arc(u()).unwrap());
+    let pos_ptr = Arc::as_ptr(&s.position_arc(u(), M).unwrap());
+    let pos = s.savepoint();
+    assert!(s.account_set_nonce(u(), 9));
+    assert!(s.position_set_sides(u(), M, sides(2)));
+    assert_eq!(s.undo_len(), pos + 2, "one record each");
+    assert_eq!(writes(&s), 2);
+    assert_eq!(Arc::as_ptr(&s.account_arc(u()).unwrap()), acct, "in place: no copy for the record");
+    assert_eq!(Arc::as_ptr(&s.position_arc(u(), M).unwrap()), pos_ptr, "in place");
+    assert_eq!((stamp(&s, ak), stamp(&s, pk)), (NO_SNAP, NO_SNAP), "an inverse never stamps");
+    match &s.log.undo[pos] {
+        Undo::Account { prev: AccountField::Nonce(1), prev_dirty: None, .. } => {}
+        other => panic!("unexpected record {other:?}"),
+    }
+
+    // Not covered by itself: a second field write of the key in the epoch records again.
+    assert!(s.account_set_nonce(u(), 10));
+    assert_eq!(s.undo_len(), pos + 3);
+    // A whole-value write after it still snapshots (the field records left the stamp alone) …
+    s.account_mut(u()).unwrap().perp_wallet_balance = -4;
+    s.set_position(u(), M, position(-2));
+    assert_eq!(s.undo_len(), pos + 5);
+    assert_eq!((stamp(&s, ak), stamp(&s, pk)), (s.log.epoch, s.log.epoch));
+    // … and covers every write of the key after it, field writes included.
+    assert!(s.account_set_nonce(u(), 11));
+    assert!(!bump_totals(&mut s, u(), 3, 1));
+    assert!(s.position_set_sides(u(), M, sides(3)));
+    assert_eq!(s.undo_len(), pos + 5, "covered");
+    assert_eq!(writes(&s), 8, "… but every one a write");
+    let acc = s.account(u()).hit().unwrap().clone();
+    assert_eq!((acc.nonce, acc.total_position_margin, acc.open_position_count), (11, 3, 1));
+    s.rollback_to(pos);
+    assert_eq!((state(&s), delta(&s)), before, "LIFO: the snapshots, then the field records");
+    assert_eq!(Arc::as_ptr(&s.account_arc(u()).unwrap()), acct, "the snapshot's Arc is back");
+}
+
+#[test]
+fn field_writes_skip_entries_that_are_not_live() {
+    for start in [Start::Absent, Start::TombCold, Start::TombDirty] {
+        let mut s = world(start);
+        let before = (state(&s), writes(&s), s.undo_len());
+        assert!(!s.account_set_nonce(u(), 1), "{start:?}");
+        assert!(s.account_totals_mut(u()).is_none(), "{start:?}");
+        assert!(!s.position_set_sides(u(), M, sides(1)), "{start:?}");
+        assert!(!s.position_set_sides(u(), 7, sides(1)), "{start:?}: a position never seen");
+        assert!(s.cross_legs_set(u(), M, None).is_none(), "{start:?}");
+        assert_eq!((state(&s), writes(&s), s.undo_len()), before, "{start:?}: nothing booked");
+    }
+
+    // A live cold fill shares the committed `Arc`: the write lifts it (copy-on-write, as before
+    // the undo log) and the committed value is never touched.
+    let committed = Arc::new(account(1));
+    let mut s = TypedPerpStore::default();
+    s.fill_account(u(), Some(committed.clone()));
+    let pos = s.savepoint();
+    assert!(s.account_set_nonce(u(), 9));
+    assert_eq!(committed.nonce, 1);
+    assert!(!Arc::ptr_eq(&s.account_arc(u()).unwrap(), &committed));
+    s.rollback_to(pos);
+    assert_eq!(s.account(u()).hit().unwrap(), &*committed, "the value is back");
+    assert_eq!(s.dirty_len(), 0, "and the key left the dirty set");
+}
+
+#[test]
+fn field_writes_across_nested_savepoints() {
+    // Field writes in both scopes, a snapshot in the inner one covering a later field write.
+    let mut s = world(Start::LiveDirty);
+    let at_outer = (state(&s), delta(&s));
+    let outer = s.savepoint();
+    save_nonce(&mut s, u(), 2);
+    save_sides(&mut s, u(), M, sides(1));
+    set_leg(&mut s, u(), 5, Some(leg(5)));
+    let at_inner = (state(&s), delta(&s));
+    let inner = s.savepoint();
+    save_nonce(&mut s, u(), 3);
+    s.account_mut(u()).unwrap().nonce = 4; // snapshot (the key's stamp is the outer epoch's)
+    let n = s.undo_len();
+    save_nonce(&mut s, u(), 5); // covered
+    assert_eq!(s.undo_len(), n);
+    save_sides(&mut s, u(), M, sides(2));
+    s.set_position(u(), M, position(1)); // snapshot: the sides record did not stamp
+    save_sides(&mut s, u(), M, sides(3)); // covered
+    set_leg(&mut s, u(), M, None);
+    set_leg(&mut s, u(), 5, None); // empties the list → removed
+    assert!(matches!(s.cross_legs(u()), Resident::Deleted));
+    s.rollback_to(inner);
+    assert_eq!((state(&s), delta(&s)), at_inner);
+    // Same epoch after the nested rollback: the keys record again (their stamps were restored).
+    save_nonce(&mut s, u(), 6);
+    s.set_account(u(), account(70));
+    save_nonce(&mut s, u(), 71);
+    s.rollback_to(outer);
+    assert_eq!((state(&s), delta(&s)), at_outer);
+
+    // A snapshot in the outer scope, field writes in a committed inner one: the outer record
+    // still restores everything.
+    let mut s = world(Start::LiveCold);
+    let at_outer = (state(&s), delta(&s));
+    let outer = s.savepoint();
+    s.account_mut(u()).unwrap().perp_wallet_balance = 5; // stamped with the outer epoch
+    let _inner = s.savepoint();
+    save_nonce(&mut s, u(), 8); // the stamp is not this epoch's: recorded
+    save_sides(&mut s, u(), M, sides(9));
+    // The inner savepoint is committed (nothing to do); more writes in its epoch.
+    bump_totals(&mut s, u(), -2, -1);
+    s.position_mut(u(), M).unwrap().margin = 1;
+    save_sides(&mut s, u(), M, sides(10));
+    s.rollback_to(outer);
+    assert_eq!((state(&s), delta(&s)), at_outer);
+}
+
+#[test]
+fn field_writes_of_the_batch_owner_go_to_the_working_set_unrecorded() {
+    let mut s = world(Start::LiveCold);
+    let other = addr(0x22);
+    s.fill_account(other, Some(Arc::new(account(3))));
+    let before = (state(&s), delta(&s));
+    let pos = s.savepoint();
+    save_nonce(&mut s, u(), 5); // main, recorded, not stamped
+    s.begin_batch(u());
+    let (n, w) = (s.undo_len(), writes(&s));
+    assert!(s.account_set_nonce(u(), 6));
+    assert!(s.position_set_sides(u(), M, sides(2)));
+    assert!(s.account_totals_mut(u()).is_some());
+    assert_eq!(s.undo_len(), n, "working-set writes are never recorded");
+    assert_eq!(writes(&s), w + 3, "… but counted, in the working set");
+    assert_eq!(s.account(u()).hit().unwrap().nonce, 6, "the owner reads its working set");
+    assert_eq!(s.accounts[&u()].as_ref().unwrap().nonce, 5, "main waits for the flush");
+    assert!(s.account_set_nonce(other, 4), "a non-owner writes main …");
+    assert_eq!(s.undo_len(), n + 1, "… recorded");
+    s.flush_batch();
+    // The flush snapshots each flushed key: later field writes of them are covered.
+    let n = s.undo_len();
+    assert!(s.account_set_nonce(u(), 7));
+    assert!(s.position_set_sides(u(), M, sides(8)));
+    assert_eq!(s.undo_len(), n, "covered by the flush's snapshots");
+    s.rollback_to(pos); // across the flush and BatchBegin
+    assert!(!s.batch_attached());
+    assert_eq!((state(&s), delta(&s)), before);
+}
+
+/// Each field write books exactly what the `&mut`-accessor path it replaced booked — the write
+/// count, the dirty keys, the values, the working set, the delta — from every start, as the batch
+/// owner too; only the undo record (and so the key's dedup stamp) differs.
+#[test]
+fn field_writes_book_exactly_what_the_accessor_paths_did() {
+    type Pair = (&'static str, fn(&mut TypedPerpStore), fn(&mut TypedPerpStore));
+    let pairs: [Pair; 6] = [
+        ("nonce", |s| save_nonce(s, u(), 77), |s| old_save_nonce(s, u(), 77)),
+        (
+            "totals",
+            |s| {
+                bump_totals(s, u(), 9, -1);
+            },
+            |s| {
+                old_bump_totals(s, u(), 9, -1);
+            },
+        ),
+        ("sides", |s| save_sides(s, u(), M, sides(4)), |s| old_save_sides(s, u(), M, sides(4))),
+        ("sides_new", |s| save_sides(s, u(), 7, sides(4)), |s| old_save_sides(s, u(), 7, sides(4))),
+        ("leg_add", |s| set_leg(s, u(), 3, Some(leg(3))), |s| old_set_leg(s, u(), 3, Some(leg(3)))),
+        ("leg_drop", |s| set_leg(s, u(), M, None), |s| old_set_leg(s, u(), M, None)),
+    ];
+    fn booked(s: &TypedPerpStore) -> (u64, BTreeMap<B256, StoreSlot>, Resid, Option<Ws>) {
+        let dirty = s.log.dirty.iter().map(|(k, d)| (*k, d.slot)).collect();
+        (writes(s), dirty, resident(s), s.batch.as_ref().map(ws))
+    }
+    for start in STARTS {
+        for in_batch in [false, true] {
+            for (name, new, old) in &pairs {
+                let what = format!("{start:?}/{name}/batch={in_batch}");
+                let (mut a, mut b) = (world(start), world(start));
+                if in_batch {
+                    a.begin_batch(u());
+                    b.begin_batch(u());
+                }
+                let _ = (a.savepoint(), b.savepoint());
+                new(&mut a);
+                old(&mut b);
+                assert_eq!(booked(&a), booked(&b), "{what}");
+                assert_eq!(delta(&a), delta(&b), "{what}: delta");
+                // Twice: the second write is covered on the old path, recorded on the new one.
+                new(&mut a);
+                old(&mut b);
+                assert_eq!(booked(&a), booked(&b), "{what} x2");
+                a.flush_batch();
+                b.flush_batch();
+                assert_eq!(booked(&a), booked(&b), "{what}: flushed");
+                assert_eq!(delta(&a), delta(&b), "{what}: flushed delta");
+            }
+        }
+    }
+}
+
+#[test]
+fn market_hot_snapshots_by_value_and_mutates_in_place() {
+    let mut s = world(Start::LiveDirty);
+    let before = (state(&s), delta(&s));
+    let hk = keys::market_hot_key(M);
+    let ptr = Arc::as_ptr(&s.market_hots[&M].clone().unwrap());
+    let pos = s.savepoint();
+    s.market_hot_mut(M).unwrap().best_bid = 1;
+    assert_eq!(s.undo_len(), pos + 1);
+    assert!(matches!(s.log.undo[pos], Undo::HotValue { prev, .. } if prev == hot(90)));
+    assert_eq!(Arc::as_ptr(s.market_hots[&M].as_ref().unwrap()), ptr, "in place");
+    assert_eq!(stamp(&s, hk), s.log.epoch, "a snapshot: it stamps the key");
+    // Covered: further writes in the epoch, a whole replacement included.
+    s.market_hot_mut(M).unwrap().last_traded = 2;
+    s.set_market_hot(M, hot(3));
+    s.market_hot_mut(M).unwrap().open_interest = 4;
+    assert_eq!(s.undo_len(), pos + 1);
+    s.rollback_to(pos);
+    assert_eq!((state(&s), delta(&s)), before, "the absolute restore by value");
+
+    // A shared value (held elsewhere) is lifted, and the holder keeps the original.
+    let held = s.market_hots[&M].clone().unwrap();
+    let pos = s.savepoint();
+    s.market_hot_mut(M).unwrap().best_bid = 5;
+    assert_eq!(held.best_bid, 90);
+    s.rollback_to(pos);
+    assert_eq!(s.market_hot(M).hit().unwrap(), &*held);
+}
+
+#[test]
+fn field_records_keep_an_undo_record_small() {
+    assert!(core::mem::size_of::<Undo>() <= 128, "Undo is {} bytes", core::mem::size_of::<Undo>());
+    assert_eq!(core::mem::align_of::<Undo>(), 8, "no 16-byte-aligned field in a record");
+    for v in [0i128, 1, -1, i128::MIN, i128::MAX, -(1 << 70), (1 << 100) + 7, i64::MIN as i128] {
+        assert_eq!(Wide::of(v).get(), v);
+    }
 }
 
 // ── Inverse records: edge cases ───────────────────────────────────────────────────
@@ -784,9 +1214,15 @@ fn the_write_count_is_never_decremented_and_per_op_counts_are_unchanged() {
     s.level_decr(Side::Buy, M, P, 9); // +1
     s.orders_remove(Side::Buy, u(), M, &|_| Err::<usize, ()>(())); // +1
     s.mark_account_touched(u(), AccountUpdateReason::Deposit); // +0 (not a storage write)
-    assert_eq!(writes(&s), 7);
+    s.account_set_nonce(u(), 4); // +1 (covered, still a write)
+    s.position_set_sides(u(), M, sides(1)); // +1
+    s.position_set_sides(u(), M, sides(2)); // +1 (recorded again: not stamped)
+    s.account_totals_mut(u()); // +1
+    s.cross_legs_set(u(), M, None); // +1
+    s.position_set_sides(u(), 9, sides(1)); // +0 (not resident)
+    assert_eq!(writes(&s), 12);
     s.rollback_to(pos);
-    assert_eq!(writes(&s), 7, "a rollback never decrements the count");
+    assert_eq!(writes(&s), 12, "a rollback never decrements the count");
 }
 
 #[test]
@@ -958,7 +1394,7 @@ fn random_op(rng: &mut Rng, s: &mut TypedPerpStore, cold: &Cold) {
             cold.fill(s, slot);
         }
     };
-    match rng.below(30) {
+    match rng.below(36) {
         0 => cold.fill(s, StoreSlot::Account(user)),
         1 => {
             fill(s, StoreSlot::Account(user));
@@ -1060,6 +1496,59 @@ fn random_op(rng: &mut Rng, s: &mut TypedPerpStore, cold: &Cold) {
                 s.flush_batch();
             } else {
                 s.begin_batch(user);
+            }
+        }
+        // The field writes, driven as the engine drives them.
+        28 => {
+            fill(s, StoreSlot::Account(user));
+            save_nonce(s, user, x);
+        }
+        29 => {
+            fill(s, StoreSlot::Account(user));
+            bump_totals(s, user, x as i128 - 500, [-1, 0, 1][(x % 3) as usize]);
+        }
+        30 => {
+            fill(s, StoreSlot::Position(user, m));
+            save_sides(s, user, m, sides(x));
+        }
+        31 => {
+            fill(s, StoreSlot::CrossLegs(user));
+            let l = (!x.is_multiple_of(3))
+                .then(|| CrossLegState { amount: x as i64 + 1, ..leg(m) });
+            set_leg(s, user, m, l);
+        }
+        32 => {
+            // Field and whole-value writes of one account and one position, interleaved in one
+            // epoch: field → snapshot → (covered) field, and snapshot-free field runs.
+            fill(s, StoreSlot::Account(user));
+            fill(s, StoreSlot::Position(user, m));
+            save_nonce(s, user, x);
+            save_sides(s, user, m, sides(x));
+            if x.is_multiple_of(2) {
+                if let Some(a) = s.account_mut(user) {
+                    a.perp_wallet_balance = x as i128;
+                }
+                if let Some(p) = s.position_mut(user, m) {
+                    p.amount = x as i64 - 500;
+                }
+            } else {
+                s.set_position(user, m, position(x as i64));
+            }
+            save_nonce(s, user, x + 1);
+            bump_totals(s, user, 1, 1);
+            save_sides(s, user, m, sides(x + 1));
+        }
+        33 => {
+            // MarketHot's by-value snapshot under covered writes, a whole replacement included.
+            fill(s, StoreSlot::MarketHot(m));
+            if let Some(h) = s.market_hot_mut(m) {
+                h.last_traded = x;
+            }
+            if x.is_multiple_of(2) {
+                s.set_market_hot(m, hot(x));
+            }
+            if let Some(h) = s.market_hot_mut(m) {
+                h.open_interest = x;
             }
         }
         _ => {

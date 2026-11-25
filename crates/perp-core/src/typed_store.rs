@@ -34,23 +34,29 @@
 //! tombstone / live) and its dirty-set entry. [`TypedPerpStore::release_tx`] (the tx boundary) and
 //! `take_delta` (the block boundary) drop the log and keep the values.
 //!
-//! Two record shapes, chosen per collection by cost:
+//! Two record shapes, chosen per write by cost:
 //!
-//! * the small structs (`&mut` accessors, every `set_*`/`remove_*`, the batch flush) record a
-//!   whole-value SNAPSHOT — the previous `Arc` (a `set` moves it out of the map, so nothing is
-//!   copied; a `&mut` keeps it, so `Arc::make_mut`'s copy-on-write makes the one clone). At most one
-//!   snapshot per (epoch, key): a key whose dirty-set stamp is the current epoch is already
-//!   covered, and later writes in that epoch record nothing;
-//! * the three big collections — order lists (≤ 200 entries), price indexes (up to ~20k levels)
-//!   and level FIFOs (thousands of ids) — record the INVERSE of each op (insert at `i` ↔ remove at
-//!   `i`, previous count + FIFO length), never a copy of the collection.
+//! * a whole-value write of a small struct (`&mut` accessors, every `set_*`/`remove_*`, the batch
+//!   flush) records a SNAPSHOT — the previous `Arc` (a `set` moves it out of the map, so nothing is
+//!   copied; a `&mut` keeps it, so `Arc::make_mut`'s copy-on-write makes the one clone), or for
+//!   `MarketHot` (four `Copy` scalars) the previous value itself. At most one snapshot per
+//!   (epoch, key): a key whose dirty-set stamp is the current epoch is already covered, and later
+//!   writes in that epoch record nothing;
+//! * every write that names its exact edit records the INVERSE of that edit, never a copy of the
+//!   value: the three big collections — order lists (≤ 200 entries), price indexes (up to ~20k
+//!   levels) and level FIFOs (thousands of ids: insert at `i` ↔ remove at `i`, previous count +
+//!   FIFO length) — and the order path's field writes on small structs (the nonce, the
+//!   resting-order aggregates, the position totals, one cross leg: the previous values of exactly
+//!   the fields the mutator can reach), which therefore mutate in place.
 //!
 //! Why the dedup is exact: a savepoint opens a new epoch, so every record of the current epoch sits
 //! at or after the position of every open savepoint; rolling back to the innermost one undoes them
 //! all and restores each key's stamp to a value that is not the current epoch. A write skipped
 //! because its key was covered is therefore always undone by that covering snapshot, which LIFO
 //! applies after every newer record. Inverse records never set the stamp, so one is never skipped in
-//! favour of another and always runs on its op's exact post-state.
+//! favour of another (nor a snapshot in favour of one) and always runs on its op's exact
+//! post-state: any later unrecorded change of the key follows a newer snapshot, which LIFO undoes
+//! first.
 
 use context_interface::journaled_state::{PerpBlob, PerpDelta, PerpDeltaEntry, PerpStore};
 use core::hash::Hash;
@@ -62,8 +68,8 @@ use std::vec::Vec;
 use crate::codec::{encode, pack_level, LevelBlob};
 use crate::keys;
 use crate::types::{
-    AccountUpdateReason, CrossLegs, Market, MarketHot, Order, OrderEntry, PerpPosition, Side,
-    UserAccount,
+    AccountTotals, AccountUpdateReason, CrossLegState, CrossLegs, Market, MarketHot, Order,
+    OrderEntry, PerpPosition, Side, SideAggregates, UserAccount,
 };
 use crate::error::PerpError;
 
@@ -326,12 +332,79 @@ enum ListOp {
     Touched,
 }
 
+/// An `i128` held as two `u64` halves, so an undo record carrying one stays 8-byte aligned (an
+/// `i128` field would raise the whole [`Undo`] enum to 16-byte alignment and grow every record).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Wide([u64; 2]);
+
+impl Wide {
+    #[inline]
+    fn of(v: i128) -> Self {
+        let u = v as u128;
+        Self([u as u64, (u >> 64) as u64])
+    }
+
+    #[inline]
+    fn get(self) -> i128 {
+        ((u128::from(self.0[1]) << 64) | u128::from(self.0[0])) as i128
+    }
+}
+
+/// The account fields a field write changed, with their previous values ([`Undo::Account`]).
+#[derive(Clone, Copy, Debug)]
+enum AccountField {
+    /// [`UserAccount::nonce`] ([`TypedPerpStore::account_set_nonce`]).
+    Nonce(u64),
+    /// [`UserAccount::total_position_margin`] and [`UserAccount::open_position_count`]
+    /// ([`TypedPerpStore::account_totals_mut`]).
+    Totals { margin: Wide, count: u8 },
+}
+
+/// A cross leg as it was before [`TypedPerpStore::cross_legs_set`] (its market is the record's),
+/// packed like [`Wide`].
+#[derive(Clone, Copy, Debug)]
+struct LegPrev {
+    amount: i64,
+    v_quote_balance: i64,
+    last_funding_index: Wide,
+}
+
+impl LegPrev {
+    #[inline]
+    fn of(l: &CrossLegState) -> Self {
+        Self {
+            amount: l.amount,
+            v_quote_balance: l.v_quote_balance,
+            last_funding_index: Wide::of(l.last_funding_index),
+        }
+    }
+
+    #[inline]
+    fn leg(self, market_id: u64) -> CrossLegState {
+        CrossLegState {
+            market_id,
+            amount: self.amount,
+            v_quote_balance: self.v_quote_balance,
+            last_funding_index: self.last_funding_index.get(),
+        }
+    }
+}
+
 /// One undo record. `prev_dirty` is the key's dirty entry before the write: `None` = not in the
 /// dirty set, `Some(stamp)` = present with that stamp (the slot is implied by the identity).
 #[derive(Clone, Debug)]
 enum Undo {
     /// Whole-value snapshot of a small struct (or of a collection replaced whole by `set_*`).
     Snap { prev_dirty: Option<u64>, prev: PrevSlot },
+    /// Whole-value snapshot of a [`MarketHot`], BY VALUE (four `u64`s): a snapshot like `Snap`
+    /// (it stamps the key; the restore is absolute), without holding a second `Arc`.
+    HotValue { prev_dirty: Option<u64>, market: u64, prev: MarketHot },
+    /// Inverse of a field write on a live account: the named fields' previous values.
+    Account { prev_dirty: Option<u64>, user: Address, prev: AccountField },
+    /// Inverse of [`TypedPerpStore::position_set_sides`]: the four aggregates' previous values.
+    Sides { prev_dirty: Option<u64>, user: Address, market: u64, prev: SideAggregates },
+    /// Inverse of [`TypedPerpStore::cross_legs_set`]: the market's previous leg (`None` = none).
+    Leg { prev_dirty: Option<u64>, user: Address, market: u64, prev: Option<LegPrev> },
     /// Inverse of a price-index op.
     Prices { prev_dirty: Option<u64>, side: Side, market: u64, prev_shape: Shape, op: PriceOp },
     /// Inverse of a level op: the previous live count and FIFO length, and the ids an emptying
@@ -967,14 +1040,20 @@ impl TypedPerpStore {
     }
 
     /// Mutable access; marks dirty (see [`Self::account_mut`]).
+    ///
+    /// Booked as a snapshot like every `&mut` accessor (one per epoch and key), but the record
+    /// holds the previous value BY VALUE ([`Undo::HotValue`]: `MarketHot` is four `Copy` scalars)
+    /// rather than a second `Arc` — so `Arc::make_mut` mutates in place and copies only a shared
+    /// value (a cold fill), as before the undo log existed.
     #[inline]
     pub fn market_hot_mut(&mut self, market_id: u64) -> Option<&mut MarketHot> {
         match self.market_hots.get_mut(&market_id) {
             Some(Some(h)) => {
                 // Disjoint-field borrows: `h` holds `market_hots`, the booking `log`.
-                self.log.snap(StoreSlot::MarketHot(market_id), h, |p| {
-                    PrevSlot::MarketHot(market_id, p)
-                });
+                if let Some(prev_dirty) = self.log.touch(StoreSlot::MarketHot(market_id), true) {
+                    let prev = **h;
+                    self.log.undo.push(Undo::HotValue { prev_dirty, market: market_id, prev });
+                }
                 Some(Arc::make_mut(h))
             }
             _ => None,
@@ -1748,6 +1827,129 @@ impl TypedPerpStore {
         });
     }
 
+    // ── Field writes (narrow mutators, field-level inverse records) ────────────────────
+    // The order path's hottest writes change a few fields of a small struct: the placement nonce
+    // bump, the resting-order aggregates a placement / cancel writes, `save_position`'s account
+    // totals, one market's cross leg. Through the `&mut` accessors each would record a whole-value
+    // snapshot holding a second `Arc` to the struct, so `Arc::make_mut` would deep-copy it once per
+    // (epoch, key) — an allocation (and the account's `usdc_balance` String) per call, freed at the
+    // tx boundary. These mutators can change ONLY the fields they name, so they record exactly
+    // those fields' previous values — an INVERSE record, like the big collections' ops — and
+    // mutate in place: copy-on-write copies only a shared value (a cold fill), as before the undo
+    // log existed.
+    //
+    // Each one, on a LIVE resident entry of the main store:
+    // * books the write exactly like the accessor it replaces (+1 write, the key enters the dirty
+    //   set) through `WriteLog::touch` with INVERSE semantics: it never stamps the key, so a later
+    //   whole-value write of the key in the same epoch still records its snapshot — LIFO undoes
+    //   that snapshot first, then this record, each on its exact post-state;
+    // * records nothing when a snapshot of this epoch already covers the key;
+    // * for the batch working set's owner (accounts, positions), goes through the `&mut`
+    //   accessor's working-set branch unchanged (seeded, flagged, counted, never recorded);
+    // * books nothing and returns `false` / `None` when the entry is not live-resident (miss,
+    //   tombstone, cold-absent): the caller takes its load → edit → `set_*` path, exactly as when
+    //   the `&mut` accessor returns `None`.
+
+    /// Sets `user`'s [`UserAccount::nonce`] (the placement nonce bump) — and nothing else.
+    /// Returns `false`, booking nothing, when the account is not live-resident.
+    #[inline]
+    pub fn account_set_nonce(&mut self, user: Address, nonce: u64) -> bool {
+        if self.batch.as_ref().is_some_and(|b| b.owner == user) {
+            return self.account_mut(user).map(|a| a.nonce = nonce).is_some();
+        }
+        match self.accounts.get_mut(&user) {
+            Some(Some(a)) => {
+                // Disjoint-field borrows: `a` holds `accounts`, the booking `log`.
+                let rec = self.log.touch(StoreSlot::Account(user), false);
+                let a = Arc::make_mut(a);
+                if let Some(prev_dirty) = rec {
+                    let prev = AccountField::Nonce(a.nonce);
+                    self.log.undo.push(Undo::Account { prev_dirty, user, prev });
+                }
+                a.nonce = nonce;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `user`'s [`AccountTotals`] — `total_position_margin` and `open_position_count` writable,
+    /// `liq_flags` readable — booked as one write of the account. `None`, booking nothing, when
+    /// the account is not live-resident.
+    #[inline]
+    pub fn account_totals_mut(&mut self, user: Address) -> Option<AccountTotals<'_>> {
+        if self.batch.as_ref().is_some_and(|b| b.owner == user) {
+            return self.account_mut(user).map(UserAccount::totals_mut);
+        }
+        match self.accounts.get_mut(&user) {
+            Some(Some(a)) => {
+                let rec = self.log.touch(StoreSlot::Account(user), false);
+                let a = Arc::make_mut(a);
+                if let Some(prev_dirty) = rec {
+                    let margin = Wide::of(a.total_position_margin);
+                    let prev = AccountField::Totals { margin, count: a.open_position_count };
+                    self.log.undo.push(Undo::Account { prev_dirty, user, prev });
+                }
+                Some(a.totals_mut())
+            }
+            _ => None,
+        }
+    }
+
+    /// Sets the four per-side resting-order aggregates ([`SideAggregates`]) of `user`'s position
+    /// in `market_id` — and nothing else of it. Returns `false`, booking nothing, when the
+    /// position is not live-resident.
+    #[inline]
+    pub fn position_set_sides(
+        &mut self,
+        user: Address,
+        market_id: u64,
+        sides: SideAggregates,
+    ) -> bool {
+        if self.batch.as_ref().is_some_and(|b| b.owner == user) {
+            return self.position_mut(user, market_id).map(|p| sides.apply(p)).is_some();
+        }
+        match self.positions.get_mut(&(user, market_id)) {
+            Some(Some(p)) => {
+                let rec = self.log.touch(StoreSlot::Position(user, market_id), false);
+                let p = Arc::make_mut(p);
+                if let Some(prev_dirty) = rec {
+                    let prev = SideAggregates::of(p);
+                    self.log.undo.push(Undo::Sides { prev_dirty, user, market: market_id, prev });
+                }
+                sides.apply(p);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Sets (`Some`) or removes (`None`) `user`'s cross leg of `market_id` ([`CrossLegs::set`]) on
+    /// the resident live list. Returns `Some(emptied)` — whether the list is now empty, which the
+    /// caller turns into [`Self::remove_cross_legs`] — or `None`, booking nothing, when the list is
+    /// not live-resident.
+    #[inline]
+    pub fn cross_legs_set(
+        &mut self,
+        user: Address,
+        market_id: u64,
+        leg: Option<CrossLegState>,
+    ) -> Option<bool> {
+        match self.cross_legs.get_mut(&user) {
+            Some(Some(v)) => {
+                let rec = self.log.touch(StoreSlot::CrossLegs(user), false);
+                let legs = Arc::make_mut(v);
+                if let Some(prev_dirty) = rec {
+                    let prev = legs.get(market_id).map(LegPrev::of);
+                    self.log.undo.push(Undo::Leg { prev_dirty, user, market: market_id, prev });
+                }
+                legs.set(market_id, leg);
+                Some(legs.is_empty())
+            }
+            _ => None,
+        }
+    }
+
     // ── Batch single-initiator working-set lifecycle ───────────────────────────
     /// Attaches a batch-scoped working-set for `owner`. Every subsequent account/position/buy/sell
     /// accessor whose subject is `owner` routes to the local working-set until [`Self::flush_batch`];
@@ -2108,6 +2310,43 @@ impl TypedPerpStore {
                     PrevSlot::CrossLegs(u, p) => put_back(&mut self.cross_legs, u, p),
                 }
                 self.log.restore_dirty(slot, prev_dirty);
+            }
+            // Absolute, like `Snap`: the entry was live, so it is live with `prev` again.
+            Undo::HotValue { prev_dirty, market, prev } => {
+                match self.market_hots.get_mut(&market) {
+                    Some(Some(h)) => *Arc::make_mut(h) = prev,
+                    _ => {
+                        self.market_hots.insert(market, Some(Arc::new(prev)));
+                    }
+                }
+                self.log.restore_dirty(StoreSlot::MarketHot(market), prev_dirty);
+            }
+            // The field records run on their op's exact post-state, so the entry is live (the op
+            // only ever ran on a live one): put the named fields back, nothing else.
+            Undo::Account { prev_dirty, user, prev } => {
+                if let Some(Some(a)) = self.accounts.get_mut(&user) {
+                    let a = Arc::make_mut(a);
+                    match prev {
+                        AccountField::Nonce(n) => a.nonce = n,
+                        AccountField::Totals { margin, count } => {
+                            a.total_position_margin = margin.get();
+                            a.open_position_count = count;
+                        }
+                    }
+                }
+                self.log.restore_dirty(StoreSlot::Account(user), prev_dirty);
+            }
+            Undo::Sides { prev_dirty, user, market, prev } => {
+                if let Some(Some(p)) = self.positions.get_mut(&(user, market)) {
+                    prev.apply(Arc::make_mut(p));
+                }
+                self.log.restore_dirty(StoreSlot::Position(user, market), prev_dirty);
+            }
+            Undo::Leg { prev_dirty, user, market, prev } => {
+                if let Some(Some(v)) = self.cross_legs.get_mut(&user) {
+                    Arc::make_mut(v).set(market, prev.map(|l| l.leg(market)));
+                }
+                self.log.restore_dirty(StoreSlot::CrossLegs(user), prev_dirty);
             }
             Undo::Prices { prev_dirty, side, market, prev_shape, op } => {
                 let map = self.prices_map(side);

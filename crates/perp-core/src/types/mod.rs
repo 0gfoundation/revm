@@ -6,8 +6,9 @@ pub mod order;
 pub mod position;
 
 pub use account::{
-    derive_sub_account, AccountUpdateReason, ApiKey, UserAccount, LIQ_FLAG_IN_LIQUIDATION,
-    MAX_PERP_WALLET_BALANCE, MAX_SUB_ACCOUNTS, MAX_USER_MARKETS, SUB_ACCOUNT_DOMAIN,
+    derive_sub_account, AccountTotals, AccountUpdateReason, ApiKey, UserAccount,
+    LIQ_FLAG_IN_LIQUIDATION, MAX_PERP_WALLET_BALANCE, MAX_SUB_ACCOUNTS, MAX_USER_MARKETS,
+    SUB_ACCOUNT_DOMAIN,
 };
 pub use cross_legs::{CrossLegState, CrossLegs};
 pub use fee::UserFeeRates;
@@ -21,7 +22,7 @@ pub use order::{
     OrderType, Side, StpMode, TimeInForce, WorkingType, ALGO_TYPE_CONDITIONAL,
 };
 pub use position::{
-    MarginTier, MarginTiers, MarginType, Market, MarketHot, PerpPosition, BASIS_MODE_EWMA,
-    BASIS_MODE_WINDOW, CROSS_MARGIN_ENABLED, DEFAULT_MAX_LEVERAGE,
+    MarginTier, MarginTiers, MarginType, Market, MarketHot, PerpPosition, SideAggregates,
+    BASIS_MODE_EWMA, BASIS_MODE_WINDOW, CROSS_MARGIN_ENABLED, DEFAULT_MAX_LEVERAGE,
     MAX_LEVERAGE_HARD_CAP, MAX_MARGIN_TIERS, MMR_PPM_ONE,
 };
