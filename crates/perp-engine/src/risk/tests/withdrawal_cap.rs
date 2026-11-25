@@ -150,7 +150,7 @@ fn assert_regime(row: &AccountPosition, want: Regime) {
 struct Snapshot {
     pos: PerpPosition,
     account: UserAccount,
-    insurance_fund: u64,
+    insurance_fund: u128,
     perp_writes: u64,
 }
 
@@ -1475,7 +1475,7 @@ fn t16_liquidation_after_the_cap() {
     assert_eq!(liquidation.len(), 1);
     let clearance = liquidation[0].reward;
     assert_eq!(clearance, 26_397_000);
-    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap() - if0, clearance);
+    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap() - if0, u128::from(clearance));
     assert_eq!(
         total_wallet(&mut ctx) - tw0,
         trades[0].takerRealizedPnl - clearance as i64

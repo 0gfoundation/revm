@@ -320,7 +320,7 @@ struct World {
     owned: Vec<Owned>,
     bids: Vec<u64>,
     asks: Vec<u64>,
-    insurance_fund: u64,
+    insurance_fund: u128,
 }
 
 fn owned(ctx: &mut TestCtx, user: Address) -> Owned {

@@ -2695,7 +2695,7 @@ fn a_maker_close_fee_is_the_only_remaining_way_to_a_negative_wallet() {
     assert_eq!(wallet(&mut ctx, ADMIN), maker_fee as u64);
     assert_eq!(
         if_before - storage::load_insurance_fund(&mut ctx).unwrap(),
-        66_667 + maker_fee as u64,
+        u128::from(66_667 + maker_fee as u64),
         "loss 400_000 − released margin 333_333, plus the cleared commission"
     );
     // Money-out stays shut on the cleared (zero) wallet.

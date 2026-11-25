@@ -658,21 +658,21 @@ fn equity_gate(m: &AtTheBound, credit: i128) -> u64 {
 /// `fund`: `InsuranceFundChanged` `(delta, newBalance)` in pieces of at most `2^63` (an `int64`
 /// delta holds `−2^63` and no less), each with the balance after it, then `InsuranceFundDepleted`
 /// for what the fund could not cover.
-fn absorbed_rows(fund: u64, bad_debt: i128) -> (Vec<(i64, u64)>, Vec<i128>) {
+fn absorbed_rows(fund: u64, bad_debt: i128) -> (Vec<(i64, u128)>, Vec<i128>) {
     let absorbed = bad_debt.min(fund as i128);
     let mut changed = vec![];
     let mut left = absorbed;
     while left > 0 {
         let piece = left.min(1 << 63);
         left -= piece;
-        changed.push((-piece as i64, (fund as i128 - absorbed + left) as u64));
+        changed.push((-piece as i64, u128::try_from(fund as i128 - absorbed + left).unwrap()));
     }
     let uncovered = if bad_debt > absorbed { vec![bad_debt - absorbed] } else { vec![] };
     (changed, uncovered)
 }
 
 /// `(InsuranceFundChanged (delta, newBalance), InsuranceFundDepleted badDebt)` rows in `logs`.
-fn fund_rows(logs: &[primitives::Log]) -> (Vec<(i64, u64)>, Vec<i128>) {
+fn fund_rows(logs: &[primitives::Log]) -> (Vec<(i64, u128)>, Vec<i128>) {
     let changed = decode_events::<InsuranceFundChanged>(logs);
     let depleted = decode_events::<InsuranceFundDepleted>(logs);
     (
@@ -735,7 +735,7 @@ fn credit_past_i64_closes_through_the_book(
         }
         s
     };
-    storage::save_insurance_fund(&mut h, fund_if).unwrap();
+    storage::save_insurance_fund(&mut h, u128::from(fund_if)).unwrap();
     let before = sum(&mut h);
     let alice_wallet = storage::load_account(&mut h, ALICE).unwrap().perp_wallet_balance;
     let state = FundingState {
@@ -937,7 +937,7 @@ fn credit_past_i64_closes_outside_her_liquidation(m: AtTheBound, how: OrdinaryCl
     } else {
         0
     };
-    storage::save_insurance_fund(&mut h, fund_if).unwrap();
+    storage::save_insurance_fund(&mut h, u128::from(fund_if)).unwrap();
     let users = [ALICE, BOB, CAROL, DAVE, EVE, ADMIN];
     let sum = |h: &mut InMemoryHost| -> i128 {
         let mut s = storage::load_insurance_fund(h).unwrap() as i128;
@@ -1092,7 +1092,7 @@ fn an_adl_past_u64(m: AtTheBound, fund_if: u64) {
     let past = i64::MAX as i128 + carol.margin as i128 + 10;
     carol.last_funding_index = delta - (past * scale + a - 1) / a;
     storage::save_position(&mut h, CAROL, PROBE, &carol, AccountUpdateReason::Adjustment).unwrap();
-    storage::save_insurance_fund(&mut h, fund_if).unwrap();
+    storage::save_insurance_fund(&mut h, u128::from(fund_if)).unwrap();
     let users = [ALICE, BOB, CAROL, EVE, ADMIN];
     let sum = |h: &mut InMemoryHost| -> i128 {
         let mut s = storage::load_insurance_fund(h).unwrap() as i128;

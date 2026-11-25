@@ -270,14 +270,15 @@ fn pos(ctx: &mut TestCtx, user: Address, m: u64) -> crate::types::PerpPosition {
 }
 
 fn insurance_fund(ctx: &mut TestCtx) -> u64 {
-    storage::load_insurance_fund(ctx).unwrap()
+    u64::try_from(storage::load_insurance_fund(ctx).unwrap()).unwrap()
 }
 
 /// Fixture only: sets the insurance fund to `amount` — new money for the identity, so BEFORE
 /// [`Ledger::open`]. Returns the fund.
 fn insurance_fund_seeded(ctx: &mut TestCtx, amount: i64) -> u64 {
-    storage::save_insurance_fund(ctx, amount as u64).unwrap();
-    amount as u64
+    let amount = u64::try_from(amount).unwrap();
+    storage::save_insurance_fund(ctx, u128::from(amount)).unwrap();
+    amount
 }
 
 fn fold(ctx: &mut TestCtx, user: Address) -> crate::margin::view::CrossFold {
@@ -1687,7 +1688,7 @@ fn assert_cleared(ctx: &mut TestCtx, logs: &[Log], user: Address, deficit: i64, 
     let changed = evs::<InsuranceFundChanged>(logs);
     assert_eq!(
         changed.last().map(|c| (c.delta, c.newBalance)),
-        Some((-deficit, insurance_fund(ctx)))
+        Some((-deficit, u128::from(insurance_fund(ctx))))
     );
     assert!(evs::<InsuranceFundDepleted>(logs).is_empty(), "the fund covered it all");
     let r = rows(logs, user);
@@ -2023,7 +2024,7 @@ fn a_short_insurance_fund_pays_what_it_has_and_logs_the_rest_as_depleted() {
         let mut ctx = make_ctx();
         underwater_long(&mut ctx);
         rest(&mut ctx, MAKER, M1, BUY, px(70), 10);
-        storage::save_insurance_fund(&mut ctx, fund as u64).unwrap();
+        storage::save_insurance_fund(&mut ctx, u128::try_from(fund).unwrap()).unwrap();
         let mut ledger = Ledger::open(&mut ctx);
 
         let logs = ok(&mut ctx, ALICE, &order_flags(M1, SELL, px(70), 10, IOC, RO));
@@ -2276,7 +2277,7 @@ fn a_randomised_multi_market_run_never_panics_and_detection_is_complete() {
     // A deep fund: an ISOLATED liquidation that closes past its bankruptcy is absorbed rather than
     // left unbacked (an unbacked deficit is the one way the identity can open, and it would be an
     // isolated-path event: `InsuranceFundDepleted` is asserted absent below).
-    storage::save_insurance_fund(&mut ctx, usd(1_000_000_000) as u64).unwrap();
+    storage::save_insurance_fund(&mut ctx, u128::try_from(usd(1_000_000_000)).unwrap()).unwrap();
     set_type(&mut ctx, CAROL, M1, CROSSED);
     let traders = [ALICE, BOB, CAROL, KEEPER];
     for m in MARKETS {

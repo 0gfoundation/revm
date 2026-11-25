@@ -233,7 +233,7 @@ fn pos(ctx: &mut TestCtx, user: Address, market: u64) -> crate::types::PerpPosit
 }
 
 fn insurance_fund(ctx: &mut TestCtx) -> u64 {
-    storage::load_insurance_fund(ctx).unwrap()
+    u64::try_from(storage::load_insurance_fund(ctx).unwrap()).unwrap()
 }
 
 fn position_changes(logs: &[Log], user: Address) -> Vec<PositionChanged> {
@@ -1067,7 +1067,7 @@ fn a_randomised_mixed_sequence_keeps_custody_after_every_step() {
         mk.price_band_bps = 1_000;
         storage::save_market(&mut ctx, &mk).unwrap();
     }
-    storage::save_insurance_fund(&mut ctx, 10_000_000 * USD as u64).unwrap();
+    storage::save_insurance_fund(&mut ctx, u128::try_from(10_000_000 * USD).unwrap()).unwrap();
 
     // Re-seeded twice in cross P3 (was `…_0021`, then `…_009B`): first when the clearance fee moved
     // to the notional basis (Q3), then when the sweep began liquidating cross accounts — each

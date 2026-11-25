@@ -497,7 +497,9 @@ fn take_snapshot(ctx: &mut TestCtx) -> CrossSnapshot {
         positions,
         accounts,
         in_liquidation,
-        insurance_fund: view(ctx, &getInsuranceFundCall {}),
+        // `uint128` on the wire since T1; the snapshot keeps its `u64` shape (it pins business
+        // semantics, which the widening does not change), so a fund past `u64` fails loudly here.
+        insurance_fund: u64::try_from(view(ctx, &getInsuranceFundCall {})).unwrap(),
         admin_wallet: view(ctx, &getAccountCall { user: ADMIN }).totalCrossWalletBalance,
         marks: MARKETS.map(|m| view(ctx, &getMarkPriceCall { marketId: m })),
         // `uint128` on the wire since T1; the snapshot keeps its `u64` shape (it pins business

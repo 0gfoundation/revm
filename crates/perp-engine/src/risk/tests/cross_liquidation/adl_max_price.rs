@@ -115,7 +115,7 @@ fn in_the_window_a_cross_long_is_adld_at_max_price_and_its_gap_takes_the_q8_rout
     ] {
         let mut ctx = make_ctx();
         alice_10_on_m1(&mut ctx, BUY);
-        storage::save_insurance_fund(&mut ctx, fund as u64).unwrap();
+        storage::save_insurance_fund(&mut ctx, u128::try_from(fund).unwrap()).unwrap();
         set_max_price(&mut ctx, M1, max_price);
         let mut ledger = Ledger::open(&mut ctx);
         let bob_w0 = wallet(&mut ctx, BOB);

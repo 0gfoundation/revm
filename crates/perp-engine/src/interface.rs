@@ -2068,7 +2068,13 @@ sol! {
         /// Withdraw USDC from the insurance fund back to the admin's perp wallet. Admin only.
         function withdrawInsuranceFund(uint64 amount) external;
         /// Query the current insurance fund balance (USDC micro-units).
-        function getInsuranceFund() external view returns (uint64 balance);
+        ///
+        /// ⚠️ ABI CHANGE (overflow → tx fails, never halt; T1): `uint128` (was `uint64`). The
+        /// stored fund is a `u128`, so every credit to it is exact. As a `u64` the liquidation
+        /// clearance fee was silently clamped to `uint64.max − fund` (waived once the fund neared
+        /// it), and a deposit could refuse after its wallet write. The selector and, for every
+        /// value that fits `uint64`, the return word are unchanged.
+        function getInsuranceFund() external view returns (uint128 balance);
 
         // ── Oracle & mark price ───────────────────────────────────────────
         // ── Roles ─────────────────────────────────────────────────────────────
@@ -3154,7 +3160,11 @@ sol! {
         // An absorption of more than 2^63 (the bad debt of an ISOLATED close whose credit is past
         // int64) is published as TWO rows, `delta = type(int64).min` and then the rest, each with
         // the balance after it — sum the deltas, never assume one row per absorption.
-        event InsuranceFundChanged(int64 delta, uint64 newBalance);
+        // ⚠️ ABI CHANGE (overflow → tx fails, never halt; T1): `newBalance` is `uint128` (was
+        // `uint64`), so topic0 moved; `delta` stays `int64` (one row moves at most 2^63). The
+        // stored fund is a `u128`, the same number `getInsuranceFund` returns. The data words are
+        // unchanged for every balance that fits `uint64`.
+        event InsuranceFundChanged(int64 delta, uint128 newBalance);
         // Emitted when the insurance fund cannot fully cover a deficit.
         // badDebt = the uncovered amount absorbed by the protocol. For a negative-wallet clearance
         // `marketId` is the market whose close left the account flat. ⚠️ ABI CHANGE (cross P3): see

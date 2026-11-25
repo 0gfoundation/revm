@@ -417,7 +417,7 @@ fn c4_an_insolvent_close_routes_only_the_shortfall_to_the_fund_through_bad_debt(
     {
         let mut ctx = make_ctx();
         setup_market(&mut ctx);
-        storage::save_insurance_fund(&mut ctx, fund).unwrap();
+        storage::save_insurance_fund(&mut ctx, u128::from(fund)).unwrap();
         save_position(&mut ctx, QTY, -ENTRY_VALUE);
         set_funding_index(&mut ctx, INDEX_250M);
         storage::save_mark_price(&mut ctx, MARKET_ID, 10_200).unwrap();
@@ -435,7 +435,7 @@ fn c4_an_insolvent_close_routes_only_the_shortfall_to_the_fund_through_bad_debt(
         let new_fund = fund - absorbed as u64;
         let changed = decode_events::<InsuranceFundChanged>(&logs);
         assert_eq!(changed.len(), 1, "fund {fund}: one fund movement — the close's");
-        assert_eq!((changed[0].delta, changed[0].newBalance), (-absorbed, new_fund));
+        assert_eq!((changed[0].delta, changed[0].newBalance), (-absorbed, u128::from(new_fund)));
         let depletion: Vec<(u64, u64)> = decode_events::<InsuranceFundDepleted>(&logs)
             .into_iter()
             .map(|d| (d.marketId, d.badDebt))
@@ -477,7 +477,7 @@ fn c4_an_insolvent_close_routes_only_the_shortfall_to_the_fund_through_bad_debt(
             .collect();
         assert_eq!(rows, vec![-50_000_000, 0], "the debt, then the flat close");
 
-        assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), new_fund);
+        assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), u128::from(new_fund));
         assert_eq!(signed_wallet(&mut ctx, ALICE), USER_WALLET as i64, "wallet untouched");
         let alice = position(&mut ctx, ALICE);
         assert_eq!((alice.amount, alice.margin), (0, 0));

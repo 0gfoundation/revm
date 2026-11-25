@@ -683,7 +683,7 @@ struct World {
     hot: Vec<u8>,
     fee_total: u64,
     window: Vec<u8>,
-    insurance_fund: u64,
+    insurance_fund: u128,
 }
 
 thread_local! {

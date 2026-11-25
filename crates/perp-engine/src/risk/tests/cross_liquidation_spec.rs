@@ -432,7 +432,7 @@ impl World {
             .unwrap();
             storage::save_mark_price(&mut ctx, s.id, s.mark0).unwrap();
         }
-        storage::save_insurance_fund(&mut ctx, BIG as u64).unwrap();
+        storage::save_insurance_fund(&mut ctx, u128::try_from(BIG).unwrap()).unwrap();
         storage::flush_account_snapshots(&mut ctx).unwrap();
         let _ = take_logs(&mut ctx);
         let mut w = World { ctx, users: Vec::new(), specs, now: 1_000_005, last_out: Vec::new() };
@@ -497,7 +497,7 @@ impl World {
 
     /// Fixture only: the insurance fund.
     fn set_fund(&mut self, v: u64) {
-        storage::save_insurance_fund(&mut self.ctx, v).unwrap();
+        storage::save_insurance_fund(&mut self.ctx, u128::from(v)).unwrap();
     }
 
     fn set_now(&mut self, t: u64) {

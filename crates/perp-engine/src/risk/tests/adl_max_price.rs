@@ -98,7 +98,7 @@ fn opened(alice_side: Side, fund: u64) -> TestCtx {
         assert_eq!((p.amount, p.v_quote_balance, p.margin), (s * QTY, -s * ENTRY_VALUE, 500_000_000));
         assert_eq!(wallet(&mut ctx, user), 500_000_000);
     }
-    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), fund);
+    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), u128::from(fund));
     let _ = JournalTr::take_logs(ctx.journal_mut());
     ctx
 }
@@ -149,7 +149,7 @@ fn outcome(ctx: &mut TestCtx) -> Outcome {
         keeper_wallet: wallet(ctx, KEEPER),
         alice_amount: position(ctx, ALICE).amount,
         keeper_amount: position(ctx, KEEPER).amount,
-        fund: storage::load_insurance_fund(ctx).unwrap(),
+        fund: u64::try_from(storage::load_insurance_fund(ctx).unwrap()).unwrap(),
         realized: decode_events::<crate::interface::IPerpDex::PositionChanged>(&logs)
             .iter()
             .filter(|p| p.closedQuantity > 0)
@@ -450,7 +450,8 @@ fn a_capped_long_adl_cut_short_draws_its_rest_silo_first_so_a_raise_reprices_the
         let (pass2_fund, fund_total) =
             if raise { (vec![], 1_180_000_000) } else { (vec![-120_000_000], 1_300_000_000) };
         assert_eq!(fund_moves, pass2_fund, "raise {raise}");
-        assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), BIG_FUND - fund_total);
+        let fund_after = u128::from(BIG_FUND - fund_total);
+        assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), fund_after);
         assert_eq!(position(&mut ctx, ALICE).amount, 0);
         let last_two = if raise { 50_000_000 } else { 110_000_000 };
         for (i, &w) in winners.iter().enumerate() {

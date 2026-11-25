@@ -3407,7 +3407,7 @@ mod cross_adl_window {
         let a = one_on_one(r, T0 + 30, A2, B2, BUY, px(85), 0);
         assert_eq!(a, [(B2, MW, 10, px(85))]);
         assert_eq!(w_e(r, A2).0, 0, "−$50 cleared by the fund");
-        assert_eq!(r.view(&getInsuranceFundCall {}), 950 * USD);
+        assert_eq!(r.view(&getInsuranceFundCall {}), u128::from(950 * USD));
         // S3: a short loser held at $95 in its favour.
         let a = one_on_one(r, T0 + 45, A3, B3, SELL, px(95), 0);
         assert_eq!(a, [(B3, MW, 10, px(95))]);
@@ -3423,7 +3423,7 @@ mod cross_adl_window {
         set_max(r, MAXP, 0);
         assert_eq!(a, [(C4, MW, 5, px(60)), (B4, MW, 5, px(60))]);
         assert_eq!(w_e(r, A4).0, 500 * USD as i64);
-        assert_eq!(r.view(&getInsuranceFundCall {}), 950 * USD - 33_333_334);
+        assert_eq!(r.view(&getInsuranceFundCall {}), u128::from(950 * USD - 33_333_334));
         r.checkpoint("S1-S4: long and short losers held at maxPrice; a fallback long winner");
 
         // S5: the gap of a capped long priced into the next leg.
@@ -3494,7 +3494,8 @@ mod cross_adl_window {
         // S10: S2 with $20 in the fund.
         r.next_block(T0 + 149);
         let f = r.view(&getInsuranceFundCall {});
-        r.ok(ADMIN, &withdrawInsuranceFundCall { amount: f - 20 * USD }.abi_encode());
+        let amount = u64::try_from(f - u128::from(20 * USD)).unwrap();
+        r.ok(ADMIN, &withdrawInsuranceFundCall { amount }.abi_encode());
         let a = one_on_one(r, T0 + 150, A10, B10, BUY, px(85), 0);
         assert_eq!(a, [(B10, MW, 10, px(85))]);
         assert_eq!(w_e(r, A10).0, 0);

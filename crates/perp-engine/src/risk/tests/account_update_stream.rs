@@ -109,7 +109,7 @@ fn the_liquidation_clearance_fee_reports_insurance_clear() {
     // the fund.
     assert_eq!(
         storage::load_insurance_fund(&mut ctx).unwrap() - if_before,
-        900_000_000u64 * 500 / 10_000,
+        900_000_000u128 * 500 / 10_000,
         "the fund really was credited the clearance fee"
     );
     assert!(

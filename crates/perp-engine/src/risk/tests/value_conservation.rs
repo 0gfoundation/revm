@@ -2,7 +2,7 @@ use super::*;
 
 const N: u64 = 8;
 const SEED_WALLET: i64 = 400_000_000; // $400 each
-const SEED_IF: u64 = 10_000_000_000; // deep enough that bad debt is always covered
+const SEED_IF: u128 = 10_000_000_000; // deep enough that bad debt is always covered
 /// Coverage floor on self-trade-prevention cancels in the randomised pass — about half of the
 /// 41 the seeded pass reaches.
 const STP_FLOOR: u32 = 20;

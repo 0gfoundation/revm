@@ -427,10 +427,12 @@ pub(crate) fn clearance_fee_due(market: &Market, mark_price: u64, closed_quantit
 /// 0.01 BTC, against 2_000_000 and 3_163_005 due).
 ///
 /// TOTAL (J4) beyond the storage layer: the fee is further bounded to `i64::MAX` (the per-operation
-/// amount `debit_perp` takes, and the `int64 delta` of `InsuranceFundChanged`) and so the fund stays
-/// a `u64`, so neither `debit_perp` nor the fund credit can fail. The wallet itself is `i128`, so
-/// the debit needs no room check (it used to be clamped to `W − i64::MIN`, a silent waiver of the
-/// fee on a deeply negative cross wallet). A fee of `0` writes nothing and emits nothing.
+/// amount `debit_perp` takes, and the `int64 delta` of `InsuranceFundChanged`), so `debit_perp`
+/// cannot fail. The wallet is `i128` and the fund `u128`, so neither the debit nor the fund credit
+/// needs a room check, and both are exact. Each used to be a silent clamp: to `W − i64::MIN` (a
+/// waiver of the fee on a deeply negative cross wallet) and to `u64::MAX − IF` (a waiver of every
+/// clearance fee once the fund neared `u64::MAX`, which two admin deposits reached). A fee of `0`
+/// writes nothing and emits nothing.
 pub(crate) fn charge_clearance_fee<H: PerpHost>(
     context: &mut H,
     user: Address,
@@ -444,11 +446,15 @@ pub(crate) fn charge_clearance_fee<H: PerpHost>(
     }
     let old_if = storage::load_insurance_fund(context)?;
     let mut account = storage::load_account(context, user)?;
-    // `IF + fee ≤ u64::MAX`. (No wallet bound: `W` is `i128`, and `W − fee` is exact.)
-    let fee = clearance_fee_due(market, mark_price, closed_quantity)
-        .min(cap as u128)
-        .min(i64::MAX as u128)
-        .min((u64::MAX - old_if) as u128) as u64;
+    // `min(due, cap, i64::MAX)`. The `i64::MAX` bound is the per-operation amount (`debit_perp`'s
+    // guard, the `int64 delta` below), and the conversion IS that `min`: total, no `as`. No wallet
+    // or fund bound: `W − fee` (`i128`) and `IF + fee` (`u128`) are exact.
+    let delta = i64::try_from(
+        clearance_fee_due(market, mark_price, closed_quantity).min(cap.unsigned_abs()),
+    )
+    .unwrap_or(i64::MAX);
+    // `delta ≥ 0`, so this is the same value as a `u64`.
+    let fee = delta.unsigned_abs();
     if fee == 0 {
         return Ok(0);
     }
@@ -456,13 +462,12 @@ pub(crate) fn charge_clearance_fee<H: PerpHost>(
     // `InsuranceClear`: the counterparty of this wallet move IS the insurance fund — the clearance
     // fee is debited here and credited to the fund just below.
     storage::save_account(context, user, account, AccountUpdateReason::InsuranceClear)?;
-    let new_if = old_if + fee;
+    let new_if = old_if + u128::from(fee);
     storage::save_insurance_fund(context, new_if)?;
     context.log(Log {
         address: PERP_DEX_ADDRESS,
         data: IPerpDex::InsuranceFundChanged {
-            // `fee ≤ i64::MAX` by the bound above.
-            delta: fee as i64,
+            delta,
             newBalance: new_if,
         }
         .to_log_data(),

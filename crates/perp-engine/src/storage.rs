@@ -35,7 +35,9 @@ use keys::{
 
 // Canonical codec + block commitment live in `perp_core`; re-exported so in-crate callers
 // (and the bench harness) keep their `storage::encode`-style paths.
-pub use perp_core::codec::{encode, encode_compact_u128, decode, pack_level, unpack_level, unpack_order_ids, LevelBlob};
+pub use perp_core::codec::{
+    decode, encode, encode_compact_u128, pack_level, unpack_level, unpack_order_ids, LevelBlob,
+};
 pub use perp_core::commitment::{compute_block_commitment, BLOCK_COMMITMENT_VERSION};
 
 /// Test-only instrumentation wrapped around the single off-trie blob read/write choke
@@ -3372,7 +3374,15 @@ pub fn save_funding_state<H: PerpHost>(
 
 // ── Insurance Fund ────────────────────────────────────────────────────────────
 
-pub fn load_insurance_fund<H: PerpHost>(context: &mut H) -> Result<u64, PerpError> {
+/// The insurance fund balance (`getInsuranceFund`): a `u128`, read from either compact form (see
+/// [`save_insurance_fund`]).
+///
+/// `u128` so that every credit to it is exact: the admin deposit, the liquidation clearance fee
+/// (on the sweep path) and the absorption arithmetic. As a `u64` a deposit could refuse after its
+/// wallet write, and the clearance fee was silently clamped to `u64::MAX − IF`, waiving it once
+/// the fund neared `u64::MAX` (a state two admin deposits of `i64::MAX` reached). Each credit is at
+/// most `u64::MAX`, so `2^128` needs `2^64` of them.
+pub fn load_insurance_fund<H: PerpHost>(context: &mut H) -> Result<u128, PerpError> {
     let buf = load_blob(context, insurance_fund_key())?;
     if buf.is_empty() {
         return Ok(0);
@@ -3380,11 +3390,13 @@ pub fn load_insurance_fund<H: PerpHost>(context: &mut H) -> Result<u64, PerpErro
     decode(&buf)
 }
 
+/// Stores the insurance fund balance with [`encode_compact_u128`]: byte-identical to the former
+/// `u64` blob while the balance fits a `u64`.
 pub fn save_insurance_fund<H: PerpHost>(
     context: &mut H,
-    balance: u64,
+    balance: u128,
 ) -> Result<(), PerpError> {
-    let buf = encode(&balance)?;
+    let buf = encode_compact_u128(balance)?;
     store_blob(context, insurance_fund_key(), &buf)
 }
 
@@ -3397,9 +3409,10 @@ pub fn absorb_from_insurance_fund<H: PerpHost>(
     deficit: u64,
 ) -> Result<(u64, u64), PerpError> {
     let balance = load_insurance_fund(context)?;
-    let absorbed = deficit.min(balance);
+    // `min(deficit, balance)`, exact and total: a balance past `u64::MAX` covers any `u64` deficit.
+    let absorbed = u64::try_from(balance).map_or(deficit, |b| deficit.min(b));
     let remaining = deficit - absorbed;
-    save_insurance_fund(context, balance - absorbed)?;
+    save_insurance_fund(context, balance - u128::from(absorbed))?;
     Ok((absorbed, remaining))
 }
 

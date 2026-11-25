@@ -231,7 +231,7 @@ struct Row {
 struct Snap {
     rows: Vec<(Address, Row)>,
     fee_total: u64,
-    insurance: u64,
+    insurance: u128,
 }
 
 impl Snap {
@@ -244,7 +244,7 @@ impl Snap {
             .iter()
             .map(|(_, r)| r.wallet as i128 + r.margin as i128 + r.vq as i128)
             .sum::<i128>()
-            + self.insurance as i128
+            + i128::try_from(self.insurance).unwrap()
     }
 }
 

@@ -68,10 +68,10 @@ pub(crate) fn clear_negative_wallet<H: PerpHost>(
         // `|W|` of an `i128` fits a `u128` exactly.
         account.perp_wallet_balance.unsigned_abs()
     };
+    // Both `u128`: the `i128` wallet's deficit and the fund. Everything below is exact.
     let fund = storage::load_insurance_fund(context)?;
-    // `min(deficit, fund)`, exact: a deficit past `u64::MAX` is past the fund too.
-    let covered = u64::try_from(deficit).map_or(fund, |d| d.min(fund));
-    let uncovered = deficit - u128::from(covered);
+    let covered = deficit.min(fund);
+    let uncovered = deficit - covered;
     let new_fund = fund - covered;
     if covered > 0 {
         storage::save_insurance_fund(context, new_fund)?;
@@ -79,7 +79,9 @@ pub(crate) fn clear_negative_wallet<H: PerpHost>(
     // Silent writer: the row below is published directly, with its own reason.
     storage::mutate_account(context, user, |a| a.perp_wallet_balance = 0)?;
     // In pieces of at most `2^63` (a negative `int64 delta` reaches `i64::MIN`), each with the
-    // balance after it: `new_fund + left ≤ fund`, a `u64`. One row whenever `covered ≤ 2^63`.
+    // balance after it: `new_fund + left ≤ fund`, exact. One row whenever `covered ≤ 2^63`. The
+    // row count is bounded by the history that built the amounts: every wallet move and every fund
+    // credit is at most `u64::MAX`, so each further `2^63` piece took at least one paid operation.
     let mut left = covered;
     while left > 0 {
         let piece = left.min(1 << 63);

@@ -258,7 +258,7 @@ fn fresh() -> TestCtx {
     }
     // A funded insurance fund: an isolated liquidation that closes past bankruptcy (the band is
     // off here) is absorbed rather than left unbacked, so the identity closes on every path.
-    storage::save_insurance_fund(&mut ctx, BIG as u64).unwrap();
+    storage::save_insurance_fund(&mut ctx, u128::try_from(BIG).unwrap()).unwrap();
     for m in MARKETS {
         let t = table(m);
         ok(

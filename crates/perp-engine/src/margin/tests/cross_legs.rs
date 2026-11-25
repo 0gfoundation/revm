@@ -523,7 +523,7 @@ fn a_multi_loser_adl_tick_is_the_same_with_and_without_the_memo() {
     for m in MARKETS {
         storage::save_market(&mut world, &market(m)).unwrap();
     }
-    storage::save_insurance_fund(&mut world, 1_000_000_000 * USD as u64).unwrap();
+    storage::save_insurance_fund(&mut world, u128::try_from(1_000_000_000 * USD).unwrap()).unwrap();
     wallet(&mut world, BOB, WALLET);
     for m in MARKETS {
         run(&mut world, BOB, &setMarginTypeCall { marketId: m, marginType: ISOLATED }.abi_encode());

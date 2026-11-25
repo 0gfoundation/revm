@@ -1783,9 +1783,9 @@ fn take_snapshot(ctx: &mut TestCtx, ids: &ScenarioOrderIds) -> BusinessSnapshot 
         carol_account: (carol_acct.usdcBalance, carol_acct.availableBalance),
         bob_erc20,
         admin_perp_wallet: admin_acct.availableBalance,
-        insurance_fund,
-        // `uint128` on the wire since T1; the snapshot keeps its `u64` field (business semantics
-        // are unchanged), so a total past `u64` fails loudly here rather than being narrowed.
+        // `uint128` on the wire since T1; the snapshot keeps its `u64` fields (business semantics
+        // are unchanged), so a value past `u64` fails loudly here rather than being narrowed.
+        insurance_fund: u64::try_from(insurance_fund).unwrap(),
         market_fee_total: u64::try_from(market_fee_total).unwrap(),
         mark_price,
         funding: (funding.fundingRate, funding.nextFundingTime),

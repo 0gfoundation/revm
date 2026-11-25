@@ -1008,7 +1008,8 @@ fn a_sub_unit_bankrupt_short_closes_at_one_price_unit_with_the_fund_covering_the
     );
 
     let notional_at_one_unit = calc_value(1, QTY as u64, 0, PRICE_DECIMALS).unwrap();
-    let shortfall = if_before - storage::load_insurance_fund(&mut ctx).unwrap();
+    let if_after = storage::load_insurance_fund(&mut ctx).unwrap();
+    let shortfall = u64::try_from(if_before - if_after).unwrap();
     assert_eq!(
         shortfall,
         notional_at_one_unit - 1,
@@ -1968,7 +1969,7 @@ fn a_funding_payment_past_i64_is_faulted_write_free() {
 /// Everything a REFUSED call must leave bit-identical: ALICE's stored position (`margin` AND
 /// `last_funding_index`, i.e. the funding was not settled on the way out), her account, the
 /// insurance fund and the perp write counter. Paired with an empty log journal at each call site.
-fn alice_untouched_snapshot(ctx: &mut TestCtx) -> (PerpPosition, UserAccount, u64, u64) {
+fn alice_untouched_snapshot(ctx: &mut TestCtx) -> (PerpPosition, UserAccount, u128, u64) {
     (
         position(ctx, ALICE),
         storage::load_account(ctx, ALICE).unwrap(),
@@ -3503,7 +3504,7 @@ fn update_market_input() -> Vec<u8> {
 }
 
 /// The roles/markets/fund/index a gated call could have moved.
-fn role_world(ctx: &mut TestCtx) -> (Address, Address, u64, bool, u64, u64, i128) {
+fn role_world(ctx: &mut TestCtx) -> (Address, Address, u128, bool, u64, u64, i128) {
     (
         storage::load_oracle(ctx).unwrap(),
         storage::load_market_manager(ctx).unwrap(),
@@ -5065,7 +5066,7 @@ fn an_isolated_clearance_fee_is_capped_at_the_close_credit() {
     assert_eq!(position(&mut ctx, ALICE).amount, 0);
     let fee = storage::load_insurance_fund(&mut ctx).unwrap() - if_before;
     // The uncapped fee at the market's stored rate, on the $810 notional closed.
-    let uncapped = 810_000_000u64 * m.liquidation_fee_rate_bps as u64 / 10_000;
+    let uncapped = 810_000_000u128 * u128::from(m.liquidation_fee_rate_bps) / 10_000;
     assert_eq!(uncapped, 40_500_000);
     assert!(
         uncapped > fee,
@@ -6256,3 +6257,8 @@ mod market_decimals;
 /// each driven past `i64::MAX` and checked for conservation.
 #[cfg(test)]
 mod total_headers;
+
+/// T1 (overflow → that tx fails, never halt): the `u128` insurance fund makes every credit to it
+/// exact — the clearance fee is no longer waived near `u64::MAX`, and a deposit past it lands.
+#[cfg(test)]
+mod total_funds;
