@@ -7,8 +7,9 @@
 //!   no deferral, `SweepItemSkipped(quarantined = false)`, re-reported every pass;
 //! * only a candidate that will write opens a checkpoint;
 //! * an ADL holder whose own record does not decode — an ISOLATED one's position, a CROSSED one's
-//!   account or cross legs, read by the ranking — is ineligible, never a fault of the candidates
-//!   whose rest reaches ADL (amendment A4);
+//!   account or cross legs, read by the ranking, or an ISOLATED winner's account, first read by
+//!   the fill — is ineligible, never a fault of the candidates whose rest reaches ADL (amendment
+//!   A4);
 //! * a stranded resting order whose own record does not decode is that order's out-of-band expiry
 //!   skip (amendment A5), not the tick's.
 //!
@@ -308,6 +309,23 @@ fn a_corrupt_adl_holder_does_not_quarantine_the_candidates_that_rank_it() {
     let s = evs::<SweepItemSkipped>(&logs);
     assert_eq!(s.len(), 1, "only the corrupt holder's own candidacy");
     assert_eq!((s[0].user, s[0].kind, s[0].quarantined), (corrupt, 0, false));
+}
+
+/// **A4, the fill loop.** An ISOLATED holder's ACCOUNT is not read by the ranking (its position is
+/// its equity) but by the fill — after the candidate's writes. One that does not decode makes the
+/// holder ineligible there too: the candidates are filled against the next holder, none is
+/// quarantined, and nothing is skipped (the holder's own isolated candidacy never reads its
+/// account).
+#[test]
+fn an_isolated_adl_winner_whose_account_does_not_decode_is_passed_over_in_the_fill() {
+    let _lock = crate::trading::tests::lock_tripwire_counter();
+    let _allow = crate::sweep_skip::allow_sweep_skip();
+    let corrupt = address!("0909090909090909090909090909090909090909");
+    let key = perp_core::keys::account_key(corrupt);
+    let (mut h, logs) = adl_holder_tick(corrupt, MarginType::Isolated, key);
+    assert!(evs::<SweepItemSkipped>(&logs).is_empty(), "nothing skipped");
+    let p = storage::load_position(&mut h, corrupt, M).unwrap();
+    assert_eq!((p.amount, p.liq_quarantined), (-20, false), "the corrupt holder is untouched");
 }
 
 /// **A4, a CROSSED holder.** The ranking reads a CROSSED holder's account (its quarantine) and its

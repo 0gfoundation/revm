@@ -645,7 +645,21 @@ fn run_adl_fills<H: PerpHost>(
                 continue;
             }
         }
-        let mut winner_account = storage::load_account(context, winner)?;
+        // ── A winner whose ACCOUNT cannot be read is INELIGIBLE (T4, amendment A4) ───────────────
+        //
+        // The ranking's tolerance, one read later: an ISOLATED holder is ranked on its position
+        // alone, so this is the first read of its account — and it comes after the candidate's
+        // writes (and every earlier fill's), where a `?` would make one undecodable account skip and
+        // quarantine every candidate of the market whose rest reaches it. Nothing of this winner is
+        // written yet, so passing it over is the ranking's deterministic `continue`; a `Fatal`
+        // still propagates ([`holder_ok`]). (A CROSSED winner's account was read, and decoded, by
+        // its ranking.) What the fill reads once it is under way for this winner (its funding rows
+        // emitted) — its order lists in the cancel, its per-user market index on a full close — is
+        // a third-party fault of the kind A2's per-sweep cap bounds
+        // (`sweep_skip::MAX_APPLY_FAULTS_PER_SWEEP`).
+        let Some(mut winner_account) = holder_ok(storage::load_account(context, winner))? else {
+            continue;
+        };
         // ── TOTAL (J4): a winner whose pending funding cannot be settled is passed over ──────────
         //
         // The ranking put such a holder in the fallback tier (its effective margin is unknown), but
