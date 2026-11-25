@@ -107,6 +107,62 @@ fn in_memory_host_checkpoints_roll_back_every_tier() {
     assert_eq!(PerpStore::undo_len(&h.live), 0);
 }
 
+/// `discard_tx` alone undoes the whole transaction on every tier: here nothing was reverted
+/// first, and the writes sit in a COMMITTED frame plus outside any frame — the shape a call that
+/// succeeded leaves when the handler then fails the transaction (a post-execution error).
+#[test]
+fn in_memory_host_discard_tx_undoes_committed_frames_on_every_tier() {
+    let mut h = InMemoryHost::new(1);
+    fund(&mut h, ALICE, 1_000);
+    h.perp_store(k(1), vec![1]);
+    h.set_external_balance(USDC_ADDRESS, ALICE, U256::from(10)).unwrap();
+    h.log(Log::default());
+    h.commit_tx();
+    let delta_before = h.clone().end_block();
+    let balances_before = h.balances.clone();
+    let logs_before = h.logs.clone();
+    let alice_before = storage::load_account(&mut h, ALICE).unwrap();
+
+    let cp = h.checkpoint();
+    fund(&mut h, ALICE, 500);
+    fund(&mut h, BOB, 7);
+    h.perp_store(k(1), vec![2]);
+    h.perp_store(k(2), vec![2]);
+    h.set_external_balance(USDC_ADDRESS, ALICE, U256::from(20)).unwrap();
+    h.set_external_balance(USDC_ADDRESS, BOB, U256::from(5)).unwrap();
+    h.log(Log::default());
+    h.checkpoint_commit();
+    let _ = cp;
+    fund(&mut h, ALICE, 1);
+    h.log(Log::default());
+    assert!(h.perp_undo_len() > 0);
+
+    h.discard_tx();
+    assert_eq!(h.clone().end_block(), delta_before, "a typed or byte write of the tx is left");
+    assert_eq!(h.balances, balances_before, "an ERC-20 write of the tx is left");
+    assert_eq!(h.logs, logs_before, "a log of the tx is left");
+    assert_eq!(storage::load_account(&mut h, ALICE).unwrap(), alice_before);
+    assert_eq!(storage::load_account(&mut h, BOB).unwrap().perp_wallet_balance, 0);
+    assert_eq!(h.perp_undo_len(), 0);
+}
+
+/// A checkpoint opens a typed-store epoch: a key written BEFORE it in the same transaction and
+/// again after it is recorded again, so a revert to the checkpoint gives back the first write
+/// (without the new epoch the second write would be deduplicated against the first's record and
+/// survive the revert).
+#[test]
+fn in_memory_host_checkpoint_restores_a_key_written_on_both_sides() {
+    let mut h = InMemoryHost::new(1);
+    h.commit_tx();
+    fund(&mut h, ALICE, 1_000);
+    let first = storage::load_account(&mut h, ALICE).unwrap();
+    let cp = h.checkpoint();
+    fund(&mut h, ALICE, 500);
+    assert_ne!(storage::load_account(&mut h, ALICE).unwrap(), first);
+    h.checkpoint_revert(cp);
+    assert_eq!(storage::load_account(&mut h, ALICE).unwrap(), first);
+}
+
 // ── The failpoint host ──────────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
