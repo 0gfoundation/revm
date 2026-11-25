@@ -335,6 +335,62 @@ fn fault_sweep_a_maker_capped_tick() {
     assert!(s.deferred_restores > 0, "no skip exercised the deferral restore: {s:?}");
 }
 
+/// Fault sweep (`fault-inject`) of an ADL-BUDGET-BOUND tick (spec I.7): 14 underwater longs whose
+/// counterparties hold one unit each, so every liquidation costs `QTY` ADL fills and the shared
+/// 128-fill budget runs out at the 13th — and still would with any one candidate skipped (13 ×
+/// `QTY` > 128). A skipped candidate that had spent ADL fills must give them back to the sweep: a
+/// skip that kept them spent would starve the LAST candidate, and the trial's state would part from
+/// its forced-skip reference (which skips before spending any). The other sweeps restore ADL fills
+/// too (`adl_restores`), but in none of them does the budget bind after the skip, so they cannot
+/// tell a missing restore from a correct one.
+///
+/// About 1,460 hooked writes, each faulted twice, and a forced-skip reference per skip: ~9 s in a
+/// release build, ~2 min in a debug one — so it runs in release (`--release --features
+/// fault-inject`, and the full sweep) and is ignored in a debug build.
+#[cfg(feature = "fault-inject")]
+#[test]
+#[cfg_attr(debug_assertions, ignore = "~2 min in a debug build; runs with --release")]
+fn fault_sweep_an_adl_budget_bound_tick() {
+    use crate::interface::IPerpDex::Adl;
+    use crate::tests::fault_sweep::{maybe_sweep, Sweeping};
+    let world = || {
+        let mut ctx = make_ctx();
+        setup_market(&mut ctx);
+        let users = super::liquidation_cap::seed_underwater_longs_fragmented(&mut ctx, 14);
+        advance_block_to(&mut ctx, 31);
+        let _ = JournalTr::take_logs(ctx.journal_mut());
+        (ctx, users)
+    };
+    let tick = updateIndexPriceCall { marketId: MARKET_ID, indexPrice: 8_500, timestamp: 31 }
+        .abi_encode();
+
+    // The premise, on the un-faulted tick: the ADL budget is what stops it, with a candidate
+    // still open and the deferral reported.
+    {
+        let (mut ctx, users) = world();
+        let out = run_perp_dex_call(&tick, 30_000_000, ADMIN, U256::ZERO, false, &mut ctx).unwrap();
+        assert!(!out.reverted);
+        let logs = JournalTr::take_logs(ctx.journal_mut());
+        assert_eq!(
+            decode_events::<Adl>(&logs).len(),
+            128, // `ADL_BUDGET_PER_UPDATE`
+            "the premise: the tick spends the whole ADL budget"
+        );
+        assert!(super::liquidation_cap::still_open(&mut ctx, &users) > 0, "the premise: a backlog");
+        assert_eq!(deferred_work(&mut ctx), 1);
+    }
+
+    let (ctx, _) = world();
+    let _lock = crate::trading::tests::lock_tripwire_counter();
+    let sweeping = Sweeping::start(1);
+    maybe_sweep(&ctx, ADMIN, &tick, 30_000_000);
+    let s = sweeping.finish();
+    println!("fault sweep ADL-budget-bound tick: {s:?}");
+    assert!(s.absorbed.liquidation_skip > 0, "{s:?}");
+    assert_eq!(s.absorbed.liquidation_skip, s.fatal_in_item.liquidation, "{s:?}");
+    assert!(s.adl_restores > 0, "no skip exercised the ADL-budget restore: {s:?}");
+}
+
 
 // ── ADL passes over quarantined holders (T4 E7) ──────────────────────────────────────────────────
 
