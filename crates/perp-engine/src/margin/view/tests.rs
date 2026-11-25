@@ -159,7 +159,7 @@ fn set_position(
 /// one field of a row that is NOT a function of the current position (it deliberately survives a
 /// close), so the tests that care about it are few and the ones that do not should not have to name
 /// it. Writes through `save_position` like everything else here.
-fn set_cumulative_realized_pnl(ctx: &mut TestCtx, user: Address, market_id: u64, cr: i64) {
+fn set_cumulative_realized_pnl(ctx: &mut TestCtx, user: Address, market_id: u64, cr: i128) {
     let mut pos = storage::load_position(ctx, user, market_id).unwrap();
     pos.cumulative_realized_pnl = cr;
     storage::save_position(ctx, user, market_id, &pos, AccountUpdateReason::Adjustment).unwrap();
@@ -1292,6 +1292,23 @@ fn get_account_reports_a_negative_cross_wallet_unclamped() {
         100 * USD as i64,
         "totalWalletBalance − totalCrossWalletBalance == Σ isolatedWallet, Binance's identity"
     );
+}
+
+/// `cumulativeRealizedPnl` past `i64` reads back EXACTLY on both row surfaces. The stored total is
+/// `i128` and accumulated exactly at the close, and both rows carry it as `int128`, so no view
+/// narrows it, including at the compact encoding's switch points and the `i128` extremes.
+#[test]
+fn a_cumulative_realized_pnl_past_i64_reads_back_exactly_on_both_row_surfaces() {
+    let mut ctx = make_ctx();
+    setup_a(&mut ctx);
+    set_position(&mut ctx, ALICE, MARKET_A, 1, -(100 * USD as i64), 100 * USD as i64, 1);
+    for cr in [i128::from(i64::MAX) + 1, i128::from(i64::MIN) - 1, i128::MAX, i128::MIN] {
+        set_cumulative_realized_pnl(&mut ctx, ALICE, MARKET_A, cr);
+        assert_eq!(position_risk(&mut ctx, ALICE, MARKET_A).cumulativeRealizedPnl, cr, "{cr}");
+        let a = get_account(&mut ctx, ALICE);
+        assert_eq!(market_ids(&a), vec![MARKET_A]);
+        assert_eq!(a.positions[0].cumulativeRealizedPnl, cr, "{cr}");
+    }
 }
 
 /// A SHORT position whose silo is UNDER-FUNDED (model M1: a fill funds `pos.margin` with

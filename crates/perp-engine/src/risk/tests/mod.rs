@@ -5263,7 +5263,7 @@ fn liquidate_closes_the_book_unfillable_residual_by_adl_at_mark() {
     );
     assert_eq!(
         alice.cumulative_realized_pnl,
-        legs.iter().sum::<i64>(),
+        i128::from(legs.iter().sum::<i64>()),
         "`cr` is the sum of BOTH legs — the book fill and the residual settled at mark"
     );
     assert_eq!(

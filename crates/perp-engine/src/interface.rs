@@ -270,6 +270,10 @@ sol! {
         ///                         `getAccount().positions[]` and the SET of markets a user has
         ///                         history in is not enumerable on chain. See the note on
         ///                         `PositionChanged`; a consumer wanting that set must keep its own.
+        ///                         ⚠️ ABI CHANGE (overflow → tx fails, never halt; T1): `int128`
+        ///                         (was `int64`), like the stored field, which is accumulated
+        ///                         exactly. The return word is the same 32 bytes for every value
+        ///                         that fits `int64`.
         ///
         /// Setting (cross P1):
         ///   marginType            the margin type IN FORCE for this `(user, marketId)`: `0` =
@@ -318,7 +322,7 @@ sol! {
             int64  isolatedWallet;
             // ── derived, ours ──
             uint64 liquidationPrice;
-            int64  cumulativeRealizedPnl;
+            int128 cumulativeRealizedPnl;
             // ── setting (cross P1, appended) ──
             uint8  marginType;       // 0 CROSSED, 1 ISOLATED — the type IN FORCE
         }
@@ -2868,7 +2872,7 @@ sol! {
         ///
         /// Measured Binance behaviour (internal R15, mainnet): `cr` is exactly the rolling sum of
         /// the per-fill `rp`, 10/10 with no residual. Ours is that sum computed ON CHAIN, held as
-        /// `PerpPosition::cumulative_realized_pnl` and incremented at the two places a closing
+        /// `PerpPosition::cumulative_realized_pnl` and incremented at the one place a closing
         /// leg's PnL is produced — so a consumer keeps the last value instead of accumulating a
         /// stream it must never miss an event of. Excludes released margin, trading fees and
         /// funding, exactly as `realizedPnl` does; an OPENING leg contributes 0, so a flip accrues
@@ -2891,6 +2895,12 @@ sol! {
         /// * but the SET of markets in which a user has trading history is not obtainable from this
         ///   contract. A consumer that wants that set must keep its own, from these events.
         ///
+        /// ⚠️ ABI CHANGE (overflow → tx fails, never halt; T1): `int128` (was `int64`), so topic0
+        /// moved. The stored total is `i128` and accumulated EXACTLY at the close. As an `int64` it
+        /// was a `checked_add` that ran after the close's other writes, on the liquidation sweep
+        /// among other paths, where a refusal was a node halt. The data word is the same 32 bytes
+        /// for every value that fits `int64`.
+        ///
         /// ## ⚠️ `breakevenPrice` IS STILL A PLACEHOLDER. ALWAYS EXACTLY 0.
         ///
         /// **Do not chart it, diff it, or treat 0 as a price.** It is not "0 because nothing
@@ -2908,7 +2918,7 @@ sol! {
         /// `Trade.takerFee` / `Trade.makerFee`. When it IS populated the test asserting it zero
         /// must be updated in the same change — see
         /// `the_breakeven_price_placeholder_is_zero`.
-        event PositionChanged(address indexed user, uint64 indexed marketId, int64 amount, int64 vQuoteBalance, int64 margin, uint64 leverage, int64 realizedPnl, uint64 closedQuantity, uint64 entryPrice, int64 unrealizedProfit, int64 cumulativeRealizedPnl, uint64 breakevenPrice, uint8 marginType);
+        event PositionChanged(address indexed user, uint64 indexed marketId, int64 amount, int64 vQuoteBalance, int64 margin, uint64 leverage, int64 realizedPnl, uint64 closedQuantity, uint64 entryPrice, int64 unrealizedProfit, int128 cumulativeRealizedPnl, uint64 breakevenPrice, uint8 marginType);
         // Feeds: isolated margin adjustment history. delta > 0 means add margin; delta < 0 means remove margin.
         event PositionMarginAdjusted(address indexed user, uint64 indexed marketId, int64 delta, int64 margin);
         // Feeds: useful for debugging / audit; no direct REST endpoint

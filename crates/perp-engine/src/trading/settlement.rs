@@ -3192,7 +3192,7 @@ pub(crate) fn apply_position_fill(
         realized_pnl = vq_fraction
             .checked_add(close_quote_delta)
             .ok_or_else(|| perp_err("settlement: realized PnL overflow"))?;
-        // ── `cr`: the LIFETIME accumulator, incremented HERE and at one other place ─────────────
+        // ── `cr`: the LIFETIME accumulator, incremented HERE and nowhere else ────────────────────
         //
         // This is the choke point for close PnL on every ordinary path — the taker settlement
         // (`finalize_core`, on the summed legs), the deferred maker settlement
@@ -3205,21 +3205,19 @@ pub(crate) fn apply_position_fill(
         // A purely OPENING leg (`closing_qty == 0`) never enters this block, so a flip accrues
         // only its closing half — exactly the apportionment R15 measured (`rp` covers the close).
         //
-        // `checked_add`, NOT saturating. Saturating would publish a number that still reads as a
-        // lifetime total and silently is not; a revert is the honest failure, and it is
-        // unreachable in practice: each term is a `realized_pnl` bounded by the `i64` quote
-        // universe, and the accumulator would have to be driven to `±9.2e18` quote micro-units
-        // (≈ ±9.2e12 USDC of NET realised PnL on ONE market for ONE user) to trip. The per-fill
-        // terms cannot be inflated to get there either — a profit is paid out of some
-        // counterparty's collateral, so the sum is bounded by real money that has moved.
+        // EXACT, in `i128`: never saturated, never refused. Saturating would publish a number
+        // that still reads as a lifetime total and silently is not. Refusing is what this used to
+        // do (an `i64` `checked_add`), but this line runs AFTER the close's other writes, on the
+        // liquidation sweep among other paths, so the refusal was an `Err` after writes and, in
+        // the sweep, a node halt (overflow rule 2026-11-24: an overflow may only fail its own tx).
+        // It needed `±9.2e18` quote micro-units (≈ ±9.2e12 USDC of NET realised PnL on ONE market
+        // for ONE user) to trip. In `i128` it cannot overflow: each term is one closing leg's
+        // `i64` `realized_pnl`, so `2^127` needs about `2^63` closes.
         //
         // ⚠️ Accumulating on the WORKING `pos` is what makes the ADL trial/commit dance correct:
         // `adl_fill` runs this on CLONES and keeps them only if both sides come out bad-debt
         // free, so a rejected trial's increment is discarded with the clone.
-        pos.cumulative_realized_pnl = pos
-            .cumulative_realized_pnl
-            .checked_add(realized_pnl)
-            .ok_or_else(|| perp_err("settlement: cumulative realized PnL overflow"))?;
+        pos.cumulative_realized_pnl += i128::from(realized_pnl);
         // In `i128`: each term is an `i64`, their sum need not be (`|credit| < 2^64`). A credit
         // the WALLET takes — any CROSSED close, a solvent ISOLATED one — lands in the `i128`
         // wallet EXACTLY: no refusal and no clamp. (It used to be refused past `i64` — after the
@@ -3821,6 +3819,46 @@ mod isolated_margin_tests {
         .unwrap();
         assert_eq!(o.opening_margin, 1_000, "the full requirement, not `wallet as u64 = 6`");
         assert_eq!(p.margin, 1_000);
+    }
+
+    /// The lifetime `cr` accumulates EXACTLY past `i64` in both directions. It used to be an
+    /// `i64` `checked_add` refusing with "settlement: cumulative realized PnL overflow", after
+    /// the close's other writes (on the liquidation sweep among other paths, a node halt).
+    #[test]
+    fn the_cumulative_realized_pnl_accumulates_exactly_past_i64() {
+        // A profitable close from `cr = i64::MAX − 50`.
+        let mut p = long(10, -1_000, 100);
+        p.cumulative_realized_pnl = i128::from(i64::MAX) - 50;
+        let mut wallet = 0i128;
+        let o = apply_position_fill(
+            &mut p,
+            &mut wallet,
+            10,
+            1_200,
+            0,
+            0,
+            false,
+            OpeningMarginFunding::Requirement,
+        )
+        .unwrap();
+        assert_eq!(o.realized_pnl, 200);
+        assert_eq!(p.cumulative_realized_pnl, i128::from(i64::MAX) + 150, "past i64::MAX");
+        // A losing close from `cr = i64::MIN + 50`, solvent (margin covers the loss).
+        let mut p = long(10, -1_000, 500);
+        p.cumulative_realized_pnl = i128::from(i64::MIN) + 50;
+        let o = apply_position_fill(
+            &mut p,
+            &mut wallet,
+            10,
+            800,
+            0,
+            0,
+            false,
+            OpeningMarginFunding::Requirement,
+        )
+        .unwrap();
+        assert_eq!((o.realized_pnl, o.bad_debt), (-200, 0));
+        assert_eq!(p.cumulative_realized_pnl, i128::from(i64::MIN) - 150, "past i64::MIN");
     }
 }
 

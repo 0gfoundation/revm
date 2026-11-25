@@ -260,13 +260,40 @@ fn cumulative_realized_pnl_equals_the_single_close_that_produced_it() {
     );
     assert!(market_fee_total(&mut ctx) > 0, "fixture must pay fees");
     assert_eq!(
-        e.cumulativeRealizedPnl, e.realizedPnl,
+        e.cumulativeRealizedPnl, i128::from(e.realizedPnl),
         "one close ⇒ the lifetime total IS that close's PnL"
     );
     // The value, not just the relation — closing QTY of a $100 long at $200 realises $1.
     assert_eq!(e.cumulativeRealizedPnl, 1_000_000);
     // …and it is the STORED field, not something the emit site computed on the way past.
     assert_eq!(pos(&mut ctx, ALICE).cumulative_realized_pnl, 1_000_000);
+}
+
+/// A close takes `cr` PAST `i64::MAX` exactly, and the `int128` event field carries it. As an
+/// `i64` `checked_add` this close was refused ("settlement: cumulative realized PnL overflow")
+/// after the match's other writes. The same fixture as above, with the stored total stamped at
+/// `i64::MAX` before the close.
+#[test]
+fn a_close_takes_the_cumulative_realized_pnl_past_i64_exactly() {
+    let mut ctx = make_ctx();
+    setup(&mut ctx);
+    fund(&mut ctx, CAROL, WALLET);
+    place(&mut ctx, BOB, 1, PRICE, 2 * QTY, 0, 0);
+    place(&mut ctx, ALICE, 0, PRICE, 2 * QTY, 0, 0);
+    let mut p = pos(&mut ctx, ALICE);
+    p.cumulative_realized_pnl = i128::from(i64::MAX);
+    storage::save_position(&mut ctx, ALICE, MARKET_ID, &p, AccountUpdateReason::Adjustment)
+        .unwrap();
+    take_position_changes(&mut ctx);
+
+    place(&mut ctx, CAROL, 0, 200 * TICK, QTY, 0, 0);
+    place(&mut ctx, ALICE, 1, 200 * TICK, QTY, 0, 0);
+
+    let e = last_change(&mut ctx, ALICE);
+    assert_eq!((e.realizedPnl, e.closedQuantity), (1_000_000, QTY));
+    let expected = i128::from(i64::MAX) + 1_000_000;
+    assert_eq!(e.cumulativeRealizedPnl, expected, "the event, past i64::MAX");
+    assert_eq!(pos(&mut ctx, ALICE).cumulative_realized_pnl, expected, "the stored total");
 }
 
 /// **THE PROPERTY `cr` EXISTS FOR: it survives the position going FLAT and being REOPENED.**
@@ -525,7 +552,7 @@ fn per_fill_trade_realized_pnl_sums_to_cumulative_realized_pnl_on_both_sides() {
         (
             ALICE,
             "ALICE (taker, flips short, NEGATIVE total)",
-            -40_000i64,
+            -40_000i128,
         ),
         (BOB, "BOB (maker, one losing + one winning close)", 40_000),
         (CAROL, "CAROL (maker, flips long in a single fill)", 30_000),
@@ -535,7 +562,7 @@ fn per_fill_trade_realized_pnl_sums_to_cumulative_realized_pnl_on_both_sides() {
             .rfind(|c| c.user == user)
             .unwrap_or_else(|| panic!("{label}: expected a PositionChanged"));
         assert_eq!(
-            sum_fill_rp(&trades, user),
+            i128::from(sum_fill_rp(&trades, user)),
             last.cumulativeRealizedPnl,
             "{label}: Σ per-fill Trade realizedPnl must equal the published lifetime total"
         );

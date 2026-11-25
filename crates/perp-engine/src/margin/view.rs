@@ -177,8 +177,9 @@ pub struct MarginInfo {
     /// when the position does; this one is a stored lifetime total that deliberately survives the
     /// close, so a flat row can legitimately carry a non-zero value. Nothing derives from it and it
     /// enters no Σ — the account-level fold has no `cr` term, because summing lifetime PnL across
-    /// markets is not a quantity Binance's account payload reports.
-    pub cumulative_realized_pnl: i64,
+    /// markets is not a quantity Binance's account payload reports. `i128`, like the stored field
+    /// (and the `int128` ABI field it encodes into).
+    pub cumulative_realized_pnl: i128,
     /// The margin type IN FORCE ([`crate::types::MarginType`]'s wire code) — from
     /// [`crate::margin::margin_type::effective_margin_type`], the gate every surface shares, never
     /// the raw

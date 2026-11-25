@@ -163,11 +163,17 @@ pub struct PerpPosition {
     /// solvent residual could be closed at mark with no counterparty; every residual is an ADL fill
     /// now, so it is gone.)
     ///
-    /// Accumulated with `checked_add`, never saturating: a silently clamped lifetime total is a
-    /// number that reads as data and is not, and reverting is the honest failure. `i64` is ample —
-    /// see the overflow note in `apply_position_fill`.
-    #[serde(default, rename = "cr")]
-    pub cumulative_realized_pnl: i64,
+    /// `i128`, accumulated EXACTLY: it is never saturated (a silently clamped lifetime total
+    /// reads as data and is not) and never refused. Each term is one closing leg's `i64`
+    /// `realized_pnl`, so `2^127` needs about `2^63` closes. It used to be an `i64` accumulated
+    /// with `checked_add`, and that refusal ran after the close's other writes, inside the
+    /// liquidation sweep among other places: a node halt (overflow rule, 2026-11-24: an overflow
+    /// may only fail its own tx, never halt). See the note in `apply_position_fill`.
+    ///
+    /// Encoded with [`crate::as_bin::compact_i128`]: an `i64`-range value is written exactly as the
+    /// former `i64` field was, so the widening moves no stored byte in range.
+    #[serde(default, rename = "cr", serialize_with = "crate::as_bin::compact_i128")]
+    pub cumulative_realized_pnl: i128,
     /// `g` — which LIFE of this `(user, market)` position is open: bumped by one each time a
     /// non-zero position ENDS, i.e. its `amount` goes to 0 or changes sign. APPENDED LAST —
     /// positional msgpack.
@@ -745,6 +751,69 @@ pub struct MarketHot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The widened `cr` is encoded COMPACTLY. An `i64`-range value is byte-identical to the former
+    /// `i64` encoding, so the widening moves no stored position byte in range. A value past it is
+    /// rmp's 16-byte `bin`, and both decode back exactly, including at the switch points `±2^63`
+    /// and at the `i128` extremes.
+    #[test]
+    fn the_widened_cumulative_realized_pnl_encodes_compactly_and_round_trips() {
+        use crate::codec::{decode, encode};
+        // A mirror of the old layout, with `cr` an `i64`.
+        #[derive(Serialize)]
+        struct Old {
+            amount: i64,
+            v_quote_balance: i64,
+            margin: i64,
+            leverage: u64,
+            last_funding_index: i128,
+            total_buy_qty: u64,
+            total_buy_notional: u64,
+            total_sell_qty: u64,
+            total_sell_notional: u64,
+            cumulative_realized_pnl: i64,
+            generation: u64,
+            margin_type: u8,
+        }
+        for cr in [0i64, -5, 7, i64::MAX, i64::MIN, -(1 << 40)] {
+            let new = PerpPosition {
+                amount: -3,
+                margin: 9,
+                last_funding_index: -(1 << 70),
+                cumulative_realized_pnl: i128::from(cr),
+                generation: 2,
+                ..PerpPosition::default()
+            };
+            let old = Old {
+                amount: -3,
+                v_quote_balance: 0,
+                margin: 9,
+                leverage: 1,
+                last_funding_index: -(1 << 70),
+                total_buy_qty: 0,
+                total_buy_notional: 0,
+                total_sell_qty: 0,
+                total_sell_notional: 0,
+                cumulative_realized_pnl: cr,
+                generation: 2,
+                margin_type: MarginType::Crossed as u8,
+            };
+            assert_eq!(encode(&new).unwrap(), encode(&old).unwrap(), "{cr}");
+        }
+        let edge = 1i128 << 63;
+        for cr in [edge, edge - 1, -edge, -edge - 1, i128::MAX, i128::MIN] {
+            let p = PerpPosition { cumulative_realized_pnl: cr, ..PerpPosition::default() };
+            let bytes = encode(&p).unwrap();
+            assert_eq!(decode::<PerpPosition>(&bytes).unwrap(), p, "{cr}");
+        }
+        // Past `i64` the field is the 16-byte bin (2 header bytes + 16 = 18) where an `i64` is 9.
+        let at = |cr: i128| {
+            encode(&PerpPosition { cumulative_realized_pnl: cr, ..PerpPosition::default() })
+                .unwrap()
+                .len()
+        };
+        assert_eq!(at(i128::from(i64::MAX) + 1), at(i128::from(i64::MAX)) + 9);
+    }
 
     #[test]
     fn clear_side_aggregates_zeroes_bid_and_ask() {

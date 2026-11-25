@@ -386,7 +386,7 @@ struct Leg {
     vq: i64,
     margin: i64,
     lev: u64,
-    cr: i64,
+    cr: i128,
     mark: u64,
     bid: i128,
     ask: i128,

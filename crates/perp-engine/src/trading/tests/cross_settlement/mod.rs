@@ -382,7 +382,7 @@ fn a_cross_partial_close_credits_the_realized_profit_to_the_wallet() {
     assert_eq!(wallet(&mut ctx, ALICE), w0 + realized - fee(value(px(110), 4), TAKER_PPM));
     let a = pos(&mut ctx, ALICE, M1);
     assert_eq!((a.amount, a.v_quote_balance, a.margin), (6, -value(px(100), 6), 0));
-    assert_eq!(a.cumulative_realized_pnl, realized);
+    assert_eq!(a.cumulative_realized_pnl, i128::from(realized));
     let row = position_changes(&logs, ALICE);
     assert_eq!((row[0].realizedPnl, row[0].closedQuantity, row[0].margin), (realized, 4, 0));
 }

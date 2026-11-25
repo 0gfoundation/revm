@@ -137,7 +137,7 @@ pub(crate) fn emit_position_changed_at_mark<H: PerpHost>(
             entryPrice: entry_price,
             unrealizedProfit: unrealized_profit,
             // `cr` — READ OFF THE POSITION, never derived and never accumulated here. It is a
-            // stored LEVEL (`PerpPosition::cumulative_realized_pnl`), maintained at the two places
+            // stored LEVEL (`PerpPosition::cumulative_realized_pnl`), maintained at the one place
             // a closing leg's PnL is computed, so every one of the seven emit sites publishes the
             // authoritative running total for free — including the ones whose own `realized_pnl`
             // argument is 0 (funding, add/remove margin), which are after-images of a history that

@@ -105,9 +105,9 @@ fn perp_position_signed_extremes() {
             total_sell_qty: 0,
             total_sell_notional: u64::MAX,
             // The signed extreme on the accumulator too: it is the one field that grows
-            // monotonically over a position's whole life, so its round-trip at `i64::MIN`
-            // matters more than most.
-            cumulative_realized_pnl: i64::MIN,
+            // monotonically over a position's whole life, so its round-trip at the `i128`
+            // extreme (the compact encoding's 16-byte `bin` form) matters more than most.
+            cumulative_realized_pnl: i128::MIN,
             generation: u64::MAX,
             // ISOLATED: the non-default value, so the round-trip proves it is not dropped.
             margin_type: 1,

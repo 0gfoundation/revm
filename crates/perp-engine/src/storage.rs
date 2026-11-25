@@ -1519,7 +1519,7 @@ pub fn save_position_margin_type_only<H: PerpHost>(
 /// fields the settings-only routes ([`save_position_leverage_only`],
 /// [`save_position_margin_type_only`]) assert they leave untouched.
 #[cfg(debug_assertions)]
-fn position_state_fields(p: &PerpPosition) -> (i64, i64, i64, u64, u64, u64, u64, i128, i64, u64) {
+fn position_state_fields(p: &PerpPosition) -> (i64, i64, i64, u64, u64, u64, u64, i128, i128, u64) {
     (
         p.amount,
         p.v_quote_balance,
