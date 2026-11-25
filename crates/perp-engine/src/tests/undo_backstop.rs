@@ -421,9 +421,12 @@ fn world() -> InMemoryHost {
 
 // ── The sweeps ──────────────────────────────────────────────────────────────────────────────────
 
-/// Runs `f` with the strict backstop check opted out and the process-wide counter serialised.
+/// Runs `f` with the strict backstop check opted out and the process-wide counters serialised:
+/// the backstop's, and the batch abort counter, which a fault inside a batch item ticks
+/// (abort-forward) while `batch_place` / `batch_cancel` tests assert exact deltas of it.
 fn swept<R>(f: impl FnOnce() -> R) -> R {
     let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    let _abort = crate::trading::tests::batch_cancel::lock_abort_counter();
     let _allow = crate::call::allow_backstop();
     f()
 }
