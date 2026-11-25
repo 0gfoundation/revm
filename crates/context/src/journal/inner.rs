@@ -6,7 +6,7 @@ use bytecode::Bytecode;
 use context_interface::{
     context::{SStoreResult, SelfDestructResult, StateLoad},
     journaled_state::{
-        AccountLoad, JournalCheckpoint, PerpDelta, PerpDeltaEntry, PerpStore, TransferError,
+        AccountLoad, JournalCheckpoint, PerpByteOverlay, PerpDelta, PerpStore, TransferError,
     },
 };
 use core::mem;
@@ -32,55 +32,83 @@ use std::vec::Vec;
 // deferred writes + the #14 cold-read cache) are removed: hot perp state lives in the precompile's
 // strongly-typed live store (see [`JournalInner::perp_live`]); only the COLD namespaces (roles,
 // index/funding, insurance, api keys, replay guards, registry, fee/trade counters) use this tier.
+//
+// The overlay itself is [`PerpByteOverlay`] (shared with the standalone engine host): a
+// block-scoped map plus a tx-scoped undo log, released at every tx boundary (`commit_tx`,
+// `finalize`) and at the block-end harvest. "This tx wrote the overlay" is `undo_len() > 0`.
 #[derive(Debug, Clone, Default)]
-pub struct PerpSection {
-    /// In-block byte overlay for the cold off-trie namespaces. A write is a raw byte value;
-    /// `Vec::new()` (empty) is the deleted-key convention. The committed cross-block store serves
-    /// any key NOT written here (overlay precedence via [`Self::has_write`]).
-    working: HashMap<B256, Vec<u8>>,
-    /// Whether the CURRENT transaction has written the overlay (commit-only #23: perp writes are
-    /// never rolled back, so this only guards the discard_tx invariant — a tx-level abort after a
-    /// perp write is a corruption-anyway condition and halts loudly).
-    dirty_this_tx: bool,
-    /// Monotonic count of byte-overlay WRITES on THIS journal (commit-only #23 diagnostic; summed
-    /// with the typed live store's counter by [`JournalInner::perp_write_count`]). Journal-local,
-    /// diffed only within one single-threaded call → plain non-atomic increment.
-    write_count: u64,
-}
+pub struct PerpSection(PerpByteOverlay);
 
 impl PerpSection {
     /// Reads the byte overlay for `key` (in-block writes only); `None` = not written this block.
     #[inline]
     fn get_bytes(&self, key: B256) -> Option<Vec<u8>> {
-        self.working.get(&key).cloned()
+        self.0.get(&key).map(<[u8]>::to_vec)
     }
 
     /// Whether `key` has an in-block byte WRITE (incl. an empty-bytes delete) — drives the
     /// cross-block read's overlay precedence.
     #[inline]
     fn has_write(&self, key: B256) -> bool {
-        self.working.contains_key(&key)
+        self.0.contains(&key)
     }
 
     /// Writes a raw byte value (byte-path writers, e.g. `store_blob`). `Vec::new()` = delete.
-    /// commit-only: no undo record.
     #[inline]
     fn store_bytes(&mut self, key: B256, value: Vec<u8>) {
-        self.working.insert(key, value);
-        self.dirty_this_tx = true;
-        self.write_count += 1;
+        self.0.store(key, value);
     }
 
-    /// Drains the net in-block byte WRITES as a [`PerpDelta`] (empty value = delete). Carries no
-    /// decoded struct (byte tier); the typed live store contributes its own decoded entries to the
-    /// union in [`JournalInner::take_perp_delta`].
+    /// [`Self::store_bytes`] for a sticky write (see [`PerpByteOverlay::store_sticky`]).
+    #[inline]
+    fn store_bytes_sticky(&mut self, key: B256, value: Vec<u8>) {
+        self.0.store_sticky(key, value);
+    }
+
+    /// Drains the net in-block byte WRITES as a [`PerpDelta`] (empty value = delete) and releases
+    /// the undo log. Carries no decoded struct (byte tier); the typed live store contributes its
+    /// own decoded entries to the union in [`JournalInner::take_perp_delta`].
     #[inline]
     fn take_delta(&mut self) -> PerpDelta {
-        self.dirty_this_tx = false;
-        mem::take(&mut self.working)
-            .into_iter()
-            .map(|(k, bytes)| (k, PerpDeltaEntry { decoded: None, bytes }))
-            .collect()
+        self.0.take_delta()
+    }
+
+    /// Length of the overlay's undo log (`> 0` iff the current transaction wrote it).
+    #[inline]
+    pub fn undo_len(&self) -> usize {
+        self.0.undo_len()
+    }
+
+    /// Undoes the overlay writes recorded at index `>= pos`, then re-applies the sticky ones
+    /// among them ([`PerpByteOverlay::rollback_to`]).
+    #[inline]
+    pub fn rollback_to(&mut self, pos: usize) {
+        self.0.rollback_to(pos);
+    }
+
+    /// Rolls the overlay back to the start of the transaction, sticky writes included, and drops
+    /// the log ([`PerpByteOverlay::discard_tx`]).
+    #[inline]
+    pub fn discard_tx(&mut self) {
+        self.0.discard_tx();
+    }
+
+    /// Drops the overlay's undo log, keeping every value (a tx boundary).
+    #[inline]
+    pub fn release_tx(&mut self) {
+        self.0.release_tx();
+    }
+
+    /// Monotonic count of overlay writes on this journal.
+    #[inline]
+    pub fn write_count(&self) -> u64 {
+        self.0.write_count()
+    }
+
+    /// Monotonic count of sticky overlay writes on this journal.
+    #[inline]
+    pub fn sticky_write_count(&self) -> u64 {
+        self.0.sticky_write_count()
     }
 }
 
@@ -195,6 +223,13 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         self.perp.store_bytes(key, value);
     }
 
+    /// [`Self::perp_store`] for a sticky write: it survives every checkpoint revert of the current
+    /// transaction and is lost only with `discard_tx` (the signed-call replay guard).
+    #[inline]
+    pub fn perp_store_sticky(&mut self, key: B256, value: Vec<u8>) {
+        self.perp.store_bytes_sticky(key, value);
+    }
+
     // (Stage C) Struct-tier delegators (perp_store_struct / perp_get_struct / perp_get_struct_mut /
     // perp_cache_*) removed with the dyn-Any overlay tier.
 
@@ -258,12 +293,19 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
     /// overlay writes + typed live-store writes, so cutover namespaces stay visible.
     #[inline]
     pub fn perp_write_count(&self) -> u64 {
-        self.perp.write_count
+        self.perp.write_count()
             + self
                 .perp_live
                 .as_ref()
                 .map(|s| s.write_count())
                 .unwrap_or(0)
+    }
+
+    /// Monotonic count of sticky off-trie perp writes on this journal (byte overlay only: the
+    /// replay guard lives there).
+    #[inline]
+    pub fn perp_sticky_write_count(&self) -> u64 {
+        self.perp.sticky_write_count()
     }
 
     /// Prepare for next transaction, by committing the current journal to history, incrementing the transaction id
@@ -293,7 +335,7 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         let _ = spec;
         let _ = state;
         // Live store is block-scoped like `perp` — kept across tx boundaries; only its per-tx
-        // dirty flag resets (mirrors `perp.dirty_this_tx` below).
+        // state resets (dirty flag + undo log; mirrors `perp.release_tx()` below).
         if let Some(s) = perp_live.as_mut() {
             s.reset_tx_dirty();
         }
@@ -304,8 +346,8 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         journal.clear();
 
         // Keep the perp overlay (later txs in this block must see this tx's writes, exactly
-        // like `state` above).
-        perp.dirty_this_tx = false;
+        // like `state` above); only its tx-scoped undo log is released.
+        perp.release_tx();
 
         // The commitment log is call-scoped (hashed/discarded at each precompile call exit), so it
         // must be empty at this tx boundary; reset defensively against any leak.
@@ -345,11 +387,11 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         // (validate-then-apply → zero perp writes). Reaching here dirty means an infra-level
         // failure mid-perp-write — halt loudly rather than corrupt silently.
         assert!(
-            !perp.dirty_this_tx,
+            perp.undo_len() == 0,
             "discard_tx after perp writes: commit-only invariant violated"
         );
-        // Same guard for the typed live store (cutover namespaces bypass the overlay); reset the
-        // flag after the check like `dirty_this_tx` — the store itself is block-scoped and kept.
+        // Same guard for the typed live store (cutover namespaces bypass the overlay); reset its
+        // per-tx state after the check — the store itself is block-scoped and kept.
         if let Some(s) = perp_live.as_mut() {
             assert!(
                 !s.tx_dirty(),
@@ -392,8 +434,8 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         // Spec is not changed. And it is always set again in execution.
         let _ = spec;
         // Live store is block-scoped like `perp.working` below — NOT cleared per-tx here; its
-        // dirty set drains at the end-of-block `take_perp_delta` harvest. Only the per-tx dirty
-        // flag resets (mirrors `perp.dirty_this_tx`).
+        // dirty set drains at the end-of-block `take_perp_delta` harvest. Only the per-tx state
+        // resets (dirty flag + undo log; mirrors `perp.release_tx()`).
         if let Some(s) = perp_live.as_mut() {
             s.reset_tx_dirty();
         }
@@ -413,8 +455,8 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         // across the block's transactions until the end-of-block `take_perp_delta` harvest drains
         // it into the canonical off-trie store. Clearing it here dropped every committed tx's perp
         // write before it could be harvested (canonical_perp stayed empty forever). Only the
-        // tx-scoped dirty flag is reset, mirroring `commit_tx`, which already keeps `working`.
-        perp.dirty_this_tx = false;
+        // tx-scoped undo log is released, mirroring `commit_tx`, which already keeps `working`.
+        perp.release_tx();
         // Call-scoped commitment log must be empty at this tx boundary; reset defensively.
         perp_commitment_log.clear();
 
@@ -1208,7 +1250,28 @@ mod perp_tests {
         j.commit_tx();
         // Working survives across the tx boundary (intra-block visibility).
         assert_eq!(j.perp_get_overlay(k(1)), Some(vec![1u8]));
-        assert!(!j.perp.dirty_this_tx);
+        assert_eq!(j.perp.undo_len(), 0, "the tx's undo log is released");
+    }
+
+    #[test]
+    fn every_tx_boundary_releases_the_overlay_undo_log() {
+        let mut j = new_inner();
+        j.perp_store(k(1), vec![1]);
+        j.perp_store_sticky(k(2), vec![2]);
+        assert_eq!(j.perp.undo_len(), 2);
+        assert_eq!((j.perp_write_count(), j.perp_sticky_write_count()), (2, 1));
+        j.commit_tx();
+        assert_eq!(j.perp.undo_len(), 0);
+        // A tx with no perp write may be discarded (the undo log is empty).
+        j.discard_tx();
+        j.perp_store(k(3), vec![3]);
+        let _ = j.finalize();
+        assert_eq!(j.perp.undo_len(), 0);
+        j.perp_store_sticky(k(4), vec![4]);
+        let delta = j.take_perp_delta();
+        assert_eq!(delta.len(), 4);
+        assert_eq!(j.perp.undo_len(), 0);
+        assert_eq!((j.perp_write_count(), j.perp_sticky_write_count()), (4, 2), "monotonic");
     }
 
     #[test]
@@ -1221,8 +1284,8 @@ mod perp_tests {
         assert_eq!(delta.get(&k(1)).map(|e| &e.bytes), Some(&vec![2u8]));
         assert_eq!(delta.get(&k(3)).map(|e| &e.bytes), Some(&Vec::<u8>::new()));
         assert_eq!(delta.len(), 2);
-        assert!(j.perp.working.is_empty());
-        assert!(!j.perp.dirty_this_tx);
+        assert!(j.perp.0.is_empty());
+        assert_eq!(j.perp.undo_len(), 0);
     }
 
     // (Stage C) The deferred-`Struct` overlay tests (perp_store_struct_defers_serialization,
@@ -1241,8 +1304,8 @@ mod perp_tests {
         // ...but `finalize` runs PER TX in block execution, so it must NOT wipe the block-scoped
         // overlay; the write survives for the end-of-block `take_perp_delta` harvest.
         assert_eq!(j.perp.get_bytes(k(1)), Some(vec![7u8]));
-        // The tx-scoped dirty flag is still reset.
-        assert!(!j.perp.dirty_this_tx);
+        // The tx-scoped undo log is still released.
+        assert_eq!(j.perp.undo_len(), 0);
     }
 
     /// Regression for the canonical_perp persistence bug: the block executor runs
@@ -1264,7 +1327,7 @@ mod perp_tests {
         assert_eq!(delta.get(&k(2)).map(|e| &e.bytes), Some(&vec![0xBBu8]));
         assert_eq!(delta.len(), 2);
         // Drained after harvest.
-        assert!(j.perp.working.is_empty());
+        assert!(j.perp.0.is_empty());
     }
 
     #[test]

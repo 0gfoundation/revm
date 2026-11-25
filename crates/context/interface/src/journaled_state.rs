@@ -8,6 +8,9 @@ use primitives::{
 use state::{Account, Bytecode};
 use std::vec::Vec;
 
+mod perp_overlay;
+pub use perp_overlay::PerpByteOverlay;
+
 /// Net off-trie PerpDEX writes produced during execution, keyed by domain key.
 ///
 /// This is the channel by which the in-memory orderbook ("PerpState") leaves the EVM:
@@ -351,6 +354,15 @@ pub trait JournalTr {
         let _ = (key, value);
     }
 
+    /// [`JournalTr::perp_store`] for a STICKY write: one that survives every checkpoint revert of
+    /// the current transaction (a revert restores the earlier state, then re-applies the sticky
+    /// writes it undid, in order) and is lost only with the whole transaction (`discard_tx`). Used
+    /// for the signed-call replay guard, so a rejected signed call keeps its signature burned. The
+    /// default implementation is a plain [`JournalTr::perp_store`].
+    fn perp_store_sticky(&mut self, key: B256, value: Vec<u8>) {
+        self.perp_store(key, value);
+    }
+
     // (Stage C) The type-erased Struct-tier seam — perp_store_struct / perp_get_struct /
     // perp_get_struct_mut / perp_cache_get / perp_cache_get_arc / perp_cache_put — is REMOVED.
     // Hot namespaces live in the precompile's strongly-typed store (installed via
@@ -393,7 +405,19 @@ pub trait JournalTr {
     /// #23 diagnostic). A precompile call snapshots this before dispatch and re-reads on a REVERTED
     /// exit; an increase means a residual write-then-error (validate-then-apply was violated). Not
     /// consensus state. Journal-local, so the diff is only meaningful within one call. Default: 0.
+    ///
+    /// It counts writes later rolled back too: a rollback never decrements it, and the sticky
+    /// writes a rollback re-applies are not counted again. One exception to "monotonic": the typed
+    /// live store folds in its batch working set's count, which drops when the working set
+    /// detaches (its flush, or a rollback past its attach) — diff it only within one batch item, or
+    /// across a whole call sampled before any revert.
     fn perp_write_count(&self) -> u64 {
+        0
+    }
+
+    /// Monotonic count of the sticky writes ([`JournalTr::perp_store_sticky`]) among
+    /// [`JournalTr::perp_write_count`]'s writes (re-applications not counted). Default: 0.
+    fn perp_sticky_write_count(&self) -> u64 {
         0
     }
 

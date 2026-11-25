@@ -341,6 +341,11 @@ impl<DB: Database, ENTRY: JournalEntryTr> JournalTr for Journal<DB, ENTRY> {
         self.inner.perp_store(key, value);
     }
 
+    #[inline]
+    fn perp_store_sticky(&mut self, key: B256, value: Vec<u8>) {
+        self.inner.perp_store_sticky(key, value);
+    }
+
     // (Stage C) Struct-tier delegators removed — see JournalTr / JournalInner.
 
     #[inline]
@@ -366,6 +371,11 @@ impl<DB: Database, ENTRY: JournalEntryTr> JournalTr for Journal<DB, ENTRY> {
     #[inline]
     fn perp_write_count(&self) -> u64 {
         self.inner.perp_write_count()
+    }
+
+    #[inline]
+    fn perp_sticky_write_count(&self) -> u64 {
+        self.inner.perp_sticky_write_count()
     }
 
     #[inline]
@@ -453,5 +463,22 @@ mod perp_passthrough_tests {
         j.perp_store(k(1), vec![99]); // overlay shadows committed
         j.checkpoint_revert(cp);
         assert_eq!(j.perp_load(k(1)).unwrap(), vec![99]);
+    }
+
+    #[test]
+    fn sticky_store_passes_through_and_is_counted() {
+        let mut db = PerpBackedDb::default();
+        db.perp.insert(k(1), vec![7]);
+        let mut j: Journal<PerpBackedDb> = Journal::new(db);
+
+        j.perp_store_sticky(k(1), vec![1]);
+        j.perp_store(k(2), vec![2]);
+        assert_eq!(j.perp_load(k(1)).unwrap(), vec![1], "a sticky write is an overlay write");
+        assert!(j.perp_load_arc(k(1)).unwrap().is_none(), "… with overlay precedence");
+        assert_eq!((j.perp_write_count(), j.perp_sticky_write_count()), (2, 1));
+        assert_eq!(j.inner.perp.undo_len(), 2);
+        j.commit_tx();
+        assert_eq!(j.inner.perp.undo_len(), 0, "commit_tx releases the overlay's undo log");
+        assert_eq!(j.perp_load(k(1)).unwrap(), vec![1], "… and keeps the values");
     }
 }
