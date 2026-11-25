@@ -24,8 +24,10 @@ fn u() -> Address {
     addr(0x11)
 }
 
+/// An account whose position margin is past 64 bits (and moves with `nonce`): a totals record
+/// that drops or truncates either half of it restores a wrong value.
 fn account(nonce: u64) -> UserAccount {
-    UserAccount { nonce, ..UserAccount::default() }
+    UserAccount { nonce, total_position_margin: wide(nonce + 1), ..UserAccount::default() }
 }
 
 fn market(mark: u64) -> Market {
@@ -97,8 +99,22 @@ fn level(tags: &[u8]) -> LevelBlob {
     LevelBlob { count: tags.len() as u64, ids: tags.iter().map(|t| [*t; 32]).collect() }
 }
 
+/// An `i128` whose two halves both move with `x`, past `i64` for every `x != 500`: an undo
+/// record that drops or truncates either half of a [`Wide`] restores a wrong value.
+fn wide(x: u64) -> i128 {
+    (x as i128 - 500) * ((1 << 64) + 12_345)
+}
+
+/// A cross leg whose every field differs by market, the funding index past 64 bits: an inverse
+/// record that loses or truncates any field restores a wrong leg.
 fn leg(market_id: u64) -> CrossLegState {
-    CrossLegState { market_id, amount: 1, v_quote_balance: -100, last_funding_index: 0 }
+    let m = market_id as i64;
+    CrossLegState {
+        market_id,
+        amount: 1 + m,
+        v_quote_balance: -100 - 37 * m,
+        last_funding_index: wide(7 * market_id),
+    }
 }
 
 fn legs(markets: &[u64]) -> CrossLegs {
@@ -511,7 +527,13 @@ fn ops() -> Vec<Op> {
         ("position_set_sides", |s| save_sides(s, u(), M, sides(3))),
         ("cross_legs_set_add", |s| set_leg(s, u(), 3, Some(leg(3)))),
         ("cross_legs_set_replace", |s| {
-            set_leg(s, u(), M, Some(CrossLegState { amount: -9, ..leg(M) }))
+            let l = CrossLegState {
+                market_id: M,
+                amount: -9,
+                v_quote_balance: 41,
+                last_funding_index: 1 << 100,
+            };
+            set_leg(s, u(), M, Some(l))
         }),
         ("cross_legs_set_remove_last", |s| set_leg(s, u(), M, None)),
         ("field_then_snapshot", |s| {
@@ -783,7 +805,8 @@ fn a_field_write_records_its_fields_in_place_and_leaves_the_stamp() {
     assert_eq!(s.undo_len(), pos + 5, "covered");
     assert_eq!(writes(&s), 8, "… but every one a write");
     let acc = s.account(u()).hit().unwrap().clone();
-    assert_eq!((acc.nonce, acc.total_position_margin, acc.open_position_count), (11, 3, 1));
+    let totals = (acc.nonce, acc.total_position_margin, acc.open_position_count);
+    assert_eq!(totals, (11, wide(2) + 3, 1));
     s.rollback_to(pos);
     assert_eq!((state(&s), delta(&s)), before, "LIFO: the snapshots, then the field records");
     assert_eq!(Arc::as_ptr(&s.account_arc(u()).unwrap()), acct, "the snapshot's Arc is back");
@@ -1505,7 +1528,9 @@ fn random_op(rng: &mut Rng, s: &mut TypedPerpStore, cold: &Cold) {
         }
         29 => {
             fill(s, StoreSlot::Account(user));
-            bump_totals(s, user, x as i128 - 500, [-1, 0, 1][(x % 3) as usize]);
+            // Half the steps past 64 bits, so the records' `Wide` halves both move.
+            let dm = if x.is_multiple_of(2) { wide(x) } else { x as i128 - 500 };
+            bump_totals(s, user, dm, [-1, 0, 1][(x % 3) as usize]);
         }
         30 => {
             fill(s, StoreSlot::Position(user, m));
@@ -1513,8 +1538,14 @@ fn random_op(rng: &mut Rng, s: &mut TypedPerpStore, cold: &Cold) {
         }
         31 => {
             fill(s, StoreSlot::CrossLegs(user));
-            let l = (!x.is_multiple_of(3))
-                .then(|| CrossLegState { amount: x as i64 + 1, ..leg(m) });
+            // Every field moves with `x` (the funding index past 64 bits), so a restore that
+            // loses or truncates one of them shows.
+            let l = (!x.is_multiple_of(3)).then(|| CrossLegState {
+                market_id: m,
+                amount: x as i64 + 1,
+                v_quote_balance: 7 - 1_009 * x as i64,
+                last_funding_index: wide(x),
+            });
             set_leg(s, user, m, l);
         }
         32 => {
@@ -1600,6 +1631,9 @@ fn random_nested_savepoints_match_a_cloned_reference() {
     let mut s = TypedPerpStore::default();
     let mut stack: Vec<(usize, TypedPerpStore)> = Vec::new();
     let (mut rollbacks, mut deepest) = (0usize, 0usize);
+    // Records rolled back whose previous value only a whole `Wide` restores.
+    let (mut wide_legs, mut wide_totals) = (0usize, 0usize);
+    let past_i64 = |w: Wide| i64::try_from(w.get()).is_err();
     for step in 0..40_000 {
         let mut w = s.log.write_count;
         match rng.below(20) {
@@ -1618,6 +1652,17 @@ fn random_nested_savepoints_match_a_cloned_reference() {
             // Roll back to the innermost one.
             3..=4 => {
                 if let Some((pos, snap)) = stack.pop() {
+                    for r in &s.log.undo[pos..] {
+                        match r {
+                            Undo::Leg { prev: Some(p), .. } => {
+                                wide_legs += usize::from(past_i64(p.last_funding_index));
+                            }
+                            Undo::Account { prev: AccountField::Totals { margin, .. }, .. } => {
+                                wide_totals += usize::from(past_i64(*margin));
+                            }
+                            _ => {}
+                        }
+                    }
                     s.rollback_to(pos);
                     assert_eq!(s.undo_len(), pos, "step {step}");
                     assert_matches_savepoint(&s, &snap, &cold, step);
@@ -1647,6 +1692,10 @@ fn random_nested_savepoints_match_a_cloned_reference() {
         assert!(s.log.write_count >= w, "step {step}: the main write count never drops");
     }
     assert!(rollbacks > 1_000 && deepest >= 6, "coverage: {rollbacks} rollbacks, depth {deepest}");
+    assert!(
+        wide_legs >= 100 && wide_totals >= 100,
+        "coverage: {wide_legs} leg / {wide_totals} totals records past 64 bits rolled back"
+    );
 }
 
 // ── The cache comparison the engine's fault sweeps use ───────────────────────────
