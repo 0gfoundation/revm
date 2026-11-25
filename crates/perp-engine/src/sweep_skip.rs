@@ -61,7 +61,9 @@
 //! * a fire's own pre-item reads and retirement writes (the position, the capacity walk, the index
 //!   removal, the user's conditional list);
 //! * the trailing structure: `on_mark`'s fold, the fire walk's directory, queues, links, unlink and
-//!   meta, and the activation walk ("pending id without order" included);
+//!   meta, a trailing stop's own record not decoding (`load_order` in `trailing::run_fire_sweep`,
+//!   after the unlink and before the item), and the activation walk ("pending id without order"
+//!   included);
 //! * the out-of-band expiry's price indexes and level FIFOs (one order's own record not decoding
 //!   IS that order's skip);
 //! * the liquidation registry itself, and the `deferred_work` write.
