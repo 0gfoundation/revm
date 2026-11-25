@@ -909,6 +909,80 @@ fn ask_side_skips_do_not_starve_the_bids() {
     assert_eq!(deferred_work(&mut ctx), 0);
 }
 
+/// **A5, the prefix collect bound.** A side's stranded prefix is collected up to `budget +
+/// EXPIRY_SKIPS_PER_SIDE` levels, not `budget`: a level that ends in a skip costs a unit of the
+/// skip cap, not of the budget. 70 stranded levels of one order each, only the FRONT one faulting
+/// (the side's cached best is set to the SECOND level, so the front's emptying removal alone is
+/// beyond the cached best; the second level's then refreshes the cache): the pass skips the front
+/// and still expires a full 64, so its spent budget reports the deferral, and the drain in the same
+/// block clears the rest. Collecting only `budget` levels would expire 63, leave a unit of budget
+/// unspent and report NO deferral, with 6 stranded levels left at the touch until the next tick.
+fn a_skipped_front_level_and_a_full_budget_behind_it(side: Side) {
+    let _lock = crate::trading::tests::lock_tripwire_counter();
+    let _allow = crate::sweep_skip::allow_sweep_skip();
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    fund_big(&mut ctx, MAKER);
+    let budget = MAX_BAND_EXPIRIES_PER_UPDATE as usize;
+    // Front first: asks ascend from $91, bids descend from $109 — all in band at the $100 mark.
+    let price = |k: usize| match side {
+        Side::Sell => 9_100 + 10 * k as u64,
+        Side::Buy => 10_900 - 10 * k as u64,
+    };
+    let book = |ctx: &mut TestCtx| match side {
+        Side::Sell => asks(ctx),
+        Side::Buy => bids(ctx).into_iter().rev().collect::<Vec<_>>(),
+    };
+    let ids: Vec<[u8; 32]> =
+        (0..budget + 6).map(|k| rest_id(&mut ctx, MAKER, side as u8, price(k))).collect();
+    assert_eq!(book(&mut ctx), (0..budget + 6).map(price).collect::<Vec<_>>(), "one level each");
+    match side {
+        Side::Sell => storage::save_best_ask(&mut ctx, MARKET_ID, price(1)).unwrap(),
+        Side::Buy => storage::save_best_bid(&mut ctx, MARKET_ID, price(1)).unwrap(),
+    }
+
+    // $150 strands every ask, $60 every bid.
+    let index = if side == Side::Sell { 15_000 } else { 6_000 };
+    let logs = tick_logs(&mut ctx, index, 31);
+    let rows = skip_rows(&logs);
+    assert_eq!(rows.iter().map(|r| r.1).collect::<Vec<_>>(), vec![ids[0]], "the front skips");
+    let fault = if side == Side::Sell { BBO_FAULT } else { "[INVARIANT] cancel: bid level" };
+    assert!(rows[0].4.starts_with(fault), "{}", rows[0].4);
+    assert_eq!(expired(&logs), ids[1..=budget].to_vec(), "a full budget behind the skipped level");
+    assert_eq!(
+        book(&mut ctx),
+        std::iter::once(0).chain(budget + 1..budget + 6).map(price).collect::<Vec<_>>()
+    );
+    assert_eq!(deferred_work(&mut ctx), 1, "the budget is spent: the rest is deferred work");
+
+    // The drain in the same block: the cache is live again, so the front expires too.
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    let out = crate::risk::funding::run_drain_deferred_work(
+        &drainDeferredWorkCall { marketId: MARKET_ID }.abi_encode(),
+        &mut ctx,
+    )
+    .unwrap();
+    let logs = JournalTr::take_logs(ctx.journal_mut());
+    assert!(skip_rows(&logs).is_empty());
+    assert_eq!(
+        expired(&logs),
+        std::iter::once(ids[0]).chain(ids[budget + 1..].iter().copied()).collect::<Vec<_>>()
+    );
+    assert!(!drainDeferredWorkCall::abi_decode_returns(&out).unwrap());
+    assert!(book(&mut ctx).is_empty());
+    assert_eq!(deferred_work(&mut ctx), 0);
+}
+
+#[test]
+fn a_skipped_ask_level_does_not_shrink_the_collected_prefix() {
+    a_skipped_front_level_and_a_full_budget_behind_it(Side::Sell);
+}
+
+#[test]
+fn a_skipped_bid_level_does_not_shrink_the_collected_prefix() {
+    a_skipped_front_level_and_a_full_budget_behind_it(Side::Buy);
+}
+
 /// Fault sweep (the test-only `fault-inject` feature; `tests::fault_sweep`): an oracle tick that
 /// expires three ordinary stranded orders. A fault injected after any write of one order's expiry
 /// is rolled back by that order's checkpoint and absorbed as its exact skip (verified against a
