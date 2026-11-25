@@ -157,9 +157,9 @@ event_table!(
     UserFeeRatesUpdated, MaxMakerRebateUpdated, OrderPlaced, AlgoOrderPlaced, AlgoOrderTriggered,
     AlgoOrderActivated, AlgoOrderCancelled, OrderRested, OrderCancelled, OrderExpired, Trade,
     PositionChanged, PositionMarginAdjusted, LeverageChanged, MarginTypeChanged, Liquidation,
-    CrossLiquidationStarted, CrossLiquidationEnded, Adl, MarketAdded, MarginTiersUpdated,
-    MarketUpdated, MarkPriceUpdated, FundingSettled, InsuranceFundChanged, InsuranceFundDepleted,
-    MarketManagerUpdated, OracleAddressUpdated, FundingRateComputed,
+    CrossLiquidationStarted, CrossLiquidationEnded, SweepItemSkipped, Adl, MarketAdded,
+    MarginTiersUpdated, MarketUpdated, MarkPriceUpdated, FundingSettled, InsuranceFundChanged,
+    InsuranceFundDepleted, MarketManagerUpdated, OracleAddressUpdated, FundingRateComputed,
 );
 
 fn call_name(sel: [u8; 4]) -> &'static str {
@@ -344,12 +344,20 @@ impl Recorder {
             #[cfg(feature = "fault-inject")]
             crate::tests::fault_sweep::maybe_sweep(&self.h, from, input, GAS);
             let (trips_before, _) = crate::call::last_perp_write_then_revert();
+            let (skips_before, _, _) = crate::sweep_skip::last_perp_sweep_skip();
             let out = run_perp_dex_call(input, GAS, from, U256::ZERO, false, &mut self.h)
                 .unwrap_or_else(|e| panic!("hard failure (not a revert) from {from}: {e:?}"));
             let (trips_after, sel) = crate::call::last_perp_write_then_revert();
             assert_eq!(
                 trips_after, trips_before,
                 "a reverted call from {from} wrote perp state before deciding (selector {sel:#010x})"
+            );
+            // Nor may a system call have skipped one of its items (T4; the strict check in
+            // `sweep_skip::record_sweep_skip` panics on it too).
+            let (skips_after, kind, market) = crate::sweep_skip::last_perp_sweep_skip();
+            assert_eq!(
+                skips_after, skips_before,
+                "a call from {from} skipped a system-loop item (last kind {kind}, market {market})"
             );
             out
         };

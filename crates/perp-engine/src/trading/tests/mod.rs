@@ -845,13 +845,14 @@ fn a_refused_crossing_gtc_remainder_rolls_back_its_own_fills() {
 /// invariant across a reject is the *economic* state — positions, wallets, the book and the order
 /// map — which is exactly what the val0 projector observed moving.
 /// Serialises every test that touches `call::PERP_WRITE_THEN_REVERT_COUNT` (the undo backstop's
-/// validate-then-apply witness).
+/// validate-then-apply witness) or `sweep_skip::PERP_SWEEP_SKIP_COUNT` (the system-loop skips, T4).
 ///
-/// The counter is deliberately PROCESS-WIDE and cargo runs tests in parallel, so a test that ticks
-/// it on purpose (`the_backstop_rolls_back_a_real_write_then_revert`, the fault sweeps, the batch
-/// tests whose post-write item failure reverts the whole call — every holder of
-/// `call::allow_backstop()`) can land between another test's `before` and `after` reads. Every test
-/// that ticks or asserts the counter holds this lock. Poisoning is ignored — a panic in one of
+/// Both counters are deliberately PROCESS-WIDE and cargo runs tests in parallel, so a test that
+/// ticks one on purpose (`the_backstop_rolls_back_a_real_write_then_revert`, the fault sweeps, the
+/// batch tests whose post-write item failure reverts the whole call — every holder of
+/// `call::allow_backstop()` — and every test that provokes a sweep skip, a holder of
+/// `sweep_skip::allow_sweep_skip()`) can land between another test's `before` and `after` reads.
+/// Every test that ticks or asserts either counter holds this lock. Poisoning is ignored — a panic in one of
 /// these tests is already a failure, and `#[should_panic]` unwinds through this guard by design.
 pub(crate) static TRIPWIRE_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -1214,6 +1215,7 @@ fn the_val0_scenario_through_the_call_shell_never_trips_the_tripwire() {
         set_available(&mut ctx, BOB, available);
 
         let (trips_before, _) = crate::call::last_perp_write_then_revert();
+        let (skips_before, _, _) = crate::sweep_skip::last_perp_sweep_skip();
         let input = placeOrderCall {
             marketId: MARKET_ID,
             side: 1,
@@ -1238,6 +1240,11 @@ fn the_val0_scenario_through_the_call_shell_never_trips_the_tripwire() {
             trips_after, trips_before,
             "available={available}: the validate-then-apply witness ticked (last selector \
              {sel:#010x}) — a reverting call had written perp state before deciding"
+        );
+        assert_eq!(
+            crate::sweep_skip::last_perp_sweep_skip().0,
+            skips_before,
+            "available={available}: a system-loop item was skipped"
         );
     }
 }

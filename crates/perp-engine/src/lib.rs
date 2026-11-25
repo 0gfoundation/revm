@@ -34,6 +34,9 @@ pub mod margin;
 mod tests;
 pub mod risk;
 pub mod storage;
+/// T4: one faulted item never fails a system transaction — the skip event, the node-local skip
+/// counters and the strict test-time check.
+pub mod sweep_skip;
 pub mod trading;
 
 pub use call::{run_perp_dex_call, PerpOutput};

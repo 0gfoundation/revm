@@ -498,6 +498,17 @@ pub enum CancelReason {
     /// happened. The expiry is LAZY — detected when the trigger fires, through
     /// [`crate::types::PerpPosition::generation`] — so closing a position costs nothing extra.
     PositionClosed = 11,
+    /// A conditional (algo) order triggered, and the ordinary order it became FAILED AFTER IT HAD
+    /// STARTED WRITING — an engine fault (a bug or an arithmetic overflow), not a market refusal
+    /// (T4). Every write of that placement was rolled back (no `OrderPlaced` / `Trade` of it
+    /// survives) and the trigger is spent. Carried by `AlgoOrderCancelled` right after
+    /// `AlgoOrderTriggered`, like 6, 10 and 11, and followed by a `SweepItemSkipped` (kind 2) that
+    /// carries the engine's reason text.
+    ///
+    /// DISTINCT from [`Self::TriggerRejected`] (10) on purpose: 10 is a routine refusal by the
+    /// matcher (Binance's `REJECTED`), decided before anything was written; 12 is never produced
+    /// in normal operation — page an operator.
+    TriggerFaulted = 12,
 }
 
 // ── Structs ───────────────────────────────────────────────────────────────
@@ -854,6 +865,7 @@ mod stp_mode_tests {
         assert_eq!(CancelReason::SelfTradePrevention as u8, 9);
         assert_eq!(CancelReason::TriggerRejected as u8, 10);
         assert_eq!(CancelReason::PositionClosed as u8, 11);
+        assert_eq!(CancelReason::TriggerFaulted as u8, 12);
         assert_eq!(ExpiryReason::Tif as u8, 0);
         assert_eq!(ExpiryReason::SelfTradePrevention as u8, 9);
         assert_eq!(

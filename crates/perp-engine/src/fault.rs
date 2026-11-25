@@ -31,13 +31,73 @@
 //!   fallible hook or the shell's [`check`] returns it.
 //! * `take_tripped` says whether the failpoint fired since the last `arm`; `hits` counts the
 //!   hooked writes seen while armed. (These exist only with the feature.)
+//!
+//! # System-loop items (T4)
+//!
+//! A system loop (the liquidation sweep, a trigger fire, an out-of-band expiry) marks the region
+//! of one ITEM ([`note_item`]), so a sweep can tell a fault that landed inside an item
+//! (`tripped_in_item`, snapshotted at the trip like `tripped_in_batch`) — one the loop must absorb
+//! as a skip, rolled back by the item's own checkpoint. Every skip the loop records
+//! (`sweep_skip::record_sweep_skip`) lands in a thread-local SKIP LOG ([`note_skip`],
+//! `take_skip_log`), which the sweep checks against what it injected.
+//!
+//! The FORCED-SKIP REFERENCE is how a sweep verifies a skip EXACTLY: `force_skip(&record)` makes
+//! the loop skip that same item at its very start (right after its checkpoint opens —
+//! [`take_forced_skip`]), charging the same steps, without running any of it. A trial whose fault
+//! was absorbed must then equal that reference in everything — output, logs, state, cache —
+//! because the item's partial writes and logs were rolled back exactly and every LATER item ran
+//! the same. Without the feature [`take_forced_skip`] is an inlined `None`.
 
 #[cfg(feature = "fault-inject")]
 pub use imp::{
-    arm, armed, disarm, hits, take_tripped, tripped_in_batch, Armed, FaultKind, FAULT_REASON,
+    arm, armed, disarm, force_skip, forced_skip_consumed, hits, take_skip_log, take_tripped,
+    tripped_in_batch, tripped_in_item, Armed, FaultKind, Forced, SkipRecord,
 };
 
-use crate::PerpError;
+use crate::{sweep_skip::SkipKind, PerpError};
+
+/// The revert reason of an injected `Reject` (and the message of an injected `Fatal`), and the
+/// reason a forced skip ([`take_forced_skip`]) fails its item with.
+pub const FAULT_REASON: &str = "perpdex: fault-inject";
+
+/// Marks the region of one system-loop item: `Some(kind)` as the item starts (right after its
+/// checkpoint opens), `None` once its result is in. A no-op without the `fault-inject` feature.
+#[inline(always)]
+pub(crate) fn note_item(kind: Option<SkipKind>) {
+    #[cfg(feature = "fault-inject")]
+    imp::note_item(kind);
+    #[cfg(not(feature = "fault-inject"))]
+    let _ = kind;
+}
+
+/// The forced-skip reference: `Some(spent)` when the sweep forced THIS item to be skipped at its
+/// start (`force_skip`) — the caller charges `spent` steps of its budget and fails the item with
+/// [`FAULT_REASON`]. Consumed on the first match. Always `None` without the `fault-inject`
+/// feature.
+#[inline(always)]
+pub(crate) fn take_forced_skip(
+    kind: SkipKind,
+    user: primitives::Address,
+    market_id: u64,
+    item_id: [u8; 32],
+) -> Option<u32> {
+    #[cfg(feature = "fault-inject")]
+    return imp::take_forced_skip(kind, user, market_id, item_id);
+    #[cfg(not(feature = "fault-inject"))]
+    {
+        let _ = (kind, user, market_id, item_id);
+        None
+    }
+}
+
+/// Appends a recorded skip to the thread's skip log. A no-op without the `fault-inject` feature.
+#[inline(always)]
+pub(crate) fn note_skip(skip: &crate::sweep_skip::Skip<'_>) {
+    #[cfg(feature = "fault-inject")]
+    imp::note_skip(skip);
+    #[cfg(not(feature = "fault-inject"))]
+    let _ = skip;
+}
 
 /// Failpoint after a perp write at a FALLIBLE site: `Err` when the armed failpoint fires here (or
 /// a deferred one is pending). A no-op `Ok(())` without the `fault-inject` feature.
@@ -167,12 +227,12 @@ mod hook_coverage {
 
 #[cfg(feature = "fault-inject")]
 mod imp {
-    use core::cell::Cell;
+    use core::cell::{Cell, RefCell};
 
-    use crate::PerpError;
+    use primitives::Address;
 
-    /// The revert reason of an injected `Reject` (and the message of an injected `Fatal`).
-    pub const FAULT_REASON: &str = "perpdex: fault-inject";
+    use super::FAULT_REASON;
+    use crate::{sweep_skip::SkipKind, PerpError};
 
     /// What an armed failpoint injects.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -205,6 +265,54 @@ mod imp {
         static BATCH: Cell<bool> = const { Cell::new(false) };
         /// … it was when the failpoint fired.
         static TRIPPED_IN_BATCH: Cell<bool> = const { Cell::new(false) };
+        /// The system-loop item running now ([`note_item`]).
+        static ITEM: Cell<Option<SkipKind>> = const { Cell::new(None) };
+        /// … the one running when the failpoint fired.
+        static TRIPPED_IN_ITEM: Cell<Option<SkipKind>> = const { Cell::new(None) };
+        /// The skips recorded since the last [`arm`] / [`force_skip`] / [`take_skip_log`].
+        static SKIP_LOG: RefCell<Vec<SkipRecord>> = const { RefCell::new(Vec::new()) };
+        /// The item [`force_skip`] asked to be skipped, until a loop consumes it.
+        static FORCED: RefCell<Option<SkipRecord>> = const { RefCell::new(None) };
+        /// … and whether it was consumed.
+        static FORCED_CONSUMED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// One recorded skip (`sweep_skip::record_sweep_skip`).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct SkipRecord {
+        pub kind: SkipKind,
+        pub user: Address,
+        pub market_id: u64,
+        pub item_id: [u8; 32],
+        /// Steps of the shared sweep budget the attempt had spent before it failed.
+        pub spent: u32,
+        /// The skip quarantined the candidate.
+        pub quarantined: bool,
+        pub reason: String,
+        /// The liquidation sweep's shared ADL budget before the attempt, and at the fault (before
+        /// the restore). Equal for every other kind (0).
+        pub adl_before: u32,
+        pub adl_at_fault: u32,
+        /// The sweep's `deferred` before the attempt, and at the fault (before the restore).
+        pub deferred_before: bool,
+        pub deferred_at_fault: bool,
+    }
+
+    impl SkipRecord {
+        /// The item's identity and what the skip did — everything a forced-skip reference of the
+        /// same item must reproduce. (The locals at the fault are the TRIAL's: a forced skip
+        /// faults before the attempt spends anything.)
+        pub fn outcome(&self) -> (SkipKind, Address, u64, [u8; 32], u32, bool, &str) {
+            (
+                self.kind,
+                self.user,
+                self.market_id,
+                self.item_id,
+                self.spent,
+                self.quarantined,
+                &self.reason,
+            )
+        }
     }
 
     /// RAII guard of [`arm`]: dropping it (unwinding included) disarms the failpoint.
@@ -228,6 +336,9 @@ mod imp {
         TRIPPED.set(false);
         BATCH.set(false);
         TRIPPED_IN_BATCH.set(false);
+        ITEM.set(None);
+        TRIPPED_IN_ITEM.set(None);
+        SKIP_LOG.with(|l| l.borrow_mut().clear());
         Armed(())
     }
 
@@ -256,6 +367,83 @@ mod imp {
         BATCH.set(attached);
     }
 
+    /// The system-loop item running when the failpoint last fired (`None`: outside every item).
+    pub fn tripped_in_item() -> Option<SkipKind> {
+        TRIPPED_IN_ITEM.get()
+    }
+
+    pub(super) fn note_item(kind: Option<SkipKind>) {
+        ITEM.set(kind);
+    }
+
+    pub(super) fn note_skip(skip: &crate::sweep_skip::Skip<'_>) {
+        let rec = SkipRecord {
+            kind: skip.kind,
+            user: skip.user,
+            market_id: skip.market_id,
+            item_id: skip.item_id,
+            spent: skip.spent,
+            quarantined: skip.quarantined,
+            reason: skip.reason.to_owned(),
+            adl_before: skip.locals.adl_before,
+            adl_at_fault: skip.locals.adl_at_fault,
+            deferred_before: skip.locals.deferred_before,
+            deferred_at_fault: skip.locals.deferred_at_fault,
+        };
+        SKIP_LOG.with(|l| l.borrow_mut().push(rec));
+    }
+
+    /// The skips recorded on this thread since the last [`arm`] / [`force_skip`] / call of this;
+    /// clears the log.
+    pub fn take_skip_log() -> Vec<SkipRecord> {
+        SKIP_LOG.with(|l| core::mem::take(&mut *l.borrow_mut()))
+    }
+
+    /// RAII guard of [`force_skip`]: dropping it clears a force no loop consumed.
+    #[must_use = "the force lasts only while the guard lives"]
+    #[derive(Debug)]
+    pub struct Forced(());
+
+    impl Drop for Forced {
+        fn drop(&mut self) {
+            FORCED.with(|f| f.borrow_mut().take());
+        }
+    }
+
+    /// Forces the system loop to skip the item `rec` names (`kind`, `user`, `market_id`,
+    /// `item_id`) at its start, charging `rec.spent` steps, the next time it reaches it on this
+    /// thread — the forced-skip reference (module docs). Clears the skip log and the consumed flag.
+    pub fn force_skip(rec: &SkipRecord) -> Forced {
+        FORCED.with(|f| *f.borrow_mut() = Some(rec.clone()));
+        FORCED_CONSUMED.set(false);
+        SKIP_LOG.with(|l| l.borrow_mut().clear());
+        Forced(())
+    }
+
+    /// Whether a loop consumed the force of the last [`force_skip`].
+    pub fn forced_skip_consumed() -> bool {
+        FORCED_CONSUMED.get()
+    }
+
+    pub(super) fn take_forced_skip(
+        kind: SkipKind,
+        user: Address,
+        market_id: u64,
+        item_id: [u8; 32],
+    ) -> Option<u32> {
+        FORCED.with(|f| {
+            let mut f = f.borrow_mut();
+            let hit = f.as_ref().is_some_and(|r| {
+                (r.kind, r.user, r.market_id, r.item_id) == (kind, user, market_id, item_id)
+            });
+            if !hit {
+                return None;
+            }
+            FORCED_CONSUMED.set(true);
+            f.take().map(|r| r.spent)
+        })
+    }
+
     /// Hooked writes seen since the last [`arm`] while it was armed (up to and including the one
     /// it fired at).
     pub fn hits() -> u64 {
@@ -271,6 +459,7 @@ mod imp {
             ARMED.set(None);
             TRIPPED.set(true);
             TRIPPED_IN_BATCH.set(BATCH.get());
+            TRIPPED_IN_ITEM.set(ITEM.get());
             Some(kind)
         } else {
             None
@@ -364,6 +553,112 @@ mod imp {
             let _g2 = arm(2, FaultKind::Reject);
             assert!(after_write().is_ok());
             assert!(after_write().is_err());
+        }
+
+        #[test]
+        fn a_trip_inside_an_item_is_snapshotted_and_arm_resets_it() {
+            {
+                let _g = arm(2, FaultKind::Reject);
+                assert!(after_write().is_ok());
+                note_item(Some(SkipKind::TriggerFire));
+                assert!(after_write().is_err());
+                note_item(None);
+                assert_eq!(tripped_in_item(), Some(SkipKind::TriggerFire));
+            }
+            // Outside every item.
+            {
+                let _g = arm(1, FaultKind::Fatal);
+                assert_eq!(tripped_in_item(), None, "arm resets the snapshot");
+                assert!(after_write().is_err());
+                assert_eq!(tripped_in_item(), None);
+            }
+            // `arm` clears an item left open by a panicking trial.
+            note_item(Some(SkipKind::BandExpiry));
+            let _g = arm(1, FaultKind::Reject);
+            assert!(after_write().is_err());
+            assert_eq!(tripped_in_item(), None);
+        }
+
+        fn rec(kind: SkipKind, user: u8, spent: u32) -> SkipRecord {
+            SkipRecord {
+                kind,
+                user: Address::repeat_byte(user),
+                market_id: 1,
+                item_id: [0; 32],
+                spent,
+                quarantined: true,
+                reason: FAULT_REASON.into(),
+                adl_before: 128,
+                adl_at_fault: 100,
+                deferred_before: false,
+                deferred_at_fault: true,
+            }
+        }
+
+        #[test]
+        fn the_skip_log_records_what_the_loop_reported() {
+            let _g = arm(1, FaultKind::Reject);
+            assert!(take_skip_log().is_empty());
+            let r = rec(SkipKind::CrossLiquidation, 3, 2);
+            note_skip(&crate::sweep_skip::Skip {
+                kind: r.kind,
+                user: r.user,
+                market_id: r.market_id,
+                item_id: r.item_id,
+                spent: r.spent,
+                quarantined: r.quarantined,
+                reason: &r.reason,
+                locals: crate::sweep_skip::SkipLocals {
+                    adl_before: 128,
+                    adl_at_fault: 100,
+                    deferred_before: false,
+                    deferred_at_fault: true,
+                },
+            });
+            assert_eq!(take_skip_log(), vec![r]);
+            assert!(take_skip_log().is_empty(), "taking clears it");
+        }
+
+        #[test]
+        fn a_forced_skip_fires_once_at_its_item_and_the_guard_clears_it() {
+            let r = rec(SkipKind::IsolatedLiquidation, 5, 0);
+            {
+                let _f = force_skip(&r);
+                assert!(!forced_skip_consumed());
+                // Another item, another kind: not it.
+                assert_eq!(take_forced_skip(SkipKind::IsolatedLiquidation, r.user, 2, [0; 32]), None);
+                assert_eq!(take_forced_skip(SkipKind::CrossLiquidation, r.user, 1, [0; 32]), None);
+                assert_eq!(
+                    take_forced_skip(SkipKind::IsolatedLiquidation, Address::repeat_byte(6), 1, [0; 32]),
+                    None
+                );
+                assert!(!forced_skip_consumed());
+                assert_eq!(take_forced_skip(SkipKind::IsolatedLiquidation, r.user, 1, [0; 32]), Some(0));
+                assert!(forced_skip_consumed());
+                assert_eq!(
+                    take_forced_skip(SkipKind::IsolatedLiquidation, r.user, 1, [0; 32]),
+                    None,
+                    "consumed once"
+                );
+            }
+            // An unconsumed force dies with its guard.
+            {
+                let _f = force_skip(&rec(SkipKind::TriggerFire, 7, 3));
+            }
+            assert_eq!(take_forced_skip(SkipKind::TriggerFire, Address::repeat_byte(7), 1, [0; 32]), None);
+            // And the public no-op wrapper agrees.
+            {
+                let _f = force_skip(&rec(SkipKind::BandExpiry, 8, 4));
+                assert_eq!(
+                    super::super::take_forced_skip(
+                        SkipKind::BandExpiry,
+                        Address::repeat_byte(8),
+                        1,
+                        [0; 32]
+                    ),
+                    Some(4)
+                );
+            }
         }
     }
 }

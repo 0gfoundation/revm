@@ -66,3 +66,11 @@ pub fn run_perp_dex_call<CTX: ContextTr>(
 pub use perp_engine::call::{
     last_perp_write_then_revert, LAST_WRITE_THEN_REVERT_SELECTOR, PERP_WRITE_THEN_REVERT_COUNT,
 };
+
+/// Re-exported diagnostics of the engine's system-loop skips (T4): the count, kind and market of
+/// the last item a system transaction skipped (`SweepItemSkipped` — a liquidation candidate, a
+/// trigger fire or an out-of-band expiry that faulted and was rolled back), and its full reason
+/// text. Node-local; never emitted in normal operation, so any movement should page an operator.
+pub use perp_engine::sweep_skip::{
+    last_perp_sweep_skip, last_perp_sweep_skip_reason, PERP_SWEEP_SKIP_COUNT,
+};

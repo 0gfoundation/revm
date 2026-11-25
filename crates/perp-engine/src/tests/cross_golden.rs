@@ -278,11 +278,18 @@ fn run_cross_golden_scenario() -> (B256, CrossSnapshot) {
     // the strict check in the shell enforces it per call, the counter for the whole run.
     let _tripwire = crate::trading::tests::lock_tripwire_counter();
     let (trips_before, _) = crate::call::last_perp_write_then_revert();
+    let (skips_before, _, _) = crate::sweep_skip::last_perp_sweep_skip();
     let out = run_cross_golden_scenario_inner();
     let (trips_after, sel) = crate::call::last_perp_write_then_revert();
     assert_eq!(
         trips_after, trips_before,
         "the cross golden relied on the undo backstop (last selector {sel:#010x})"
+    );
+    // Nor may any oracle tick of it have skipped a system-loop item (T4).
+    let (skips_after, kind, market) = crate::sweep_skip::last_perp_sweep_skip();
+    assert_eq!(
+        skips_after, skips_before,
+        "the cross golden skipped a system-loop item (last kind {kind}, market {market})"
     );
     out
 }

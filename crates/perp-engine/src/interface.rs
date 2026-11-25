@@ -2613,7 +2613,7 @@ sol! {
 
         /// A conditional order was removed. `reason` shares the `CancelReason` space with
         /// `OrderCancelled` so one decoder covers both. Usually an UNTRIGGERED one (0 = its owner
-        /// cancelled it, …). Three reasons instead follow a FIRED trigger (`AlgoOrderTriggered`
+        /// cancelled it, …). Four reasons instead follow a FIRED trigger (`AlgoOrderTriggered`
         /// immediately precedes them) and mean the trigger is spent with nothing placed (no
         /// `OrderPlaced`):
         ///   * 6 (`ReduceOnlyWouldOpen`) — nothing was left to reduce at trigger time;
@@ -2622,7 +2622,12 @@ sol! {
         ///     `REJECTED` ("denied by the matching engine");
         ///   * 11 (`PositionClosed`) — a position-bound order (closePosition, or a trailing stop)
         ///     whose position went flat or flipped after it was placed (even if a new one is open
-        ///     now): Binance's `GTE_GTC` `EXPIRED`.
+        ///     now): Binance's `GTE_GTC` `EXPIRED`;
+        ///   * 12 (`TriggerFaulted`, T4) — the ordinary order it became FAILED AFTER IT HAD STARTED
+        ///     WRITING: an engine fault (a bug or an overflow), not a market refusal. Every write of
+        ///     that placement was rolled back (no `OrderPlaced` / `Trade` of it survives); a
+        ///     `SweepItemSkipped` (kind 2) with the reason text follows. Never produced in normal
+        ///     operation — page an operator.
         /// A trailing stop still WAITING for its activation price can also be spent with 11, when
         /// that price is reached: then no `AlgoOrderTriggered` precedes it, since it never
         /// triggered (nor activated).
@@ -3013,6 +3018,41 @@ sol! {
         // record (`getOrder` does not find it).
         event CrossLiquidationStarted(address indexed user, uint64 indexed triggerMarketId, int128 crossMarginBalance, uint64 totalCrossMaintMargin);
         event CrossLiquidationEnded(address indexed user, uint64 indexed marketId, int128 crossMarginBalance, uint64 totalCrossMaintMargin);
+
+        /// An engine fault (a bug or an arithmetic overflow, never a market refusal) made a SYSTEM
+        /// loop skip one item; every write of that item was rolled back. Never emitted in normal
+        /// operation: page an operator. (T4, owner decisions 2026-11-25: one faulted item never
+        /// fails a system transaction — an oracle tick, `updateIndexPriceFromBook` or
+        /// `drainDeferredWork`; the tick, its prices and every other item stand.)
+        ///
+        /// `kind` (`perp_engine::sweep_skip::SkipKind`):
+        ///   * 0 — an ISOLATED liquidation candidate of the liquidation sweep (`user`'s position in
+        ///     `marketId`);
+        ///   * 1 — a CROSSED liquidation candidate: `user`'s ACCOUNT, whose episode `marketId`'s
+        ///     sweep started (no `Liquidation`, `CrossLiquidationStarted`, `Adl`, `OrderCancelled`
+        ///     or `Trade` row of the attempt exists);
+        ///   * 2 — a trigger fire: right after its `AlgoOrderTriggered` and
+        ///     `AlgoOrderCancelled(reason 12)`, which spent the trigger — this row carries the text;
+        ///   * 3 — an out-of-band expiry: the resting order STAYS resting and is retried next pass.
+        ///
+        /// `itemId`: zero for a liquidation candidate, the `algoId` for a trigger fire, the
+        /// `orderId` for an expiry. `marketId` is the market whose sweep ran.
+        ///
+        /// `quarantined` is true only for a liquidation candidate whose attempt faulted after its
+        /// own checkpoint opened: the candidate is then QUARANTINED — kind 0 its ISOLATED position,
+        /// kind 1 its ACCOUNT — and no sweep, `liquidate()` or ADL ranking touches it until what it
+        /// protects closes (the position, or the account's last CROSSED position), which ends the
+        /// quarantine. Until then it is REDUCE-ONLY: the account (kind 1) or the position (kind 0)
+        /// accepts only reduce-only and closePosition orders, like `-2023`. There is no re-arm and
+        /// no admin path; a release fixes the fault. At most 4 quarantining rows per sweep: past
+        /// them the sweep stops trying candidates in that call (the rest are retried next tick).
+        /// A liquidation candidate that faulted BEFORE its checkpoint — its own record, or a shared
+        /// one its check reads, does not decode — is skipped with `quarantined = false` and is
+        /// reported again on every pass (at most 4 such rows per sweep call).
+        ///
+        /// `reason` is the engine error's text, cut at 256 bytes on a UTF-8 boundary. It is
+        /// consensus data like every log.
+        event SweepItemSkipped(address indexed user, uint64 indexed marketId, bytes32 indexed itemId, uint8 kind, bool quarantined, string reason);
 
         // Auto-deleveraging: one per forced trade closing a liquidated position's book-unfillable
         // residual (`liquidatedUser`) against an opposite-side holder (`adlUser`) at `price`: the
