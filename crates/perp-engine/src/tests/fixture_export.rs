@@ -2282,7 +2282,8 @@ mod random_trace {
         }
 
         fn available(&mut self, u: Address) -> u64 {
-            self.r.view(&getAccountCall { user: u }).availableBalance.max(0) as u64
+            u64::try_from(self.r.view(&getAccountCall { user: u }).availableBalance.max(0))
+                .unwrap()
         }
 
         /// `who` opens `side` worth `usd` dollars on market `k` against a provider's quote at the

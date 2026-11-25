@@ -3857,7 +3857,8 @@ fn insolvent_close_breaks_the_wallet_identity_by_exactly_the_bad_debt() {
     );
 
     // The bad debt is real and went to the insurance fund.
-    let bad_debt = if_before as i64 - storage::load_insurance_fund(&mut ctx).unwrap() as i64;
+    let bad_debt =
+        i64::try_from(if_before - storage::load_insurance_fund(&mut ctx).unwrap()).unwrap();
     assert_eq!(bad_debt, 400_000);
 
     let delta_wb = wb(&mut ctx, ALICE) - alice_before;

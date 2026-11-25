@@ -2320,7 +2320,8 @@ impl Fuzz {
             for &u in &traders {
                 w.set_lev(u, m1, 10);
                 let wallet = storage::load_account(&mut w.ctx, u).unwrap().perp_wallet_balance;
-                let qty = ((wallet as u64 / USD as u64) * 5).min(45_000) / specs[0].mark0;
+                let qty = ((u64::try_from(wallet).unwrap() / USD as u64) * 5).min(45_000)
+                    / specs[0].mark0;
                 let lp = if rng.chance(1, 2) { DAVE } else { ERIN };
                 if w.attempt(lp, &gtc(m1, SELL, specs[0].mark0, qty.max(1))).is_ok() {
                     let _ = w.attempt(u, &mkt(m1, BUY, qty.max(1)));
