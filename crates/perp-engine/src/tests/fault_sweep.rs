@@ -920,3 +920,67 @@ fn remaining_signed_selectors() {
     assert!(s.fatal_mid_batch > 0, "no Fatal landed inside a signed batch: {s:?}");
     assert!(storage::load_position(&mut h, ALICE, MARKET_ID).unwrap().amount == 1);
 }
+
+// ── The admin index selectors the scenarios do not reach ─────────────────────────────────────
+
+/// `setBasisMode` and `updateIndexPriceFromBook` — the two state-changing selectors no other
+/// sweep scenario sends — each swept in full on the standalone host, together with the
+/// book-to-feed handover of `updateIndexPrice` (the ramp anchor) that only a book-driven stretch
+/// reaches: the index-mode state (`from_book`, the EWMA accumulator, the ramp) and the EWMA basis
+/// a switched market keeps must roll back with everything else.
+#[test]
+fn index_mode_selectors() {
+    use super::undo_backstop::{world, ADMIN, GAS, MARKET_ID, PRICE};
+    use crate::storage;
+    use IPerpDex::*;
+
+    let mut h = world();
+    let interval =
+        storage::load_market_ref(&mut h, MARKET_ID).unwrap().unwrap().price_update_interval;
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    // One transaction (swept on copies first when `sweep`), then one block per price interval.
+    let send = |h: &mut InMemoryHost, input: &[u8], sweep: bool| {
+        if sweep {
+            maybe_sweep(h, ADMIN, input, GAS);
+        }
+        let out = run_perp_dex_call(input, GAS, ADMIN, U256::ZERO, false, h)
+            .unwrap_or_else(|e| panic!("hard failure {e:?}"));
+        assert!(!out.reverted, "reverted: {}", revert_reason(&out));
+        h.commit_tx();
+        h.end_block();
+        h.now += interval;
+    };
+    let external = |h: &InMemoryHost, price: u64| {
+        updateIndexPriceCall { marketId: MARKET_ID, indexPrice: price, timestamp: h.now }
+            .abi_encode()
+    };
+    let from_book = updateIndexPriceFromBookCall { marketId: MARKET_ID }.abi_encode();
+
+    // The feed's first price (not swept: the fixtures sweep this path).
+    let first = external(&h, PRICE);
+    send(&mut h, &first, false);
+
+    let sweeping = Sweeping::start(1);
+    send(
+        &mut h,
+        &setBasisModeCall { marketId: MARKET_ID, mode: crate::types::BASIS_MODE_EWMA }.abi_encode(),
+        true,
+    );
+    // The feed goes away: the book drives the index (the first step switches the mode over).
+    send(&mut h, &from_book, true);
+    send(&mut h, &from_book, true);
+    assert!(storage::load_index_mode_state(&mut h, MARKET_ID).unwrap().from_book);
+    // The feed is back: the handover anchors a ramp where the book left the index.
+    let back = external(&h, PRICE + 1_000);
+    send(&mut h, &back, true);
+    let s = sweeping.finish();
+    report("index mode selectors", &s);
+    assert_covered("index mode selectors", &s);
+    assert_eq!((s.calls, s.swept), (4, 4));
+    let mode = storage::load_index_mode_state(&mut h, MARKET_ID).unwrap();
+    assert!(!mode.from_book && mode.ramp_from != 0, "no ramp was anchored: {mode:?}");
+    assert_eq!(
+        storage::load_market_ref(&mut h, MARKET_ID).unwrap().unwrap().basis_mode,
+        crate::types::BASIS_MODE_EWMA
+    );
+}
