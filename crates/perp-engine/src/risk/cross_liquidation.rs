@@ -642,25 +642,37 @@ fn settle_cross_funding<H: PerpHost>(
     Ok(())
 }
 
-/// End `user`'s liquidation episode if the account is flagged but holds no cross position any more
-/// — run by the end of a call in which the account closed a CROSSED position while flagged, or
+/// End `user`'s account-level liquidation flags if the account holds no cross position any more —
+/// run by the end of a call in which the account closed a CROSSED position while flagged, or
 /// closed its last position (`storage::flush_account_snapshots`; recorded by `save_position`).
 ///
-/// The episode cannot see this itself when the close is not its own: the user's reduce-only orders
-/// (accepted while flagged, Q11, and filled as a maker, R1), a fired stop, the account ADL'd as a
-/// winner, an isolated liquidation of its last position. Without it the flag would outlive the
-/// account's last cross position — and no sweep would ever clear it, since only a market whose
-/// registry holds the account visits it. `marketId` on `CrossLiquidationEnded` is the market of
-/// that last close; the balances are the account's then (`E` its cross wallet, `Σ MM` 0).
+/// Both `liq_flags` bits protect or restrict the account's CROSS positions, so both end with the
+/// last of them:
 ///
-/// Nothing to do — not flagged, or still holding a cross position (its markets' ticks resume the
-/// episode, R6) — writes and emits nothing. Total: the account and the health check.
+/// * **bit 1, the quarantine (T4)** — cleared silently (no event: it was never announced as a
+///   state, only as the sweep's skip). This is the ONLY way it ends; there is no re-arm and no
+///   admin path.
+/// * **bit 0, the liquidation episode** — ended with `CrossLiquidationEnded`. The episode cannot
+///   see this itself when the close is not its own: the user's reduce-only orders (accepted while
+///   flagged, Q11, and filled as a maker, R1), a fired stop, the account ADL'd as a winner, an
+///   isolated liquidation of its last position. Without it the flag would outlive the account's
+///   last cross position — and no sweep would ever clear it, since only a market whose registry
+///   holds the account visits it. `marketId` on `CrossLiquidationEnded` is the market of that last
+///   close; the balances are the account's then (`E` its cross wallet, `Σ MM` 0).
+///
+/// An account with both bits (quarantined while already in an episode) ends both here: the
+/// quarantine first, then the episode with its event.
+///
+/// Nothing to do — no flag, or still holding a cross position (its markets' ticks resume an
+/// episode, R6; a quarantine stays) — writes and emits nothing. Total: the account and the health
+/// check.
 pub(crate) fn end_flag_without_cross_position<H: PerpHost>(
     context: &mut H,
     user: Address,
     market_id: u64,
 ) -> Result<(), PerpError> {
-    if !storage::load_account_ref(context, user)?.in_liquidation() {
+    let flags = storage::load_account_ref(context, user)?.liq_flags;
+    if flags == 0 {
         return Ok(());
     }
     // The stored cross legs rather than `CrossHealth::has_cross`: the health check leaves a leg it
@@ -672,8 +684,17 @@ pub(crate) fn end_flag_without_cross_position<H: PerpHost>(
     {
         return Ok(());
     }
-    let health = cross_health(context, user, None)?;
-    end_episode(context, user, market_id, health.e, health.cross_mm)
+    if flags & crate::types::LIQ_FLAG_QUARANTINED != 0 {
+        // Silent (`mutate_account` marks nothing): no event, no snapshot.
+        storage::mutate_account(context, user, |a| {
+            a.liq_flags &= !crate::types::LIQ_FLAG_QUARANTINED
+        })?;
+    }
+    if flags & crate::types::LIQ_FLAG_IN_LIQUIDATION != 0 {
+        let health = cross_health(context, user, None)?;
+        end_episode(context, user, market_id, health.e, health.cross_mm)?;
+    }
+    Ok(())
 }
 
 /// Clear the liquidation flag and emit `CrossLiquidationEnded` with the values that ended it.

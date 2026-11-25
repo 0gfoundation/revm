@@ -692,14 +692,15 @@ pub fn begin_perp_call<H: PerpHost>(context: &mut H) {
 /// # It also SETTLES the accounts whose last position closed in this call (cross P3)
 ///
 /// [`save_position`] records every account whose `open_position_count` reached 0 during the call,
-/// and every account IN LIQUIDATION that closed a CROSSED position
-/// (`TypedPerpStore::settle_accounts`), and this is where the record is acted on, against the
-/// state the call ENDS with:
+/// and every account IN LIQUIDATION or QUARANTINED (`liq_flags` bit 0 or 1) that closed a CROSSED
+/// position (`TypedPerpStore::settle_accounts`), and this is where the record is acted on, against
+/// the state the call ENDS with:
 ///
-/// 1. a flagged account left holding no cross position ends its liquidation episode
-///    ([`crate::risk::cross_liquidation::end_flag_without_cross_position`],
-///    `CrossLiquidationEnded`) — the flag can never outlive the last cross position, whichever
-///    route closed it;
+/// 1. a flagged account left holding no cross position ends its flags
+///    ([`crate::risk::cross_liquidation::end_flag_without_cross_position`]): the quarantine (bit 1,
+///    T4) is cleared silently, and a liquidation episode (bit 0) ends with
+///    `CrossLiquidationEnded` — neither flag can outlive the last cross position, whichever route
+///    closed it;
 /// 2. a flat account's negative wallet is cleared by the insurance fund
 ///    ([`crate::risk::negative_balance::clear_negative_wallet`], owner decision Q8).
 ///
@@ -950,8 +951,22 @@ pub fn save_position_reservation_only_after_funding<H: PerpHost>(
     {
         let old = load_position_ref(context, user, market_id)?;
         debug_assert_eq!(
-            (old.amount, old.margin, old.v_quote_balance, old.generation, old.margin_type),
-            (pos.amount, pos.margin, pos.v_quote_balance, pos.generation, pos.margin_type),
+            (
+                old.amount,
+                old.margin,
+                old.v_quote_balance,
+                old.generation,
+                old.margin_type,
+                old.liq_quarantined
+            ),
+            (
+                pos.amount,
+                pos.margin,
+                pos.v_quote_balance,
+                pos.generation,
+                pos.margin_type,
+                pos.liq_quarantined
+            ),
             "save_position_reservation_only_after_funding on a path that moved more than the \
              per-side aggregates and the funding index"
         );
@@ -1211,10 +1226,10 @@ pub fn save_position<H: PerpHost>(
     // The SAME already-paid read supplies `old.margin` for the `Σ pos.margin` aggregate below —
     // which is the whole reason that aggregate is affordable here and the deleted `total_perp_collateral`
     // was not (see `types::UserAccount::total_position_margin`).
-    let (old_amount, old_margin, old_generation, old_margin_type, old_leg) = {
+    let (old_amount, old_margin, old_generation, old_margin_type, old_quarantined, old_leg) = {
         let old = load_position_ref(context, user, market_id)?;
         let leg = crate::margin::margin_type::cross_leg_of(market_id, &old);
-        (old.amount, old.margin, old.generation, old.margin_type, leg)
+        (old.amount, old.margin, old.generation, old.margin_type, old.liq_quarantined, leg)
     };
     // `margin_type` is a SETTING with exactly one writer, `setMarginType`, which goes through
     // [`save_position_margin_type_only`]. Every other position write comes through here: fills,
@@ -1325,6 +1340,21 @@ pub fn save_position<H: PerpHost>(
     } else {
         old_generation
     };
+    // ── `PerpPosition::liq_quarantined` — owned here exactly like `generation` (T4) ────────────
+    //
+    // The quarantine protects THIS life of the position, so it ends with it: a full close or a
+    // flip, by ANY route — a user order, a maker fill, a fired stop, an ADL fill (setLeverage
+    // cannot end a life; a liquidation of the position itself is refused while it is
+    // quarantined). Set from the STORED value, from the same already-paid read, overriding the
+    // caller's copy; its only setter is `quarantine_position`, which runs between sweep
+    // candidates — never between a caller's load and this write — so a caller's copy always
+    // agrees, which the `debug_assert` holds every route to.
+    debug_assert_eq!(
+        pos.liq_quarantined, old_quarantined,
+        "save_position: {user} market {market_id} — only quarantine_position writes \
+         liq_quarantined"
+    );
+    stored.liq_quarantined = old_quarantined && !life_ended;
     typed_store_mut(context).set_position(user, market_id, stored);
     crate::fault::after_write()?;
     // Per-user market index: the SAME zero-crossing, but evaluated AFTER the write — the
@@ -1374,10 +1404,12 @@ pub fn save_position<H: PerpHost>(
     //
     // * the count reaches 0 — the last position, cross or isolated. With the wallet below zero at
     //   that point, the insurance fund clears it (owner decision Q8 — `risk::negative_balance`);
-    // * a CROSSED position closes while the account is IN LIQUIDATION — if it was the last cross
-    //   position, the flag must end with it
-    //   (`risk::cross_liquidation::end_flag_without_cross_position`): no sweep visits an account
-    //   that is in no cross market's registry, so nothing else would ever clear it.
+    // * a CROSSED position closes while the account is IN LIQUIDATION or QUARANTINED (either
+    //   `liq_flags` bit, `has_liq_flags`) — if it was the last cross position, the flags must end
+    //   with it (`risk::cross_liquidation::end_flag_without_cross_position`): no sweep visits an
+    //   account that is in no cross market's registry, so nothing else would ever clear bit 0, and
+    //   the quarantine (bit 1, T4) protects the account's cross positions, so it ends when the last
+    //   of them closes.
     //
     // Neither is acted on HERE. This write is mid-path on every one of those routes: the caller
     // still holds the account it is about to write back (the match flush, both liquidation legs,
@@ -1428,7 +1460,7 @@ pub fn save_position<H: PerpHost>(
                 _ => {}
             }
             count_delta == -1
-                && (*t.open_position_count == 0 || (closed_crossed && t.in_liquidation()))
+                && (*t.open_position_count == 0 || (closed_crossed && t.has_liq_flags()))
         };
         let settle = if let Some(t) = typed_store_mut(context).account_totals_mut(user) {
             let settle = edit(t);
@@ -1547,7 +1579,10 @@ pub fn save_position_margin_type_only<H: PerpHost>(
 /// fields the settings-only routes ([`save_position_leverage_only`],
 /// [`save_position_margin_type_only`]) assert they leave untouched.
 #[cfg(debug_assertions)]
-fn position_state_fields(p: &PerpPosition) -> (i64, i64, i64, u64, u64, u64, u64, i128, i128, u64) {
+#[allow(clippy::type_complexity)]
+fn position_state_fields(
+    p: &PerpPosition,
+) -> (i64, i64, i64, u64, u64, u64, u64, i128, i128, u64, bool) {
     (
         p.amount,
         p.v_quote_balance,
@@ -1566,7 +1601,46 @@ fn position_state_fields(p: &PerpPosition) -> (i64, i64, i64, u64, u64, u64, u64
         // And `generation`, owned by `save_position`: a stale copy written back here would revive
         // the position-bound conditional orders of a life that has ended.
         p.generation,
+        // And the liquidation quarantine (T4), owned by `save_position` and set by
+        // `quarantine_position` alone: a settings route may neither set nor clear it.
+        p.liq_quarantined,
     )
+}
+
+/// Sets `user`'s ISOLATED position in `market_id` QUARANTINED from liquidation (T4, owner decision
+/// 3) — the liquidation sweep's call, after it rolled back a candidate whose attempt faulted
+/// inside the candidate's own checkpoint. [`PerpPosition::liq_quarantined`]'s ONLY setter.
+///
+/// **Silent**, by construction: it writes the one flag on the stored position and nothing else —
+/// no registry, no per-user index, no cross leg, no account, no snapshot mark, no settle record, no
+/// log. The flag is in no published field (no view exposes it), so there is nothing to announce;
+/// the sweep's own skip event is the record. Idempotent: an already-quarantined position is not
+/// re-written.
+///
+/// It runs BETWEEN candidates (after the faulted one's revert), so no caller holds a copy of the
+/// position across it, and [`save_position`] — which carries the stored flag and clears it when the
+/// position's life ends — sees it on its next read.
+// The liquidation sweep (T4 E6) is its first production caller.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn quarantine_position<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market_id: u64,
+) -> Result<(), PerpError> {
+    let mut p = load_position(context, user, market_id)?;
+    debug_assert!(
+        p.amount != 0
+            && crate::margin::margin_type::effective_margin_type(&p)
+                != crate::types::MarginType::Crossed,
+        "quarantine_position: {user} market {market_id} is flat or CROSSED in force — a cross \
+         candidate's quarantine is its account's LIQ_FLAG_QUARANTINED"
+    );
+    if p.liq_quarantined {
+        return Ok(());
+    }
+    p.liq_quarantined = true;
+    typed_store_mut(context).set_position(user, market_id, p);
+    crate::fault::after_write()
 }
 
 // ── Per-market open-position registry ──────────────────────────────────────
@@ -3530,3 +3604,9 @@ mod size_probe_tests;
 /// be vacuously true.
 #[cfg(test)]
 mod encoding_roundtrip_tests;
+
+/// The liquidation quarantine's state and lifecycle (T4): `quarantine_position` is silent,
+/// `save_position` carries `PerpPosition::liq_quarantined` while the position lives and clears it
+/// when its life ends, and the account's `LIQ_FLAG_QUARANTINED` ends with its last cross position.
+#[cfg(test)]
+mod quarantine_tests;
