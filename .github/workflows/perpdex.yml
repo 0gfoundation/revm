@@ -51,7 +51,7 @@ jobs:
           # the new build away on every run, until one of those inputs happens to change. Change
           # this value whenever the set of profiles or crates built below grows, so the next run
           # saves a cache that holds all of it (that one run starts cold).
-          key: debug-release-fault-inject
+          key: debug-release-fault-inject-shipped
 
       # --locked: fail instead of silently changing Cargo.lock.
       - name: Check perp-engine (incl. replay-bench bins)
@@ -90,9 +90,12 @@ jobs:
       # runs there, but nothing reads it), so a test can pass in debug while the shipped arithmetic
       # wraps or takes a different branch. (The backstop's strict cfg(test) check — a reverted call
       # that needed the backstop panics — runs in BOTH test profiles.)
-      # These steps run the code as it ships. Deliberately NO
+      # These steps run the release profile as it ships. Deliberately NO
       # CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS / debug-assertions override: that would stop
-      # being the production profile.
+      # being the production profile. The perp-engine lib step and the full sweep also compile the
+      # test-only `fault-inject` failpoint (un-armed outside a sweep, where every hook returns Ok);
+      # the shipped-build step after them runs the same lib tests WITHOUT it, i.e. the exact engine
+      # code a node links.
       # The two runs do not hold the same tests. The older invariant self-tests that need debug
       # assertions are #[cfg(debug_assertions)] as a whole and do not exist in release (27 in
       # perp-engine --lib today); one cross-legs test is #[cfg(not(debug_assertions))] and runs
@@ -118,9 +121,11 @@ jobs:
         run: >-
           cargo test --release -p perp-engine --lib --features fault-inject --locked
           fault_sweep::full -- --ignored
-      - name: Test perp-engine standalone_host (release, production profile)
+      # No `--features fault-inject`: the lib tests (golden commitment included) and standalone_host
+      # on the engine build a node ships.
+      - name: Test perp-engine shipped build (release, production profile, no fault-inject; lib + standalone_host)
         if: ${{ !cancelled() }}
-        run: cargo test --release -p perp-engine --test standalone_host --locked
+        run: cargo test --release -p perp-engine --lib --test standalone_host --locked
       # The fork's perp consensus code outside the perp crates ships in the same release build:
       # revm-context's take_perp_delta / perp_live_init (with their own debug_assert!s) and the
       # revm-precompile perp_dex wrapper. Same crate set as the debug step above.
