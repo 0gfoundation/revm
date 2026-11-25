@@ -168,12 +168,10 @@ fn merge_and_reset(ctx: &mut TxCtx, delta: context_interface::journaled_state::P
 }
 
 /// Undo records the current transaction holds right before its `commit_tx` — the T3 spec's
-/// records/call. `None` before T3 (there is no undo log yet), so the baseline prints `n/a`.
-///
-/// T3 (once the journal checkpoint carries the perp undo) makes this
-/// `Some(journal perp byte-overlay undo len + live typed-store undo len)`.
-pub(crate) fn undo_records<CTX: ContextTr>(_ctx: &mut CTX) -> Option<u64> {
-    None
+/// records/call: the journal's byte-overlay undo length plus the live typed store's
+/// (`JournalTr::perp_undo_len`). (`None` at the pre-T3 baseline, which printed `n/a`.)
+pub(crate) fn undo_records<CTX: ContextTr>(ctx: &mut CTX) -> Option<u64> {
+    Some(JournalTr::perp_undo_len(ctx.journal_ref()) as u64)
 }
 
 // ── The framer ────────────────────────────────────────────────────────────────

@@ -518,8 +518,8 @@ struct BatchWorkingSet {
     buy_dirty: HashSet<u64>,
     sell_dirty: HashSet<u64>,
     /// Monotonic count of ws WRITES — the working-set half of the #23 commit-only write witness.
-    /// Folded into [`PerpStore::write_count`]/[`PerpStore::tx_dirty`] so `drive_batch`'s per-item
-    /// witness (and the `discard_tx` guard) see initiator writes with no change to their logic.
+    /// Folded into [`PerpStore::write_count`] so `drive_batch`'s per-item witness sees initiator
+    /// writes with no change to its logic.
     write_count: u64,
 }
 
@@ -566,10 +566,6 @@ pub struct TypedPerpStore {
     /// one), drained by [`TypedPerpStore::take_delta`] — plus the tx's undo log, its dedup epoch,
     /// and the monotonic write counter.
     log: WriteLog,
-    /// [`WriteLog::write_count`] at the last tx boundary: the store wrote in the CURRENT
-    /// transaction iff the counter moved since (every main write bumps it) — the typed-store half
-    /// of the `discard_tx` corruption guard, until the journal rolls this store back itself.
-    tx_write_mark: u64,
     /// Batch single-initiator working-set — `Some` only between [`Self::begin_batch`] and
     /// [`Self::flush_batch`] (i.e. for the duration of one batch call). See [`BatchWorkingSet`].
     batch: Option<BatchWorkingSet>,
@@ -578,9 +574,9 @@ pub struct TypedPerpStore {
     /// by the call shell on its success path (`perp_engine::storage::flush_account_snapshots`).
     ///
     /// ⚠️ **CALL-scoped, in a struct whose every OTHER field is BLOCK-scoped.** This store lives in
-    /// `JournalInner.perp_live` for the whole block: `commit_tx` / `discard_tx` / `finalize` only
-    /// `reset_tx_dirty()`, the sub-maps and the dirty set survive to the end-of-block
-    /// [`Self::take_delta`] harvest. A set left behind here would therefore be re-drained by the NEXT
+    /// `JournalInner.perp_live` for the whole block: `commit_tx` / `finalize` only release the undo
+    /// log (`discard_tx` rolls the tx back first); the sub-maps and the dirty set survive to the
+    /// end-of-block [`Self::take_delta`] harvest. A set left behind here would therefore be re-drained by the NEXT
     /// transaction and publish snapshots for a different transaction's users. Its call scope comes
     /// from [`Self::begin_call`], which the shell runs before every dispatch — NOT from the journal's
     /// tx/block boundaries, which never touch it. The precedent is `batch` above: also call-scoped,
@@ -2325,19 +2321,28 @@ impl PerpStore for TypedPerpStore {
         self.log.write_count + self.batch.as_ref().map_or(0, |b| b.write_count)
     }
 
-    fn tx_dirty(&self) -> bool {
-        // Every main write bumps the counter, so "wrote this tx" = "the counter moved since the
-        // last tx boundary". Fold the working-set: an initiator write during a batch (even one not
-        // yet flushed — the Fatal early-return path) keeps the `discard_tx` commit-only guard armed.
-        self.log.write_count != self.tx_write_mark
-            || self.batch.as_ref().is_some_and(|b| b.write_count > 0)
+    // The journal binding: every `JournalCheckpoint` opens a savepoint, `checkpoint_revert` rolls
+    // back to it, `discard_tx` rolls back to 0 then releases, and `commit_tx` / `finalize` release.
+    // Plain delegation to the inherent methods (see "Undo log" above).
+
+    #[inline]
+    fn savepoint(&mut self) -> usize {
+        TypedPerpStore::savepoint(self)
     }
 
-    fn reset_tx_dirty(&mut self) {
-        // The journal calls this at every tx boundary (commit_tx / discard_tx / finalize), which is
-        // also where the tx-scoped undo log is released until the journal rolls this store back.
-        self.tx_write_mark = self.log.write_count;
-        self.release_tx();
+    #[inline]
+    fn rollback_to(&mut self, pos: usize) {
+        TypedPerpStore::rollback_to(self, pos);
+    }
+
+    #[inline]
+    fn release_tx(&mut self) {
+        TypedPerpStore::release_tx(self);
+    }
+
+    #[inline]
+    fn undo_len(&self) -> usize {
+        TypedPerpStore::undo_len(self)
     }
 }
 

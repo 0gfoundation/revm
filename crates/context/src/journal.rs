@@ -379,6 +379,11 @@ impl<DB: Database, ENTRY: JournalEntryTr> JournalTr for Journal<DB, ENTRY> {
     }
 
     #[inline]
+    fn perp_undo_len(&self) -> usize {
+        self.inner.perp_undo_len()
+    }
+
+    #[inline]
     fn perp_live_init(&mut self, store: std::boxed::Box<dyn PerpStore>) {
         self.inner.perp_live_init(store);
     }
@@ -412,6 +417,9 @@ mod perp_passthrough_tests {
         perp: HashMap<B256, Vec<u8>>,
     }
 
+    /// The decoded value [`PerpBackedDb::perp_load_arc`] serves for every committed key.
+    const DECODED: u64 = 0xdec0;
+
     impl Database for PerpBackedDb {
         type Error = core::convert::Infallible;
         fn basic(&mut self, _: Address) -> Result<Option<AccountInfo>, Self::Error> {
@@ -428,6 +436,15 @@ mod perp_passthrough_tests {
         }
         fn perp_storage(&mut self, key: B256) -> Result<Vec<u8>, Self::Error> {
             Ok(self.perp.get(&key).cloned().unwrap_or_default())
+        }
+        fn perp_load_arc(
+            &mut self,
+            key: B256,
+        ) -> Result<Option<std::sync::Arc<database_interface::PerpBlob>>, Self::Error> {
+            Ok(self
+                .perp
+                .contains_key(&key)
+                .then(|| std::sync::Arc::new(DECODED) as std::sync::Arc<database_interface::PerpBlob>))
         }
     }
 
@@ -452,17 +469,22 @@ mod perp_passthrough_tests {
     }
 
     #[test]
-    fn overlay_write_survives_revert_commit_only() {
-        // commit-only (#23): the overlay write persists through the frame revert and keeps
-        // shadowing the committed store.
+    fn a_reverted_overlay_write_stops_shadowing_the_committed_store() {
+        // A key first written after the checkpoint is removed from the overlay by the revert, so
+        // both read paths serve the committed value again (overlay precedence follows the undo).
         let mut db = PerpBackedDb::default();
         db.perp.insert(k(1), vec![7]); // committed value
         let mut j: Journal<PerpBackedDb> = Journal::new(db);
 
         let cp = j.checkpoint();
         j.perp_store(k(1), vec![99]); // overlay shadows committed
-        j.checkpoint_revert(cp);
         assert_eq!(j.perp_load(k(1)).unwrap(), vec![99]);
+        assert!(j.perp_load_arc(k(1)).unwrap().is_none(), "overlay precedence");
+        j.checkpoint_revert(cp);
+        assert_eq!(j.perp_load(k(1)).unwrap(), vec![7]);
+        let arc = j.perp_load_arc(k(1)).unwrap().expect("the committed decoded value again");
+        assert_eq!(arc.downcast_ref::<u64>(), Some(&DECODED));
+        assert_eq!(j.perp_undo_len(), 0);
     }
 
     #[test]

@@ -73,14 +73,20 @@ pub use database_interface::PerpBlob;
 /// into this crate or changing the DB/reth seam.
 ///
 /// Lifecycle mirrors the block-scoped overlay: the store lives in the journal, accumulates writes
-/// across the block's transactions (commit-only — no checkpoint rollback), and its dirty set is
-/// drained into a [`PerpDelta`] at the block-end [`JournalTr::take_perp_delta`] harvest. The store
-/// object itself persists (it is the within-block working set; cross-block reuse still flows
-/// through `Database::perp_load_arc`).
+/// across the block's transactions, and its dirty set is drained into a [`PerpDelta`] at the
+/// block-end [`JournalTr::take_perp_delta`] harvest. The store object itself persists (it is the
+/// within-block working set; cross-block reuse still flows through `Database::perp_load_arc`).
+///
+/// It is rolled back with the rest of the journal: every [`JournalCheckpoint`] opens a
+/// [`PerpStore::savepoint`] and records its position, `checkpoint_revert` calls
+/// [`PerpStore::rollback_to`] with it, `discard_tx` rolls the store back to the start of the
+/// transaction, and `commit_tx` / `finalize` [`PerpStore::release_tx`] the transaction's undo log.
 pub trait PerpStore: core::fmt::Debug + core::any::Any + Send + Sync {
     /// Drains the store's dirty set into net `(key, canonical bytes)` writes — same contract as
     /// the overlay drain: one entry per touched key, final value, empty bytes = delete. Encode
     /// failure is a bug (panics), matching the overlay's `ser` fn-pointer convention.
+    ///
+    /// Also releases the undo log ([`Self::release_tx`]): the block boundary is a tx boundary.
     fn take_delta(&mut self) -> PerpDelta;
 
     /// Clones the store into a fresh box (`JournalInner` is `Clone`; e.g. `Journal::to_inner`).
@@ -89,19 +95,26 @@ pub trait PerpStore: core::fmt::Debug + core::any::Any + Send + Sync {
     /// Upcast for the precompile's per-op `downcast_mut` to the concrete typed store.
     fn as_any_mut(&mut self) -> &mut dyn core::any::Any;
 
-    /// Monotonic write counter — the typed-store half of the commit-only #23 tripwire. The journal
-    /// SUMS this with the overlay's counter in [`JournalTr::perp_write_count`], so namespaces cut
-    /// over to the typed store stay visible to the write-then-revert detector.
+    /// Write counter — the typed-store half of [`JournalTr::perp_write_count`] (the journal SUMS
+    /// it with the overlay's counter, so namespaces cut over to the typed store stay visible to
+    /// the precompile's write witnesses). A rollback never decrements it; see
+    /// [`JournalTr::perp_write_count`] for the one exception to "monotonic" (a batch working set
+    /// detaching).
     fn write_count(&self) -> u64;
 
-    /// Whether the CURRENT transaction wrote this store — the typed-store half of the
-    /// `discard_tx` corruption guard (commit-only: a tx-level abort after a perp write is a
-    /// corruption-anyway condition and must halt loudly).
-    fn tx_dirty(&self) -> bool;
+    /// Opens a savepoint: starts a new dedup epoch and returns the undo position to roll back to.
+    /// Called by every journal checkpoint; closing one without rolling back needs no call.
+    fn savepoint(&mut self) -> usize;
 
-    /// Resets the per-tx dirty flag; called by the journal at tx boundaries
-    /// (commit/discard/finalize), mirroring the overlay's `dirty_this_tx` reset.
-    fn reset_tx_dirty(&mut self);
+    /// Undoes every write recorded at index `>= pos`, newest first, restoring values, residency
+    /// and the dirty set exactly. `pos >= undo_len()` is a no-op.
+    fn rollback_to(&mut self, pos: usize);
+
+    /// The transaction boundary: drops the undo log and keeps every value.
+    fn release_tx(&mut self);
+
+    /// Length of the undo log (asserts and perf stats); `0` right after a tx boundary.
+    fn undo_len(&self) -> usize;
 }
 
 impl Clone for std::boxed::Box<dyn PerpStore> {
@@ -348,8 +361,10 @@ pub trait JournalTr {
     }
 
     /// Writes an off-trie PerpDEX blob, journaled so it reverts in lock-step with the surrounding
-    /// checkpoint / `discard_tx`. An empty value marks the key absent. The default implementation
-    /// is a no-op.
+    /// checkpoint / `discard_tx` (the write is recorded in the transaction's perp undo log; a
+    /// revert restores the previous value, or the committed fall-through for a key first written
+    /// after the checkpoint). An empty value marks the key absent. The default implementation is a
+    /// no-op.
     fn perp_store(&mut self, key: B256, value: Vec<u8>) {
         let _ = (key, value);
     }
@@ -401,17 +416,26 @@ pub trait JournalTr {
         0
     }
 
-    /// Monotonic count of off-trie PerpDEX overlay WRITES this journal has performed (commit-only
-    /// #23 diagnostic). A precompile call snapshots this before dispatch and re-reads on a REVERTED
-    /// exit; an increase means a residual write-then-error (validate-then-apply was violated). Not
-    /// consensus state. Journal-local, so the diff is only meaningful within one call. Default: 0.
+    /// Count of off-trie PerpDEX WRITES this journal has performed, over its whole life (byte
+    /// overlay + typed live store). A precompile call samples it around its work: on a REVERTED
+    /// exit, an increase beyond the sticky writes means the undo backstop rolled back real writes
+    /// (validate-then-apply was violated), and a batch item uses it to tell a write-free reject
+    /// from one that wrote. Not consensus state. Journal-local, so a diff is only meaningful within
+    /// one call. Default: 0.
     ///
     /// It counts writes later rolled back too: a rollback never decrements it, and the sticky
-    /// writes a rollback re-applies are not counted again. One exception to "monotonic": the typed
-    /// live store folds in its batch working set's count, which drops when the working set
-    /// detaches (its flush, or a rollback past its attach) — diff it only within one batch item, or
-    /// across a whole call sampled before any revert.
+    /// writes a rollback re-applies are not counted again. Monotonic except across a batch
+    /// working-set detach: the typed live store folds in its batch working set's count, which
+    /// drops when the working set detaches (its flush, or a rollback past its attach) — diff it
+    /// only within one batch item, or across a whole call sampled before any revert.
     fn perp_write_count(&self) -> u64 {
+        0
+    }
+
+    /// Total length of the current transaction's perp undo logs (byte overlay + typed live store):
+    /// how many records a rollback to the start of the transaction would undo. For asserts and
+    /// perf stats only — a rollback to a checkpoint taken at this length is a no-op. Default: 0.
+    fn perp_undo_len(&self) -> usize {
         0
     }
 
@@ -458,11 +482,16 @@ pub struct JournalCheckpoint {
     pub log_i: usize,
     /// Checkpoint to where on revert we will go back to and revert other journal entries.
     pub journal_i: usize,
-    /// Checkpoint into the off-trie PerpDEX undo log; on revert, perp overlay writes made
     /// Length of the per-call PerpDEX commitment log at this checkpoint. On revert the log is
-    /// truncated back to this length, dropping writes made after the checkpoint in lock-step with
-    /// the perp overlay (the log is append-only within a call and hashed only at call exit).
+    /// truncated back to this length (the log is append-only within a call).
     pub perp_commitment_log_len: usize,
+    /// Position in the off-trie PerpDEX byte overlay's undo log; on revert, the overlay writes
+    /// made after the checkpoint are undone (and the sticky ones among them re-applied).
+    pub perp_undo_i: usize,
+    /// Savepoint position in the typed live perp store's undo log (`0` when no live store was
+    /// installed yet: a store installed later starts empty, so rolling it back to `0` undoes
+    /// exactly the writes made after this checkpoint).
+    pub perp_live_undo_i: usize,
 }
 
 /// State load information that contains the data and if the account or storage is cold loaded

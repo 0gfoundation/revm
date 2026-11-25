@@ -5532,20 +5532,26 @@ fn perp_data_stays_off_trie_not_in_evm_state() {
 }
 
 #[test]
-fn perp_writes_survive_enclosing_revert_commit_only() {
-    // commit-only (#23): a successful placement's perp writes SURVIVE an enclosing frame
-    // revert (there is no perp undo). On-chain the EOA-direct depth guard forbids enclosing
-    // frames entirely; this documents the journal-level semantics.
+fn perp_writes_revert_with_the_enclosing_checkpoint() {
+    // A successful placement's perp writes are rolled back by an enclosing frame revert, in
+    // lock-step with the EVM journal (the perp undo is bound into `JournalCheckpoint`). On-chain
+    // the EOA-direct depth guard still forbids enclosing frames; this pins the journal-level
+    // semantics.
     let mut ctx = make_ctx();
     setup(&mut ctx);
+    ctx.journal_mut().commit_tx();
+    let before = snapshot_perp_state(&mut ctx, &[ALICE], &[]);
 
     let cp = ctx.journal_mut().checkpoint();
     let order_id = place(&mut ctx, ALICE, 0, PRICE, QTY, 0, 0);
+    assert!(storage::load_order(&mut ctx, &order_id).unwrap().is_some());
     ctx.journal_mut().checkpoint_revert(cp);
     assert!(
-        storage::load_order(&mut ctx, &order_id).unwrap().is_some(),
-        "perp writes are commit-only: they survive the enclosing revert"
+        storage::load_order(&mut ctx, &order_id).unwrap().is_none(),
+        "the order is gone after the enclosing revert"
     );
+    assert_eq!(snapshot_perp_state(&mut ctx, &[ALICE], &[]), before, "and so is everything else");
+    assert_eq!(JournalTr::perp_undo_len(ctx.journal_ref()), 0);
 }
 
 // ── Performance baseline harness ──────────────────────────────────────────

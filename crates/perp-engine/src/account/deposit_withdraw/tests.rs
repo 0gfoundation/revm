@@ -479,24 +479,24 @@ fn get_account_on_a_bare_account_reports_a_negative_cross_wallet_unclamped() {
 /// account (off-trie, perp section). Reverting the surrounding checkpoint must roll BOTH
 /// back in lock-step — the one place the EVM journal and the perp undo log must agree.
 #[test]
-fn deposit_commit_only_revert_semantics() {
-    // commit-only (#23): the off-trie perp write SURVIVES an enclosing frame revert while the
-    // on-trie ERC-20 legs (EVM journal) roll back. Exactly this divergence is why the
-    // EOA-direct depth guard forbids enclosing frames on-chain — this unit test constructs the
-    // forbidden situation directly (unit calls run at depth 0, below the guard) to document it.
+fn deposit_revert_rolls_back_both_legs_in_lock_step() {
     let amount = U256::from(1_000_000u64);
     let mut ctx = make_ctx(amount); // ALICE holds `amount` USDC (ERC-20, on-trie)
 
     let cp = ctx.journal_mut().checkpoint();
     run_deposit(&depositCall { amount }.abi_encode(), ALICE, &mut ctx).unwrap();
+    let (usdc_internal_mid, _) = decode_get_account(
+        &run_get_account(&getAccountCall { user: ALICE }.abi_encode(), &mut ctx).unwrap(),
+    );
+    assert_eq!(usdc_internal_mid, amount, "the deposit landed before the revert");
     ctx.journal_mut().checkpoint_revert(cp);
 
-    // Off-trie internal balance persists (commit-only)...
+    // The off-trie internal balance rolls back...
     let (usdc_internal_after, _) = decode_get_account(
         &run_get_account(&getAccountCall { user: ALICE }.abi_encode(), &mut ctx).unwrap(),
     );
-    assert_eq!(usdc_internal_after, amount, "off-trie write is commit-only");
-    // ...while the on-trie ERC-20 balance reverts with the EVM journal.
+    assert_eq!(usdc_internal_after, U256::ZERO, "the off-trie write is rolled back");
+    // ...together with the on-trie ERC-20 balance (EVM journal).
     assert_eq!(
         storage::load_erc20_balance(&mut ctx, USDC_ADDRESS, ALICE).unwrap(),
         amount,

@@ -790,21 +790,42 @@ fn the_write_count_is_never_decremented_and_per_op_counts_are_unchanged() {
 }
 
 #[test]
-fn the_tx_boundary_resets_the_discard_guard_and_releases() {
-    let mut s = world(Start::LiveCold);
-    PerpStore::reset_tx_dirty(&mut s);
-    assert!(!PerpStore::tx_dirty(&s));
-    assert!(!s.prices_insert(Side::Buy, M, 100), "an unchanged insert …");
-    assert!(!PerpStore::tx_dirty(&s), "… does not dirty the tx");
-    s.account_mut(u()).unwrap().nonce = 2;
-    assert!(PerpStore::tx_dirty(&s));
-    assert_eq!(s.undo_len(), 1);
-    PerpStore::reset_tx_dirty(&mut s);
-    assert!(!PerpStore::tx_dirty(&s));
-    assert_eq!(s.undo_len(), 0, "the journal's tx boundary releases the undo log");
-    s.begin_batch(u());
-    s.account_mut(u()).unwrap().nonce = 3;
-    assert!(PerpStore::tx_dirty(&s), "a working-set write dirties the tx");
+fn the_journal_seam_delegates_to_the_undo_log() {
+    // The journal drives the store only through `Box<dyn PerpStore>`: checkpoint → savepoint,
+    // checkpoint_revert → rollback_to, discard_tx → rollback_to(0) + release_tx, commit_tx /
+    // finalize → release_tx.
+    fn ts(b: &mut Box<dyn PerpStore>) -> &mut TypedPerpStore {
+        b.as_any_mut().downcast_mut::<TypedPerpStore>().unwrap()
+    }
+    let mut b: Box<dyn PerpStore> = Box::new(world(Start::LiveCold));
+    PerpStore::release_tx(b.as_mut());
+    assert_eq!(b.undo_len(), 0);
+    let e = ts(&mut b).log.epoch;
+    let pos = b.savepoint();
+    assert_eq!(pos, 0);
+    assert!(ts(&mut b).log.epoch > e, "a savepoint starts a new epoch");
+    assert!(!ts(&mut b).prices_insert(Side::Buy, M, 100), "an unchanged insert …");
+    assert_eq!(b.undo_len(), 0, "… records nothing");
+    ts(&mut b).account_mut(u()).unwrap().nonce = 2;
+    assert_eq!(b.undo_len(), 1);
+    let inner = b.savepoint();
+    ts(&mut b).account_mut(u()).unwrap().nonce = 3;
+    assert_eq!(b.undo_len(), 2, "a new epoch records the key again");
+    b.rollback_to(inner);
+    assert_eq!(ts(&mut b).account(u()).hit().unwrap().nonce, 2);
+    b.rollback_to(pos);
+    assert_eq!(ts(&mut b).account(u()).hit().unwrap().nonce, 1, "back to the cold value");
+    assert_eq!(b.undo_len(), 0);
+    ts(&mut b).account_mut(u()).unwrap().nonce = 4;
+    PerpStore::release_tx(b.as_mut());
+    assert_eq!(b.undo_len(), 0, "the tx boundary releases the undo log …");
+    b.rollback_to(0);
+    assert_eq!(ts(&mut b).account(u()).hit().unwrap().nonce, 4, "… and keeps the values");
+    // A savepoint opened while a working set is attached snapshots it.
+    ts(&mut b).begin_batch(u());
+    let n = b.undo_len();
+    let _ = b.savepoint();
+    assert_eq!(b.undo_len(), n + 1, "WsSnapshot");
 }
 
 // ── Randomized: nested savepoints against a store cloned at every savepoint ─────────

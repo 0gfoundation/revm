@@ -150,8 +150,9 @@ pub struct JournalInner<ENTRY> {
     pub spec: SpecId,
     /// Warm addresses containing both coinbase and current precompiles.
     pub warm_addresses: WarmAddresses,
-    /// Off-trie PerpDEX overlay (commit-only). Journaled like the rest of the state, but never
-    /// folded into the [`EvmState`] returned by [`Self::finalize`], so it stays off the trie.
+    /// Off-trie PerpDEX byte overlay. Journaled like the rest of the state (rolled back by
+    /// `checkpoint_revert` and `discard_tx`), but never folded into the [`EvmState`] returned by
+    /// [`Self::finalize`], so it stays off the trie.
     pub perp: PerpSection,
     /// Per-call PerpDEX commitment log. Each off-trie write appends its framed bytes
     /// (`key ‖ len ‖ value`); the whole log is hashed ONCE at call exit
@@ -162,10 +163,10 @@ pub struct JournalInner<ENTRY> {
     pub perp_commitment_log: Vec<u8>,
     /// Strongly-typed live off-trie store (live-struct swap, Stage A) — an opaque
     /// [`PerpStore`] the precompile installs on first touch and downcasts per op. Block-scoped
-    /// like [`Self::perp`]: survives commit_tx/discard_tx/finalize; its dirty set drains into the
-    /// block delta at [`Self::take_perp_delta`]. `None` until the precompile initializes it (and
-    /// always `None` while the overlay remains the authoritative store — Stage B cuts namespaces
-    /// over one by one, with the delta being the union of both sources).
+    /// like [`Self::perp`]: survives commit_tx/discard_tx/finalize (which release or roll back
+    /// only the transaction's undo log); its dirty set drains into the block delta at
+    /// [`Self::take_perp_delta`]. Rolled back with every checkpoint like [`Self::perp`]. `None`
+    /// until the precompile initializes it.
     pub perp_live: Option<std::boxed::Box<dyn PerpStore>>,
 }
 
@@ -262,6 +263,14 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             self.perp_live.is_none(),
             "perp live store initialized twice"
         );
+        // Lazy install after a checkpoint: that checkpoint recorded `perp_live_undo_i = 0`, so
+        // reverting it rolls the store back to 0 — exact only if the store arrives with an EMPTY
+        // undo log (everything in it then postdates the checkpoint).
+        debug_assert_eq!(
+            store.undo_len(),
+            0,
+            "perp live store installed with a non-empty undo log"
+        );
         self.perp_live = Some(store);
     }
 
@@ -289,7 +298,7 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         self.perp_commitment_log.len()
     }
 
-    /// Monotonic count of off-trie perp writes on this journal (commit-only #23 tripwire):
+    /// Count of off-trie perp writes on this journal (see `JournalTr::perp_write_count`):
     /// overlay writes + typed live-store writes, so cutover namespaces stay visible.
     #[inline]
     pub fn perp_write_count(&self) -> u64 {
@@ -306,6 +315,12 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
     #[inline]
     pub fn perp_sticky_write_count(&self) -> u64 {
         self.perp.sticky_write_count()
+    }
+
+    /// Total length of the transaction's perp undo logs: byte overlay + typed live store.
+    #[inline]
+    pub fn perp_undo_len(&self) -> usize {
+        self.perp.undo_len() + self.perp_live.as_ref().map_or(0, |s| s.undo_len())
     }
 
     /// Prepare for next transaction, by committing the current journal to history, incrementing the transaction id
@@ -334,10 +349,10 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         // Spec precompiles and state are not changed. It is always set again execution.
         let _ = spec;
         let _ = state;
-        // Live store is block-scoped like `perp` — kept across tx boundaries; only its per-tx
-        // state resets (dirty flag + undo log; mirrors `perp.release_tx()` below).
+        // Live store is block-scoped like `perp` — kept across tx boundaries; only its tx-scoped
+        // undo log is released (mirrors `perp.release_tx()` below).
         if let Some(s) = perp_live.as_mut() {
-            s.reset_tx_dirty();
+            s.release_tx();
         }
         transient_storage.clear();
         *depth = 0;
@@ -381,23 +396,15 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         journal.drain(..).rev().for_each(|entry| {
             entry.revert(state, None, is_spurious_dragon_enabled);
         });
-        // commit-only (#23): perp writes cannot be rolled back, so a tx-level abort AFTER perp
-        // writes would leave residue the EVM side no longer has. Consensus-path tx-level errors
-        // are all pre-execution (no perp writes); execution failures surface as frame reverts
-        // (validate-then-apply → zero perp writes). Reaching here dirty means an infra-level
-        // failure mid-perp-write — halt loudly rather than corrupt silently.
-        assert!(
-            perp.undo_len() == 0,
-            "discard_tx after perp writes: commit-only invariant violated"
-        );
-        // Same guard for the typed live store (cutover namespaces bypass the overlay); reset its
-        // per-tx state after the check — the store itself is block-scoped and kept.
+        // Perp state goes back to the start of the transaction too, in lock-step with the EVM
+        // journal above: the byte overlay without re-applying its sticky writes (a discarded tx
+        // loses even the signed-call replay burn), and the typed live store, whose undo log is
+        // then released. Both stores are block-scoped and kept; only this tx's writes go.
+        // Idempotent: a second call finds empty undo logs.
+        perp.discard_tx();
         if let Some(s) = perp_live.as_mut() {
-            assert!(
-                !s.tx_dirty(),
-                "discard_tx after perp live-store writes: commit-only invariant violated"
-            );
-            s.reset_tx_dirty();
+            s.rollback_to(0);
+            s.release_tx();
         }
         // Call-scoped commitment log must be empty at this tx boundary; reset defensively.
         perp_commitment_log.clear();
@@ -434,10 +441,10 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         // Spec is not changed. And it is always set again in execution.
         let _ = spec;
         // Live store is block-scoped like `perp.working` below — NOT cleared per-tx here; its
-        // dirty set drains at the end-of-block `take_perp_delta` harvest. Only the per-tx state
-        // resets (dirty flag + undo log; mirrors `perp.release_tx()`).
+        // dirty set drains at the end-of-block `take_perp_delta` harvest. Only its tx-scoped undo
+        // log is released (mirrors `perp.release_tx()`).
         if let Some(s) = perp_live.as_mut() {
-            s.reset_tx_dirty();
+            s.release_tx();
         }
         // Clear coinbase address warming for next tx
         warm_addresses.clear_coinbase();
@@ -756,6 +763,11 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             log_i: self.logs.len(),
             journal_i: self.journal.len(),
             perp_commitment_log_len: self.perp_commitment_log.len(),
+            perp_undo_i: self.perp.undo_len(),
+            // No live store yet → 0 and no savepoint: a store installed later starts with an
+            // empty undo log, so `rollback_to(0)` undoes exactly what was written after this
+            // checkpoint (`perp_live_init` asserts the empty log).
+            perp_live_undo_i: self.perp_live.as_mut().map_or(0, |s| s.savepoint()),
         };
         self.depth += 1;
         checkpoint
@@ -786,10 +798,13 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
                 });
         }
 
-        // commit-only (#23): off-trie PerpDEX overlay writes are NOT rolled back. The EOA-direct
-        // guard forbids enclosing frames, genuine perp rejects are validate-then-apply (zero
-        // writes before any Err), and the remaining error paths are corruption-anyway class
-        // (panics). The undo machinery this used to drive is deleted.
+        // Off-trie PerpDEX state reverts in lock-step: the byte overlay undoes its writes since
+        // the checkpoint and then re-applies the sticky ones among them (the signed-call replay
+        // burn survives); the typed live store undoes its writes since its savepoint.
+        self.perp.rollback_to(checkpoint.perp_undo_i);
+        if let Some(s) = self.perp_live.as_mut() {
+            s.rollback_to(checkpoint.perp_live_undo_i);
+        }
 
         // Truncate the per-call commitment log back to its checkpoint length, dropping the framed
         // writes appended after the checkpoint so the call-exit hash stays consistent with the
@@ -1184,7 +1199,9 @@ pub fn sload_with_account<DB: Database, ENTRY: JournalEntryTr>(
 mod perp_tests {
     use super::JournalInner;
     use crate::journal::JournalEntry;
-    use primitives::B256;
+    use context_interface::journaled_state::{PerpDelta, PerpDeltaEntry, PerpStore};
+    use primitives::{HashMap, HashSet, B256};
+    use std::{boxed::Box, vec::Vec};
 
     fn new_inner() -> JournalInner<JournalEntry> {
         JournalInner::new()
@@ -1194,11 +1211,86 @@ mod perp_tests {
         B256::repeat_byte(n)
     }
 
+    /// A minimal [`PerpStore`]: a value map with a dirty set and an undo log of
+    /// `(key, previous value, was dirty)`. Stands in for the precompile's typed store, which this
+    /// crate cannot name.
+    #[derive(Debug, Clone, Default)]
+    struct FakeStore {
+        values: HashMap<B256, Vec<u8>>,
+        dirty: HashSet<B256>,
+        undo: Vec<(B256, Option<Vec<u8>>, bool)>,
+        writes: u64,
+    }
+
+    impl FakeStore {
+        fn set(&mut self, key: B256, v: Vec<u8>) {
+            let was_dirty = !self.dirty.insert(key);
+            let prev = self.values.insert(key, v);
+            self.undo.push((key, prev, was_dirty));
+            self.writes += 1;
+        }
+    }
+
+    impl PerpStore for FakeStore {
+        fn take_delta(&mut self) -> PerpDelta {
+            let mut out = PerpDelta::default();
+            for key in self.dirty.drain() {
+                let bytes = self.values.get(&key).cloned().unwrap_or_default();
+                out.insert(key, PerpDeltaEntry { decoded: None, bytes });
+            }
+            self.undo.clear();
+            out
+        }
+        fn clone_box(&self) -> Box<dyn PerpStore> {
+            Box::new(self.clone())
+        }
+        fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+            self
+        }
+        fn write_count(&self) -> u64 {
+            self.writes
+        }
+        fn savepoint(&mut self) -> usize {
+            self.undo.len()
+        }
+        fn rollback_to(&mut self, pos: usize) {
+            while self.undo.len() > pos {
+                let (key, prev, was_dirty) = self.undo.pop().unwrap();
+                match prev {
+                    Some(v) => self.values.insert(key, v),
+                    None => self.values.remove(&key),
+                };
+                if !was_dirty {
+                    self.dirty.remove(&key);
+                }
+            }
+        }
+        fn release_tx(&mut self) {
+            self.undo.clear();
+        }
+        fn undo_len(&self) -> usize {
+            self.undo.len()
+        }
+    }
+
+    /// The installed fake store (installs one on first use, as the precompile does).
+    fn live(j: &mut JournalInner<JournalEntry>) -> &mut FakeStore {
+        if j.perp_live.is_none() {
+            j.perp_live_init(Box::new(FakeStore::default()));
+        }
+        j.perp_live_get_mut()
+            .unwrap()
+            .as_any_mut()
+            .downcast_mut::<FakeStore>()
+            .unwrap()
+    }
+
+    fn live_get(j: &mut JournalInner<JournalEntry>, key: B256) -> Option<Vec<u8>> {
+        live(j).values.get(&key).cloned()
+    }
+
     #[test]
-    fn perp_writes_survive_checkpoint_revert() {
-        // commit-only (#23): perp overlay writes are NOT rolled back by frame reverts (there is
-        // no undo). The EOA-direct guard + validate-then-apply guarantee no genuine reject can
-        // follow a perp write, so a revert never needs to clean perp state.
+    fn perp_writes_revert_with_the_checkpoint() {
         let mut j = new_inner();
         j.perp_store(k(1), vec![1, 2, 3]);
         j.commit_tx();
@@ -1207,29 +1299,57 @@ mod perp_tests {
         j.perp_store(k(1), vec![9, 9]);
         j.checkpoint_revert(cp);
 
-        // The write SURVIVES the revert; only EVM-side state/logs are rolled back.
-        assert_eq!(j.perp_get_overlay(k(1)), Some(vec![9u8, 9]));
+        // The write is undone: back to the value committed by the earlier tx.
+        assert_eq!(j.perp_get_overlay(k(1)), Some(vec![1u8, 2, 3]));
         assert_eq!(j.depth, 0);
     }
 
     #[test]
-    fn perp_new_key_survives_checkpoint_revert() {
-        // commit-only (#23): a key first written inside a reverted frame also survives.
+    fn a_new_key_is_removed_by_the_checkpoint_revert() {
+        // A key first written inside the reverted frame goes back to "not written this block",
+        // so reads fall through to the committed store again (not a resident delete).
         let mut j = new_inner();
         let cp = j.checkpoint();
         j.perp_store(k(2), vec![5]);
         j.checkpoint_revert(cp);
-        assert_eq!(j.perp_get_overlay(k(2)), Some(vec![5u8]));
+        assert_eq!(j.perp_get_overlay(k(2)), None);
+        assert!(!j.perp_has_overlay(k(2)));
     }
 
     #[test]
-    #[should_panic(expected = "commit-only invariant violated")]
-    fn discard_tx_after_perp_writes_panics() {
-        // commit-only (#23): perp writes cannot be rolled back, so a tx-level abort after perp
-        // writes is a corruption-anyway condition — loud halt over silent residue.
+    fn discard_tx_rolls_back_the_whole_tx() {
+        // Writes inside committed nested frames, plus a sticky write: discard_tx drops them all
+        // (only a discarded tx loses the sticky replay burn), on both tiers, without panicking.
         let mut j = new_inner();
         j.perp_store(k(1), vec![1]);
+        live(&mut j).set(k(10), vec![10]);
+        j.commit_tx();
+
+        let outer = j.checkpoint();
+        j.perp_store(k(1), vec![2]);
+        live(&mut j).set(k(10), vec![11]);
+        let inner = j.checkpoint();
+        j.perp_store_sticky(k(3), vec![3]);
+        j.perp_store(k(4), vec![4]);
+        live(&mut j).set(k(11), vec![12]);
+        let _ = (outer, inner);
+        j.checkpoint_commit();
+        j.checkpoint_commit();
+        assert!(j.perp_undo_len() > 0);
+
         j.discard_tx();
+        assert_eq!(j.perp_get_overlay(k(1)), Some(vec![1u8]));
+        assert_eq!(j.perp_get_overlay(k(3)), None, "the sticky write is discarded too");
+        assert_eq!(j.perp_get_overlay(k(4)), None);
+        assert_eq!(live_get(&mut j, k(10)), Some(vec![10u8]));
+        assert_eq!(live_get(&mut j, k(11)), None);
+        assert_eq!(j.perp_undo_len(), 0);
+        // Idempotent.
+        j.discard_tx();
+        assert_eq!(j.perp_get_overlay(k(1)), Some(vec![1u8]));
+        let delta = j.take_perp_delta();
+        let keys: HashSet<B256> = delta.keys().copied().collect();
+        assert_eq!(keys, [k(1), k(10)].into_iter().collect(), "no spurious delta key");
     }
 
     #[test]
@@ -1244,13 +1364,26 @@ mod perp_tests {
     }
 
     #[test]
-    fn commit_tx_preserves_working_and_clears_dirty_flag() {
+    fn commit_tx_preserves_working_and_releases_the_undo_log() {
         let mut j = new_inner();
+        let cp = j.checkpoint();
         j.perp_store(k(1), vec![1]);
+        live(&mut j).set(k(10), vec![10]);
+        j.checkpoint_commit();
         j.commit_tx();
         // Working survives across the tx boundary (intra-block visibility).
         assert_eq!(j.perp_get_overlay(k(1)), Some(vec![1u8]));
         assert_eq!(j.perp.undo_len(), 0, "the tx's undo log is released");
+        assert_eq!(j.perp_undo_len(), 0, "on both tiers");
+        // A stale checkpoint from the committed tx can no longer undo its writes.
+        j.depth += 1;
+        j.checkpoint_revert(cp);
+        assert_eq!(j.perp_get_overlay(k(1)), Some(vec![1u8]));
+        assert_eq!(live_get(&mut j, k(10)), Some(vec![10u8]));
+        // Nor can a discard of the NEXT tx.
+        j.discard_tx();
+        assert_eq!(j.perp_get_overlay(k(1)), Some(vec![1u8]));
+        assert_eq!(live_get(&mut j, k(10)), Some(vec![10u8]));
     }
 
     #[test]
@@ -1288,11 +1421,28 @@ mod perp_tests {
         assert_eq!(j.perp.undo_len(), 0);
     }
 
+    #[test]
+    fn take_perp_delta_after_a_revert_excludes_the_reverted_keys() {
+        let mut j = new_inner();
+        j.perp_store(k(1), vec![1]);
+        live(&mut j).set(k(10), vec![10]);
+        let cp = j.checkpoint();
+        j.perp_store(k(1), vec![2]);
+        j.perp_store(k(2), vec![2]);
+        live(&mut j).set(k(10), vec![11]);
+        live(&mut j).set(k(11), vec![11]);
+        j.checkpoint_revert(cp);
+        let delta = j.take_perp_delta();
+        assert_eq!(delta.len(), 2, "only the keys written before the checkpoint");
+        assert_eq!(delta.get(&k(1)).map(|e| &e.bytes), Some(&vec![1u8]));
+        assert_eq!(delta.get(&k(10)).map(|e| &e.bytes), Some(&vec![10u8]));
+    }
+
     // (Stage C) The deferred-`Struct` overlay tests (perp_store_struct_defers_serialization,
     // perp_store_struct_survives_checkpoint_revert, perp_get_struct_mut_mutates_in_place_commit_only)
     // were removed with the dyn-Any Struct tier. The byte-tier overlay behavior they shared
-    // (checkpoint-revert survival, commit-only, per-tx finalize, take_delta drain) is still covered
-    // by the perp_store/perp_get_overlay tests in this module; the typed live store has its own tests.
+    // (checkpoint revert, per-tx finalize, take_delta drain) is covered by the
+    // perp_store/perp_get_overlay tests in this module; the typed live store has its own tests.
 
     #[test]
     fn finalize_excludes_perp_from_state_but_preserves_block_overlay() {
@@ -1331,36 +1481,123 @@ mod perp_tests {
     }
 
     #[test]
-    fn nested_checkpoint_revert_keeps_perp_writes_commit_only() {
-        // commit-only (#23): perp writes survive nested frame reverts at every depth.
+    fn nested_checkpoint_revert_restores_each_level() {
         let mut j = new_inner();
         let outer = j.checkpoint();
         j.perp_store(k(1), vec![10]);
+        live(&mut j).set(k(10), vec![10]);
         let inner = j.checkpoint();
+        j.perp_store(k(1), vec![11]);
         j.perp_store(k(2), vec![20]);
+        live(&mut j).set(k(10), vec![11]);
 
         j.checkpoint_revert(inner);
         assert_eq!(j.perp_get_overlay(k(1)), Some(vec![10u8]));
-        assert_eq!(j.perp_get_overlay(k(2)), Some(vec![20u8]));
+        assert_eq!(j.perp_get_overlay(k(2)), None);
+        assert_eq!(live_get(&mut j, k(10)), Some(vec![10u8]));
 
         j.checkpoint_revert(outer);
-        assert_eq!(j.perp_get_overlay(k(1)), Some(vec![10u8]));
+        assert_eq!(j.perp_get_overlay(k(1)), None);
+        assert_eq!(live_get(&mut j, k(10)), None);
         assert_eq!(j.depth, 0);
+        assert_eq!(j.perp_undo_len(), 0);
     }
 
-    /// Property test (commit-only #23): under an arbitrary sequence of store / checkpoint /
-    /// checkpoint_commit / checkpoint_revert operations, the perp overlay equals a reference
-    /// model that NEVER rolls back — perp writes persist through every revert. Dependency-free
-    /// (xorshift PRNG, fixed seed → reproducible).
+    #[test]
+    fn a_live_store_installed_after_the_checkpoint_is_rolled_back_by_it() {
+        // The precompile installs the live store on first touch, which can be AFTER the frame's
+        // (and the call shell's) checkpoint: that checkpoint recorded 0 and opened no savepoint.
+        let mut j = new_inner();
+        assert!(j.perp_live.is_none());
+        let cp = j.checkpoint();
+        assert_eq!(cp.perp_live_undo_i, 0);
+        live(&mut j).set(k(10), vec![1]);
+        let inner = j.checkpoint();
+        live(&mut j).set(k(11), vec![2]);
+        let _ = inner;
+        j.checkpoint_commit();
+        j.checkpoint_revert(cp);
+        assert_eq!(live_get(&mut j, k(10)), None);
+        assert_eq!(live_get(&mut j, k(11)), None);
+        assert!(j.take_perp_delta().is_empty());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "non-empty undo log")]
+    fn installing_a_live_store_with_an_undo_log_is_refused() {
+        let mut s = FakeStore::default();
+        s.set(k(1), vec![1]);
+        let mut j = new_inner();
+        j.perp_live_init(Box::new(s));
+    }
+
+    #[test]
+    fn sticky_writes_survive_reverts_and_are_lost_only_with_the_tx() {
+        let mut j = new_inner();
+        j.perp_store(k(1), vec![0]);
+        j.commit_tx();
+
+        // Survives a single revert, and a non-sticky write after it is undone.
+        let cp = j.checkpoint();
+        j.perp_store(k(2), vec![1]);
+        j.perp_store_sticky(k(1), vec![1]);
+        j.perp_store(k(3), vec![1]);
+        j.checkpoint_revert(cp);
+        assert_eq!(j.perp_get_overlay(k(1)), Some(vec![1u8]));
+        assert_eq!(j.perp_get_overlay(k(2)), None);
+        assert_eq!(j.perp_get_overlay(k(3)), None);
+
+        // Survives a nested revert and the outer one, replayed in order (last write wins).
+        let outer = j.checkpoint();
+        let inner = j.checkpoint();
+        j.perp_store_sticky(k(4), vec![1]);
+        j.perp_store_sticky(k(4), vec![2]);
+        j.checkpoint_revert(inner);
+        assert_eq!(j.perp_get_overlay(k(4)), Some(vec![2u8]));
+        j.checkpoint_revert(outer);
+        assert_eq!(j.perp_get_overlay(k(4)), Some(vec![2u8]));
+        // The counters do not move on a replay.
+        assert_eq!((j.perp_write_count(), j.perp_sticky_write_count()), (6, 3));
+
+        // commit_tx keeps them.
+        j.commit_tx();
+        assert_eq!(j.perp_get_overlay(k(4)), Some(vec![2u8]));
+
+        // discard_tx drops them.
+        let cp = j.checkpoint();
+        j.perp_store_sticky(k(5), vec![5]);
+        j.checkpoint_revert(cp);
+        assert_eq!(j.perp_get_overlay(k(5)), Some(vec![5u8]));
+        j.discard_tx();
+        assert_eq!(j.perp_get_overlay(k(5)), None);
+        assert_eq!(j.perp_get_overlay(k(4)), Some(vec![2u8]), "earlier txs keep theirs");
+    }
+
+    /// Property test: under an arbitrary sequence of store / sticky store / checkpoint /
+    /// checkpoint_commit / checkpoint_revert / commit_tx / discard_tx operations, the perp overlay
+    /// and a live store equal a reference model that snapshots at every checkpoint and, on revert,
+    /// becomes that snapshot plus the sticky writes made since it, in order; discard_tx resets it
+    /// to the tx-start snapshot. Dependency-free (xorshift PRNG, fixed seed → reproducible).
     #[test]
     fn fuzz_overlay_matches_reference_model_under_nested_checkpoints() {
-        use std::collections::HashMap as RefMap;
+        type Map = HashMap<B256, Vec<u8>>;
+
+        /// One open checkpoint: the journal token, the model's maps at that point, and the
+        /// sticky writes made since (replayed onto the snapshot on revert).
+        struct Open {
+            cp: context_interface::journaled_state::JournalCheckpoint,
+            overlay: Map,
+            live: Map,
+            sticky: Vec<(B256, Vec<u8>)>,
+        }
 
         let mut j = new_inner();
-        // Reference overlay model, mirroring perp.working (commit-only: never rolled back).
-        let mut model: RefMap<B256, Vec<u8>> = RefMap::new();
-        // Stack of checkpoint tokens for nested scopes (no snapshots — writes persist).
-        let mut snaps: Vec<_> = Vec::new();
+        let mut overlay: Map = Map::default();
+        let mut live_model: Map = Map::default();
+        // The tx-start snapshot (what discard_tx restores).
+        let mut tx_start: (Map, Map) = (Map::default(), Map::default());
+        let mut open: Vec<Open> = Vec::new();
 
         // Deterministic xorshift64 PRNG.
         let mut s: u64 = 0x9E3779B97F4A7C15;
@@ -1373,42 +1610,87 @@ mod perp_tests {
 
         let probe: Vec<B256> = (0..6u8).map(k).collect();
 
-        for _ in 0..3000 {
-            match rng() % 5 {
-                // store (weighted 2/5)
-                0 | 1 => {
+        for step in 0..20_000 {
+            match rng() % 12 {
+                // store (overlay)
+                0..=2 => {
                     let key = k((rng() % 6) as u8);
-                    let len = (rng() % 4) as usize;
-                    let val = vec![(rng() % 251) as u8; len];
+                    let val = vec![(rng() % 251) as u8; (rng() % 4) as usize];
                     j.perp_store(key, val.clone());
-                    model.insert(key, val);
+                    overlay.insert(key, val);
+                }
+                // sticky store (overlay)
+                3 => {
+                    let key = k((rng() % 6) as u8);
+                    let val = vec![(rng() % 251) as u8; 1 + (rng() % 3) as usize];
+                    j.perp_store_sticky(key, val.clone());
+                    overlay.insert(key, val.clone());
+                    for o in open.iter_mut() {
+                        o.sticky.push((key, val.clone()));
+                    }
+                }
+                // live store write
+                4 | 5 => {
+                    let key = k((rng() % 6) as u8);
+                    let val = vec![(rng() % 251) as u8; 1 + (rng() % 3) as usize];
+                    live(&mut j).set(key, val.clone());
+                    live_model.insert(key, val);
                 }
                 // checkpoint
-                2 => {
+                6 | 7 => {
                     let cp = j.checkpoint();
-                    snaps.push(cp);
+                    open.push(Open {
+                        cp,
+                        overlay: overlay.clone(),
+                        live: live_model.clone(),
+                        sticky: Vec::new(),
+                    });
                 }
-                // checkpoint_commit: keep changes, drop the snapshot
-                3 => {
-                    if !snaps.is_empty() {
+                // checkpoint_commit: keep changes; the sticky writes stay pending for the
+                // enclosing checkpoints (already recorded there).
+                8 => {
+                    if open.pop().is_some() {
                         j.checkpoint_commit();
-                        snaps.pop();
                     }
                 }
-                // checkpoint_revert: commit-only — the model is NOT restored.
-                _ => {
-                    if let Some(cp) = snaps.pop() {
-                        j.checkpoint_revert(cp);
+                // checkpoint_revert
+                9 | 10 => {
+                    if let Some(o) = open.pop() {
+                        j.checkpoint_revert(o.cp);
+                        overlay = o.overlay;
+                        for (key, val) in o.sticky {
+                            overlay.insert(key, val);
+                        }
+                        live_model = o.live;
                     }
+                }
+                // tx boundary: commit_tx or discard_tx (closes every open checkpoint)
+                _ => {
+                    open.clear();
+                    if rng() % 2 == 0 {
+                        j.commit_tx();
+                    } else {
+                        j.discard_tx();
+                        overlay = tx_start.0.clone();
+                        live_model = tx_start.1.clone();
+                    }
+                    tx_start = (overlay.clone(), live_model.clone());
+                    assert_eq!(j.perp_undo_len(), 0);
                 }
             }
 
-            // Invariant: overlay == reference model for all probe keys.
+            // Invariant: both tiers == the reference model for all probe keys.
             for key in &probe {
                 assert_eq!(
                     j.perp_get_overlay(*key),
-                    model.get(key).cloned(),
-                    "overlay diverged from reference model at key {key:?}"
+                    overlay.get(key).cloned(),
+                    "overlay diverged from the reference model at key {key:?}, step {step}"
+                );
+                let got = if j.perp_live.is_some() { live_get(&mut j, *key) } else { None };
+                assert_eq!(
+                    got,
+                    live_model.get(key).cloned(),
+                    "live store diverged from the reference model at key {key:?}, step {step}"
                 );
             }
         }
