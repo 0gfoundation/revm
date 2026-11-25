@@ -104,6 +104,8 @@ fn the_market() -> Market {
         mark_price: BASE,
         tiers: MarginTiers::default(),
         basis_mode: 0,
+        deferred_work: 0,
+        cumulative_funding_index: 0,
     }
 }
 
@@ -143,6 +145,7 @@ fn place_input(side: u8, price: u64, qty: u64, order_type: u8, tif: u8) -> Vec<u
         orderType: order_type,
         tif,
         clientOrderId: FixedBytes::default(),
+        flags: 0,
     }
     .abi_encode()
 }
@@ -226,6 +229,8 @@ pub fn make_order_entries(n: u64) -> Vec<OrderEntry> {
             amount: QTY,
             maker_fee_ppm: 0,
             assuming_price: BASE + i * TICK,
+            reduce_only: false,
+            stp: Default::default(),
         })
         .collect()
 }
@@ -333,6 +338,7 @@ pub fn batch_place_input(base: u64, n: u64) -> Vec<u8> {
             orderType: LIMIT,
             tif: POST_ONLY,
             clientOrderId: FixedBytes::default(),
+            flags: 0,
         })
         .collect();
     batchPlaceOrdersCall { orders }.abi_encode()
@@ -462,6 +468,8 @@ fn faithful_market() -> Market {
         mark_price: 0,
         tiers: MarginTiers::default(),
         basis_mode: 0,
+        deferred_work: 0,
+        cumulative_funding_index: 0,
     }
 }
 pub fn hl_ctx_faithful() -> BenchCtx {
@@ -1059,7 +1067,7 @@ fn exec_window_op(
             }
         };
     }
-    let mut place = |ctx: &mut CanonCtx,
+    let place = |ctx: &mut CanonCtx,
                      maps: &mut IdMaps,
                      t: &mut HashMap<&'static str, Vec<u64>>,
                      uidx: u64, side: u8, praw: u64, qty: u64, ot: u8, tif: u8,
