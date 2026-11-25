@@ -810,6 +810,35 @@ fn a_field_write_records_its_fields_in_place_and_leaves_the_stamp() {
     s.rollback_to(pos);
     assert_eq!((state(&s), delta(&s)), before, "LIFO: the snapshots, then the field records");
     assert_eq!(Arc::as_ptr(&s.account_arc(u()).unwrap()), acct, "the snapshot's Arc is back");
+
+    // The other two: the account totals (`save_position`) and a cross leg (`set_cross_leg`) —
+    // each its own inverse record, in place on a unique `Arc`, never a second-`Arc` snapshot.
+    let mut s = world(Start::LiveCold);
+    let before = (state(&s), delta(&s));
+    let lk = keys::cross_legs_key(u());
+    let acct = Arc::as_ptr(&s.account_arc(u()).unwrap());
+    let legs_ptr = Arc::as_ptr(&s.cross_legs_arc(u()).unwrap());
+    let pos = s.savepoint();
+    assert!(!bump_totals(&mut s, u(), 5, 1));
+    assert_eq!(s.cross_legs_set(u(), 3, Some(leg(3))), Some(false));
+    assert_eq!(s.cross_legs_set(u(), M, Some(CrossLegState { amount: -2, ..leg(M) })), Some(false));
+    assert_eq!(s.undo_len(), pos + 3, "one record each (an inverse never covers the next)");
+    assert_eq!(writes(&s), 3);
+    assert_eq!(Arc::as_ptr(&s.account_arc(u()).unwrap()), acct, "in place: no copy for the record");
+    assert_eq!(Arc::as_ptr(&s.cross_legs_arc(u()).unwrap()), legs_ptr, "in place");
+    assert_eq!((stamp(&s, ak), stamp(&s, lk)), (NO_SNAP, NO_SNAP), "an inverse never stamps");
+    match &s.log.undo[pos..] {
+        [
+            Undo::Account { prev: AccountField::Totals { margin, count: 0 }, prev_dirty: None, .. },
+            Undo::Leg { market: 3, prev: None, prev_dirty: None, .. },
+            Undo::Leg { market: M, prev: Some(p), prev_dirty: Some(NO_SNAP), .. },
+        ] if margin.get() == wide(2) && p.leg(M) == leg(M) => {}
+        other => panic!("unexpected records {other:?}"),
+    }
+    s.rollback_to(pos);
+    assert_eq!((state(&s), delta(&s)), before);
+    assert_eq!(Arc::as_ptr(&s.account_arc(u()).unwrap()), acct, "still the same allocation");
+    assert_eq!(Arc::as_ptr(&s.cross_legs_arc(u()).unwrap()), legs_ptr);
 }
 
 #[test]
