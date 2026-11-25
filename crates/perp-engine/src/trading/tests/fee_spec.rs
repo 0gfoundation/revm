@@ -1046,6 +1046,76 @@ fn the_fee_recipient_trading_keeps_every_maker_fee_credited_before_it_joined_the
     }
 }
 
+/// **T1: a fee recipient past `u64::MAX` takes every fee EXACTLY, on every credit route.** The perp
+/// wallet is an `i128` and the fee sink's credit (`credit_perp_total`) is uncapped, so the account
+/// that collects every fee on the chain is no choke point however much it holds. As an `i64` it
+/// refused every fee-bearing match once it neared `i64::MAX` — after the match had written. Its
+/// wallet starts one unit short of `u64::MAX`, so the first fee takes it past both old widths; the
+/// G13 grid around it, once per route the match can credit it by:
+///   * a BYSTANDER — both maker fees wait as the match's pending credit until its flush; the taker
+///     fee comes through `credit_fee_recipient`;
+///   * the TAKER — both maker fees are pending when it joins and are folded into its wallet as it
+///     is loaded; its own taker fee is charged and credited back;
+///   * the maker at the SECOND level — BOB's fee is pending when the walk reaches it and is folded
+///     then; its own maker fee is credited to it while it is a party; the taker fee as above.
+///
+/// In each the admin's gross wallet (`W` + its silo) grows by exactly the fees the OTHERS paid, the
+/// fee total by every fee charged, and `Σ` over the parties plus the fund is conserved — all in
+/// `i128` / `u128`, past `u64::MAX`.
+#[test]
+fn a_fee_recipient_past_u64_is_credited_exactly_on_every_route() {
+    let start = i128::from(u64::MAX) - 1;
+    let gross = |ctx: &mut TestCtx, u: Address| {
+        storage::load_account(ctx, u).unwrap().perp_wallet_balance
+            + i128::from(position(ctx, u).margin)
+    };
+    let total = |ctx: &mut TestCtx| storage::load_market_fee_total(ctx, MARKET_ID).unwrap();
+    let money128 = |ctx: &mut TestCtx| {
+        PARTIES.map(|u| gross(ctx, u)).into_iter().sum::<i128>()
+            + i128::try_from(storage::load_insurance_fund(ctx).unwrap()).unwrap()
+    };
+    for side in [BUY, SELL] {
+        let lv = levels(side);
+        let n = [notional(lv[0], 1), notional(lv[1], 1)];
+        let f = fee(n[0] + n[1], 300);
+        let (c0, c1) = (fee(n[0], 100), fee(n[1], 200));
+        assert!(f > 0 && c0 > 0 && c1 > 0, "side {side}: fixture — every fee is positive");
+        // (route, the taker, the maker at level 1, what the admin nets)
+        for (route, taker, maker1, net) in [
+            ("bystander", ALICE, CAROL, f + c0 + c1),
+            ("taker", ADMIN, CAROL, c0 + c1),
+            ("level-1 maker", ALICE, ADMIN, f + c0),
+        ] {
+            let mut ctx = fresh();
+            let mut a = storage::load_account(&mut ctx, ADMIN).unwrap();
+            a.perp_wallet_balance = start;
+            storage::save_account(&mut ctx, ADMIN, a, AccountUpdateReason::Adjustment).unwrap();
+            set_fees(&mut ctx, taker, 0, 300);
+            set_maker(&mut ctx, BOB, 100);
+            set_maker(&mut ctx, maker1, 200);
+            rest(&mut ctx, BOB, 1 - side, lv[0], 1);
+            rest(&mut ctx, maker1, 1 - side, lv[1], 1);
+            let (a0, t0, m0) = (gross(&mut ctx, ADMIN), total(&mut ctx), money128(&mut ctx));
+
+            let trades = take(&mut ctx, taker, side, 2);
+            assert_eq!(
+                trades.iter().map(|t| (t.taker, t.maker)).collect::<Vec<_>>(),
+                vec![(taker, BOB), (taker, maker1)],
+                "side {side}, {route}"
+            );
+            let a1 = gross(&mut ctx, ADMIN);
+            assert_eq!(a1 - a0, i128::from(net), "side {side}, {route}: the admin's net, exactly");
+            assert!(a1 > i128::from(u64::MAX), "side {side}, {route}: past u64::MAX");
+            assert_eq!(
+                total(&mut ctx) - t0,
+                u128::from(f + c0 + c1),
+                "side {side}, {route}: the fee total grows by every fee charged"
+            );
+            assert_eq!(money128(&mut ctx), m0, "side {side}, {route}: conservation");
+        }
+    }
+}
+
 /// STP is by address only, so a master and its sub-account trade with each other normally. They
 /// share rates (push-down), and each fill's net protocol fee is `F − rebate ≥ 0` — exactly 0 at
 /// `|m| = t` on a fill whose two floors agree, which is the documented free-self-dealing edge.
