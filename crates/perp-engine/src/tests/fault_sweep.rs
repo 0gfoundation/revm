@@ -1082,8 +1082,10 @@ mod full {
 /// Every host read of the pinned scenarios' calls fails in turn (`fault::arm_read`): each must be
 /// `Err(Fatal)`, never a revert, a skip, a `Rejected` batch tag or a `TriggerRejected` (T4 P0:
 /// a node-local storage error must never become a deterministic-looking outcome on one node).
-/// The goldens every call, the fixture scenarios every `PERP_FAULT_SWEEP_STRIDE`-th; the real calls
-/// run un-armed, so each scenario still ends at its pins.
+/// The goldens every call, the fixture scenarios every `PERP_FAULT_SWEEP_STRIDE`-th, and the two
+/// standalone scenarios no fixture covers — the remaining signed selectors and the index-mode
+/// selectors (the only reader of the EWMA basis) — every call; the real calls run un-armed, so each
+/// scenario still ends at its pins.
 mod reads {
     use super::*;
 
@@ -1163,6 +1165,27 @@ mod reads {
         fixture_reads("cross_adl_window", fx::fixture_export_cross_adl_window, fixture_stride());
     }
 
+    /// The signed selectors no fixture sends ([`super::remaining_signed_selectors`]), every read of
+    /// every call failed in turn.
+    #[test]
+    fn remaining_signed_selectors() {
+        let s = super::remaining_signed_selectors_swept(Sweeping::start_reads(1));
+        report("reads remaining signed selectors", &s);
+        assert_read_covered("remaining signed selectors", &s);
+        assert_eq!((s.calls, s.swept), (7, 7));
+    }
+
+    /// `setBasisMode`, `updateIndexPriceFromBook` and the feed's handover on an EWMA-basis market
+    /// ([`super::index_mode_selectors`]) — the only scenario that reads the EWMA basis, the index
+    /// mode state and the ramp — every read of every call failed in turn.
+    #[test]
+    fn index_mode_selectors() {
+        let s = super::index_mode_selectors_swept(Sweeping::start_reads(1));
+        report("reads index mode selectors", &s);
+        assert_read_covered("index mode selectors", &s);
+        assert_eq!((s.calls, s.swept), (4, 4));
+    }
+
     /// The strided fixture scenarios with EVERY call read-swept (release CI, under
     /// `PERP_FAULT_SWEEP_FULL=1`, like `full::*`).
     mod full {
@@ -1219,6 +1242,20 @@ mod reads {
 /// next signed call's best-effort GC has a bucket to drop and faults land inside it too.
 #[test]
 fn remaining_signed_selectors() {
+    let s = remaining_signed_selectors_swept(Sweeping::start(1));
+    report("remaining signed selectors", &s);
+    assert_covered("remaining signed selectors", &s);
+    assert_eq!((s.calls, s.swept), (7, 7));
+    // Every one of the seven burned its signature before it could fail.
+    assert!(s.kept_burn >= 7, "{s:?}");
+    assert!(s.absorbed.signed_gc > 0, "no fault landed in the seen-bucket GC: {s:?}");
+    assert!(s.fatal_mid_batch > 0, "no Fatal landed inside a signed batch: {s:?}");
+    assert!(s.reject_mid_batch > 0, "no Reject reverted a signed batch whole: {s:?}");
+}
+
+/// The scenario of [`remaining_signed_selectors`] under `sweeping` (the write or the READ
+/// failpoint); returns its totals. The real calls run un-armed and must all succeed.
+fn remaining_signed_selectors_swept(sweeping: Sweeping) -> Stats {
     use super::undo_backstop::{item, world, ALICE, BOB, GAS, MARKET_ID, PRICE};
     use crate::account::signing::{put, write_signed_header};
     use crate::storage;
@@ -1241,7 +1278,6 @@ fn remaining_signed_selectors() {
     let chain = h.chain_id;
 
     let _tripwire = crate::trading::tests::lock_tripwire_counter();
-    let sweeping = Sweeping::start(1);
     // One transaction: swept on copies, then run for real (a relayer, not the signer, sends it).
     let send = |h: &mut InMemoryHost, input: &[u8]| -> PerpOutput {
         maybe_sweep(h, BOB, input, GAS);
@@ -1428,15 +1464,8 @@ fn remaining_signed_selectors() {
     );
 
     let s = sweeping.finish();
-    report("remaining signed selectors", &s);
-    assert_covered("remaining signed selectors", &s);
-    assert_eq!((s.calls, s.swept), (7, 7));
-    // Every one of the seven burned its signature before it could fail.
-    assert!(s.kept_burn >= 7, "{s:?}");
-    assert!(s.absorbed.signed_gc > 0, "no fault landed in the seen-bucket GC: {s:?}");
-    assert!(s.fatal_mid_batch > 0, "no Fatal landed inside a signed batch: {s:?}");
-    assert!(s.reject_mid_batch > 0, "no Reject reverted a signed batch whole: {s:?}");
     assert!(storage::load_position(&mut h, ALICE, MARKET_ID).unwrap().amount == 1);
+    s
 }
 
 // ── The admin index selectors the scenarios do not reach ─────────────────────────────────────
@@ -1448,6 +1477,15 @@ fn remaining_signed_selectors() {
 /// a switched market keeps must roll back with everything else.
 #[test]
 fn index_mode_selectors() {
+    let s = index_mode_selectors_swept(Sweeping::start(1));
+    report("index mode selectors", &s);
+    assert_covered("index mode selectors", &s);
+    assert_eq!((s.calls, s.swept), (4, 4));
+}
+
+/// The scenario of [`index_mode_selectors`] under `sweeping` (the write or the READ failpoint);
+/// returns its totals. `sweeping` starts before the feed's first price, which is not swept.
+fn index_mode_selectors_swept(sweeping: Sweeping) -> Stats {
     use super::undo_backstop::{world, ADMIN, GAS, MARKET_ID, PRICE};
     use crate::storage;
     use IPerpDex::*;
@@ -1478,7 +1516,6 @@ fn index_mode_selectors() {
     let first = external(&h, PRICE);
     send(&mut h, &first, false);
 
-    let sweeping = Sweeping::start(1);
     send(
         &mut h,
         &setBasisModeCall { marketId: MARKET_ID, mode: crate::types::BASIS_MODE_EWMA }.abi_encode(),
@@ -1492,13 +1529,11 @@ fn index_mode_selectors() {
     let back = external(&h, PRICE + 1_000);
     send(&mut h, &back, true);
     let s = sweeping.finish();
-    report("index mode selectors", &s);
-    assert_covered("index mode selectors", &s);
-    assert_eq!((s.calls, s.swept), (4, 4));
     let mode = storage::load_index_mode_state(&mut h, MARKET_ID).unwrap();
     assert!(!mode.from_book && mode.ramp_from != 0, "no ramp was anchored: {mode:?}");
     assert_eq!(
         storage::load_market_ref(&mut h, MARKET_ID).unwrap().unwrap().basis_mode,
         crate::types::BASIS_MODE_EWMA
     );
+    s
 }
