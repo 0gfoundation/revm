@@ -22,3 +22,7 @@ mod fixture_export;
 /// over a committed store.
 #[cfg(test)]
 pub(crate) mod tx_frame;
+
+/// `InMemoryHost`'s rollback: checkpoints and tx boundaries on every tier, like the journal.
+#[cfg(test)]
+mod undo_backstop;

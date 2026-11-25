@@ -3,8 +3,8 @@
 //! Everything the matching engine needs from its execution environment is behind
 //! [`PerpHost`]: the typed live store, the byte-tier off-trie overlay with committed
 //! fall-through, event emission, the block timestamp, the external (ERC20) balance
-//! bridge used by deposit/withdraw, a scoped EVM-side checkpoint for the liquidation
-//! sweep, and the commit-only write witness.
+//! bridge used by deposit/withdraw, scoped checkpoints that roll back perp writes on both tiers,
+//! logs and the external balances, and the write witnesses.
 //!
 //! Two host implementations ship here:
 //!
@@ -14,12 +14,13 @@
 //!   harness need no adapter;
 //! - [`InMemoryHost`] — a self-contained host (typed store + byte overlay + committed
 //!   map + log sink) for standalone use and perf benches, mirroring reth's
-//!   `canonical_perp` cold-read shape.
+//!   `canonical_perp` cold-read shape. It rolls back like the journal does
+//!   ([`MemCheckpoint`], [`InMemoryHost::commit_tx`], [`InMemoryHost::discard_tx`]).
 
 use std::sync::Arc;
 
 use context_interface::{
-    journaled_state::{JournalCheckpoint, PerpBlob, PerpDelta, PerpDeltaEntry},
+    journaled_state::{JournalCheckpoint, PerpBlob, PerpByteOverlay, PerpDelta},
     Block, Cfg, ContextTr, JournalTr,
 };
 use perp_core::{
@@ -34,7 +35,7 @@ use primitives::{Address, Log, B256, U256};
 /// Engine functions are generic over `H: PerpHost`; parameter names keep the historical
 /// `context` so the engine body reads unchanged.
 pub trait PerpHost {
-    /// Opaque token for the scoped EVM-side revert used by the liquidation sweep.
+    /// Opaque token of a scoped checkpoint ([`Self::checkpoint`]).
     type Checkpoint;
 
     /// The strongly-typed live store for hot namespaces (installed lazily on first touch).
@@ -88,25 +89,39 @@ pub trait PerpHost {
         value: U256,
     ) -> Result<(), PerpError>;
 
-    /// Scoped checkpoint for the liquidation sweep: balances EVM-side effects (logs,
-    /// warmed accounts) of a probed-then-skipped candidate. Perp writes are commit-only
-    /// and are NOT covered — the sweep only reverts candidates that made zero perp writes.
+    /// Opens a scoped checkpoint. Reverting to it ([`Self::checkpoint_revert`]) undoes every perp
+    /// write made since on BOTH tiers (typed store and byte overlay, sticky writes re-applied),
+    /// truncates the logs, and reverts the external side: the EVM journal for the blanket host
+    /// (ERC-20 slots, warmed accounts), the external balances for [`InMemoryHost`].
+    ///
+    /// Used by the liquidation sweep (one per candidate; a no-write candidate is reverted, a no-op
+    /// for perp state by construction). Checkpoints nest; each must be closed by exactly one
+    /// commit/revert, innermost first.
     fn checkpoint(&mut self) -> Self::Checkpoint;
-    /// Commits the innermost checkpoint.
+    /// Closes the innermost checkpoint, keeping its changes (an enclosing revert still undoes
+    /// them).
     fn checkpoint_commit(&mut self);
-    /// Reverts to `cp`.
+    /// Reverts to `cp` and closes it.
     fn checkpoint_revert(&mut self, cp: Self::Checkpoint);
 
-    /// Monotonic count of perp writes this transaction (typed store + byte overlay) —
-    /// the commit-only write witness used by the batch driver.
+    /// Count of perp writes (typed store + byte overlay) over the host's (journal's) life — the
+    /// write witness the call shell and the batch driver diff. Rollbacks never decrement it, and
+    /// sticky writes a rollback re-applies are not counted again. Monotonic except across a batch
+    /// working-set detach (its flush, or a rollback past its attach): diff it only within one
+    /// batch item, or across a whole call sampled before any revert.
     fn perp_write_count(&self) -> u64;
 
     /// Monotonic count of the sticky writes ([`Self::perp_store_sticky`]) among
     /// [`Self::perp_write_count`]'s. REQUIRED, like `perp_store_sticky`.
     fn perp_sticky_write_count(&self) -> u64;
 
-    /// Call-frame depth of the current execution. The entry shell rejects `> 1`
-    /// (EOA-only, commit-only #23): no enclosing frame may revert after a perp write.
+    /// Total length of the current transaction's perp undo logs (byte overlay + typed store): a
+    /// revert to a checkpoint opened at this length is a no-op for perp state. Asserts and perf
+    /// stats only.
+    fn perp_undo_len(&self) -> usize;
+
+    /// Call-frame depth of the current execution. The entry shell rejects `> 1` (EOA-direct calls
+    /// only): a contract-mediated call is refused before it can write.
     fn call_depth(&self) -> usize;
 }
 
@@ -211,6 +226,10 @@ impl<CTX: ContextTr> PerpHost for CTX {
         JournalTr::perp_sticky_write_count(self.journal_ref())
     }
 
+    fn perp_undo_len(&self) -> usize {
+        JournalTr::perp_undo_len(self.journal_ref())
+    }
+
     fn call_depth(&self) -> usize {
         self.journal_ref().depth()
     }
@@ -221,13 +240,25 @@ impl<CTX: ContextTr> PerpHost for CTX {
 /// Self-contained [`PerpHost`]: typed live store + byte overlay + committed cross-block
 /// map (bytes + decoded-Arc, mirroring reth's `canonical_perp`) + log sink. Intended for
 /// standalone engine use and perf benches; block boundaries are driven explicitly via
-/// [`InMemoryHost::end_block`].
-#[derive(Debug, Default)]
+/// [`InMemoryHost::end_block`], transaction boundaries via [`InMemoryHost::commit_tx`] /
+/// [`InMemoryHost::discard_tx`].
+///
+/// It rolls back like the journal: [`PerpHost::checkpoint`] returns a [`MemCheckpoint`] and a
+/// revert undoes the perp writes on both tiers, the logs and the external balances made since.
+/// One perp call is one transaction on chain, so a driver calls [`Self::commit_tx`] after every
+/// call; without it the undo logs only grow until [`Self::end_block`] (correct, just memory).
+///
+/// ⚠️ The fields are public for drivers and tests, but mutating `logs`, `balances`, `overlay` or
+/// `live` directly bypasses the undo logs: do it only at a transaction boundary (right after
+/// [`Self::commit_tx`] or on a fresh host), never while a checkpoint is open, and never shrink
+/// `logs` below the current transaction's start.
+#[derive(Debug, Default, Clone)]
 pub struct InMemoryHost {
     /// Hot typed state (what the journal would hold on-chain).
     pub live: TypedPerpStore,
-    /// In-block byte overlay for cold namespaces.
-    pub overlay: std::collections::HashMap<B256, Vec<u8>>,
+    /// In-block byte overlay for cold namespaces (the journal's own overlay type, so both roll
+    /// back identically).
+    pub overlay: PerpByteOverlay,
     /// Committed cross-block store: canonical bytes + optional decoded Arc.
     pub committed: std::collections::HashMap<B256, (Vec<u8>, Option<Arc<PerpBlob>>)>,
     /// External (ERC20) balances keyed by (token, owner).
@@ -238,10 +269,25 @@ pub struct InMemoryHost {
     pub now: u64,
     /// Chain id returned by [`PerpHost::chain_id`] — the domain a signed message is bound to.
     pub chain_id: u64,
-    /// Running perp-write witness (overlay writes; the typed store keeps its own count).
-    overlay_writes: u64,
-    /// The sticky writes among `overlay_writes`.
-    sticky_writes: u64,
+    /// Tx-scoped undo of [`PerpHost::set_external_balance`]: `(key, value before the write)`,
+    /// `None` = the key was absent.
+    balance_undo: Vec<((Address, Address), Option<U256>)>,
+    /// `logs.len()` at the last transaction boundary — what [`Self::discard_tx`] truncates to.
+    tx_log_start: usize,
+}
+
+/// [`InMemoryHost`]'s checkpoint token: the length of each of its undo logs (and of the log
+/// stream) when the checkpoint was opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemCheckpoint {
+    /// `logs.len()`.
+    pub logs: usize,
+    /// The byte overlay's undo position.
+    pub overlay_undo: usize,
+    /// The typed store's savepoint.
+    pub live_undo: usize,
+    /// The external-balance undo position.
+    pub balance_undo: usize,
 }
 
 impl InMemoryHost {
@@ -257,27 +303,59 @@ impl InMemoryHost {
         self
     }
 
-    /// Transaction boundary: one perp call is one transaction on chain, so a driver calls this
-    /// after every call, like the block executor's `commit_tx` after every tx.
+    /// Transaction boundary, like the journal's `commit_tx`: keeps every value and releases the
+    /// undo logs (byte overlay, typed store, external balances); the next transaction's logs start
+    /// here. One perp call is one transaction on chain, so a driver calls this after every call.
     ///
-    /// Releases the live store's tx-scoped undo log ([`TypedPerpStore::release_tx`]). The perf
-    /// drivers (`hl_replay`, `cross_bench`) call it inside their timed regions, so that release cost
-    /// is measured. (Nothing rolls this host back yet; a driver that never calls it only keeps the
-    /// log until [`Self::end_block`] replaces the store.)
+    /// The perf drivers (`hl_replay`, `cross_bench`) call it inside their timed regions: releasing
+    /// the snapshotted pre-images is work the undo log moved from write time to the tx end.
     #[inline]
     pub fn commit_tx(&mut self) {
+        self.overlay.release_tx();
         self.live.release_tx();
+        self.balance_undo.clear();
+        self.tx_log_start = self.logs.len();
     }
 
-    /// Ends the simulated block: harvests the net perp delta (typed-store dirty set +
-    /// byte overlay), merges it into the committed store, and resets the live store —
-    /// the same lifecycle the block executor drives on-chain. Returns the delta so the
-    /// caller can fold it into a chained commitment (`perp_core::compute_block_commitment`).
+    /// Discards the current transaction, like the journal's `discard_tx`: every perp write since
+    /// the last [`Self::commit_tx`] is undone (sticky writes included — only a discarded
+    /// transaction loses the signed-call replay burn), the external balances are restored, and the
+    /// transaction's logs are dropped. Idempotent.
+    pub fn discard_tx(&mut self) {
+        self.overlay.discard_tx();
+        self.live.rollback_to(0);
+        self.live.release_tx();
+        self.restore_balances(0);
+        self.logs.truncate(self.tx_log_start);
+        self.tx_log_start = self.logs.len();
+    }
+
+    /// Restores the external balances written at undo index `>= pos`, newest first.
+    fn restore_balances(&mut self, pos: usize) {
+        while self.balance_undo.len() > pos {
+            let (k, prev) = self.balance_undo.pop().expect("len > pos");
+            match prev {
+                Some(v) => {
+                    self.balances.insert(k, v);
+                }
+                None => {
+                    self.balances.remove(&k);
+                }
+            }
+        }
+    }
+
+    /// Ends the simulated block: closes the open transaction ([`Self::commit_tx`]), harvests the
+    /// net perp delta (typed-store dirty set + byte overlay), merges it into the committed store,
+    /// and resets the live store — the same lifecycle the block executor drives on-chain. Returns
+    /// the delta so the caller can fold it into a chained commitment
+    /// (`perp_core::compute_block_commitment`).
     pub fn end_block(&mut self) -> PerpDelta {
         use context_interface::journaled_state::PerpStore;
+        self.commit_tx();
         let mut delta = PerpStore::take_delta(&mut self.live);
-        for (k, v) in self.overlay.drain() {
-            delta.insert(k, PerpDeltaEntry { decoded: None, bytes: v });
+        for (k, e) in self.overlay.take_delta() {
+            delta.insert(k, e);
         }
         for (k, e) in &delta {
             if e.bytes.is_empty() {
@@ -292,8 +370,7 @@ impl InMemoryHost {
 }
 
 impl PerpHost for InMemoryHost {
-    /// Log-stream length: reverting truncates events emitted since the checkpoint.
-    type Checkpoint = usize;
+    type Checkpoint = MemCheckpoint;
 
     fn live(&mut self) -> &mut TypedPerpStore {
         &mut self.live
@@ -301,27 +378,23 @@ impl PerpHost for InMemoryHost {
 
     fn perp_load(&mut self, key: B256) -> Result<Vec<u8>, PerpError> {
         if let Some(v) = self.overlay.get(&key) {
-            return Ok(v.clone());
+            return Ok(v.to_vec());
         }
         Ok(self.committed.get(&key).map(|(b, _)| b.clone()).unwrap_or_default())
     }
 
     fn perp_store(&mut self, key: B256, value: Vec<u8>) {
-        self.overlay_writes += 1;
-        self.overlay.insert(key, value);
+        self.overlay.store(key, value);
     }
 
-    /// Nothing rolls this host's overlay back yet, so a sticky write is an overlay write that is
-    /// also counted as sticky.
     fn perp_store_sticky(&mut self, key: B256, value: Vec<u8>) {
-        self.sticky_writes += 1;
-        self.perp_store(key, value);
+        self.overlay.store_sticky(key, value);
     }
 
     fn perp_load_arc(&mut self, key: B256) -> Result<Option<Arc<PerpBlob>>, PerpError> {
         // Overlay precedence (trait contract): an in-block write makes the committed
         // decoded Arc stale for this key — the byte path serves the overlay value.
-        if self.overlay.contains_key(&key) {
+        if self.overlay.contains(&key) {
             return Ok(None);
         }
         Ok(self.committed.get(&key).and_then(|(_, d)| d.clone()))
@@ -350,27 +423,42 @@ impl PerpHost for InMemoryHost {
         owner: Address,
         value: U256,
     ) -> Result<(), PerpError> {
-        self.balances.insert((token, owner), value);
+        let k = (token, owner);
+        let prev = self.balances.insert(k, value);
+        self.balance_undo.push((k, prev));
         Ok(())
     }
 
-    fn checkpoint(&mut self) -> usize {
-        self.logs.len()
+    fn checkpoint(&mut self) -> MemCheckpoint {
+        MemCheckpoint {
+            logs: self.logs.len(),
+            overlay_undo: self.overlay.undo_len(),
+            live_undo: self.live.savepoint(),
+            balance_undo: self.balance_undo.len(),
+        }
     }
 
     fn checkpoint_commit(&mut self) {}
 
-    fn checkpoint_revert(&mut self, cp: usize) {
-        self.logs.truncate(cp);
+    fn checkpoint_revert(&mut self, cp: MemCheckpoint) {
+        self.logs.truncate(cp.logs);
+        self.restore_balances(cp.balance_undo);
+        // Undo, then re-apply the sticky writes made since `cp` (the replay burn survives).
+        self.overlay.rollback_to(cp.overlay_undo);
+        self.live.rollback_to(cp.live_undo);
     }
 
     fn perp_write_count(&self) -> u64 {
         use context_interface::journaled_state::PerpStore;
-        self.overlay_writes + self.live.write_count()
+        self.overlay.write_count() + self.live.write_count()
     }
 
     fn perp_sticky_write_count(&self) -> u64 {
-        self.sticky_writes
+        self.overlay.sticky_write_count()
+    }
+
+    fn perp_undo_len(&self) -> usize {
+        self.overlay.undo_len() + self.live.undo_len()
     }
 
     fn call_depth(&self) -> usize {

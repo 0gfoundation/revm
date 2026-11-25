@@ -376,7 +376,7 @@ impl Counting<'_> {
 }
 
 impl PerpHost for Counting<'_> {
-    type Checkpoint = usize;
+    type Checkpoint = <InMemoryHost as PerpHost>::Checkpoint;
 
     fn live(&mut self) -> &mut TypedPerpStore {
         self.inner.live()
@@ -425,7 +425,7 @@ impl PerpHost for Counting<'_> {
         self.inner.set_external_balance(token, owner, value)
     }
 
-    fn checkpoint(&mut self) -> usize {
+    fn checkpoint(&mut self) -> Self::Checkpoint {
         self.inner.checkpoint()
     }
 
@@ -433,7 +433,7 @@ impl PerpHost for Counting<'_> {
         self.inner.checkpoint_commit()
     }
 
-    fn checkpoint_revert(&mut self, cp: usize) {
+    fn checkpoint_revert(&mut self, cp: Self::Checkpoint) {
         self.inner.checkpoint_revert(cp)
     }
 
@@ -443,6 +443,10 @@ impl PerpHost for Counting<'_> {
 
     fn perp_sticky_write_count(&self) -> u64 {
         self.inner.perp_sticky_write_count()
+    }
+
+    fn perp_undo_len(&self) -> usize {
+        self.inner.perp_undo_len()
     }
 
     fn call_depth(&self) -> usize {

@@ -35,7 +35,7 @@ pub mod storage;
 pub mod trading;
 
 pub use call::{run_perp_dex_call, PerpOutput};
-pub use host::{InMemoryHost, PerpHost};
+pub use host::{InMemoryHost, MemCheckpoint, PerpHost};
 pub use perp_core::PerpError;
 
 // The state core, re-exported at the historical module paths so engine-internal

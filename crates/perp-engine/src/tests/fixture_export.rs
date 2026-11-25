@@ -323,6 +323,9 @@ impl Recorder {
         let held = self.h.external_balance(USDC_ADDRESS, a).unwrap();
         let v = held + U256::from(amount);
         self.h.set_external_balance(USDC_ADDRESS, a, v).unwrap();
+        // Genesis is its own transaction: nothing after it can roll the mint back (a sweep's
+        // `discard_tx` on the first call's trial must stop here).
+        self.h.commit_tx();
         match self.genesis.iter_mut().find(|(x, _)| *x == a) {
             Some(e) => e.1 = v,
             None => self.genesis.push((a, v)),
@@ -335,7 +338,9 @@ impl Recorder {
         let n = self.h.logs.len();
         let out = run_perp_dex_call(input, GAS, from, U256::ZERO, false, &mut self.h)
             .unwrap_or_else(|e| panic!("hard failure (not a revert) from {from}: {e:?}"));
+        // The receipt's logs, then the transaction boundary (one call is one transaction).
         let logs = self.h.logs.split_off(n);
+        self.h.commit_tx();
         let (revert, logs) = if out.reverted {
             // A reverted frame keeps no logs on chain. The engine emits none before a reject
             // (validate-then-apply), which this pins.
