@@ -303,8 +303,8 @@ fn isolated_adl_price(
     //     one whose funding debt (a negative `margin`) lifted `p_b` past an entry near `maxPrice` —
     //     on a position at the Q7 edge, past every price its value can be computed at once that
     //     debt takes `|vQuote + margin|` past `i64`: `calc_bankruptcy_price` answers `u64::MAX`
-    //     (review 2026-11-21; its `Err` was the sweep's panic and a `liquidate()` write-then-
-    //     revert), always above `maxPrice` — the Q7 bound holds every open position's value there
+    //     (review 2026-11-21; its `Err` was then the sweep's panic — today a skipped, quarantined
+    //     candidate — and a `liquidate()` write-then-revert), always above `maxPrice` — the Q7 bound holds every open position's value there
     //     in `i64`;
     //   * ANY residual, long or short, while the stored mark sits above a `maxPrice` an
     //     `updateMarket` has just lowered (the mark moves only on the next `updateIndexPrice`;
@@ -650,7 +650,8 @@ fn run_adl_fills<H: PerpHost>(
         //
         // The ranking put such a holder in the fallback tier (its effective margin is unknown), but
         // filling it settles that funding first, and an `Err` from the settle here comes after the
-        // writes of every earlier fill of this ADL — inside the sweep, a halt on every tick. So the
+        // writes of every earlier fill of this ADL — inside the sweep, the candidate's skip and
+        // quarantine (T4; before T4 a halt on every tick). So the
         // settle's own arithmetic runs first, pure (`funding::funding_settlement_fits`): the same
         // `pending_funding_payment` and the same `checked_add` onto the silo (ISOLATED). The cross
         // wallet landing and the group header (`cw + Σ pos.margin`) are `i128` and total, so a
@@ -1076,7 +1077,8 @@ fn adl_fill(
     let floor = take.saturating_sub(4); // try take, take-1, .., take-4 (dust is <=1-2)
     let mut t = take;
     while t > 0 && t > floor {
-        // TOTAL (J4): this runs inside the liquidation sweep, which panics on an `Err`. A trial
+        // TOTAL (J4): this runs inside the liquidation sweep, where an `Err` after the candidate's
+        // writes skips and quarantines it (T4; it was the sweep's panic). A trial
         // whose arithmetic does not fit — the fill's value, or either leg's settlement — is a
         // trial that cannot fill (`None`: the caller moves on to the next candidate); nothing has
         // been written, both legs are clones.

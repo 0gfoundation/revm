@@ -1276,9 +1276,10 @@ pub fn save_position<H: PerpHost>(
     // (`margin::view::cross_fold`), which ignores it.
     //
     // A `debug_assert`, not an `[INVARIANT]` reject: this door is reached from the liquidation
-    // sweep (every close leg and ADL fill writes through here), and the sweep PANICS on any `Err`
-    // from `liquidate_position` — a release-mode reject here would turn a reporting invariant into
-    // a node halt. Total: `effective_margin_type` has no error path.
+    // sweep (every close leg and ADL fill writes through here), where an `Err` after writes is the
+    // candidate's skip and QUARANTINE (T4) — a release-mode reject here would turn a reporting
+    // invariant into a permanently unliquidatable position. It stays a `debug_assert`, so a
+    // reporting invariant never becomes a skip. Total: `effective_margin_type` has no error path.
     debug_assert!(
         crate::margin::margin_type::effective_margin_type(pos) != crate::types::MarginType::Crossed
             || pos.margin == 0,
@@ -1391,10 +1392,12 @@ pub fn save_position<H: PerpHost>(
     // into the SAME account mutation as the margin aggregate, so an open or close whose margin
     // also moved still costs one account write.
     //
-    // SATURATING, not checked: this door is reached from the liquidation sweep, which panics on
-    // any `Err`. The count is bounded by `MAX_USER_MARKETS` (16) — a non-zero position keeps its
-    // market in the per-user index — so neither end is reachable; the `debug_assert`s say so, and
-    // `margin::view::index_account_scalars` re-walks the index against the stored count.
+    // SATURATING, not checked: this door is reached from the liquidation sweep, where an `Err`
+    // after writes is the candidate's skip and quarantine (T4). It stays total, so a reporting
+    // invariant never becomes a skip. The count is bounded by `MAX_USER_MARKETS` (16) — a non-zero
+    // position keeps its market in the per-user index — so neither end is reachable; the
+    // `debug_assert`s say so, and `margin::view::index_account_scalars` re-walks the index against
+    // the stored count.
     //
     // ── …and the closes the end of the call must SETTLE (cross P3) ─────────────────────────────
     //
@@ -1427,8 +1430,9 @@ pub fn save_position<H: PerpHost>(
         // In `i128`, and TOTAL: two `i64` margins differ by < 2^64, and the stored `Σ` is `i128`
         // with `|Σ| < 2^68` (≤ `MAX_USER_MARKETS` positions of `i64` margin), so neither the delta
         // nor the new aggregate can overflow. This door is reached after the registry, cross-leg,
-        // position and index writes above — and from the liquidation sweep, which panics on any
-        // `Err` — so an overflow check here would be an `Err` after writes; there is none.
+        // position and index writes above — and from the liquidation sweep, where an `Err` after
+        // writes is the candidate's skip and quarantine (T4) — so an overflow check here would be
+        // an `Err` after writes; there is none.
         let delta = i128::from(pos.margin) - i128::from(old_margin);
         let closed_crossed = count_delta == -1
             && crate::margin::margin_type::effective_margin_type(pos)

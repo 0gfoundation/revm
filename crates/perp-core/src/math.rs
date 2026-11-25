@@ -1148,7 +1148,8 @@ pub fn calc_entry_price(
 /// fill anyway (`perp_engine::risk::adl`).
 ///
 /// Totality matters because the callers sit on the liquidation path, where an `Err` is a stuck
-/// position at best and, inside the oracle's sweep, a panic. ADL reaches the short's 0 and the
+/// position at best and, inside the oracle's sweep, a skipped and QUARANTINED candidate (T4; a
+/// panic before). ADL reaches the short's 0 and the
 /// long's `u64::MAX` (on its insolvent branch a long's credit is below `−notional(mark) ≤ 0`, so
 /// never the long's 0); the cross MM-share price takes the `u64::MAX` as the bound a long's target
 /// points at, as it does a target past `i64`. Past the listable sums nothing saturates: the
@@ -1729,7 +1730,8 @@ mod bankruptcy_price_tests {
     //
     // Funding lands on `margin` whole and may drive it below zero (the engine's `funding`
     // module). These pin `calc_bankruptcy_price` on that domain: TOTAL (never an `Err` — its
-    // callers are the liquidation path and the oracle sweep, where an `Err` is a panic), and still
+    // callers are the liquidation path and the oracle sweep, where an `Err` is a skipped and
+    // quarantined candidate — T4; a panic before), and still
     // tight wherever a non-negative bankruptcy price exists. Market: `bd = 0`, `pd = 2`, so
     // `calc_value(p, q) = p · q · 1e4` exactly.
 

@@ -39,6 +39,33 @@
 //! [`MAX_PRECHECK_SKIP_EVENTS_PER_SWEEP`] of those emit an event per sweep call. See
 //! `risk::liquidation::run_liquidation_sweep`.
 //!
+//! # Trigger fires and out-of-band expiries
+//!
+//! A trigger fire's ITEM is its placement and re-arm (`trading::algo::fire`), after the retirement
+//! writes and `AlgoOrderTriggered`. A `Reject` after the placement started writing is rolled back
+//! and SPENDS the trigger: `AlgoOrderCancelled(TriggerFaulted = 12)`, then `SweepItemSkipped`
+//! (kind 2) with the text; a write-clean refusal is the trigger's ordinary outcome
+//! (`TriggerRejected`, 10) and no skip. An out-of-band expiry's item is one stranded order
+//! (`risk::band_expiry`): a faulted one is rolled back and LEFT RESTING (kind 3), retried every
+//! pass; skips cost no expiry budget but at most `EXPIRY_SKIPS_PER_SIDE` (4) per side and pass,
+//! and a pass that only skipped reports no deferred work. Neither kind quarantines anything.
+//!
+//! # Known whole-tick failure modes (amendment A11)
+//!
+//! Only ITEMS are skipped. A fault in SHARED structure, outside every item, still fails the whole
+//! system transaction — deterministically, on every tick, freezing that market's price feed until a
+//! release fixes it (a leg-level backstop is a T4.1 candidate):
+//!
+//! * the trigger index: its price lists and levels, and a fixed trigger's own record not decoding
+//!   (`load_order` in `run_trigger_sweep`, before the item), with the stale-entry cleanup;
+//! * a fire's own pre-item reads and retirement writes (the position, the capacity walk, the index
+//!   removal, the user's conditional list);
+//! * the trailing structure: `on_mark`'s fold, the fire walk's directory, queues, links, unlink and
+//!   meta, and the activation walk ("pending id without order" included);
+//! * the out-of-band expiry's price indexes and level FIFOs (one order's own record not decoding
+//!   IS that order's skip);
+//! * the liquidation registry itself, and the `deferred_work` write.
+//!
 //! # In the engine's own tests: STRICT
 //!
 //! Under `cfg(test)` [`record_sweep_skip`] PANICS unless the thread holds [`allow_sweep_skip`] —

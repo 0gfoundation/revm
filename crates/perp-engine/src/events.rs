@@ -94,8 +94,9 @@ pub(crate) fn emit_position_changed<H: PerpHost>(
 /// its own path: the taker's row follows the wallet debit, the match flush interleaves the makers'
 /// rows with their order saves and deletes, the margin paths' and ADL's rows follow their position
 /// saves. An `Err` there would be a write-then-revert in a user's call (a validate-then-apply
-/// violation the undo backstop rolls back), and the liquidation sweep's mid-apply panic inside an
-/// oracle update. The `10^sum`-scaled numerators
+/// violation the undo backstop rolls back), and inside an oracle update's liquidation sweep the
+/// candidate's skip and quarantine (T4; the sweep's mid-apply panic before). The `10^sum`-scaled
+/// numerators
 /// cannot be what fails: `addMarket` bounds the decimals sum at 18
 /// (`math::MAX_MARKET_DECIMALS_SUM`), where the entry-price numerator fits for every `i64`
 /// `vQuote` and the mark valuation's overflows only past `i64`, which the Q7 size bound keeps a
@@ -205,10 +206,13 @@ pub(crate) fn emit_position_changed_at_mark<H: PerpHost>(
 // The call shell's undo backstop reverts the WHOLE call on failure and then resets this state
 // (`reset_log_group_guard`), so nothing of a failed call carries into the next one. And a
 // system-tx sweep reverts ONE faulted item under its own checkpoint (T4 — a liquidation candidate,
-// `risk::run_liquidation_sweep`; healthy candidates open no checkpoint at all), after which
+// `risk::run_liquidation_sweep`, where healthy candidates open no checkpoint at all; a trigger
+// fire's placement, `trading::algo::fire`; an out-of-band expiry, `risk::band_expiry`), after which
 // execution continues: the truncated range may well have opened a group, but the very next log is
-// the skip's own PerpDEX row (`SweepItemSkipped`), which closes any open group, so the stale state
-// can only make the guard more permissive, never fail it. Belt-and-braces,
+// a PerpDEX row of the skip itself — `SweepItemSkipped`, or for a fire `AlgoOrderCancelled(12)`
+// right before it — which closes any open group, so the stale state can only make the guard more
+// permissive, never fail it. (A fire's WRITE-CLEAN refusal is reverted too, but it is log-clean:
+// nothing was truncated.) Belt-and-braces,
 // `storage::begin_perp_call` resets the state, so no group can ever span two calls; that is
 // strictly STRICTER (a call whose first `PositionChanged` is an orphan still fails).
 //

@@ -804,8 +804,9 @@ pub fn cross_leg(
 /// the per-user market index, in ONE walk. It was the form the liquidation sweep and ADL called
 /// (cross P3); since P4 they read the health terms they need (`E`, `Σ_C MM`, per-leg `uPnL` /
 /// `MM` / `PF`) from [`cross_health`] instead — no walk — and THIS walk is what every
-/// `cross_health` result is re-derived by in `debug_assertions` builds. The policy is the sweep's,
-/// which PANICS on any `Err` from `liquidate_position`, so:
+/// `cross_health` result is re-derived by in `debug_assertions` builds. The policy is the sweep's
+/// — where an `Err` after a candidate's writes skips and QUARANTINES it (T4; it used to panic the
+/// node), so a reporting fold must never be the source of one:
 ///
 /// * accumulation is in `i128` and never narrowed;
 /// * a market id in the index that names no market contributes NOTHING (and `debug_assert`s — it
@@ -2418,7 +2419,8 @@ pub struct AccountWalletBalances {
 ///
 /// TOTAL: no `Result`. Every one of its callers publishes from a path that has already written
 /// (a maker mid-match, a funding settle, an ADL loser), so a header that could fail would be an
-/// `Err` after writes — on the liquidation sweep, a node panic.
+/// `Err` after writes — on the liquidation sweep, a skipped and quarantined candidate (T4; a node
+/// panic before it).
 pub(crate) fn wallet_balances_from_parts(
     account: &crate::types::UserAccount,
     other_market_position_margin: i128,

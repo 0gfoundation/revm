@@ -406,11 +406,13 @@ impl TakerSettlement {
         //   (`FillsGate::CrossWalletReduce`);
         // * a pure reduce that draws nothing (`total_required == 0`) passes B1 at any `A`.
         // The second is EVERY liquidation close (the taker fee is waived and a close moves no silo
-        // cash), and the liquidation sweep PANICS on any `Err` from `liquidate_position`. This fold
-        // is the CHECKED one — a cross leg whose arithmetic leaves the representable range (a
-        // pending funding payment past `i64`, say) is an `Err` here — so walking it on a mixed
-        // account's isolated liquidation close would hand a cross leg's arithmetic a way to panic
-        // the node, for a number the close does not use. Skipped, the close reads no other market.
+        // cash), and inside the liquidation sweep an `Err` after the candidate's writes skips and
+        // QUARANTINES it (T4; it used to panic the node). This fold is the CHECKED one — a cross
+        // leg whose arithmetic leaves the representable range (a pending funding payment past
+        // `i64`, say) is an `Err` here — so walking it on a mixed account's isolated liquidation
+        // close would hand a cross leg's arithmetic a way to make an isolated position
+        // unliquidatable, for a number the close does not use. Skipped, the close reads no other
+        // market.
         let fold = if core.opens || (core.total_required != 0 && !core.cross) {
             Some(crate::margin::view::cross_fold_checked(
                 context,
@@ -1291,7 +1293,8 @@ impl MatchRegistry {
     /// The walk settles a MAKER's funding in passing, on someone else's call, and an `Err` from it
     /// failed the whole match: every taker reaching the order reverted, and a liquidation's book
     /// leg reaching it — after that liquidation's first writes — halted the sweep on every tick and
-    /// drain (second-round review, q7-funding-1; the same holder was already passed over as an ADL
+    /// drain (today: skipped and quarantined every candidate that reached it, T4) (second-round
+    /// review, q7-funding-1; the same holder was already passed over as an ADL
     /// winner). So a maker joins through `compute_funding_settlement_unless_faulted`: when the
     /// settle's arithmetic faults (the payment, or an ISOLATED silo it cannot land in; the cross
     /// wallet and the header are `i128` and total), it joins
@@ -1848,7 +1851,7 @@ pub(super) fn settle_maker_fill_registry<H: PerpHost>(
     }
     // A maker whose pending funding the walk could not settle (`get_or_load`) is refused like a
     // K9 maker: its fill cannot be settled on a position whose funding is not, and an `Err` here
-    // would fail the match (a liquidation's book leg: halt the sweep).
+    // would fail the match (a liquidation's book leg: the candidate's skip and quarantine, T4).
     if w.funding_unsettled {
         return Ok(MakerFillOutcome::Rejected {
             reason: crate::types::CancelReason::MakerInsolvent,
@@ -2232,7 +2235,8 @@ fn finalize_core(
     // The market's position-size bound (Q7, `math::position_fits_market`): an open may not leave a
     // position worth more than `i64::MAX` quote units at `max(maxPrice, mark)`. Every later
     // valuation of it — at a mark that rises to `maxPrice`, or a liquidation's close through the
-    // book in one pass — then fits the arithmetic the sweep would otherwise halt on. Both margin
+    // book in one pass — then fits the arithmetic the sweep would otherwise fault on (a skipped,
+    // quarantined candidate since T4; a halt before). Both margin
     // types: it is a bound on representability, not on margin. Ahead of K9 and the tier guard,
     // which value the position at the mark and would only fault on it. Pre-write.
     if opening_qty > 0 && !crate::math::position_fits_market(market, mark_price, pos.amount) {
@@ -2379,7 +2383,8 @@ pub(super) fn settle_maker_fill_core(
     // exactly like K9 does (`RejectedInsolvent` → the order is cancelled `MakerInsolvent`, reason 2,
     // and the walk goes on). It used to be a `?`, which failed the WHOLE match: every taker
     // reaching the order reverted, and a liquidation's book leg reaching it halted the sweep on
-    // every tick (second-round review, bound-k9-1 / bound-vquote-2). The position bound keeps the
+    // every tick (second-round review, bound-k9-1 / bound-vquote-2; under T4 it would skip and
+    // quarantine every candidate reaching it instead). The position bound keeps the
     // NOTIONAL representable, but not the margin (added margin, a funding credit) nor the entry
     // basis (a position opened at a `maxPrice` an `updateMarket` has since lowered). An
     // `[INVARIANT]` (and any non-`Reject`) still propagates: it is a bug, not this maker's state.
@@ -2548,7 +2553,8 @@ pub(super) fn settle_maker_fill_core(
 
     // The market's position-size bound (Q7) — the maker-side twin of the taker's in
     // `finalize_core`. Refused like a K9 or tier refusal, not an `Err`: an `Err` here would fail the
-    // whole match, and inside a liquidation's book leg it would halt the sweep. Ahead of K9 and
+    // whole match, and inside a liquidation's book leg it would skip and quarantine the candidate
+    // (T4). Ahead of K9 and
     // the tier guard, which value the trial position at the mark (they are `trial!`-wrapped too,
     // but a position past the bound is refused here for what it is).
     if fill.opening_qty > 0
@@ -3228,7 +3234,8 @@ pub(crate) fn apply_position_fill(
         // that still reads as a lifetime total and silently is not. Refusing is what this used to
         // do (an `i64` `checked_add`), but this line runs AFTER the close's other writes, on the
         // liquidation sweep among other paths, so the refusal was an `Err` after writes and, in
-        // the sweep, a node halt (overflow rule 2026-11-24: an overflow may only fail its own tx).
+        // the sweep, a node halt (overflow rule 2026-11-24: an overflow may only fail its own tx;
+        // under T4 it would be the candidate's skip and quarantine).
         // It needed `±9.2e18` quote micro-units (≈ ±9.2e12 USDC of NET realised PnL on ONE market
         // for ONE user) to trip. In `i128` it cannot overflow: each term is one closing leg's
         // `i64` `realized_pnl`, so `2^127` needs about `2^63` closes.
@@ -3842,7 +3849,8 @@ mod isolated_margin_tests {
 
     /// The lifetime `cr` accumulates EXACTLY past `i64` in both directions. It used to be an
     /// `i64` `checked_add` refusing with "settlement: cumulative realized PnL overflow", after
-    /// the close's other writes (on the liquidation sweep among other paths, a node halt).
+    /// the close's other writes (on the liquidation sweep among other paths, a node halt before
+    /// T4, a skipped and quarantined candidate after it).
     #[test]
     fn the_cumulative_realized_pnl_accumulates_exactly_past_i64() {
         // A profitable close from `cr = i64::MAX − 50`.

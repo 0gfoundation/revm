@@ -243,7 +243,8 @@ impl CrossLegs {
 
     /// Sets (`Some`) or removes (`None`) the entry of `market_id`, keeping the list sorted with at
     /// most one entry per market. Total — it is reached from `storage::save_position`, which the
-    /// liquidation sweep reaches (and the sweep panics on any `Err`). The list cannot outgrow
+    /// liquidation sweep reaches (where an `Err` skips and quarantines the candidate, T4; it used
+    /// to panic the node). The list cannot outgrow
     /// [`MAX_USER_MARKETS`] — every entry is a non-zero position whose market the per-user index
     /// holds — and a `debug_assert` says so.
     pub fn set(&mut self, market_id: u64, leg: Option<CrossLegState>) {

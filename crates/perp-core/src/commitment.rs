@@ -532,6 +532,23 @@ use primitives::{B256, U256};
 // through the whole series (umi 4728248d..ae934895). Only this byte moves them: isolated pin
 // re-pinned 0x1cfcca6b…463f → 0x82701ef4…54e9, CROSS pin 0x60470df0…4b3f → 0xa2f30bae…88eb.
 // BusinessSnapshot and CrossSnapshot UNCHANGED. CHAIN change: a coordinated wipe on deploy.
+// T4 — one faulted item never fails a system transaction (owner decisions 2026-11-25). Same
+// VERSION: T1, T3 and T4 ship as one release, and none of them was ever deployed.
+//   * LAYOUT: `PerpPosition` gains "lq" (`liq_quarantined`), serialized LAST and skipped while
+//     false, so every blob without the flag encodes byte-identically (a 12-element array; 13 with
+//     "lq" = true); `UserAccount` `liq_flags` gains bit 1 (`LIQ_FLAG_QUARANTINED`) in the byte it
+//     already encodes.
+//   * EXECUTION: a storage-layer error is `Fatal` — never a revert, a skip or a per-item
+//     `Rejected`; a batch item that fails after it started writing reverts the WHOLE transaction
+//     (`batch item {k}: …`, batch tags 3/4 retired); a liquidation candidate, a trigger fire or an
+//     out-of-band expiry that faults is rolled back by its own checkpoint and SKIPPED
+//     (`SweepItemSkipped`; a faulted fire also spends its trigger, `AlgoOrderCancelled` reason 12
+//     `TriggerFaulted`); a candidate that faulted after its checkpoint opened is QUARANTINED —
+//     no sweep, `liquidate()` or ADL ranking touches it and it trades reduce-only until what it
+//     protects closes (at most 4 per sweep); ADL passes over quarantined and undecodable holders.
+// None of it moves a value either golden or the 8 harness fixtures write — VERIFIED: both pins
+// (0x82701ef4…54e9, 0xa2f30bae…88eb), BusinessSnapshot, CrossSnapshot and the fixture export are
+// unchanged. No re-pin.
 pub const BLOCK_COMMITMENT_VERSION: u8 = 40;
 
 /// Computes the per-BLOCK off-trie commitment over the block's NET delta (catalog #16d).

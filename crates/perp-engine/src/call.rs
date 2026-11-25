@@ -623,8 +623,10 @@ pub fn run_perp_dex_call<H: PerpHost>(
     //
     // Below it, a SYSTEM transaction's sweeps catch a faulted ITEM themselves (T4,
     // `crate::sweep_skip`): the item's own checkpoint rolls it back and the loop skips it, so one
-    // bad liquidation candidate never reaches this backstop and the tick stands. A `Fatal` is
-    // caught by neither.
+    // bad liquidation candidate, trigger fire or out-of-band expiry never reaches this backstop
+    // and the tick stands. A `Fatal` is caught by neither. (Structural faults — a corrupt index,
+    // trailing structure, level FIFO or registry — are outside every item and still come here:
+    // amendment A11.)
     //
     // Taken before `begin_perp_call`, the call's first touch of the live store: a store installed
     // by this call is covered too (it starts with an empty undo log; see the journal's

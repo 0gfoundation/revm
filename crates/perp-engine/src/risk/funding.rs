@@ -265,7 +265,7 @@ pub(crate) fn compute_funding_settlement_unless_faulted<H: PerpHost>(
 /// The cross WALLET landing and the group HEADER (`cw + Σ pos.margin`) are no part of it any more:
 /// both are `i128` and total, so a holder whose total balance sits near `i64::MAX` is settled like
 /// any other (it used to be passed over — and before that, to halt the sweep through the header
-/// alone).
+/// alone; under T4 a fault there would skip and quarantine the candidate instead).
 pub(crate) fn funding_settlement_fits(
     index: i128,
     pos: &PerpPosition,

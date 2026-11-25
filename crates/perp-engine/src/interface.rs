@@ -736,8 +736,8 @@ sol! {
         /// int128 / uint128 scaled by `10^(baseDecimals + priceDecimals)`; at 18 none of those can
         /// overflow before its result leaves int64 / uint64, while from 20 they overflow on
         /// positions the size bound admits — after the call's writes, as a reverted call that
-        /// changed state, or as a halt of the oracle's liquidation sweep. Both are fixed for the
-        /// market's lifetime.
+        /// changed state, or, in the oracle's liquidation sweep, as a skipped and quarantined
+        /// candidate (`SweepItemSkipped`). Both are fixed for the market's lifetime.
         function addMarket(uint64 marketId, uint32 baseDecimals, uint32 priceDecimals, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps, uint64 initialMarkPrice, uint32 priceBandBps) external;
         /// Update mutable market parameters (tick/step/quantity/price limits, active flag, and funding config).
         /// `active = false` refuses every new order; conditional orders then neither fire nor
@@ -842,7 +842,9 @@ sol! {
         /// `maxQuantity` tranche — see `placeAlgoOrder`), i.e. call again. A keeper can loop on
         /// this without re-reading state; at a fixed mark the loop ends, since every re-arm closed
         /// `maxQuantity` or consumed 64 resting orders, and every maker-capped close 128 (and
-        /// closed at least one lot).
+        /// closed at least one lot). An item SKIPPED for an engine fault (`SweepItemSkipped`, T4)
+        /// is never deferred work: a drain would only meet the same fault (a skipped fire is spent,
+        /// a skipped expiry or liquidation candidate is retried by the next tick).
         ///
         /// # Cost
         ///

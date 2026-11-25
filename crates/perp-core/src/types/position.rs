@@ -385,7 +385,8 @@ impl MarginType {
     /// implementation of the gate. ISOLATED whenever `cross_enabled` is false.
     ///
     /// TOTAL, on purpose: it sits under views, events and (from P2) the liquidation sweep, whose
-    /// error paths must not exist (the sweep panics on any `Err`). A stored byte other than 0/1
+    /// error paths must not exist (an `Err` there skips and QUARANTINES the candidate, T4; it used
+    /// to panic the node). A stored byte other than 0/1
     /// cannot be written — `setMarginType` validates through [`Self::from_code`] and is the only
     /// writer — and if one appeared anyway it reads as ISOLATED, the mode that keeps a position
     /// off the shared wallet.
