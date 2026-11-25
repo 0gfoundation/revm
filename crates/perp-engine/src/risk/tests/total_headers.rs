@@ -6,7 +6,9 @@
 //! * **probe A** — an isolated long at the balance brim, owed funding, liquidated by the oracle
 //!   sweep: the funding settle's `i64` header `Err`ed inside the sweep, which panics on any `Err`;
 //! * **the drain leak** — `transferToPerp` beside a silo: the credit fit the wallet, the end-of-call
-//!   `W + Σ` fold did not, so the call reverted with its writes already landed;
+//!   `W + Σ` fold did not, so the call reverted with its writes already landed — and, through the
+//!   call shell, the custody theft that poisoned account enabled (a reverted `deposit` whose spot
+//!   credit stayed while its ERC-20 legs rolled back, then `withdraw`);
 //! * **the `Σ` mint** — `addPositionMargin` with `Σ` near `i64::MAX`: `save_position`'s `Σ` add
 //!   failed after the position write;
 //! * **the fee sink** — the fee recipient near `i64::MAX`: its credit refused every fee-bearing
@@ -143,6 +145,143 @@ fn a_transfer_beside_a_silo_past_the_header_brim_is_published_and_conserved() {
     assert_eq!(money(&mut ctx, ALICE), total, "and back, conserved");
     let spot: U256 = storage::load_account(&mut ctx, ALICE).unwrap().usdc_balance.into();
     assert_eq!(spot, U256::from(SPOT));
+}
+
+/// The `Error(string)` reason of a shell output that reverted.
+fn revert_reason(out: &crate::PerpOutput) -> String {
+    assert!(out.reverted, "the call did not revert");
+    let b = &out.bytes;
+    assert_eq!(&b[..4], &[0x08, 0xc3, 0x79, 0xa0], "Error(string) selector");
+    let len = U256::from_be_slice(&b[36..68]).to::<usize>();
+    String::from_utf8(b[68..68 + len].to_vec()).unwrap()
+}
+
+/// **The drain-leak custody chain, end to end through the call shell.** The release probe behind
+/// T1 stole custody with legal calls only: an account at the spot cap moved into its wallet, with
+/// an ISOLATED silo beside it, so `W + Σ = i64::MAX`; then
+///  1. `transferToPerp(m)` — the credit fits the wallet's own ceiling, the end-of-call `W + Σ`
+///     drain did not fit `i64`: a REVERTED receipt over writes that stayed (`W = i64::MAX`);
+///  2. `deposit(X)` on that poisoned account — reverted too, so its two ERC-20 legs rolled back
+///     with the EVM frame, while the off-trie spot credit `+X` stayed;
+///  3. `transferFromPerp(m)` un-poisoned it, and `withdraw(X)` paid `X` out of custody for free.
+///
+/// Every step now SUCCEEDS (or, past a ceiling, is refused before it writes anything), so the
+/// ERC-20 legs and the perp ledger always move together. Asserted at every step: the DEX's ERC-20
+/// custody equals ALICE's claims `spot + W + Σ` to the unit (she is the only depositor), and her
+/// ERC-20 balance plus the custody is the supply. No call here may revert except the three
+/// refusals, each write-free; in a debug build a revert over writes would trip the shell's
+/// commit-only `debug_assert!`.
+#[test]
+fn the_drain_leak_custody_chain_moves_ledger_and_custody_together() {
+    use crate::interface::IPerpDex::{depositCall, withdrawCall};
+    use crate::PerpHost;
+    /// A wallet's worth: the spot cap is `i64::MAX`, and so is the wallet's user money-in ceiling.
+    const CAP: u64 = i64::MAX.unsigned_abs();
+    /// The deposit the probe stole.
+    const X: u64 = 5_000_000;
+    let supply = U256::from(u64::MAX);
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    // ALICE's money arrives only through `deposit`: no seeded wallet.
+    let fresh = UserAccount::default();
+    storage::save_account(&mut ctx, ALICE, fresh, AccountUpdateReason::Adjustment).unwrap();
+    storage::save_erc20_balance(&mut ctx, USDC_ADDRESS, ALICE, supply).unwrap();
+    storage::flush_account_snapshots(&mut ctx).unwrap();
+
+    let erc20 = |ctx: &mut TestCtx, who: Address| {
+        storage::load_erc20_balance(ctx, USDC_ADDRESS, who).unwrap()
+    };
+    // Custody == claims, and the token is conserved: checked after every call.
+    let conserved = |ctx: &mut TestCtx, step: &str| {
+        let custody = i128::try_from(erc20(ctx, PERP_DEX_ADDRESS)).unwrap();
+        assert_eq!(custody, money(ctx, ALICE), "{step}: custody == spot + W + Σ");
+        assert_eq!(erc20(ctx, ALICE) + erc20(ctx, PERP_DEX_ADDRESS), supply, "{step}: supply");
+    };
+    let call = |ctx: &mut TestCtx, input: Vec<u8>, step: &str| {
+        let _ = JournalTr::take_logs(ctx.journal_mut());
+        let out = run_perp_dex_call(&input, 30_000_000, ALICE, U256::ZERO, false, ctx).unwrap();
+        assert!(!out.reverted, "{step}: reverted `{}`", revert_reason(&out));
+        conserved(ctx, step);
+        JournalTr::take_logs(ctx.journal_mut())
+    };
+    let refused = |ctx: &mut TestCtx, input: Vec<u8>, expect: &str| {
+        let writes = ctx.perp_write_count();
+        let before = (storage::load_account(ctx, ALICE).unwrap(), erc20(ctx, ALICE));
+        let out = run_perp_dex_call(&input, 30_000_000, ALICE, U256::ZERO, false, ctx).unwrap();
+        assert_eq!(revert_reason(&out), expect);
+        assert_eq!(ctx.perp_write_count(), writes, "[{expect}] wrote perp state");
+        let after = (storage::load_account(ctx, ALICE).unwrap(), erc20(ctx, ALICE));
+        assert_eq!(after, before, "[{expect}] moved the account or the token");
+        conserved(ctx, expect);
+    };
+
+    // To the spot cap, and all of it into the wallet: `W` at its own ceiling.
+    call(&mut ctx, depositCall { amount: U256::from(CAP) }.abi_encode(), "deposit to the cap");
+    refused(
+        &mut ctx,
+        depositCall { amount: U256::from(1) }.abi_encode(),
+        "deposit: total balance would exceed i64::MAX",
+    );
+    call(&mut ctx, transferToPerpCall { amount: CAP }.abi_encode(), "transferToPerp the cap");
+    // An isolated open's money-neutral half — `m` from the wallet into a silo, as an open at the
+    // entry price with no fee leaves it — so `W + Σ = i64::MAX` exactly.
+    let m = MARGIN;
+    let mut a = storage::load_account(&mut ctx, ALICE).unwrap();
+    a.perp_wallet_balance -= i128::from(m);
+    storage::save_account(&mut ctx, ALICE, a, AccountUpdateReason::Adjustment).unwrap();
+    storage::save_position(
+        &mut ctx,
+        ALICE,
+        MARKET_ID,
+        &PerpPosition {
+            amount: QTY,
+            v_quote_balance: -ENTRY_VALUE,
+            margin: m,
+            leverage: 5,
+            margin_type: crate::types::MarginType::Isolated.code(),
+            ..crate::margin::margin_type::never_set_position()
+        },
+        AccountUpdateReason::Adjustment,
+    )
+    .unwrap();
+    storage::flush_account_snapshots(&mut ctx).unwrap();
+    conserved(&mut ctx, "the silo");
+    let m_u64 = m.unsigned_abs();
+
+    // 1. The poisoning transfer: now a success, its drain row published past `i64`.
+    call(&mut ctx, depositCall { amount: U256::from(m_u64) }.abi_encode(), "deposit m");
+    let poison = transferToPerpCall { amount: m_u64 }.abi_encode();
+    let logs = call(&mut ctx, poison, "transferToPerp m");
+    let cap = i128::from(i64::MAX);
+    assert_eq!(
+        headers(&logs, ALICE, AccountUpdateReason::AssetTransfer),
+        [(cap + i128::from(m), cap)],
+        "the drain row: W + Σ = i64::MAX + m, unclamped"
+    );
+    // Past the wallet's own ceiling a credit is still refused — before it writes anything.
+    call(&mut ctx, depositCall { amount: U256::from(1) }.abi_encode(), "deposit 1");
+    let past = transferToPerpCall { amount: 1 }.abi_encode();
+    refused(&mut ctx, past, "perp wallet: balance overflow");
+
+    // 2. The deposit lands whole: the ERC-20 legs AND the spot credit, together.
+    let alice_before = erc20(&mut ctx, ALICE);
+    call(&mut ctx, depositCall { amount: U256::from(X) }.abi_encode(), "deposit X");
+    assert_eq!(erc20(&mut ctx, ALICE), alice_before - U256::from(X), "the deposit was paid for");
+
+    // 3. Out again: what comes back is exactly what went in.
+    call(&mut ctx, transferFromPerpCall { amount: m_u64 }.abi_encode(), "transferFromPerp m");
+    let spot = 1 + X + m_u64;
+    call(&mut ctx, withdrawCall { amount: U256::from(spot) }.abi_encode(), "withdraw");
+    assert_eq!(erc20(&mut ctx, ALICE), supply - U256::from(CAP), "her token, less the wallet");
+    let after = storage::load_account(&mut ctx, ALICE).unwrap();
+    let spot_after: U256 = after.usdc_balance.clone().into();
+    assert_eq!(spot_after, U256::ZERO, "all of the spot withdrawn");
+    assert_eq!(after.perp_wallet_balance + after.total_position_margin, cap, "W + Σ unchanged");
+    refused(
+        &mut ctx,
+        withdrawCall { amount: U256::from(1) }.abi_encode(),
+        "withdraw: insufficient internal balance",
+    );
 }
 
 /// **The `Σ` mint.** ALICE holds two isolated silos whose margins sum to `i64::MAX − 10`;
