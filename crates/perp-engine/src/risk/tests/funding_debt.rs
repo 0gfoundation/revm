@@ -45,7 +45,7 @@ fn seed_anchored(
         ctx,
         user,
         UserAccount {
-            perp_wallet_balance: wallet,
+            perp_wallet_balance: i128::from(wallet),
             ..UserAccount::default()
         },
         AccountUpdateReason::Adjustment,
@@ -82,20 +82,21 @@ fn set_taker_ppm(ctx: &mut TestCtx, user: Address, ppm: u64) {
 
 fn set_wallet(ctx: &mut TestCtx, user: Address, wallet: i64) {
     let mut a = storage::load_account(ctx, user).unwrap();
-    a.perp_wallet_balance = wallet;
+    a.perp_wallet_balance = i128::from(wallet);
     storage::save_account(ctx, user, a, AccountUpdateReason::Adjustment).unwrap();
 }
 
 fn signed_wallet(ctx: &mut TestCtx, user: Address) -> i64 {
-    storage::load_account(ctx, user).unwrap().perp_wallet_balance
+    i64::try_from(storage::load_account(ctx, user).unwrap().perp_wallet_balance).unwrap()
 }
 
 /// The stored `Σ pos.margin` scalar agrees with the one position the user holds — the Σ the
 /// `AccountBalanceChanged` header and `totalWalletBalance` are built from. Returns it.
 fn assert_sigma_margin_consistent(ctx: &mut TestCtx, user: Address) -> i64 {
     let sigma = storage::load_account(ctx, user).unwrap().total_position_margin;
-    assert_eq!(sigma, position(ctx, user).margin, "{user}: stored Σ pos.margin drifted");
-    sigma
+    let margin = position(ctx, user).margin;
+    assert_eq!(sigma, i128::from(margin), "{user}: stored Σ pos.margin drifted");
+    margin
 }
 
 fn sell_as_alice(ctx: &mut TestCtx, price: u64, qty: u64) -> Vec<primitives::Log> {

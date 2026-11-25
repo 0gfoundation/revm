@@ -136,7 +136,7 @@ fn make_ctx() -> TestCtx {
         storage::save_market(&mut ctx, &market(id)).unwrap();
     }
     for u in [ALICE, BOB, CAROL, MAKER, KEEPER] {
-        let a = UserAccount { perp_wallet_balance: WALLET, ..UserAccount::default() };
+        let a = UserAccount { perp_wallet_balance: i128::from(WALLET), ..UserAccount::default() };
         storage::save_account(&mut ctx, u, a, AccountUpdateReason::Adjustment).unwrap();
     }
     storage::flush_account_snapshots(&mut ctx).unwrap();
@@ -248,7 +248,7 @@ fn set_mark(ctx: &mut TestCtx, m: u64, mark: u64) {
 }
 
 fn set_wallet(ctx: &mut TestCtx, user: Address, w: i64) {
-    storage::mutate_account(ctx, user, |a| a.perp_wallet_balance = w).unwrap();
+    storage::mutate_account(ctx, user, |a| a.perp_wallet_balance = i128::from(w)).unwrap();
 }
 
 fn set_fee_rate(ctx: &mut TestCtx, m: u64, bps: u32) {
@@ -258,7 +258,7 @@ fn set_fee_rate(ctx: &mut TestCtx, m: u64, bps: u32) {
 }
 
 fn wallet(ctx: &mut TestCtx, user: Address) -> i64 {
-    storage::load_account(ctx, user).unwrap().perp_wallet_balance
+    i64::try_from(storage::load_account(ctx, user).unwrap().perp_wallet_balance).unwrap()
 }
 
 fn flagged(ctx: &mut TestCtx, user: Address) -> bool {
@@ -1700,9 +1700,9 @@ fn assert_cleared(ctx: &mut TestCtx, logs: &[Log], user: Address, deficit: i64, 
         (INSURANCE_CLEAR, 0, 0),
         "the clearance is the account's last row of the call"
     );
-    let published: Vec<i64> = r.iter().map(|r| r.totalCrossWalletBalance).collect();
+    let published: Vec<i128> = r.iter().map(|r| r.totalCrossWalletBalance).collect();
     assert!(
-        published.contains(&-deficit),
+        published.contains(&-i128::from(deficit)),
         "the deficit itself was published before it was cleared: {published:?}"
     );
 }
@@ -2708,7 +2708,7 @@ fn capped_makers(ctx: &mut TestCtx, m: u64, n: usize, price: u64) {
     for i in 0..n {
         let maker = capped_maker(i);
         JournalTr::load_account(ctx.journal_mut(), maker).unwrap();
-        let a = UserAccount { perp_wallet_balance: WALLET, ..UserAccount::default() };
+        let a = UserAccount { perp_wallet_balance: i128::from(WALLET), ..UserAccount::default() };
         storage::save_account(ctx, maker, a, AccountUpdateReason::Adjustment).unwrap();
         rest(ctx, maker, m, BUY, price, 1);
     }
@@ -2835,14 +2835,14 @@ fn a_maker_capped_cross_close_that_filled_nothing_goes_to_adl() {
     for i in 0..130 {
         let maker = capped_maker(i);
         JournalTr::load_account(ctx.journal_mut(), maker).unwrap();
-        let a = UserAccount { perp_wallet_balance: WALLET, ..UserAccount::default() };
+        let a = UserAccount { perp_wallet_balance: i128::from(WALLET), ..UserAccount::default() };
         storage::save_account(&mut ctx, maker, a, AccountUpdateReason::Adjustment).unwrap();
         set_leverage(&mut ctx, maker, M1, 50);
         rest(&mut ctx, maker, M1, BUY, px(80), 1);
     }
     let honest = capped_maker(1_000);
     JournalTr::load_account(ctx.journal_mut(), honest).unwrap();
-    let a = UserAccount { perp_wallet_balance: WALLET, ..UserAccount::default() };
+    let a = UserAccount { perp_wallet_balance: i128::from(WALLET), ..UserAccount::default() };
     storage::save_account(&mut ctx, honest, a, AccountUpdateReason::Adjustment).unwrap();
     rest(&mut ctx, honest, M1, BUY, px(80), 135);
     ok(&mut ctx, ADMIN, &tiers(20));

@@ -8,7 +8,6 @@ use primitives::{Address, Log};
 
 use crate::types::CancelReason;
 use crate::{
-        errors::perp_err,
     events::emit_position_changed,
     interface::IPerpDex,
     math::{
@@ -550,10 +549,9 @@ fn run_adl_fills<H: PerpHost>(
     // `margin::view::wallet_balances_from_parts` documents the shape and why the difference is the
     // right thing to hold. (The WINNER needs none of this: its two writes land inside the loop,
     // before its own header.)
-    let loser_other_market_margin = loser_account
-        .total_position_margin
-        .checked_sub(loser_pos.margin)
-        .ok_or_else(|| perp_err("adl: Σ position margin underflow"))?;
+    // `i128`, total (`|Σ| < 2^68`).
+    let loser_other_market_margin =
+        loser_account.total_position_margin - i128::from(loser_pos.margin);
     let mut did_any = false;
     // Shortfalls this ADL could not avoid: the loser's when `p_b == 0` (sub-unit or funding-debt
     // regime) or when `maxPrice` held a long's price below its own (`isolated_adl_price`), and a
@@ -606,24 +604,16 @@ fn run_adl_fills<H: PerpHost>(
             }
         }
         let mut winner_account = storage::load_account(context, winner)?;
-        // `Σ pos.margin` over the winner's OTHER markets, off the stored pair (the funding settle
-        // below moves only these copies; `save_position` folds the difference in): what the
-        // header after its fill adds to this market's margin (`adl_fill`'s header trial). In
-        // `i128`: it is never stored or published on its own, so it need not fit an `i64` — the
-        // stored total after the fill must, and the header (review 2026-11-22, round 4: a skip
-        // where it did not fit passed over winners whose every header fits).
-        let winner_other_market_margin =
-            winner_account.total_position_margin as i128 - winner_pos.margin as i128;
         // ── TOTAL (J4): a winner whose pending funding cannot be settled is passed over ──────────
         //
         // The ranking put such a holder in the fallback tier (its effective margin is unknown), but
         // filling it settles that funding first, and an `Err` from the settle here comes after the
         // writes of every earlier fill of this ADL — inside the sweep, a halt on every tick. So the
         // settle's own arithmetic runs first, pure (`funding::funding_settlement_fits`): the same
-        // `pending_funding_payment`, the same `checked_add` onto the cross wallet (CROSSED) or the
-        // silo (ISOLATED), and the same sums for the group header it publishes
-        // (`cw + Σ pos.margin` — a holder whose total balance sits within its funding credit of
-        // `i64::MAX` faulted there and used to halt the sweep too: second-round review, adl-skip-3).
+        // `pending_funding_payment` and the same `checked_add` onto the silo (ISOLATED). The cross
+        // wallet landing and the group header (`cw + Σ pos.margin`) are `i128` and total, so a
+        // holder whose total balance sits near `i64::MAX` is no longer passed over (it used to
+        // fault there, and before that to halt the sweep: second-round review, adl-skip-3).
         // A fault is a skip with nothing written — the holder is passed over like one `adl_fill`
         // cannot value — and what the settle can still raise below is the storage layer's.
         if !crate::risk::funding::funding_settlement_fits(
@@ -667,7 +657,6 @@ fn run_adl_fills<H: PerpHost>(
             // The fallback tier's floor for a CROSSED winner; the clean tier needs none (R5 above
             // already held the fill within its equity).
             if is_fallback { cross_e } else { None },
-            (loser_other_market_margin, winner_other_market_margin),
             bd,
             pd,
         ) else {
@@ -763,11 +752,12 @@ fn run_adl_fills<H: PerpHost>(
         // winner's off the settled store, which its two writes just above made current. The trailing
         // `did_any` writes re-mark the loser, so the drain adds one 0-position group for its settled
         // end state — correct, and the fail-safe direction.
+        // Total (`i128` sums, `int128` event fields): it is built after the winner's writes.
         let loser_balances = crate::margin::view::wallet_balances_from_parts(
             &loser_account,
             loser_other_market_margin,
             loser_pos.margin,
-        )?;
+        );
         storage::log_account_snapshot(context, loser, &loser_balances, AccountUpdateReason::Adjustment);
         emit_position_changed(
             context,
@@ -978,7 +968,8 @@ impl Eq for AdlRank {}
 /// flooring. Both legs use the SAME single-floored `calc_value(fill_price, take)`. Returns the
 /// the committed quantity and each participant's realized PnL, or `None` if no
 /// clean fill is possible near `take` — or no fill can be VALUED (a value past the integer
-/// widths: never an `Err`, this runs inside the liquidation sweep), its account headers included.
+/// widths: never an `Err`, this runs inside the liquidation sweep). The wallets and the account
+/// headers the fill publishes are `i128` and total, so they never stop a fill.
 struct AdlFillOutcome {
     quantity: u64,
     loser_realized_pnl: i64,
@@ -1025,10 +1016,10 @@ impl BadDebtPolicy {
 #[allow(clippy::too_many_arguments)]
 fn adl_fill(
     loser_pos: &mut crate::types::PerpPosition,
-    loser_wallet: &mut i64,
+    loser_wallet: &mut i128,
     loser_close_is_buy: bool,
     winner_pos: &mut crate::types::PerpPosition,
-    winner_wallet: &mut i64,
+    winner_wallet: &mut i128,
     winner_close_is_buy: bool,
     take: u64,
     fill_price: u64,
@@ -1036,14 +1027,9 @@ fn adl_fill(
     policy: BadDebtPolicy,
     // A CROSSED winner in the FALLBACK tier: its account's `E` before this fill (see below).
     winner_cross_e: Option<i128>,
-    // `Σ pos.margin` over each party's OTHER markets, `(loser, winner)`: its account header's
-    // complement to this market's margin (see the header trial below). The winner's is `i128`:
-    // off its stored pair, it need not fit on its own.
-    other_market_margin: (i64, i128),
     bd: u32,
     pd: u32,
 ) -> Option<AdlFillOutcome> {
-    use crate::margin::view::total_wallet_balance;
     use crate::trading::{apply_position_fill, OpeningMarginFunding};
     let floor = take.saturating_sub(4); // try take, take-1, .., take-4 (dust is <=1-2)
     let mut t = take;
@@ -1104,36 +1090,24 @@ fn adl_fill(
                 Some(calc_value_i64(mark_price, p.amount, bd, pd).ok()? as i128
                     + p.v_quote_balance as i128)
             };
-            let e_after =
-                e + (ww as i128 - *winner_wallet as i128) + upnl(&wp)? - upnl(winner_pos)?;
+            let e_after = e + (ww - *winner_wallet) + upnl(&wp)? - upnl(winner_pos)?;
             let cover = (e.min(0) - e_after).max(0);
             if cover > 0 {
-                let cover = i64::try_from(cover).ok()?;
-                ww = ww.checked_add(cover)?;
-                winner_bad_debt = winner_bad_debt.checked_add(cover as u64)?;
+                // The wallet credit is exact in `i128`; the bad debt it becomes is a `u64`, and a
+                // cover past it is a fill that cannot be made (`None`, the candidate is passed
+                // over), as before.
+                let cover_u64 = u64::try_from(cover).ok()?;
+                winner_bad_debt = winner_bad_debt.checked_add(cover_u64)?;
+                ww += cover;
             }
         }
         if policy.accepts(loser_outcome.bad_debt, winner_bad_debt) {
-            // ── TOTAL (J4): both account headers the fill publishes must fit an `i64` ────────────
-            //
-            // `cw + Σ pos.margin`: the loser's off these working copies
-            // (`margin::view::total_wallet_balance`, as `wallet_balances_from_parts` sums it in
-            // the fill loop); the winner's as its writes form it, off the store they make current
-            // — the stored total `save_position` leaves, `Σ_other + wp.margin`, an `i64` (`Σ_other`
-            // alone need not be), plus its wallet (`publish_account_snapshot_now`). Both are formed
-            // AFTER the winner's writes, so one past `i64` was the sweep's `panic!`: a winner whose
-            // solvent close credit took its wallet plus its other silos past it (review 2026-11-21,
-            // round 3; the loser's on the same terms). Held on the trial, as the maker fill's is: a
-            // fill either header cannot carry is a fill that cannot be made.
-            //
-            // Only on the trial the policy accepts, the one about to be committed: a `t` it
-            // refuses falls to `t - 1` above whatever its headers would have been, so a header
-            // that passes `i64` only at a refused size cannot cost the fill a smaller one makes
-            // (review 2026-11-22, round 4).
-            let (loser_other, winner_other) = other_market_margin;
-            total_wallet_balance(lw, loser_other, lp.margin).ok()?;
-            let winner_total = i64::try_from(winner_other + wp.margin as i128).ok()?;
-            ww.checked_add(winner_total)?;
+            // No header trial: both account headers the fill publishes (`cw + Σ pos.margin`, the
+            // loser's off the working copies, the winner's off the store its writes make current)
+            // are `i128` sums of `i128` stored aggregates and `int128` on the wire — TOTAL, so they
+            // can neither fail after the winner's writes (the sweep's `panic!` they once were —
+            // review 2026-11-21, round 3) nor refuse a fill (the trial that replaced that panic
+            // passed such winners over).
             *loser_pos = lp;
             *loser_wallet = lw;
             *winner_pos = wp;
@@ -1379,71 +1353,66 @@ mod adl_fill_header_tests {
     /// ALICE's long against KEEPER's short, 10 @ $100 on a $500 silo each, ADL'd whole at the $100
     /// mark (`Forbid`): each leg's close credit is its silo, back to its wallet. The wallets after
     /// it, or `None` where `adl_fill` refuses the fill.
-    fn fill(loser_wallet: i64, winner_wallet: i64, other: (i64, i64)) -> Option<(i64, i64)> {
+    fn fill(loser_wallet: i128, winner_wallet: i128) -> Option<(i128, i128)> {
         let mut lp = iso(10, -1_000_000_000, SILO);
         let mut wp = iso(-10, 1_000_000_000, SILO);
         let (mut lw, mut ww) = (loser_wallet, winner_wallet);
         let policy = BadDebtPolicy::Forbid;
         let outcome = adl_fill(
-            &mut lp, &mut lw, false, &mut wp, &mut ww, true, 10, 10_000, 10_000, policy, None,
-            (other.0, other.1 as i128), 0, 2,
+            &mut lp, &mut lw, false, &mut wp, &mut ww, true, 10, 10_000, 10_000, policy, None, 0,
+            2,
         )?;
         assert_eq!((outcome.quantity, lp.amount, wp.amount), (10, 0, 0));
         Some((lw, ww))
     }
 
-    /// **A fill whose account header would pass `i64` cannot be made** (review 2026-11-21, round
-    /// 3). The header `cw + Σ pos.margin` is formed after the winner's writes, so the trial holds
-    /// both parties' to an `i64` — at the edge exactly, the wallet itself still inside it.
+    /// **The account headers are TOTAL, so they never stop a fill.** The header
+    /// `cw + Σ pos.margin` is formed after the winner's writes; it used to be held to an `i64` on
+    /// the trial (review 2026-11-21, round 3), which passed over a winner — or a loser — whose
+    /// balance sat near `i64::MAX`. The wallets and `Σ` are `i128` now and the event fields
+    /// `int128`, so the fill is made at every edge, and the close credit lands EXACTLY (it used to
+    /// be saturated at `i64::MAX` with no other markets — a silent burn of the excess).
     #[test]
-    fn a_fill_whose_account_header_would_pass_i64_cannot_be_made() {
-        let other = 1_000;
-        let edge = i64::MAX - SILO - other;
-        // The winner: its wallet takes its silo, beside `other` in its other markets.
-        assert_eq!(fill(0, edge, (0, other)), Some((SILO, i64::MAX - other)));
-        assert_eq!(fill(0, edge + 1, (0, other)), None);
+    fn a_fill_whose_account_header_passes_i64_is_made() {
+        let max = i128::from(i64::MAX);
+        let silo = i128::from(SILO);
+        let edge = max - silo;
+        // The winner, at the old edge and past it: its wallet takes its silo, exactly.
+        assert_eq!(fill(0, edge), Some((silo, max)));
+        assert_eq!(fill(0, edge + 1), Some((silo, max + 1)));
         // The loser, on the same terms.
-        assert_eq!(fill(edge, 0, (other, 0)), Some((i64::MAX - other, SILO)));
-        assert_eq!(fill(edge + 1, 0, (other, 0)), None);
-        // One unit less in the other markets is the unit of room.
-        assert_eq!(fill(0, edge + 1, (0, other - 1)), Some((SILO, i64::MAX - other + 1)));
-        // The other markets' margin alone takes it past.
-        assert_eq!(fill(0, 0, (0, i64::MAX)), None);
-        // Not this check's: with nothing in the other markets the header is the wallet, and a
-        // solvent isolated credit SATURATES it (`apply_position_fill`) — a known silent burn of
-        // the excess, left as it is (review 2026-11-21, round 3, recorded only).
-        assert_eq!(fill(0, i64::MAX, (0, 0)), Some((SILO, i64::MAX)));
+        assert_eq!(fill(edge + 1, 0), Some((max + 1, silo)));
+        // The old saturation case: the excess is credited, not burned.
+        assert_eq!(fill(0, max), Some((silo, max + silo)));
+        // Far past `u64::MAX` too.
+        let huge = i128::from(u64::MAX) * 4;
+        assert_eq!(fill(huge, huge), Some((huge + silo, huge + silo)));
     }
 
     /// `take` 2 at $10 (`Forbid`): ALICE's long 2 owes 11 units past the fill's value on a silo of
     /// 10, so closed whole it leaves 1 unit of bad debt, which the policy refuses, and half of it
     /// leaves none. KEEPER's short 2, entered at $11, takes $1 a lot on a silo of 1,000 units,
     /// beside `winner_other` in its other markets. The size committed and KEEPER's header after
-    /// it, or `None`.
-    fn refused_whole(winner_other: i64) -> Option<(u64, i128)> {
+    /// it (`cw + Σ_other + pos.margin`, as the store forms it), or `None`.
+    fn refused_whole(winner_other: i128) -> Option<(u64, i128)> {
         let mut lp = iso(2, -(2 * 10_000_000 + 11), 10);
         let mut wp = iso(-2, 2 * (10_000_000 + 1_000_000), 1_000);
-        let (mut lw, mut ww) = (0, 0);
+        let (mut lw, mut ww) = (0i128, 0i128);
         let policy = BadDebtPolicy::Forbid;
         let outcome = adl_fill(
-            &mut lp, &mut lw, false, &mut wp, &mut ww, true, 2, 1_000, 1_000, policy, None,
-            (0, winner_other as i128), 0, 2,
+            &mut lp, &mut lw, false, &mut wp, &mut ww, true, 2, 1_000, 1_000, policy, None, 0, 2,
         )?;
-        Some((outcome.quantity, ww as i128 + winner_other as i128 + wp.margin as i128))
+        Some((outcome.quantity, ww + winner_other + i128::from(wp.margin)))
     }
 
-    /// **A size the policy refuses is not held to the headers** (review 2026-11-22, round 4). The
-    /// trial falls from `t` to `t - 1` on the policy alone; a header that passes `i64` only at the
-    /// refused size used to end the whole trial (`None`), and the winner was passed over.
+    /// **The size is the policy's alone** (review 2026-11-22, round 4). The trial falls from `t`
+    /// to `t - 1` on the policy; the headers, total, take no part in it at any size — so the
+    /// header past `i64` that used to end the whole trial (`None`) is now simply published.
     #[test]
-    fn a_size_the_policy_refuses_is_not_held_to_the_headers() {
-        // At the size committed KEEPER's header is `i64::MAX` exactly; at the size refused it
-        // would be $1 past it.
-        let edge = i64::MAX - 1_001_000;
-        assert_eq!(refused_whole(edge), Some((1, i64::MAX as i128)));
-        // One unit more and the size committed cannot carry it either.
-        assert_eq!(refused_whole(edge + 1), None);
-        // With room for both, the policy alone picks the smaller size.
+    fn the_size_committed_is_the_policy_s_alone() {
+        let edge = i128::from(i64::MAX) - 1_001_000;
+        assert_eq!(refused_whole(edge), Some((1, i128::from(i64::MAX))));
+        assert_eq!(refused_whole(edge + 1), Some((1, i128::from(i64::MAX) + 1)));
         assert_eq!(refused_whole(0), Some((1, 1_001_000)));
     }
 }

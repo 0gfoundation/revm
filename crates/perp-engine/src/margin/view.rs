@@ -691,7 +691,9 @@ impl CrossFold {
 ///
 /// Plain `+` in `i128`: every leg term is bounded by `2^65` in magnitude (a `u64`/`i64` quantity,
 /// or the sum of two), and a walk has at most `MAX_MARGIN_INFO_MARKETS + 1` (65) legs, so no sum
-/// can approach `2^127`.
+/// can approach `2^127`. The wallet `w` that [`Self::finish`] adds is `i128` and is NOT bounded by
+/// `2^65` — but it moves by at most ~`2^64` per operation, so it cannot reach within `2^72` of
+/// `2^127` in any reachable number of operations, and the finished quantities stay exact.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CrossSums {
     pending_funding_cross: i128,
@@ -722,8 +724,7 @@ impl CrossSums {
     /// The account quantities over these sums and the wallet `w` — the ONE implementation of the
     /// formulas in the notation block above.
     #[inline]
-    pub fn finish(&self, w: i64, faulted_legs: u8) -> CrossFold {
-        let w = w as i128;
+    pub fn finish(&self, w: i128, faulted_legs: u8) -> CrossFold {
         let cwb = w + self.pending_funding_cross;
         let e = cwb + self.cross_upnl;
         let a = e - self.cross_pim - self.oo_im_all;
@@ -843,7 +844,7 @@ pub fn cross_leg(
 pub fn cross_fold<H: PerpHost>(
     context: &mut H,
     user: Address,
-    wallet_override: Option<i64>,
+    wallet_override: Option<i128>,
     override_market: Option<(u64, &crate::types::PerpPosition)>,
     legs: Option<&mut Vec<CrossLeg>>,
 ) -> Result<CrossFold, PerpError> {
@@ -857,7 +858,7 @@ pub fn cross_fold<H: PerpHost>(
 pub fn cross_fold_checked<H: PerpHost>(
     context: &mut H,
     user: Address,
-    wallet_override: Option<i64>,
+    wallet_override: Option<i128>,
     override_market: Option<(u64, &crate::types::PerpPosition)>,
     legs: Option<&mut Vec<CrossLeg>>,
 ) -> Result<CrossFold, PerpError> {
@@ -877,7 +878,7 @@ enum FoldPolicy {
 fn cross_fold_walk<H: PerpHost>(
     context: &mut H,
     user: Address,
-    wallet_override: Option<i64>,
+    wallet_override: Option<i128>,
     override_market: Option<(u64, &crate::types::PerpPosition)>,
     mut legs: Option<&mut Vec<CrossLeg>>,
     policy: FoldPolicy,
@@ -1079,7 +1080,7 @@ pub fn cross_health<H: PerpHost>(
 ) -> Result<CrossHealth, PerpError> {
     #[cfg(debug_assertions)]
     let pushed_from = legs.as_ref().map_or(0, |l| l.len());
-    let w = storage::load_account_ref(context, user)?.perp_wallet_balance as i128;
+    let w = storage::load_account_ref(context, user)?.perp_wallet_balance;
     let (mut pending_funding, mut upnl, mut cross_mm) = (0i128, 0i128, 0i128);
     let mut has_cross = false;
     let mut faulted: u8 = 0;
@@ -1399,7 +1400,7 @@ pub fn derived_available_balance<H: PerpHost>(
 pub fn derived_available_balance_with<H: PerpHost>(
     context: &mut H,
     user: Address,
-    wallet_override: Option<i64>,
+    wallet_override: Option<i128>,
     override_market: Option<(u64, &crate::types::PerpPosition)>,
 ) -> Result<i128, PerpError> {
     Ok(cross_fold_checked(context, user, wallet_override, override_market, None)?.a)
@@ -1750,8 +1751,9 @@ pub struct AccountMarginScalars {
     /// The stored `perp_wallet_balance` (`W`), verbatim — what `AccountBalanceChanged` publishes as
     /// its `totalCrossWalletBalance`, which carries no unsettled funding (the event reports the
     /// ledger, the views report Binance's instant-settlement number). Equal to
-    /// [`Self::total_cross_wallet_balance`] unless a cross position has funding pending.
-    pub perp_wallet_balance: i64,
+    /// [`Self::total_cross_wallet_balance`] unless a cross position has funding pending. `i128`,
+    /// like the stored field: it is not encoded by either view, so it is never narrowed.
+    pub perp_wallet_balance: i128,
     /// Binance `totalMarginBalance` = `totalWalletBalance + totalUnrealizedProfit` — total account
     /// EQUITY. Note this is GROSS-based, so it is NOT `total_cross_wallet_balance + upnl`.
     pub total_margin_balance: i64,
@@ -2024,7 +2026,7 @@ pub fn account_margin_scalars<H: PerpHost, I: IntoIterator<Item = u64>>(
     )?;
     let total_cross_wallet_balance = narrow_i64(cross.cwb, "total cross wallet balance")?;
     let total_wallet_balance = narrow_i64(
-        total_cross_wallet_balance as i128 + totals.total_position_margin,
+        i128::from(total_cross_wallet_balance) + totals.total_position_margin,
         "total wallet balance",
     )?;
 
@@ -2033,7 +2035,7 @@ pub fn account_margin_scalars<H: PerpHost, I: IntoIterator<Item = u64>>(
         total_cross_wallet_balance,
         perp_wallet_balance,
         total_margin_balance: narrow_i64(
-            total_wallet_balance as i128 + total_unrealized_profit as i128,
+            i128::from(total_wallet_balance) + i128::from(total_unrealized_profit),
             "total margin balance",
         )?,
         cross_margin_balance: narrow_i64(cross.e, "cross margin balance")?,
@@ -2295,8 +2297,8 @@ pub fn index_account_scalars<H: PerpHost>(
         let account = storage::load_account_ref(context, user)?;
         let (stored, stored_count) = (account.total_position_margin, account.open_position_count);
         debug_assert_eq!(
-            stored as i128,
-            scalars.total_wallet_balance as i128 - scalars.total_cross_wallet_balance as i128,
+            stored,
+            i128::from(scalars.total_wallet_balance) - i128::from(scalars.total_cross_wallet_balance),
             "{who}: stored total_position_margin for {user} diverged from Σ pos.margin walked over \
              the per-user market index — a pos.margin write bypassed save_position's maintenance"
         );
@@ -2370,10 +2372,11 @@ pub(crate) fn debug_assert_cross_legs<H: PerpHost>(
 pub struct AccountWalletBalances {
     /// Spot / withdrawal-layer USDC held inside the DEX. Our extension; not a Binance stream field.
     pub usdc_balance: primitives::U256,
-    /// Binance `wb` — GROSS perp wallet = `total_cross_wallet_balance + Σ pos.margin`.
-    pub total_wallet_balance: i64,
+    /// Binance `wb` — GROSS perp wallet = `total_cross_wallet_balance + Σ pos.margin`. `i128`, and
+    /// formed TOTALLY (see [`total_wallet_balance`]): the header can never fail to build.
+    pub total_wallet_balance: i128,
     /// Binance `cw` — the stored `perp_wallet_balance`, verbatim, signed and unclamped.
-    pub total_cross_wallet_balance: i64,
+    pub total_cross_wallet_balance: i128,
 }
 
 /// [`AccountWalletBalances`] built from an IN-MEMORY working copy instead of the settled store.
@@ -2399,42 +2402,41 @@ pub struct AccountWalletBalances {
 /// Its convergence on the settled store is not argued but checked: `MatchRegistry::flush` compares
 /// this formula's output against `index_account_wallet_balances` for every flushed user in
 /// `debug_assertions` builds.
+///
+/// TOTAL: no `Result`. Every one of its callers publishes from a path that has already written
+/// (a maker mid-match, a funding settle, an ADL loser), so a header that could fail would be an
+/// `Err` after writes — on the liquidation sweep, a node panic.
 pub(crate) fn wallet_balances_from_parts(
     account: &crate::types::UserAccount,
-    other_market_position_margin: i64,
+    other_market_position_margin: i128,
     position_margin: i64,
-) -> Result<AccountWalletBalances, PerpError> {
+) -> AccountWalletBalances {
     let total_cross_wallet_balance = account.perp_wallet_balance;
-    let total_wallet_balance = total_wallet_balance(
-        total_cross_wallet_balance,
-        other_market_position_margin,
-        position_margin,
-    )?;
-    Ok(AccountWalletBalances {
+    AccountWalletBalances {
         usdc_balance: account.usdc_balance.clone().into(),
-        total_wallet_balance,
+        total_wallet_balance: total_wallet_balance(
+            total_cross_wallet_balance,
+            other_market_position_margin,
+            position_margin,
+        ),
         total_cross_wallet_balance,
-    })
+    }
 }
 
-/// The ARITHMETIC of [`wallet_balances_from_parts`] — `wb = cw + (Σ_other + this market's margin)`,
-/// both sums checked in `i64` — on the three numbers alone, with no account to clone.
+/// The ARITHMETIC of [`wallet_balances_from_parts`] — `wb = cw + (Σ_other + this market's margin)`
+/// — on the three numbers alone, with no account to clone.
 ///
-/// The one place those sums are formed, so a pure pre-check of a write path's header — the maker
-/// fill's trial (`trading::settlement::settle_maker_fill_core`) and a funding settle's
-/// (`risk::funding::funding_settlement_fits`) — can never disagree with the header the path then
-/// builds. An `Err` here is the only way that header can fail.
+/// TOTAL, in `i128`: `cw` and `Σ_other` are the `i128` stored aggregates (`|Σ| < 2^68`; `cw` moves
+/// by at most ~`2^64` per operation) and the margin is an `i64`, so the sum cannot overflow. It
+/// used to be checked in `i64`, and that `Err` — reachable on devnet once `cw + Σ` passed
+/// `i64::MAX` — could fire after writes: the maker trial and the funding / ADL header pre-checks
+/// existed only to keep it from doing so, and are gone with it.
 pub(crate) fn total_wallet_balance(
-    cross_wallet: i64,
-    other_market_position_margin: i64,
+    cross_wallet: i128,
+    other_market_position_margin: i128,
     position_margin: i64,
-) -> Result<i64, PerpError> {
-    let total_position_margin = other_market_position_margin
-        .checked_add(position_margin)
-        .ok_or_else(|| perp_err("account snapshot: Σ position margin overflow"))?;
-    cross_wallet
-        .checked_add(total_position_margin)
-        .ok_or_else(|| perp_err("account snapshot: total wallet balance exceeds i64"))
+) -> i128 {
+    cross_wallet + other_market_position_margin + i128::from(position_margin)
 }
 
 /// **The single producer of the `AccountBalanceChanged` payload.** ONE account load and an
@@ -2465,8 +2467,8 @@ pub(crate) fn total_wallet_balance(
 /// It also has strictly FEWER ways to fail than the wide fold, which matters because it runs on a
 /// WRITE path: the six narrowing guards, the per-market `compute_margin_info` rejects and the
 /// "user market index holds unknown market" invariant are all gone from here (`getAccount` still
-/// checks every one of them). Only `total_wallet_balance` can still narrow-fail, and only at
-/// Σ ≥ 9.2e12 USD.
+/// checks every one of them). The sum itself is `i128` and TOTAL (the event field is `int128`), so
+/// the only `Err` left is the storage layer's own account load.
 ///
 /// # The one thing the stored aggregate costs: it can DRIFT
 ///
@@ -2492,9 +2494,11 @@ pub fn index_account_wallet_balances<H: PerpHost>(
         let usdc: primitives::U256 = a.usdc_balance.clone().into();
         (usdc, a.perp_wallet_balance, a.total_position_margin)
     };
-    let total_wallet_balance = total_cross_wallet_balance
-        .checked_add(total_position_margin)
-        .ok_or_else(|| perp_err(format!("{who}: total wallet balance exceeds i64")))?;
+    // `i128` + `i128`, total: see `total_wallet_balance`.
+    let total_wallet_balance = total_cross_wallet_balance + total_position_margin;
+    // `who` now labels only the `debug_assertions` cross-check below (the sum has no error to
+    // label any more); a release build reads it nowhere else.
+    let _ = who;
 
     // The event and `getAccount` must report the SAME number for every field they share, and this is
     // where the stored aggregate and the wide fold's WALK could drift (that is now the substance of
@@ -2515,10 +2519,11 @@ pub fn index_account_wallet_balances<H: PerpHost>(
     // the two pairs are the published fields themselves.
     #[cfg(debug_assertions)]
     if let Ok(wide) = index_account_scalars(context, user, who, None, None) {
-        let silos = wide.total_wallet_balance as i128 - wide.total_cross_wallet_balance as i128;
+        let silos =
+            i128::from(wide.total_wallet_balance) - i128::from(wide.total_cross_wallet_balance);
         debug_assert_eq!(
-            (total_wallet_balance as i128, total_cross_wallet_balance),
-            (wide.perp_wallet_balance as i128 + silos, wide.perp_wallet_balance),
+            (total_wallet_balance, total_cross_wallet_balance),
+            (wide.perp_wallet_balance + silos, wide.perp_wallet_balance),
             "{who}: the lean snapshot fold and the wide getAccount fold disagree for {user}"
         );
     }

@@ -110,7 +110,7 @@ fn fresh() -> TestCtx {
 /// Plants `perp` as `user`'s perp wallet, keeping every other account field.
 fn set_wallet(ctx: &mut TestCtx, user: Address, perp: i64) {
     let mut a = storage::load_account(ctx, user).unwrap();
-    a.perp_wallet_balance = perp;
+    a.perp_wallet_balance = i128::from(perp);
     storage::save_account(ctx, user, a, AccountUpdateReason::Adjustment).unwrap();
 }
 
@@ -233,7 +233,7 @@ fn rates(ctx: &mut TestCtx, user: Address) -> (i64, u64) {
 
 /// The fee recipient's signed perp wallet.
 fn admin_wallet(ctx: &mut TestCtx) -> i64 {
-    storage::load_account(ctx, ADMIN).unwrap().perp_wallet_balance
+    i64::try_from(storage::load_account(ctx, ADMIN).unwrap().perp_wallet_balance).unwrap()
 }
 
 fn fee_total(ctx: &mut TestCtx) -> u64 {
@@ -241,7 +241,7 @@ fn fee_total(ctx: &mut TestCtx) -> u64 {
 }
 
 fn wallet(ctx: &mut TestCtx, user: Address) -> i64 {
-    storage::load_account(ctx, user).unwrap().perp_wallet_balance
+    i64::try_from(storage::load_account(ctx, user).unwrap().perp_wallet_balance).unwrap()
 }
 
 fn position(ctx: &mut TestCtx, user: Address) -> PerpPosition {

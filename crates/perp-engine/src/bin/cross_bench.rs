@@ -236,7 +236,7 @@ fn set_leverage(h: &mut InMemoryHost, u: Address, m: u64, leverage: u64) {
 
 /// Fixture: sets a wallet outright (no event, no custody bookkeeping — a bench, not a ledger).
 fn set_wallet(h: &mut InMemoryHost, u: Address, w: i64) {
-    storage::mutate_account(h, u, |a| a.perp_wallet_balance = w).unwrap();
+    storage::mutate_account(h, u, |a| a.perp_wallet_balance = i128::from(w)).unwrap();
 }
 
 fn count<E: SolEvent>(logs: &[Log]) -> usize {

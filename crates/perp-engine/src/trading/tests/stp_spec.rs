@@ -119,7 +119,7 @@ fn fresh() -> TestCtx {
 /// Plants `perp` as `user`'s perp wallet, keeping every other account field.
 fn set_wallet(ctx: &mut TestCtx, user: Address, perp: i64) {
     let mut a = storage::load_account(ctx, user).unwrap();
-    a.perp_wallet_balance = perp;
+    a.perp_wallet_balance = i128::from(perp);
     storage::save_account(ctx, user, a, AccountUpdateReason::Adjustment).unwrap();
 }
 
@@ -657,7 +657,8 @@ fn available(ctx: &mut TestCtx, user: Address) -> i64 {
     let market = storage::load_market(ctx, MARKET_ID).unwrap().unwrap();
     let pos = storage::load_position(ctx, user, MARKET_ID).unwrap();
     let oo = crate::margin::view::position_open_order_margin(&market, &pos).unwrap();
-    storage::load_account(ctx, user).unwrap().perp_wallet_balance - oo as i64
+    i64::try_from(storage::load_account(ctx, user).unwrap().perp_wallet_balance - oo as i128)
+        .unwrap()
 }
 
 // ── The world snapshot ───────────────────────────────────────────────────────────────────────
@@ -1655,7 +1656,7 @@ fn t17_a_prevented_match_moves_no_last_traded_fee_or_trade_id() {
 fn set_available(ctx: &mut TestCtx, user: Address, avail: i64) {
     let w = storage::load_account(ctx, user).unwrap().perp_wallet_balance;
     let now = available(ctx, user);
-    set_wallet(ctx, user, w - now + avail);
+    set_wallet(ctx, user, i64::try_from(w - i128::from(now) + i128::from(avail)).unwrap());
     assert_eq!(available(ctx, user), avail);
 }
 

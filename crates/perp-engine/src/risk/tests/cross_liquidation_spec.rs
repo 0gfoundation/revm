@@ -482,7 +482,7 @@ impl World {
 
     /// Fixture only: overwrite `u`'s perp wallet between calls.
     fn set_wallet(&mut self, u: Address, w: i128) {
-        storage::mutate_account(&mut self.ctx, u, |a| a.perp_wallet_balance = w as i64).unwrap();
+        storage::mutate_account(&mut self.ctx, u, |a| a.perp_wallet_balance = w).unwrap();
         storage::flush_account_snapshots(&mut self.ctx).unwrap();
         let _ = take_logs(&mut self.ctx);
     }

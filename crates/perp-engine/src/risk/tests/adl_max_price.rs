@@ -74,7 +74,7 @@ fn opened(alice_side: Side, fund: u64) -> TestCtx {
         storage::save_account(
             &mut ctx,
             user,
-            UserAccount { perp_wallet_balance: wallet, ..UserAccount::default() },
+            UserAccount { perp_wallet_balance: i128::from(wallet), ..UserAccount::default() },
             AccountUpdateReason::Adjustment,
         )
         .unwrap();
@@ -385,7 +385,7 @@ fn a_capped_long_adl_cut_short_draws_its_rest_silo_first_so_a_raise_reprices_the
         storage::save_account(
             &mut ctx,
             ADMIN,
-            UserAccount { perp_wallet_balance: BIG_FUND as i64, ..UserAccount::default() },
+            UserAccount { perp_wallet_balance: BIG_FUND as i128, ..UserAccount::default() },
             AccountUpdateReason::Adjustment,
         )
         .unwrap();

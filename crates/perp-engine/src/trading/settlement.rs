@@ -512,7 +512,7 @@ impl TakerSettlement {
         // passing the gate already implies `W ≥ total_required ≥ opening_margin` and this can never
         // fire — every isolated-only refusal keeps its existing message, byte for byte. Pre-write,
         // like every other reject in this function.
-        if core.opening_margin > 0 && core.opening_margin as i128 > wallet.max(0) as i128 {
+        if core.opening_margin > 0 && i128::from(core.opening_margin) > wallet.max(0) {
             return Err(perp_err(ISOLATED_SILO_CASH_REJECT));
         }
 
@@ -556,14 +556,15 @@ impl TakerSettlement {
         // available also counts its cross unrealized PnL, so its fee may legitimately take the
         // wallet negative (backed by that PnL), and so may the fee of a pure reduce on a cross
         // wallet, which is not gated at all (`FillsGate::CrossWalletReduce` — the account is
-        // judged on `E`, which the fee lowers by exactly itself); the checked `i64` subtraction
-        // cannot underflow in any case.
-        let rest_wallet = wallet
-            .checked_sub(checked_u64_to_i64(
-                core.total_required,
-                "settlement: taker total required",
-            )?)
-            .ok_or_else(|| perp_err("perp wallet: balance underflow"))?;
+        // judged on `E`, which the fee lowers by exactly itself). The wallet is `i128`, so the
+        // subtraction is exact and cannot fail.
+        //
+        // ⚠️ The `total_required ≤ i64::MAX` check STAYS, here and pre-write: `finalize_apply`
+        // debits exactly this amount AFTER the flush (`debit_perp`, whose one refusal is an amount
+        // past `i64::MAX`), and on a liquidation close that debit runs inside the sweep — so this
+        // is what keeps that post-write debit infallible.
+        checked_u64_to_i64(core.total_required, "settlement: taker total required")?;
+        let rest_wallet = wallet - i128::from(core.total_required);
 
         let pos_log = w.pos.clone();
         let own_side_list = own_side_list_with_reduce_only(w, rest_lists, taker_side);
@@ -622,7 +623,7 @@ impl TakerSettlement {
 #[derive(Clone)]
 pub(super) struct RestBasis {
     pub(super) pos: crate::types::PerpPosition,
-    pub(super) wallet: i64,
+    pub(super) wallet: i128,
     pub(super) own_side_cancelled: bool,
     pub(super) own_side_list: Option<std::collections::VecDeque<crate::types::OrderEntry>>,
 }
@@ -944,7 +945,9 @@ pub(super) struct UserWork {
     ///
     /// Verified rather than argued: [`MatchRegistry::flush`] cross-checks `base + w.pos.margin`
     /// against the settled store on every flushed user in `debug_assertions` builds.
-    other_market_position_margin: i64,
+    ///
+    /// `i128`, like the stored aggregate it is taken from, so it is formed and used totally.
+    other_market_position_margin: i128,
     /// The payload of the last account snapshot published for this user during the match, if any.
     /// Kept so the flush can decide whether the end-of-call drain still owes this user an event —
     /// see the "duplicate mark" note in [`MatchRegistry::flush`].
@@ -965,9 +968,9 @@ impl UserWork {
     /// `cw` and `usdcBalance` are read straight off the working account (the flush's `save_account`
     /// writes exactly this struct). `wb = cw + Σ_all_markets pos.margin` reconstructs the Σ from
     /// [`Self::other_market_position_margin`] plus this market's live working `pos.margin`, which is
-    /// the value the flush's `save_position` is going to store. The narrowing guard is the same one
-    /// (and the only one) the settled producer has.
-    fn wallet_balances(&self) -> Result<crate::margin::view::AccountWalletBalances, PerpError> {
+    /// the value the flush's `save_position` is going to store. Total, like the settled producer
+    /// (`i128` sums, `int128` event fields): a maker's header can never fail mid-match.
+    fn wallet_balances(&self) -> crate::margin::view::AccountWalletBalances {
         crate::margin::view::wallet_balances_from_parts(
             &self.account,
             self.other_market_position_margin,
@@ -1186,7 +1189,7 @@ impl MatchRegistry {
             .ok_or_else(|| {
                 perp_invariant_err("account snapshot for a maker not in the registry")
             })?;
-        let balances = self.users[i].1.wallet_balances()?;
+        let balances = self.users[i].1.wallet_balances();
         self.users[i].1.last_published = Some(balances.clone());
         // `Order`: a maker fill is a matched order moving money, exactly Binance's `ORDER`.
         self.events.push(MatchEvent::AccountSnapshot {
@@ -1279,7 +1282,8 @@ impl MatchRegistry {
     /// leg reaching it — after that liquidation's first writes — halted the sweep on every tick and
     /// drain (second-round review, q7-funding-1; the same holder was already passed over as an ADL
     /// winner). So a maker joins through `compute_funding_settlement_unless_faulted`: when the
-    /// settle's arithmetic faults (the payment, where it lands, or its header past `i64`), it joins
+    /// settle's arithmetic faults (the payment, or an ISOLATED silo it cannot land in; the cross
+    /// wallet and the header are `i128` and total), it joins
     /// UNSETTLED ([`UserWork::funding_unsettled`]) and [`settle_maker_fill_registry`] refuses its
     /// fill like a K9 maker's. Nothing of its funding is written; the next path that can settle it
     /// does. The TAKER is not passed over — it is the caller, and its own fault reverts its own
@@ -1318,10 +1322,8 @@ impl MatchRegistry {
         // `Σ pos.margin` over the user's OTHER markets. Captured HERE, from the two pre-match reads
         // above and before funding touches `pos.margin`, because that is the only instant both terms
         // are in hand and both are pre-match. See `UserWork::other_market_position_margin`.
-        let other_market_position_margin = account
-            .total_position_margin
-            .checked_sub(pos.margin)
-            .ok_or_else(|| perp_err("match: Σ position margin underflow"))?;
+        // `i128`, total (`|Σ| < 2^68`).
+        let other_market_position_margin = account.total_position_margin - i128::from(pos.margin);
         // Read-through: fees credited to the admin before they joined the registry are pending;
         // fold them into the copy so this user's wallet matches the old per-fill storage writes.
         //
@@ -1331,7 +1333,9 @@ impl MatchRegistry {
         // derives the `AccountBalanceChanged` header for its own group from this copy, and a
         // header taken before the fold would publish a wallet the flush is about to overwrite.
         if self.fee_admin == Some(user) && self.admin_credit_pending > 0 {
-            account.credit_perp(self.admin_credit_pending)?;
+            // The fee sink: uncapped and total (`credit_perp_total`), so the fee recipient's own
+            // balance can never refuse another user's trade.
+            account.credit_perp_total(self.admin_credit_pending);
             self.admin_credit_pending = 0;
         }
         // `&mut account`: a CROSSED position's funding lands on this working copy's wallet (cross
@@ -1404,10 +1408,15 @@ impl MatchRegistry {
     /// provided); otherwise it accumulates and [`Self::flush`] materialises the total once (same
     /// key, same net value as the old per-fill credits). `get_or_load` folds the pending amount in
     /// if the admin joins the registry later.
+    ///
+    /// The wallet credit is the fee sink's — uncapped and total (`credit_perp_total`). The only
+    /// `Err` left is the pending total's `u64` add, which runs in the walk (no perp write yet on a
+    /// user order) and needs more than `u64::MAX` of fees in one match.
     fn credit_admin(&mut self, admin: Address, amount: u64) -> Result<(), PerpError> {
         self.fee_admin = Some(admin);
         if let Some((_, w)) = self.users.iter_mut().find(|(a, _)| *a == admin) {
-            return w.account.credit_perp(amount);
+            w.account.credit_perp_total(amount);
+            return Ok(());
         }
         self.admin_credit_pending = self
             .admin_credit_pending
@@ -1571,9 +1580,11 @@ impl MatchRegistry {
             // thing that moved this account. (This is the mark that survives to the drain for a fee
             // recipient who is also a maker — both marks are `Order`, so the merge is a no-op and
             // that row keeps a truthful label.)
+            // Total (`credit_perp_total`): this runs after the match's writes have begun, and on a
+            // liquidation book leg inside the sweep.
             storage::mutate_account_balance(context, admin, AccountUpdateReason::Order, |a| {
-                a.credit_perp(self.admin_credit_pending)
-            })??;
+                a.credit_perp_total(self.admin_credit_pending)
+            })?;
         }
         // #A: base/price decimals for the reservation-aggregate recompute below — off the threaded
         // `Market` (this used to re-`load_market_ref` for them).
@@ -1627,7 +1638,7 @@ impl MatchRegistry {
             // fold it, because the convergence guard below is the reason the derivation is trusted at
             // all and it has to run on every flushed user, not only the ones that emitted.
             let derived = if published.is_some() || cfg!(debug_assertions) {
-                Some(w.wallet_balances()?)
+                Some(w.wallet_balances())
             } else {
                 None
             };
@@ -1836,7 +1847,6 @@ pub(super) fn settle_maker_fill_registry<H: PerpHost>(
         fill_qty,
         taker_fee_share,
         market,
-        w.other_market_position_margin,
     )?;
 
     let (maker_fee, bad_debt, realized_pnl, closed_quantity) = match core {
@@ -2318,9 +2328,6 @@ pub(super) fn settle_maker_fill_core(
     fill_qty: u64,
     taker_fee_share: u64,
     market: &crate::types::Market,
-    // `Σ pos.margin` over the maker's OTHER markets (`UserWork::other_market_position_margin`) —
-    // what the account header the walk publishes for this fill adds this market's margin to.
-    other_market_position_margin: i64,
 ) -> Result<MakerFillCore, PerpError> {
     // READ-ONLY: locate the maker's book entry and price this fill's share of the order's maker
     // fee. Done up front because the fee must be charged BEFORE the K9 check below, while the
@@ -2348,8 +2355,8 @@ pub(super) fn settle_maker_fill_core(
     // ── The trial is TOTAL: an arithmetic fault refuses the fill, it never fails the match ──────
     //
     // Everything from here to the accept block is pure arithmetic on the trial copies, and each step
-    // goes through `trial!`: a fault — a value this maker's position or account cannot hold (its
-    // `vQuote` or margin past `i64`, a balance the account header cannot sum) — refuses the fill
+    // goes through `trial!`: a fault — a value this maker's position cannot hold (its `vQuote` or
+    // margin past `i64`; the wallet and the account header are `i128` and total) — refuses the fill
     // exactly like K9 does (`RejectedInsolvent` → the order is cancelled `MakerInsolvent`, reason 2,
     // and the walk goes on). It used to be a `?`, which failed the WHOLE match: every taker
     // reaching the order reverted, and a liquidation's book leg reaching it halted the sweep on
@@ -2431,14 +2438,12 @@ pub(super) fn settle_maker_fill_core(
     let fee_from_margin = charge.min(fill_outcome.opening_margin);
     let fee_from_wallet = charge - fee_from_margin;
     let from_margin_i64 = trial!(checked_u64_to_i64(fee_from_margin, "settlement: fee from margin"));
-    let from_wallet_i64 = trial!(checked_u64_to_i64(fee_from_wallet, "settlement: fee from wallet"));
     trial_pos.margin = trial!(trial_pos
         .margin
         .checked_sub(from_margin_i64)
         .ok_or_else(|| perp_err("settlement: margin fee underflow")));
-    trial_wallet = trial!(trial_wallet
-        .checked_sub(from_wallet_i64)
-        .ok_or_else(|| perp_err("perp wallet: balance underflow")));
+    // The wallet is `i128`: a `u64` off it is exact (see `types::UserAccount::perp_wallet_balance`).
+    trial_wallet -= i128::from(fee_from_wallet);
 
     // ── Opening margin comes out of the WALLET at fill time, capped at what is there (M1) ──
     // Under the escrow this was free here: `apply_position_fill` added `opening_margin` to
@@ -2516,17 +2521,11 @@ pub(super) fn settle_maker_fill_core(
     // here (owner decision Q9) — only the cash-at-hand floor below: no OPENING on a wallet with
     // no cash.
     //
-    // That is why `perp_wallet_balance` is `i64`, and why the negative-wallet machinery — the
+    // That is why `perp_wallet_balance` is SIGNED, and why the negative-wallet machinery — the
     // money-out gates on `X` (`margin::view::derived_withdrawable_balance`), the order gates on
     // `A`, a deposit netting against the deficit — is a load-bearing part of the model, not a
     // belt-and-braces guard (`types::UserAccount::perp_wallet_balance`).
-    let opening_margin_i64 = trial!(checked_u64_to_i64(
-        fill_outcome.opening_margin,
-        "settlement: maker opening margin",
-    ));
-    trial_wallet = trial!(trial_wallet
-        .checked_sub(opening_margin_i64)
-        .ok_or_else(|| perp_err("perp wallet: balance underflow")));
+    trial_wallet -= i128::from(fill_outcome.opening_margin);
 
     // The market's position-size bound (Q7) — the maker-side twin of the taker's in
     // `finalize_core`. Refused like a K9 or tier refusal, not an `Err`: an `Err` here would fail the
@@ -2606,19 +2605,13 @@ pub(super) fn settle_maker_fill_core(
         }
     }
 
-    // The wallet the fill leaves — with this fill's REBATE, credited only on accept (below) — and
-    // the account header the walk publishes for it (`MatchRegistry::push_maker_snapshot`:
-    // `cw + Σ pos.margin`, the same sums `margin::view::wallet_balances_from_parts` takes). Both are
-    // checked HERE, on the trial, so neither can fail once the fill is adopted: a maker whose total
-    // balance a close's profit or a rebate would take past `i64` is refused like any other fault.
-    let final_wallet = trial!(trial_wallet
-        .checked_add(trial!(checked_u64_to_i64(maker_fee.rebate(), "settlement: maker rebate")))
-        .ok_or_else(|| perp_err("perp wallet: balance overflow")));
-    trial!(crate::margin::view::total_wallet_balance(
-        final_wallet,
-        other_market_position_margin,
-        trial_pos.margin,
-    ));
+    // The wallet the fill leaves — with this fill's REBATE, credited only on accept (below). Exact
+    // in `i128`. The account header the walk publishes for this fill
+    // (`MatchRegistry::push_maker_snapshot`: `cw + Σ pos.margin`,
+    // `margin::view::wallet_balances_from_parts`) is TOTAL as well, so there is nothing left to
+    // trial for it: a maker whose balance a close's profit or a rebate takes past `i64` FILLS (it
+    // used to be refused `MakerInsolvent` because the `i64` header could not hold it).
+    let final_wallet = trial_wallet + i128::from(maker_fee.rebate());
 
     // Accept: adopt the trial result verbatim — plus this fill's maker REBATE, if any.
     //
@@ -2689,29 +2682,21 @@ fn credit_fee_recipient<H: PerpHost>(
     if amount == 0 {
         return Ok(());
     }
-    // commit-only #23: validate (admin set + credit fits) BEFORE any write. Previously
+    // commit-only #23: validate (admin set) BEFORE any write. Previously
     // add_market_fee_total wrote before the admin==ZERO reject → a stranded fee-total bump.
     let admin = storage::load_admin(context)?;
     if admin == Address::ZERO {
         return Err(perp_err("placeOrder: fee recipient not initialised"));
     }
-    // Validate the credit fits as a READ-ONLY check (mirrors credit_perp's guard) so the fee-total
-    // write below can't be stranded by a later overflow — without a load+save owned clone pair.
-    {
-        let a =
-            i64::try_from(amount).map_err(|_| perp_err("perp wallet: amount exceeds i64::MAX"))?;
-        storage::load_account_ref(context, admin)?
-            .perp_wallet_balance
-            .checked_add(a)
-            .ok_or_else(|| perp_err("perp wallet: balance overflow"))?;
-    }
-    // ── APPLY ── (fee-total then account, same order as before). The credit is an in-place mutate
-    // (zero-clone on the warm path); it cannot fail now (validated above).
+    // ── APPLY ── (fee-total then account, same order as before). The wallet credit is the fee
+    // sink's — uncapped and total (`credit_perp_total`, `i128`), so it needs no pre-check and the
+    // fee recipient's balance can never make another user's trade fail. (It used to be checked
+    // against the `i64` wallet, which made the fee recipient a chain-wide choke point.)
     storage::add_market_fee_total(context, market_id, amount)?;
     // `Order` — see `MatchRegistry::flush`'s pending-credit branch.
     storage::mutate_account_balance(context, admin, AccountUpdateReason::Order, |a| {
-        a.credit_perp(amount)
-    })?
+        a.credit_perp_total(amount)
+    })
 }
 
 /// Output of [`split_position_fill`]: the closing and opening legs of a maker
@@ -3164,7 +3149,7 @@ impl OpeningMarginFunding {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_position_fill(
     pos: &mut crate::types::PerpPosition,
-    wallet: &mut i64,
+    wallet: &mut i128,
     closing_qty: u64,
     closing_value: u64,
     opening_qty: u64,
@@ -3235,9 +3220,12 @@ pub(crate) fn apply_position_fill(
             .cumulative_realized_pnl
             .checked_add(realized_pnl)
             .ok_or_else(|| perp_err("settlement: cumulative realized PnL overflow"))?;
-        // In `i128`: each term is an `i64`, their sum need not be. A credit the WALLET takes — any
-        // CROSSED close, a solvent ISOLATED one — must fit the `i64` wallet, and is refused here
-        // as it always was. An ISOLATED insolvent close never touches the wallet: its deficit
+        // In `i128`: each term is an `i64`, their sum need not be (`|credit| < 2^64`). A credit
+        // the WALLET takes — any CROSSED close, a solvent ISOLATED one — lands in the `i128`
+        // wallet EXACTLY: no refusal and no clamp. (It used to be refused past `i64` — after the
+        // funding settlement and the cancels were written, on a cross liquidation's start market
+        // inside the sweep — or, for a solvent isolated close, SATURATED at `i64::MAX`, burning
+        // the excess silently.) An ISOLATED insolvent close never touches the wallet: its deficit
         // `−credit` is drawn from the remaining margin, then bad debt — a `u64`, which holds it
         // unless both terms are `i64::MIN` — so it settles past `i64` too. It gets there on an
         // ISOLATED long at the Q7 edge whose funding debt took `|vQuote + margin|` past `i64`,
@@ -3245,11 +3233,7 @@ pub(crate) fn apply_position_fill(
         // book leg just above the maintenance verdict's own `i64` gate. Refusing it there, after
         // the funding settlement and the cancels were written, was the oracle sweep's `panic!`
         // and a `liquidate()` write-then-revert (review 2026-11-21, round 2).
-        let settlement_credit = margin_release as i128 + realized_pnl as i128;
-        let wallet_credit = || {
-            i64::try_from(settlement_credit)
-                .map_err(|_| perp_err("settlement: close credit overflow"))
-        };
+        let settlement_credit = i128::from(margin_release) + i128::from(realized_pnl);
         // Release the closed slice's margin out of the position regardless of PnL;
         // `pos.margin` now holds only the remaining (un-closed) margin.
         pos.margin = pos
@@ -3269,14 +3253,12 @@ pub(crate) fn apply_position_fill(
             // account with NO position left has its negative balance cleared by the insurance fund
             // (owner decision Q8, cross P3).
             //
-            // Checked, not saturating: a saturated wallet would mint or burn silently.
-            *wallet = wallet
-                .checked_add(wallet_credit()?)
-                .ok_or_else(|| perp_err("settlement: cross wallet overflow"))?;
+            // Exact in `i128`, never saturating: a saturated wallet would mint or burn silently.
+            *wallet += settlement_credit;
         } else if settlement_credit >= 0 {
             // Solvent close: the closed slice's leftover collateral + profit
-            // returns to the wallet.
-            *wallet = wallet.saturating_add(wallet_credit()?);
+            // returns to the wallet — exactly, in `i128`.
+            *wallet += settlement_credit;
         } else {
             // Insolvent close: the loss exceeds the closed slice's collateral.
             // ISOLATED MARGIN — do NOT touch the wallet. Draw the deficit from the
@@ -3352,7 +3334,11 @@ pub(crate) fn apply_position_fill(
         // gate and every later admission read.
         let initial_margin = match funding {
             OpeningMarginFunding::Requirement => requirement,
-            OpeningMarginFunding::CappedAtCashAtHand => requirement.min((*wallet).max(0) as u64),
+            // A wallet past `u64::MAX` has more cash than any `u64` requirement: the min is the
+            // requirement. Exact either way, no narrowing.
+            OpeningMarginFunding::CappedAtCashAtHand => {
+                u64::try_from((*wallet).max(0)).map_or(requirement, |w| requirement.min(w))
+            }
             OpeningMarginFunding::Cross => 0,
         };
         let initial_margin_i64 = checked_u64_to_i64(initial_margin, "settlement: initial margin")?;
@@ -3530,7 +3516,7 @@ mod isolated_margin_tests {
         // Long 10 @ entry value 1000, margin 100; close all at exit value 1200 (profit).
         // Gross PnL is -1000 + 1200 = +200; wallet credit also returns margin 100.
         let mut p = long(10, -1000, 100);
-        let mut wallet = 0i64;
+        let mut wallet = 0i128;
         let outcome = apply_position_fill(
             &mut p,
             &mut wallet,
@@ -3554,7 +3540,7 @@ mod isolated_margin_tests {
     fn underwater_full_close_routes_bad_debt_and_leaves_wallet_untouched() {
         // Gross PnL is -1000 + 600 = -400. Margin covers 100; remaining 300 is bad debt.
         let mut p = long(10, -1000, 100);
-        let mut wallet = 500i64; // free balance that MUST NOT be touched
+        let mut wallet = 500i128; // free balance that MUST NOT be touched
         let outcome = apply_position_fill(
             &mut p,
             &mut wallet,
@@ -3583,7 +3569,7 @@ mod isolated_margin_tests {
         // Gross PnL is -400 + 240 = -160; released margin 40 leaves a 120 deficit.
         // remaining margin after release = 60; draw all 60; bad_debt = 60.
         let mut p = long(10, -1000, 100);
-        let mut wallet = 500i64;
+        let mut wallet = 500i128;
         let outcome = apply_position_fill(
             &mut p,
             &mut wallet,
@@ -3613,7 +3599,7 @@ mod isolated_margin_tests {
         // Gross PnL is -200 + 120 = -80; released margin 20 leaves a 60 deficit.
         // remaining margin after release = 80; draw 60; bad_debt 0; 20 margin left.
         let mut p = long(10, -1000, 100);
-        let mut wallet = 500i64;
+        let mut wallet = 500i128;
         let outcome = apply_position_fill(
             &mut p,
             &mut wallet,
@@ -3639,7 +3625,7 @@ mod isolated_margin_tests {
     #[test]
     fn break_even_close_reports_zero_pnl_and_returns_margin() {
         let mut p = long(10, -1000, 100);
-        let mut wallet = 0i64;
+        let mut wallet = 0i128;
 
         let outcome = apply_position_fill(
             &mut p,
@@ -3690,7 +3676,7 @@ mod isolated_margin_tests {
                 margin_type: MarginType::Isolated.code(),
                 ..PerpPosition::default()
             };
-            let mut wallet = 0i64;
+            let mut wallet = 0i128;
             apply_position_fill(
                 &mut p,
                 &mut wallet,
@@ -3735,15 +3721,15 @@ mod isolated_margin_tests {
     /// The credit `margin_release + realized_pnl` is summed in `i128`; its deficit is drawn from
     /// the remaining margin, then bad debt — a `u64`, here past `i64::MAX`. The shape is the
     /// review's: a long bought for `i64::MAX` whose funding debt is 1% of that, sold for almost
-    /// nothing. A credit the WALLET would take is still refused past `i64` (a solvent close here;
-    /// a CROSSED close's is its realized PnL alone, an `i64` already).
+    /// nothing. A credit the WALLET takes past `i64` (a solvent close here) lands in the `i128`
+    /// wallet EXACTLY — it used to be refused (and, before that, saturated).
     #[test]
     fn an_isolated_insolvent_close_credit_past_i64_is_bad_debt() {
         let overflow = crate::errors::perp_err("settlement: close credit overflow");
         // `(bad debt, realized PnL)` of closing `qty` of `p` for `value` (a SELL if `p` is long),
         // with the position and wallet it leaves.
         let close = |mut p: PerpPosition, qty: u64, value: u64| {
-            let mut wallet = 500i64;
+            let mut wallet = 500i128;
             let is_buy = p.amount < 0;
             let req = OpeningMarginFunding::Requirement;
             let outcome = apply_position_fill(&mut p, &mut wallet, qty, value, 0, 0, is_buy, req);
@@ -3774,10 +3760,67 @@ mod isolated_margin_tests {
         let (outcome, _, _) = close(long(1, i64::MIN, i64::MIN), 1, 0);
         assert_eq!(outcome, Err(overflow.clone()));
 
-        // A SOLVENT close whose credit is past `i64::MAX` still refuses: the wallet would take it.
+        // A SOLVENT close whose credit is past `i64::MAX` is credited EXACTLY: the wallet is
+        // `i128`, so there is nothing to refuse and nothing to clamp.
         let short = PerpPosition { amount: -1_000, v_quote_balance: i64::MAX, ..long(0, 0, 0) };
-        let (outcome, _, _) = close(PerpPosition { margin: i64::MAX / 2, ..short }, 1_000, 1);
-        assert_eq!(outcome, Err(overflow));
+        let (outcome, p, wallet) =
+            close(PerpPosition { margin: i64::MAX / 2, ..short }, 1_000, 1);
+        let realized = i64::MAX - 1;
+        assert_eq!(outcome, Ok((0, realized)));
+        assert_eq!((p.amount, p.margin, p.v_quote_balance), (0, 0, 0));
+        let credit = i128::from(i64::MAX / 2) + i128::from(realized);
+        assert!(credit > i128::from(i64::MAX));
+        assert_eq!(wallet, 500 + credit, "margin released + realized profit, to the unit");
+    }
+
+    /// The CROSSED close lands its realized PnL on the `i128` wallet exactly, from a wallet
+    /// already past `i64::MAX` — the `checked_add` that refused it there (after the episode's
+    /// earlier writes, inside the sweep) is gone.
+    #[test]
+    fn a_cross_close_credit_lands_exactly_on_a_wallet_past_i64() {
+        let mut p = PerpPosition {
+            amount: 10,
+            v_quote_balance: -1_000,
+            leverage: 1,
+            margin_type: MarginType::Crossed.code(),
+            ..PerpPosition::default()
+        };
+        let start = i128::from(i64::MAX) - 50;
+        let mut wallet = start;
+        let o = apply_position_fill(
+            &mut p,
+            &mut wallet,
+            10,
+            1_200,
+            0,
+            0,
+            false,
+            OpeningMarginFunding::Cross,
+        )
+        .unwrap();
+        assert_eq!((o.realized_pnl, o.bad_debt), (200, 0));
+        assert_eq!(wallet, start + 200, "past i64::MAX, exactly");
+    }
+
+    /// M1's cap reads the cash at hand without narrowing it: a wallet past `u64::MAX` funds the
+    /// whole requirement (it used to be cast `as u64`, which truncates such a wallet).
+    #[test]
+    fn the_m1_cap_reads_a_wallet_past_u64_without_truncating_it() {
+        let mut p = long(0, 0, 0);
+        let mut wallet = i128::from(u64::MAX) + 7;
+        let o = apply_position_fill(
+            &mut p,
+            &mut wallet,
+            0,
+            0,
+            10,
+            1_000,
+            true,
+            OpeningMarginFunding::CappedAtCashAtHand,
+        )
+        .unwrap();
+        assert_eq!(o.opening_margin, 1_000, "the full requirement, not `wallet as u64 = 6`");
+        assert_eq!(p.margin, 1_000);
     }
 }
 

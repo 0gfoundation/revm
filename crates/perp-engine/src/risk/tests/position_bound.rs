@@ -53,7 +53,7 @@ fn fund(ctx: &mut TestCtx, users: &[Address]) {
         storage::save_account(
             ctx,
             u,
-            UserAccount { perp_wallet_balance: RICH, ..UserAccount::default() },
+            UserAccount { perp_wallet_balance: i128::from(RICH), ..UserAccount::default() },
             AccountUpdateReason::Adjustment,
         )
         .unwrap();
@@ -340,7 +340,7 @@ fn seed_wallet(ctx: &mut TestCtx, user: Address, wallet: i64) {
     storage::save_account(
         ctx,
         user,
-        UserAccount { perp_wallet_balance: wallet, ..UserAccount::default() },
+        UserAccount { perp_wallet_balance: i128::from(wallet), ..UserAccount::default() },
         AccountUpdateReason::Adjustment,
     )
     .unwrap();

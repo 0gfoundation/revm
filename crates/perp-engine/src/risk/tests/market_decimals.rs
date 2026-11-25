@@ -1164,8 +1164,10 @@ fn an_adl_whose_shortfalls_pass_u64_absorbs_them_in_pieces() {
 // Not about funding or the credit past `i64`, and older than both: the ADL fill loop publishes the
 // winner's `AccountBalanceChanged` after its writes, and `cw + Σ pos.margin` past `i64` refused
 // there ("AccountBalanceChanged: total wallet balance exceeds i64") — the sweep's `panic!`, a
-// `liquidate()` write-then-revert. `adl_fill` now holds both headers on its trial, like the maker
-// fill's, and such a winner is passed over.
+// `liquidate()` write-then-revert. `adl_fill` then held both headers on its trial, like the maker
+// fill's, and such a winner was passed over. Since the T1 widening the wallet and `Σ pos.margin`
+// are `i128` and the header `int128` — TOTAL — so the winner is FILLED and the header published
+// past `i64`, exactly.
 
 /// BOB (ISOLATED 3x) shorts `a_max` at `maxPrice` with `4.7·10^18` in his wallet beside the silo;
 /// ALICE (ISOLATED 3x) and CAROL (CROSSED 3x) buy half each. At 60% of `maxPrice` ALICE is
@@ -1218,27 +1220,38 @@ fn adl_winner_header_past_i64(m: AtTheBound, sweep: bool) {
     let liq: Vec<_> =
         decode_events::<Liquidation>(&logs).iter().map(|l| (l.user, l.amount)).collect();
     assert_eq!(liq, vec![(ALICE, half)], "{what}: hers, of her whole position");
-    assert!(decode_events::<Adl>(&logs).is_empty(), "{what}: BOB is passed over");
-    assert!(decode_events::<Trade>(&logs).is_empty(), "{what}");
-    // Nobody moved: the header trial refused BOB's fill before anything was written.
-    assert_eq!(held(&mut h), before, "{what}");
-    // What the fill would have published: his wallet plus her half's credit at her bankruptcy
-    // price, beside the silo for CAROL's half — past `i64`, though the wallet alone is not.
-    let alice = &before[0].0;
-    let p_b = (-(alice.v_quote_balance as i128 + alice.margin as i128) * 10i128.pow(m.bd + m.pd)
-        / (half as i128 * 1_000_000)) as u64;
-    let credit =
-        bob.margin as i128 / 2 + bob.v_quote_balance as i128 / 2 - value_at(&m, p_b, half);
-    let wallet = bob_wallet + credit;
-    assert!(wallet <= i64::MAX as i128, "{what}: {wallet}");
-    assert!(wallet + bob.margin as i128 / 2 > i64::MAX as i128, "{what}");
+    // BOB, the only short, takes her whole half at her bankruptcy price — no header trial any more.
+    let adls: Vec<(Address, u64)> =
+        decode_events::<Adl>(&logs).iter().map(|a| (a.adlUser, a.qty)).collect();
+    assert_eq!(adls, vec![(BOB, half.unsigned_abs())], "{what}: BOB is filled");
+    assert!(decode_events::<Trade>(&logs).is_empty(), "{what}: an empty book");
+    assert_eq!(storage::load_position(&mut h, ALICE, PROBE).unwrap().amount, 0, "{what}");
+    // The header the fill published: his wallet plus her half's credit, beside the silo he still
+    // holds for CAROL's half — past `i64`, though the wallet alone is not, and exactly the settled
+    // `cw + Σ pos.margin` (the stored aggregates, `i128`).
+    let after = storage::load_account(&mut h, BOB).unwrap();
+    let header = after.perp_wallet_balance + after.total_position_margin;
+    assert!(after.perp_wallet_balance <= i128::from(i64::MAX), "{what}: {after:?}");
+    assert!(header > i128::from(i64::MAX), "{what}: header {header}");
+    assert!(after.perp_wallet_balance > bob_wallet, "{what}: the close credit landed");
+    let rows: Vec<(i128, i128)> = decode_events::<crate::interface::IPerpDex::AccountBalanceChanged>(&logs)
+        .iter()
+        .filter(|e| e.user == BOB)
+        .map(|e| (e.totalWalletBalance, e.totalCrossWalletBalance))
+        .collect();
+    assert_eq!(
+        rows.last(),
+        Some(&(header, after.perp_wallet_balance)),
+        "{what}: published unclamped, as stored: {rows:?}"
+    );
 }
 
 /// **The sweep** `panic!`ked ("an isolated liquidation failed … AccountBalanceChanged: total wallet
-/// balance exceeds i64") and **`liquidate()`** reverted after its writes; now BOB is passed over
-/// and ALICE's position stays open for a later counterparty. Every market of the family.
+/// balance exceeds i64") and **`liquidate()`** reverted after its writes; then BOB was passed over
+/// (the `i64` header trial) and ALICE's position stayed open. Now the header is total: BOB is
+/// filled and ALICE closed. Every market of the family.
 #[test]
-fn an_adl_winner_whose_account_header_would_pass_i64_is_passed_over() {
+fn an_adl_winner_whose_account_header_passes_i64_is_filled() {
     for m in CREDIT_PAST_I64 {
         for sweep in [true, false] {
             adl_winner_header_past_i64(m, sweep);

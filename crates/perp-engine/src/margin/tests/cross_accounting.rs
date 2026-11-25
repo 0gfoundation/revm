@@ -87,7 +87,7 @@ fn make_ctx() -> TestCtx {
         storage::save_market(&mut ctx, &market(id)).unwrap();
     }
     for u in [ALICE, BOB] {
-        let a = UserAccount { perp_wallet_balance: WALLET, ..UserAccount::default() };
+        let a = UserAccount { perp_wallet_balance: i128::from(WALLET), ..UserAccount::default() };
         storage::save_account(&mut ctx, u, a, AccountUpdateReason::Adjustment).unwrap();
     }
     storage::flush_account_snapshots(&mut ctx).unwrap();
@@ -308,7 +308,7 @@ fn a_stale_account_copy_cannot_roll_back_the_count_or_the_flags() {
     assert_eq!(a.perp_wallet_balance, 7, "the wallet leg IS the caller's");
     assert_eq!((a.open_position_count, a.liq_flags), (1, LIQ_FLAG_IN_LIQUIDATION));
     assert!(a.in_liquidation());
-    assert_eq!(a.total_position_margin, USD);
+    assert_eq!(a.total_position_margin, i128::from(USD));
 }
 
 // ── The invariant: CROSSED in force ⇒ pos.margin == 0 ─────────────────────────
@@ -394,7 +394,7 @@ fn set_funding_index(ctx: &mut TestCtx, market: u64, index: i128) {
 }
 
 fn set_wallet(ctx: &mut TestCtx, user: Address, w: i64) {
-    storage::mutate_account(ctx, user, |a| a.perp_wallet_balance = w).unwrap();
+    storage::mutate_account(ctx, user, |a| a.perp_wallet_balance = i128::from(w)).unwrap();
 }
 
 /// `trunc(price · qty · 10^6 / 10^(0 + 2))` — the fixture grid's value, written out.
@@ -834,7 +834,7 @@ fn the_overrides_price_a_hypothetical_post_state() {
         ..PerpPosition::default()
     };
     let got =
-        crate::margin::view::cross_fold(&mut ctx, ALICE, Some(7 * USD), Some((M1, &over)), None)
+        crate::margin::view::cross_fold(&mut ctx, ALICE, Some(i128::from(7 * USD)), Some((M1, &over)), None)
             .unwrap();
     assert_eq!(got, model(std::slice::from_ref(&grown), &markets, 7 * USD));
 
@@ -1162,8 +1162,8 @@ fn every_getter_is_byte_identical_for_an_isolated_only_account() {
 
         let a = getAccountCall::abi_decode_returns(&g[0]).unwrap();
         let w = storage::load_account(&mut gated, u).unwrap().perp_wallet_balance;
-        assert_eq!(a.totalCrossWalletBalance, w, "the stored wallet, no funding added");
-        assert_eq!(a.availableBalance, w - a.totalOpenOrderInitialMargin as i64);
+        assert_eq!(i128::from(a.totalCrossWalletBalance), w, "the stored wallet, no funding added");
+        assert_eq!(i128::from(a.availableBalance), w - a.totalOpenOrderInitialMargin as i128);
         assert_eq!(a.maxWithdrawAmount, a.availableBalance.max(0) as u64);
         assert_eq!((a.totalCrossUnPnl, a.totalCrossMaintMargin), (0, 0));
         assert_eq!(a.crossMarginBalance, a.totalCrossWalletBalance);

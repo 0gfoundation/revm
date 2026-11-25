@@ -231,7 +231,7 @@ fn fresh() -> TestCtx {
 fn enroll(ctx: &mut TestCtx, u: Address) {
     JournalTr::load_account(ctx.journal_mut(), u).unwrap();
     let mut a = storage::load_account(ctx, u).unwrap();
-    a.perp_wallet_balance = WALLET;
+    a.perp_wallet_balance = i128::from(WALLET);
     storage::save_account(ctx, u, a, AccountUpdateReason::Adjustment).unwrap();
     USERS.with(|us| {
         if !us.borrow().contains(&u) {
@@ -2330,7 +2330,7 @@ fn h_setup(n_long: u16, n_short: u16) -> (Counting, Vec<Address>, Vec<Address>) 
     let seed = |h: &mut Counting, k: u16, amount: i64| {
         let u = extra(k);
         let mut a = storage::load_account(h, u).unwrap();
-        a.perp_wallet_balance = WALLET;
+        a.perp_wallet_balance = i128::from(WALLET);
         storage::save_account(h, u, a, AccountUpdateReason::Adjustment).unwrap();
         storage::save_position(
             h,

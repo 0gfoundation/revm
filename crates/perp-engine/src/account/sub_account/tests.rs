@@ -81,7 +81,7 @@ fn make_ctx() -> TestCtx {
 fn seed(ctx: &mut TestCtx, user: Address, spot: u64, perp: u64) {
     let mut a = storage::load_account(ctx, user).unwrap();
     a.usdc_balance = U256::from(spot).into();
-    a.perp_wallet_balance = perp as i64;
+    a.perp_wallet_balance = i128::from(perp);
     storage::save_account(ctx, user, a, AccountUpdateReason::Adjustment).unwrap();
     storage::flush_account_snapshots(ctx).unwrap();
     let _ = JournalTr::take_logs(ctx.journal_mut());
@@ -171,7 +171,7 @@ fn place_buy() -> Vec<u8> {
 }
 
 /// `(spot, perp_wallet)` straight off the account blob.
-fn balances(ctx: &mut TestCtx, user: Address) -> (u64, i64) {
+fn balances(ctx: &mut TestCtx, user: Address) -> (u64, i128) {
     let a = storage::load_account(ctx, user).unwrap();
     let spot: U256 = a.usdc_balance.clone().into();
     (spot.to::<u64>(), a.perp_wallet_balance)
@@ -525,7 +525,7 @@ fn an_api_key_registered_for_a_sub_signs_for_the_sub_only() {
         .abi_encode()
     };
     ok(&mut ctx, OTHER, &signed(sub, USDC));
-    assert_eq!(balances(&mut ctx, sub), (USDC, USDC as i64));
+    assert_eq!(balances(&mut ctx, sub), (USDC, USDC as i128));
     rejects(&mut ctx, OTHER, &signed(MASTER, USDC), "no api key registered for account");
     assert_eq!(balances(&mut ctx, MASTER), (2 * USDC, 0));
 }
@@ -682,7 +682,7 @@ fn a_perp_source_is_gated_on_derived_available() {
         MASTER,
         &as_sub(sub, transfer(MASTER, WALLET_PERP, WALLET_SPOT, available as u64)),
     );
-    assert_eq!(balances(&mut ctx, MASTER), (available as u64, 7 * USDC as i64));
+    assert_eq!(balances(&mut ctx, MASTER), (available as u64, 7 * USDC as i128));
 }
 
 // ── Mutation-survivor killers ────────────────────────────────────────────────
@@ -726,7 +726,7 @@ mod mutation_killers {
         );
         assert_eq!(balances(&mut ctx, sub).0, MAX_PERP_WALLET_BALANCE);
         assert_eq!(balances(&mut ctx, OTHER).0, MAX_PERP_WALLET_BALANCE);
-        assert_eq!(balances(&mut ctx, MASTER), (10 * USDC - 1, 10 * USDC as i64));
+        assert_eq!(balances(&mut ctx, MASTER), (10 * USDC - 1, 10 * USDC as i128));
 
         // PERP destination: the same ceiling, via `credit_perp`.
         seed(&mut ctx, sub, 0, i64::MAX as u64);
@@ -857,7 +857,7 @@ mod mutation_killers {
             assert!(!selectors_map()[&sel].1, "[{name}] table flag");
         }
         assert_eq!(get_subs(&mut ctx, MASTER), vec![sub], "no second sub was created");
-        assert_eq!(balances(&mut ctx, MASTER), (5 * USDC, 5 * USDC as i64));
+        assert_eq!(balances(&mut ctx, MASTER), (5 * USDC, 5 * USDC as i128));
         assert_eq!(balances(&mut ctx, sub), (5 * USDC, 0));
 
         for input in [

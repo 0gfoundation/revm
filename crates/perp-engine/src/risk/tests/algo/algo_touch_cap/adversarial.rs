@@ -25,7 +25,7 @@ fn fund(ctx: &mut TestCtx, who: Address) {
     storage::save_account(
         ctx,
         who,
-        UserAccount { perp_wallet_balance: BIG, ..UserAccount::default() },
+        UserAccount { perp_wallet_balance: i128::from(BIG), ..UserAccount::default() },
         AccountUpdateReason::Adjustment,
     )
     .unwrap();

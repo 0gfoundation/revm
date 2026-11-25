@@ -398,7 +398,7 @@ fn placement_and_cancel_cannot_move_any_published_field() {
     // that MOVES NOTHING, so the payload is the current state verbatim — the same isolation trick
     // `margin::view::tests::the_event_and_get_account_agree_field_for_field_on_the_same_state`
     // uses.
-    fn published(ctx: &mut TestCtx, user: Address) -> (U256, i64, i64) {
+    fn published(ctx: &mut TestCtx, user: Address) -> (U256, i128, i128) {
         let _ = JournalTr::take_logs(ctx.journal_mut());
         start_call(ctx);
         storage::mutate_account_balance(ctx, user, AccountUpdateReason::Adjustment, |a| {
@@ -1355,7 +1355,7 @@ fn a_fee_recipient_who_is_also_a_maker_gets_a_drain_row_for_the_later_fee() {
     //
     //   calc_value(PRICE + TICK, QTY, 8, 9) = 101 * 1e9 * 1e6 * 1e6 / (1e9 * 1e8) = 1_010_000
     //   fee = 1_010_000 * 10 bps / 10_000                                        =     1_010
-    const BOB_MAKER_FEE: i64 = 1_010;
+    const BOB_MAKER_FEE: i128 = 1_010;
     let (first, second) = (&events[0], &events[3]);
     assert_eq!(
         second.totalCrossWalletBalance - first.totalCrossWalletBalance,
@@ -1382,7 +1382,7 @@ fn a_fee_recipient_who_is_also_a_maker_gets_a_drain_row_for_the_later_fee() {
 /// multi-fill sweep, a resting remainder and a fee-earning ADMIN.
 #[test]
 fn the_snapshot_stream_is_deterministic() {
-    fn run() -> Vec<(Address, i64, i64)> {
+    fn run() -> Vec<(Address, i128, i128)> {
         let mut ctx = make_ctx();
         fixture(&mut ctx);
         // Non-zero maker fee → ADMIN is credited and joins the stream through the drain.

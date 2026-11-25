@@ -199,7 +199,7 @@ fn liquidation_rows(logs: &[primitives::Log]) -> Vec<(i64, u64)> {
 }
 
 fn wallet_of(ctx: &mut TestCtx, user: Address) -> i64 {
-    storage::load_account(ctx, user).unwrap().perp_wallet_balance
+    i64::try_from(storage::load_account(ctx, user).unwrap().perp_wallet_balance).unwrap()
 }
 
 /// **The sweep stops at the cap, the drain finishes against the book, and here the totals are the

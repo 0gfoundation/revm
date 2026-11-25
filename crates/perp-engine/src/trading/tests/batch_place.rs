@@ -1366,7 +1366,7 @@ fn user_state(
     let sell = storage::load_sell_orders(ctx, user, MARKET_ID).unwrap();
     (
         p,
-        acct.visible_perp_wallet_balance(),
+        u64::try_from(acct.visible_perp_wallet_balance()).unwrap(),
         Vec::from(buy),
         Vec::from(sell),
     )

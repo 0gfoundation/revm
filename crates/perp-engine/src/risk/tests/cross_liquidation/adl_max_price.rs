@@ -583,7 +583,7 @@ fn a_capped_cross_long_adl_cut_short_prices_its_gap_into_the_next_pass_of_the_sa
         let makers: Vec<Address> = (0..130).map(adl_maker).collect();
         for &m in &makers {
             JournalTr::load_account(ctx.journal_mut(), m).unwrap();
-            let a = UserAccount { perp_wallet_balance: WALLET, ..UserAccount::default() };
+            let a = UserAccount { perp_wallet_balance: i128::from(WALLET), ..UserAccount::default() };
             storage::save_account(&mut ctx, m, a, AccountUpdateReason::Adjustment).unwrap();
             set_type(&mut ctx, m, M1, ISOLATED);
             set_leverage(&mut ctx, m, M1, 1);

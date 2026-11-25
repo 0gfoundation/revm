@@ -52,7 +52,7 @@ fn bids(ctx: &mut TestCtx, n: usize, per: usize) -> Vec<[u8; 32]> {
                 storage::save_account(
                     ctx,
                     m,
-                    UserAccount { perp_wallet_balance: BIG, ..UserAccount::default() },
+                    UserAccount { perp_wallet_balance: i128::from(BIG), ..UserAccount::default() },
                     AccountUpdateReason::Adjustment,
                 )
                 .unwrap();

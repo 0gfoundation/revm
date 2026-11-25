@@ -530,7 +530,7 @@ pub(crate) mod stream_test_support {
         /// keeps leg 2 as strict as it was: a row that repeats a payload is a duplicate whether or
         /// not something relabelled it. (Reasons are asserted separately, per stream, by
         /// [`account_update_reasons`].)
-        type Payload = (U256, i64, i64);
+        type Payload = (U256, i128, i128);
         /// One open group: `(user, header log index, its payload, rows attached so far)`.
         type Group = (Address, usize, Payload, usize);
 
@@ -695,7 +695,7 @@ mod group_invariant_self_tests {
     const X: Address = address!("1111111111111111111111111111111111111111");
     const Y: Address = address!("2222222222222222222222222222222222222222");
 
-    fn header(user: Address, wb: i64) -> Log {
+    fn header(user: Address, wb: i128) -> Log {
         Log {
             address: PERP_DEX_ADDRESS,
             data: IPerpDex::AccountBalanceChanged {

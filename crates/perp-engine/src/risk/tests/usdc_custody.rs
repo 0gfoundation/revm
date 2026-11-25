@@ -586,7 +586,7 @@ fn custodied_usdc_still_equals_all_claims_when_a_short_silo_position_is_liquidat
         storage::load_account(&mut ctx, MK)
             .unwrap()
             .perp_wallet_balance,
-        MK_TOP_UP as i64,
+        MK_TOP_UP as i128,
         "the deposit lands in full — there is no deficit left for it to net against"
     );
     assert!(
@@ -1005,7 +1005,7 @@ fn assert_cross_view_pending(ctx: &mut TestCtx, ledger: &FundingLedger, expected
         )
         .unwrap();
         let w = storage::load_account(ctx, user).unwrap().perp_wallet_balance;
-        let pending = view.totalCrossWalletBalance - w;
+        let pending = i64::try_from(i128::from(view.totalCrossWalletBalance) - w).unwrap();
         assert_eq!(pending, ledger.pending(user, index), "{user}: the view prices what settles");
         got.push(pending);
     }

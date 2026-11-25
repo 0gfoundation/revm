@@ -119,7 +119,7 @@ fn setup_market(ctx: &mut TestCtx) {
         ctx,
         ALICE,
         UserAccount {
-            perp_wallet_balance: USER_WALLET as i64,
+            perp_wallet_balance: USER_WALLET as i128,
             ..UserAccount::default()
         },
         AccountUpdateReason::Adjustment,
@@ -129,7 +129,7 @@ fn setup_market(ctx: &mut TestCtx) {
         ctx,
         MAKER,
         UserAccount {
-            perp_wallet_balance: MAKER_WALLET as i64,
+            perp_wallet_balance: MAKER_WALLET as i128,
             ..UserAccount::default()
         },
         AccountUpdateReason::Adjustment,
@@ -485,7 +485,7 @@ fn seed_position_account(
         ctx,
         user,
         UserAccount {
-            perp_wallet_balance: wallet,
+            perp_wallet_balance: i128::from(wallet),
             ..UserAccount::default()
         },
         AccountUpdateReason::Adjustment,
@@ -1698,7 +1698,7 @@ fn settle_funding_long_pays_from_position_margin() {
     // market's orders, does not move.
     assert_eq!(pos.margin, MARGIN - 7_500_000, "charge taken from margin");
     assert_eq!(
-        account.perp_wallet_balance, USER_WALLET as i64,
+        account.perp_wallet_balance, USER_WALLET as i128,
         "wallet untouched (isolated margin)"
     );
     assert_eq!(pos.last_funding_index, 75_000_000, "re-anchored to index");
@@ -1718,7 +1718,7 @@ fn settle_funding_short_receives_into_position_margin() {
         MARGIN + 7_500_000,
         "credit lands on the position"
     );
-    assert_eq!(account.perp_wallet_balance, USER_WALLET as i64);
+    assert_eq!(account.perp_wallet_balance, USER_WALLET as i128);
 }
 
 #[test]
@@ -1735,7 +1735,7 @@ fn settle_funding_charge_never_touches_the_wallet() {
     let (pos, account) = settle_alice_funding(&mut ctx);
 
     assert_eq!(
-        account.perp_wallet_balance, USER_WALLET as i64,
+        account.perp_wallet_balance, USER_WALLET as i128,
         "wallet is not a funding source any more"
     );
     assert_eq!(pos.margin, MARGIN - 60_000_000, "full charge from margin");
@@ -1763,7 +1763,7 @@ fn settle_funding_charge_beyond_margin_drives_margin_negative() {
     let (pos, account) = settle_alice_funding(&mut ctx);
 
     assert_eq!(
-        account.perp_wallet_balance, USER_WALLET as i64,
+        account.perp_wallet_balance, USER_WALLET as i128,
         "wallet untouched even when the position cannot cover the charge"
     );
     assert_eq!(pos.margin, MARGIN - 250_000_000, "the whole charge, through zero");
@@ -2124,21 +2124,23 @@ fn a_maker_whose_funding_cannot_be_settled_is_cancelled_not_a_halt() {
 }
 
 /// **Second-round review (adl-skip-3): a holder whose total balance sits within its pending
-/// funding credit of `i64::MAX` is passed over — as an ADL winner, and as a maker.** ALICE long 10
+/// funding credit of `i64::MAX` is FILLED — as an ADL winner, and as a maker.** ALICE long 10
 /// @ $100 at 5x (bankrupt at $80); KEEPER short 10 @ $100 on a `MARGIN` silo with
 /// `wallet + Σ margin = i64::MAX − 1 + extra`. Index 10 owes the short `+1`, so settling KEEPER's
-/// funding moves nothing but the header `wb = cw + Σ pos.margin`, which overflows at `extra = 1`.
+/// funding moves nothing but the header `wb = cw + Σ pos.margin`, which passes `i64::MAX` at
+/// `extra = 1`.
 ///
-/// The ADL pass-over (c980fdee) checked only the payment and where it lands, so the settle then
-/// failed on the header after the loser's writes; the same holder resting a bid ALICE's book leg
-/// reached failed in the walk's funding settle. Both panicked the sweep. Now both use the settle's
-/// own arithmetic, header included (`funding::funding_settlement_fits`): KEEPER's bid is cancelled
-/// `MakerInsolvent` and KEEPER is passed over as a winner, so ALICE stays open — no other holder.
-/// At `extra = 0` (the control) the header fits: the bid fills, or KEEPER takes the ADL at ALICE's
-/// bankruptcy price.
+/// History: the ADL pass-over (c980fdee) checked only the payment and where it lands, so the settle
+/// then failed on the `i64` header after the loser's writes, and the same holder resting a bid
+/// ALICE's book leg reached failed in the walk's funding settle — both panicked the sweep. The fix
+/// that followed folded the header into `funding::funding_settlement_fits`, which passed KEEPER
+/// over (bid cancelled `MakerInsolvent`, ALICE left open). Since the T1 widening the header is
+/// `i128` and TOTAL, so there is nothing to pass over: at `extra = 1`, exactly as at `extra = 0`,
+/// the bid fills or KEEPER takes the ADL at ALICE's bankruptcy price — and the funding group's
+/// header is published at `i64::MAX + extra`, unclamped.
 #[test]
-fn a_holder_at_the_balance_brim_is_passed_over_not_a_halt() {
-    use crate::interface::IPerpDex::{Adl, OrderCancelled, Trade};
+fn a_holder_at_the_balance_brim_is_filled_not_passed_over() {
+    use crate::interface::IPerpDex::{AccountBalanceChanged, Adl, OrderCancelled, Trade};
     for (maker_bid, extra) in [(false, 0i64), (false, 1), (true, 0), (true, 1)] {
         let mut ctx = make_ctx();
         setup_market(&mut ctx);
@@ -2187,44 +2189,41 @@ fn a_holder_at_the_balance_brim_is_passed_over_not_a_halt() {
             decode_events::<Adl>(&logs).iter().map(|a| (a.adlUser, a.qty)).collect();
         let cancels: Vec<(Address, u8)> =
             decode_events::<OrderCancelled>(&logs).iter().map(|c| (c.user, c.reason)).collect();
-        match (maker_bid, extra) {
-            (true, 0) => {
-                assert_eq!(trades, [(KEEPER, 7_600, QTY as u64)], "{label}");
-                assert_eq!(position(&mut ctx, ALICE).amount, 0, "{label}");
-            }
-            (false, 0) => {
-                assert!(trades.is_empty(), "{label}");
-                assert_eq!(adls, [(KEEPER, QTY as u64)], "{label}");
-                assert_eq!(position(&mut ctx, ALICE).amount, 0, "{label}");
-            }
-            _ => {
-                assert!(trades.is_empty() && adls.is_empty(), "{label}: KEEPER was filled");
-                let want: Vec<(Address, u8)> = if maker_bid {
-                    vec![(KEEPER, CancelReason::MakerInsolvent as u8)]
-                } else {
-                    vec![]
-                };
-                assert_eq!(cancels, want, "{label}");
-                assert_eq!(position(&mut ctx, ALICE).amount, QTY, "{label}: no counterparty");
-                let after = position(&mut ctx, KEEPER);
-                assert_eq!(
-                    (after.amount, after.margin, after.last_funding_index),
-                    (keeper.amount, keeper.margin, keeper.last_funding_index),
-                    "{label}: KEEPER's funding was settled"
-                );
-                assert_eq!(storage::load_account(&mut ctx, KEEPER).unwrap(), keeper_account);
-            }
+        assert!(
+            !cancels.contains(&(KEEPER, CancelReason::MakerInsolvent as u8)),
+            "{label}: KEEPER's bid was refused: {cancels:?}"
+        );
+        if maker_bid {
+            assert_eq!(trades, [(KEEPER, 7_600, QTY as u64)], "{label}");
+        } else {
+            assert!(trades.is_empty(), "{label}");
+            assert_eq!(adls, [(KEEPER, QTY as u64)], "{label}");
         }
+        assert_eq!(position(&mut ctx, ALICE).amount, 0, "{label}");
+        // KEEPER's funding settled (the +1 credit, onto the silo) and its group's header carries
+        // `wb = cw + Σ pos.margin = i64::MAX − 1 + extra + 1` — past `i64::MAX` at `extra = 1`.
+        let funding_header: Vec<i128> = decode_events::<AccountBalanceChanged>(&logs)
+            .iter()
+            .filter(|e| e.user == KEEPER && e.reason == AccountUpdateReason::FundingFee.code())
+            .map(|e| e.totalWalletBalance)
+            .collect();
+        assert_eq!(
+            funding_header,
+            [i128::from(i64::MAX) + i128::from(extra)],
+            "{label}: the funding header, unclamped"
+        );
+        assert_ne!(storage::load_account(&mut ctx, KEEPER).unwrap(), keeper_account, "{label}");
     }
 }
 
-// ── Review 2026-11-22, round 4: the ADL header trial refuses only what a fill would publish ──────
+// ── Review 2026-11-22, round 4: the ADL headers never stop a fill ──────────────────────────────
 //
-// `adl_fill` holds both account headers `cw + Σ pos.margin` to an `i64` (review 2026-11-21, round
-// 3). As first written it ran before the policy, so a header past `i64` at a size the policy
-// refuses ended the whole trial instead of that size; and a winner whose OTHER markets' margin
-// passes `i64` on its own was skipped, where only the stored total after the fill has to fit. Each
-// passed over a winner whose fill every header carries, and left the loser open.
+// `adl_fill` used to hold both account headers `cw + Σ pos.margin` to an `i64` (review 2026-11-21,
+// round 3). As first written that ran before the policy, so a header past `i64` at a size the
+// policy refuses ended the whole trial instead of that size; and a winner whose OTHER markets'
+// margin passes `i64` on its own was skipped. Each passed over a winner and left the loser open.
+// Since the T1 widening the headers are `i128` and total and the trial is gone; these pin that the
+// size is the policy's alone and the winners are filled.
 
 /// ALICE ISOLATED short 3 @ $100 on a $60 silo, insolvent at the $130 mark, ADL'd at her $120
 /// bankruptcy price by a keeper's `liquidate()` on an empty book, against WHALE, the one holder:
@@ -2235,7 +2234,7 @@ fn whale_takes_alice_short(
     wallet: i64,
     here: (i64, i64),
     others: &[(u64, i64)],
-) -> (Vec<(Address, u64, u64)>, Vec<i64>, (i64, i64, i64), i64) {
+) -> (Vec<(Address, u64, u64)>, Vec<i128>, (i64, i64, i64), i64) {
     use crate::interface::IPerpDex::{AccountBalanceChanged, Adl};
     fn isolated(ctx: &mut TestCtx, user: Address, market_id: u64, amount: i64, vq: i64, m: i64) {
         let pos = PerpPosition {
@@ -2259,7 +2258,7 @@ fn whale_takes_alice_short(
         storage::save_mark_price(&mut ctx, id, ENTRY_PRICE).unwrap();
     }
     isolated(&mut ctx, ALICE, MARKET_ID, -3, 300_000_000, 60_000_000);
-    let account = UserAccount { perp_wallet_balance: wallet, ..UserAccount::default() };
+    let account = UserAccount { perp_wallet_balance: i128::from(wallet), ..UserAccount::default() };
     storage::save_account(&mut ctx, WHALE, account, AccountUpdateReason::Adjustment).unwrap();
     isolated(&mut ctx, WHALE, MARKET_ID, 5, here.0, here.1);
     for &(id, margin) in others {
@@ -2282,15 +2281,15 @@ fn whale_takes_alice_short(
 
 /// **A size the policy refuses is not held to the headers.** WHALE's margin here is −2 (a funding
 /// debt) and its header `i64::MAX − 1`, a $0.001 silo on market 2 beside it. Closed 3, trunc0
-/// leaves its remainder at margin 0 and the slice 1 unit short (`Forbid` refuses), its wallet
-/// untouched and its header `i64::MAX + 1`; closed 2 the slice is clean and the header `i64::MAX`
-/// exactly. Was: no `Adl`, ALICE's 3 left open.
+/// leaves its remainder at margin 0 and the slice 1 unit short (`Forbid` refuses — the policy, not
+/// a header), its wallet untouched; closed 2 the slice is clean and the header `i64::MAX` exactly.
+/// Was (before the round-4 fix): no `Adl`, ALICE's 3 left open.
 #[test]
 fn an_adl_size_the_policy_refuses_is_not_held_to_the_headers() {
     let (adls, headers, whale, alice) =
         whale_takes_alice_short(i64::MAX - 999, (-599_999_997, -2), &[(2, 1_000)]);
     assert_eq!(adls, [(WHALE, 2, 12_000)]);
-    assert_eq!(headers, [i64::MAX]);
+    assert_eq!(headers, [i128::from(i64::MAX)]);
     assert_eq!(whale, (3, -359_999_998, -1));
     // WHALE is taken once; her last lot waits for another holder.
     assert_eq!(alice, -1);
@@ -2309,7 +2308,7 @@ fn an_adl_winner_whose_other_markets_pass_i64_is_filled() {
     assert!(other_sum(&others) < i64::MIN as i128);
     let (adls, headers, whale, alice) = whale_takes_alice_short(0, (-600_000_000, half), &others);
     assert_eq!(adls, [(WHALE, 3, 12_000)]);
-    assert_eq!(headers, [-4_611_686_018_427_387_906]);
+    assert_eq!(headers, [-4_611_686_018_427_387_906i128]);
     assert_eq!(whale, (2, -240_000_000, 1_844_674_407_370_955_161));
     assert_eq!(alice, 0);
 
@@ -2318,7 +2317,7 @@ fn an_adl_winner_whose_other_markets_pass_i64_is_filled() {
     let (adls, headers, whale, alice) =
         whale_takes_alice_short(0, (-500_000_000, -80_000_000), &others);
     assert_eq!(adls, [(WHALE, 3, 12_000)]);
-    assert_eq!(headers, [i64::MAX - 19_999_999]);
+    assert_eq!(headers, [i128::from(i64::MAX) - 19_999_999]);
     assert_eq!(whale, (2, -200_000_000, -32_000_000));
     assert_eq!(alice, 0);
 }
@@ -2443,7 +2442,7 @@ fn settle_funding_noop_for_flat_position_but_reanchors() {
     let (pos, account) = settle_alice_funding(&mut ctx);
 
     assert_eq!(
-        account.perp_wallet_balance, USER_WALLET as i64,
+        account.perp_wallet_balance, USER_WALLET as i128,
         "no charge on a flat position"
     );
     assert_eq!(pos.last_funding_index, 75_000_000, "still re-anchored");
@@ -2570,7 +2569,7 @@ fn funding_credit_lands_in_the_position_and_makes_it_safer() {
         "credit into the position"
     );
     assert_eq!(
-        account.perp_wallet_balance, USER_WALLET as i64,
+        account.perp_wallet_balance, USER_WALLET as i128,
         "the wallet must not move on a credit either"
     );
     assert_eq!(
@@ -2698,7 +2697,7 @@ fn funding_charge_past_margin_is_a_position_debt_with_no_insurance_fund_event() 
         save_position(&mut ctx, QTY, -ENTRY_VALUE);
         let account_before = storage::load_account(&mut ctx, ALICE).unwrap();
         assert_eq!(
-            account_before.total_position_margin, MARGIN,
+            account_before.total_position_margin, i128::from(MARGIN),
             "fixture: the stored Σ is the pre-funding silo"
         );
         let _ = JournalTr::take_logs(ctx.journal_mut());
@@ -2744,13 +2743,16 @@ fn funding_charge_past_margin_is_a_position_debt_with_no_insurance_fund_event() 
             account_update_reasons(&logs),
             vec![(ALICE, AccountUpdateReason::FundingFee)]
         );
-        assert_eq!(header[0].totalCrossWalletBalance, USER_WALLET as i64);
+        assert_eq!(header[0].totalCrossWalletBalance, USER_WALLET as i128);
         assert_eq!(
             header[0].totalWalletBalance,
-            USER_WALLET as i64 + margin_after,
+            USER_WALLET as i128 + i128::from(margin_after),
             "charge {charge}: wb = cw + Σ margin, the debt included"
         );
-        assert_eq!(header[0].totalWalletBalance, USER_WALLET as i64 + MARGIN - charge);
+        assert_eq!(
+            header[0].totalWalletBalance,
+            USER_WALLET as i128 + i128::from(MARGIN) - i128::from(charge)
+        );
 
         let row = decode_events::<PositionChanged>(&logs);
         assert_eq!(
@@ -3160,9 +3162,7 @@ fn get_margin_tiers(ctx: &mut TestCtx, market_id: u64) -> (Vec<u64>, Vec<u32>) {
 }
 
 fn wallet(ctx: &mut TestCtx, user: Address) -> u64 {
-    storage::load_account(ctx, user)
-        .unwrap()
-        .visible_perp_wallet_balance()
+    u64::try_from(storage::load_account(ctx, user).unwrap().visible_perp_wallet_balance()).unwrap()
 }
 
 fn position(ctx: &mut TestCtx, user: Address) -> PerpPosition {
@@ -3503,7 +3503,7 @@ fn update_market_input() -> Vec<u8> {
 }
 
 /// The roles/markets/fund/index a gated call could have moved.
-fn role_world(ctx: &mut TestCtx) -> (Address, Address, u64, bool, u64, u64, i64) {
+fn role_world(ctx: &mut TestCtx) -> (Address, Address, u64, bool, u64, u64, i128) {
     (
         storage::load_oracle(ctx).unwrap(),
         storage::load_market_manager(ctx).unwrap(),

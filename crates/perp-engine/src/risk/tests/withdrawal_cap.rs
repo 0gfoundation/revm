@@ -236,7 +236,7 @@ fn assert_withdrawn_exactly_on(ctx: &mut TestCtx, user: Address, market_id: u64,
     let mut want = pos0.clone();
     want.margin = pos0.margin - amount as i64;
     assert_eq!(pos1, want, "only the margin moves, and by exactly {amount}");
-    assert_eq!(wallet1, wallet0 + amount as i64, "the wallet gets exactly {amount}");
+    assert_eq!(wallet1, wallet0 + amount as i128, "the wallet gets exactly {amount}");
     let logs = JournalTr::take_logs(ctx.journal_mut());
     let adjusted = decode::<PositionMarginAdjusted>(&logs);
     assert_eq!(adjusted.len(), 1);
@@ -326,7 +326,7 @@ fn open_via_fill(ctx: &mut TestCtx, long: bool, q: u64, lev: u64, taker_ppm: u64
         ctx,
         ALICE,
         UserAccount {
-            perp_wallet_balance: FUNDS,
+            perp_wallet_balance: i128::from(FUNDS),
             ..UserAccount::default()
         },
         AccountUpdateReason::Adjustment,
@@ -899,7 +899,7 @@ fn remove_and_pin_stream(ctx: &mut TestCtx, amount: u64, funding: i64) {
     assert_eq!(pos1.margin, pos0.margin + funding - amount as i64);
     assert_eq!(
         storage::load_account(ctx, ALICE).unwrap().perp_wallet_balance,
-        wallet0 + amount as i64,
+        wallet0 + amount as i128,
         "funding lands in the silo, never the wallet"
     );
 }
@@ -1190,7 +1190,7 @@ fn t13_the_accept_boundary_is_the_get_position_risk_cap_on_random_states() {
             &mut ctx,
             ALICE,
             UserAccount {
-                perp_wallet_balance: wallet,
+                perp_wallet_balance: i128::from(wallet),
                 ..UserAccount::default()
             },
             AccountUpdateReason::Adjustment,
@@ -1312,7 +1312,8 @@ fn t15_g4_binds_when_a_short_drifts_into_a_lower_leverage_tier() {
 // ── T16: life after the cap ──────────────────────────────────────────────────────────────
 
 fn total_wallet(ctx: &mut TestCtx) -> i64 {
-    storage::load_account(ctx, ALICE).unwrap().perp_wallet_balance + position(ctx, ALICE).margin
+    let w = storage::load_account(ctx, ALICE).unwrap().perp_wallet_balance;
+    i64::try_from(w + i128::from(position(ctx, ALICE).margin)).unwrap()
 }
 
 /// Every `PositionChanged` row in `logs` has a NON-NEGATIVE margin. **Only valid for a scenario

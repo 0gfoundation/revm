@@ -462,8 +462,8 @@ fn get_account_on_a_bare_account_reports_a_negative_cross_wallet_unclamped() {
         ),
         (
             a.usdcBalance,
-            a.totalWalletBalance,
-            a.totalCrossWalletBalance,
+            i128::from(a.totalWalletBalance),
+            i128::from(a.totalCrossWalletBalance),
         )
     );
     // What a CLAMPED reading would have said — no published surface uses it any more.

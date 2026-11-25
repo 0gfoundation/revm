@@ -150,7 +150,7 @@ fn fresh() -> TestCtx {
 /// Plants `perp` as `user`'s perp wallet, keeping every other account field (rates, master, …).
 fn set_wallet(ctx: &mut TestCtx, user: Address, perp: i64) {
     let mut a = storage::load_account(ctx, user).unwrap();
-    a.perp_wallet_balance = perp;
+    a.perp_wallet_balance = i128::from(perp);
     storage::save_account(ctx, user, a, AccountUpdateReason::Adjustment).unwrap();
     let _ = take_logs(ctx);
 }
@@ -257,7 +257,7 @@ fn snap(ctx: &mut TestCtx) -> Snap {
             (
                 u,
                 Row {
-                    wallet: a.perp_wallet_balance,
+                    wallet: i64::try_from(a.perp_wallet_balance).unwrap(),
                     margin: p.margin,
                     vq: p.v_quote_balance,
                     amount: p.amount,

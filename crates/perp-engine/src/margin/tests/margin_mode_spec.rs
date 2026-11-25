@@ -232,7 +232,7 @@ fn fresh() -> TestCtx {
 fn enroll(ctx: &mut TestCtx, u: Address) {
     JournalTr::load_account(ctx.journal_mut(), u).unwrap();
     let mut a = storage::load_account(ctx, u).unwrap();
-    a.perp_wallet_balance = WALLET;
+    a.perp_wallet_balance = i128::from(WALLET);
     storage::save_account(ctx, u, a, AccountUpdateReason::Adjustment).unwrap();
     USERS.with(|us| {
         if !us.borrow().contains(&u) {

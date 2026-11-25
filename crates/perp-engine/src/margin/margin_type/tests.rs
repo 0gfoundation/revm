@@ -72,7 +72,7 @@ fn make_ctx() -> TestCtx {
     .unwrap();
     for user in [ALICE, BOB] {
         let mut a = storage::load_account(&mut ctx, user).unwrap();
-        a.perp_wallet_balance = (100 * USDC) as i64;
+        a.perp_wallet_balance = (100 * USDC) as i128;
         storage::save_account(&mut ctx, user, a, AccountUpdateReason::Adjustment).unwrap();
     }
     storage::flush_account_snapshots(&mut ctx).unwrap();

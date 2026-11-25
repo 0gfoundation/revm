@@ -130,7 +130,7 @@ fn fresh() -> TestCtx {
 
 fn set_wallet(ctx: &mut TestCtx, user: Address, perp: i64) {
     let mut a = storage::load_account(ctx, user).unwrap();
-    a.perp_wallet_balance = perp;
+    a.perp_wallet_balance = i128::from(perp);
     storage::save_account(ctx, user, a, AccountUpdateReason::Adjustment).unwrap();
 }
 

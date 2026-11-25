@@ -1946,7 +1946,7 @@ sol! {
         ///
         /// There is no longer any clamped surface to work around: `AccountBalanceChanged` used to
         /// project the cross wallet through a `uint64` floored at 0, which hid a deficit from anyone
-        /// watching only the event stream. That field is now `int64 totalCrossWalletBalance` on all
+        /// watching only the event stream. That field is now the signed `totalCrossWalletBalance` on all
         /// three surfaces (the event, this selector and `getAccount`), so they report the same signed
         /// number. The event carries ONLY the balances, though — the six margin totals below are
         /// REST-only, on this selector and `getAccount`; see the note on `AccountBalanceChanged` for
@@ -2383,13 +2383,21 @@ sol! {
         /// never arrive, and a trailing row from another user would be silently mis-attributed.
         ///
         /// ⚠️ `perpWalletBalance` (`uint64`, floored at 0) is GONE and has been for two revisions. It
-        /// is `int64 totalCrossWalletBalance`: the same quantity, SIGNED and UNCLAMPED, and named the
+        /// is `totalCrossWalletBalance`: the same quantity, SIGNED and UNCLAMPED, and named the
         /// way `getAccount` / `getAccountMargin` name it. The floor was a real blind spot rather than a
         /// cosmetic one — a negative cross wallet IS reachable (a maker close fee the M1-capped
         /// opening margin could not absorb; see `types::UserAccount::perp_wallet_balance` and
         /// `trading::tests::a_maker_close_fee_is_the_only_remaining_way_to_a_negative_wallet`), so an
         /// operator watching only the event stream could not see a deficit accumulate. Nothing on this
         /// event is clamped.
+        ///
+        /// ⚠️ ABI CHANGE (overflow → tx fails, never halt; T1): `totalWalletBalance` and
+        /// `totalCrossWalletBalance` are `int128` (were `int64`), so topic0 moved. The stored wallet
+        /// and `Σ pos.margin` are `i128` and the header is their TOTAL sum, so building this event
+        /// can never fail — it is published from post-write paths (a maker mid-match, a funding
+        /// settle, an ADL fill, the end-of-call drain), where a failing header used to be an `Err`
+        /// after writes, and on the liquidation sweep a node halt. The data word is the same 32
+        /// bytes for every value that fits `int64`.
         ///
         /// GRANULARITY: **one per ECONOMIC EVENT**, not one per transaction. Three rules, and a party
         /// falls under exactly one of them per event:
@@ -2491,8 +2499,8 @@ sol! {
             address indexed user,
             uint8   indexed reason,
             uint256 usdcBalance,
-            int64   totalWalletBalance,
-            int64   totalCrossWalletBalance
+            int128  totalWalletBalance,
+            int128  totalCrossWalletBalance
         );
         /// `setUserFeeRates`, one per account written (a master, then its subs): rates in ppm,
         /// `makerFeePpm` signed (negative = a maker rebate rate).

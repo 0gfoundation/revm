@@ -91,7 +91,7 @@ fn a_randomised_operation_sequence_conserves_total_system_value() {
             &mut ctx,
             u,
             UserAccount {
-                perp_wallet_balance: SEED_WALLET,
+                perp_wallet_balance: i128::from(SEED_WALLET),
                 // Live fee rates: fees must move between users and ADMIN without leaking.
                 maker_fee_ppm: 500,
                 taker_fee_ppm: 1_000,
@@ -314,7 +314,7 @@ fn an_adl_forced_close_conserves_total_system_value() {
             &mut ctx,
             user(i),
             UserAccount {
-                perp_wallet_balance: SEED_WALLET,
+                perp_wallet_balance: i128::from(SEED_WALLET),
                 ..UserAccount::default()
             },
             AccountUpdateReason::Adjustment,
@@ -430,7 +430,7 @@ fn an_underfunded_maker_fill_conserves_total_system_value() {
             &mut ctx,
             u,
             UserAccount {
-                perp_wallet_balance: w,
+                perp_wallet_balance: i128::from(w),
                 ..UserAccount::default()
             },
             AccountUpdateReason::Adjustment,
@@ -443,7 +443,7 @@ fn an_underfunded_maker_fill_conserves_total_system_value() {
     // between admission and fill).
     place_order(&mut ctx, maker, 1, ENTRY_PRICE, QTY as u64);
     let mut acc = storage::load_account(&mut ctx, maker).unwrap();
-    acc.perp_wallet_balance = opening_margin - 1;
+    acc.perp_wallet_balance = i128::from(opening_margin - 1);
     storage::save_account(&mut ctx, maker, acc, AccountUpdateReason::Adjustment).unwrap();
 
     let mark = storage::load_mark_price(&mut ctx, MARKET_ID).unwrap();

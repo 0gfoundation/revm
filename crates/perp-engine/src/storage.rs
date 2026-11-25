@@ -657,13 +657,11 @@ pub fn begin_perp_call<H: PerpHost>(context: &mut H) {
 /// liquidation sweep inside `updateIndexPrice`, and the batch drivers, are plain function calls in
 /// this same frame — their marks coalesce into this one drain, which is exactly the intent.
 ///
-/// Failure mode, much narrower than it was: the lean fold has exactly ONE narrowing guard left
-/// (`totalWalletBalance` must fit `int64`, i.e. a ≥ 9.2e12 USD sum at 6 dp), where the wide roll-up
-/// had six of them plus every per-market reject in `compute_margin_info` and the "index holds unknown
-/// market" invariant. Such a state still turns into a clean revert of a call whose perp writes have
-/// already landed — the same write-then-error exposure the write-site emission had at `save_account`,
-/// reported either way by the shell's `perp_write_count` tripwire — but the surface is one guard on a
-/// sum of stored scalars instead of the whole derived-margin stack.
+/// Failure mode: none of its own. The lean fold is an `i128` sum of two stored `i128` scalars and the
+/// event fields are `int128`, so building a row cannot fail (it used to have one narrowing guard —
+/// `totalWalletBalance` had to fit `int64` — which turned a ≥ 9.2e12 USD account into a revert of a
+/// call whose perp writes had already landed). What is left is the storage layer's own load errors,
+/// and the settlement steps below (episode end, negative-wallet clearance).
 ///
 /// Tests that drive an engine handler directly (`run_place_order`, `storage::save_account`, …) rather
 /// than through the shell must call this themselves; nothing else does.
@@ -1281,7 +1279,7 @@ pub fn save_position<H: PerpHost>(
     // allowed kind.
     //
     // BEFORE the position write, not after it: what follows that write can still return an `Err`
-    // (the per-user index's cap, the margin aggregate's overflow checks), and inside a batch an
+    // (the per-user index's cap), and inside a batch an
     // item that fails there is abort-forward — `drive_batch` KEEPS its writes. A leg set after
     // them would then be missing under a stored non-zero CROSSED position, which the sweep, ADL
     // and the flag's end judge by the legs alone. Set first, the leg and the position are written
@@ -1379,10 +1377,12 @@ pub fn save_position<H: PerpHost>(
         _ => 0,
     };
     if pos.margin != old_margin || count_delta != 0 {
-        let delta = pos
-            .margin
-            .checked_sub(old_margin)
-            .ok_or_else(|| perp_err("save_position: position margin delta overflow"))?;
+        // In `i128`, and TOTAL: two `i64` margins differ by < 2^64, and the stored `Σ` is `i128`
+        // with `|Σ| < 2^68` (≤ `MAX_USER_MARKETS` positions of `i64` margin), so neither the delta
+        // nor the new aggregate can overflow. This door is reached after the registry, cross-leg,
+        // position and index writes above — and from the liquidation sweep, which panics on any
+        // `Err` — so an overflow check here would be an `Err` after writes; there is none.
+        let delta = i128::from(pos.margin) - i128::from(old_margin);
         let closed_crossed = count_delta == -1
             && crate::margin::margin_type::effective_margin_type(pos)
                 == crate::types::MarginType::Crossed;
@@ -1390,10 +1390,7 @@ pub fn save_position<H: PerpHost>(
         // `credit_perp`/`debit_perp`), and `save_position` marks the snapshot itself two lines below,
         // so marking here as well would be redundant.
         let settle = mutate_account(context, user, |a| {
-            a.total_position_margin = a
-                .total_position_margin
-                .checked_add(delta)
-                .ok_or_else(|| perp_err("save_position: total position margin overflow"))?;
+            a.total_position_margin += delta;
             match count_delta {
                 1 => {
                     debug_assert!(
@@ -1413,11 +1410,9 @@ pub fn save_position<H: PerpHost>(
                 }
                 _ => {}
             }
-            Ok::<bool, PerpError>(
-                count_delta == -1
-                    && (a.open_position_count == 0 || (closed_crossed && a.in_liquidation())),
-            )
-        })??;
+            count_delta == -1
+                && (a.open_position_count == 0 || (closed_crossed && a.in_liquidation()))
+        })?;
         if settle {
             typed_store_mut(context).note_account_to_settle(user, market_id);
         }
@@ -1692,7 +1687,7 @@ pub fn load_cross_legs_ref<H: PerpHost>(
 pub fn cross_health_memo_hit<H: PerpHost>(
     context: &mut H,
     user: Address,
-    wallet: i64,
+    wallet: i128,
     legs: &std::sync::Arc<crate::types::CrossLegs>,
 ) -> Option<(crate::margin::view::CrossHealth, u64, Option<crate::margin::view::CrossHealthLeg>)> {
     let store = typed_store_mut(context);
@@ -1702,7 +1697,7 @@ pub fn cross_health_memo_hit<H: PerpHost>(
         return None;
     }
     let health = crate::margin::view::CrossHealth {
-        w: wallet as i128,
+        w: wallet,
         e: m.e,
         cross_mm: m.cross_mm,
         has_cross: m.has_cross,
@@ -1723,7 +1718,7 @@ pub fn cross_health_memo_hit<H: PerpHost>(
 pub fn memo_cross_health<H: PerpHost>(
     context: &mut H,
     user: Address,
-    wallet: i64,
+    wallet: i128,
     legs: std::sync::Arc<crate::types::CrossLegs>,
     health: &crate::margin::view::CrossHealth,
     leg_market: u64,

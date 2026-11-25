@@ -12,7 +12,7 @@ const P_LOW: u64 = 90 * TICK;
 /// Raw SIGNED wallet balance. The `wallet()` helper reports
 /// `visible_perp_wallet_balance()`, which clamps negatives to 0 — useless here.
 fn raw_wallet(ctx: &mut TestCtx, user: Address) -> i64 {
-    storage::load_account(ctx, user).unwrap().perp_wallet_balance
+    i64::try_from(storage::load_account(ctx, user).unwrap().perp_wallet_balance).unwrap()
 }
 
 /// Overwrite the signed perp wallet directly (same pattern as the existing
@@ -20,7 +20,7 @@ fn raw_wallet(ctx: &mut TestCtx, user: Address) -> i64 {
 /// production — a close-path fee or funding charge can drive it below zero.
 fn set_raw_wallet(ctx: &mut TestCtx, user: Address, v: i64) {
     let mut a = storage::load_account(ctx, user).unwrap();
-    a.perp_wallet_balance = v;
+    a.perp_wallet_balance = i128::from(v);
     storage::save_account(ctx, user, a, AccountUpdateReason::Adjustment).unwrap();
 }
 

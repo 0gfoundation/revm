@@ -45,7 +45,13 @@ pub fn derive_sub_account(master: Address, index: u8) -> Address {
     Address::from_slice(&keccak256(preimage)[12..])
 }
 
-/// Maximum positive balance accepted by the signed perp wallet.
+/// The ceiling of the USER money-in credits: [`UserAccount::credit_perp`] (and the spot balance's
+/// own cap at `deposit` / `internalTransfer`) refuse a credit that would take the balance past it.
+///
+/// It is NOT a bound on [`UserAccount::perp_wallet_balance`] itself, which is `i128`: the fee sink
+/// ([`UserAccount::credit_perp_total`]) and the settlement paths (realized PnL, funding, ADL) are
+/// uncapped, so a wallet can pass this — and then every capped user credit to it is refused,
+/// before anything is written. The value is unchanged from when it was the `i64` wallet's range.
 pub const MAX_PERP_WALLET_BALANCE: u64 = i64::MAX as u64;
 
 /// Maximum number of markets one user may be **active** in simultaneously — active meaning a
@@ -177,10 +183,10 @@ pub struct UserAccount {
     ///
     /// The true signed value is readable through EVERY published surface — there is no clamped one
     /// left. Both account views (`getAccount(address)`, index-driven, and
-    /// `getAccountMargin(address, uint64[])`) return `int64 totalCrossWalletBalance` and
-    /// `int64 availableBalance` unclamped (for an account holding cross positions `getAccount`'s
+    /// `getAccountMargin(address, uint64[])`) return `totalCrossWalletBalance` and
+    /// `availableBalance` unclamped (for an account holding cross positions `getAccount`'s
     /// `totalCrossWalletBalance` is `cWB`, i.e. this field plus the cross funding accrued and not yet
-    /// settled), AND so does the `AccountBalanceChanged` event, whose `int64 totalCrossWalletBalance`
+    /// settled), AND so does the `AccountBalanceChanged` event, whose `int128 totalCrossWalletBalance`
     /// is this field verbatim. (The event carries only the three BALANCES — the account-level margin
     /// totals around them are `getAccount`-only, the way Binance keeps them on REST rather than on
     /// `ACCOUNT_UPDATE`.) An operator watching only the EVENT stream can therefore see a deficit
@@ -188,8 +194,27 @@ pub struct UserAccount {
     /// [`UserAccount::visible_perp_wallet_balance`], now test-only — the way Binance's own clamped
     /// `availableBalance` does, `misc/binance-v3-account-balance-field-reference.md`, R5: computed
     /// `−0.00085981`, reported `0.00000000`.)
-    #[serde(rename = "PB")]
-    pub perp_wallet_balance: i64,
+    ///
+    /// ## Width: `i128`, so every move of it is TOTAL
+    ///
+    /// Owner rule: arithmetic overflow may never halt the chain, wrap silently or leave a partial
+    /// write. The wallet is moved AFTER other writes on many paths (a close credit inside the
+    /// liquidation sweep, a fee credit in a match flush, a funding settle), so an `i64` add there
+    /// had to be either checked — an `Err` after writes, a panic on the sweep — or saturated (a
+    /// silent burn). In `i128` none of those can overflow: one move is at most ~`2^64` (a `u64`
+    /// amount, or an `i64` PnL/funding term), so reaching `2^127` would take ~`2^63` moves. Plain
+    /// `+`/`-` is therefore exact here, and `saturating_*` must NOT be used on it.
+    ///
+    /// The user money-in credits keep today's ceiling explicitly — [`Self::credit_perp`] refuses a
+    /// credit that would take the wallet past [`MAX_PERP_WALLET_BALANCE`], before any write — while
+    /// the engine-internal fee sink ([`Self::credit_perp_total`]) and the settlement paths (PnL,
+    /// funding, ADL) are uncapped, so the fee recipient can never become a chain-wide choke point.
+    ///
+    /// Encoded with [`crate::as_bin::compact_i128`]: an `i64`-range value is written exactly as the
+    /// former `i64` field wrote it (so every in-range blob is byte-identical), a larger one as a
+    /// 16-byte `bin`.
+    #[serde(rename = "PB", serialize_with = "crate::as_bin::compact_i128")]
+    pub perp_wallet_balance: i128,
 
     // ── Folded per-user scalars (were separate off-trie keys) ──────────────────
     // Maker/taker fee rates + the order-id nonce are per-USER (like the account) and are read
@@ -264,8 +289,15 @@ pub struct UserAccount {
     /// short array at all. Were such a blob ever loaded, the `debug_assertions` cross-check above WOULD
     /// catch it on the first `getAccount` — but only in a debug build; a release node would report the
     /// wrong balance silently.
-    #[serde(rename = "PM", default)]
-    pub total_position_margin: i64,
+    ///
+    /// `i128` (owner rule: overflow must never halt, wrap or leave a partial write): it is updated
+    /// by `save_position` AFTER the position's own writes, and the headers built from it
+    /// (`totalWalletBalance = perp_wallet_balance + this`) are published from post-write paths, so
+    /// every one of those sums must be total. `|Σ| < 2^68` (≤ [`MAX_USER_MARKETS`] positions with an
+    /// `i64` margin each), and `perp_wallet_balance` is `i128` too, so the sum cannot overflow.
+    /// Encoded with [`crate::as_bin::compact_i128`] (byte-identical to the former `i64` in range).
+    #[serde(rename = "PM", default, serialize_with = "crate::as_bin::compact_i128")]
+    pub total_position_margin: i128,
 
     // ── Sub-account family (P1) ────────────────────────────────────────────────
     // Appended positionally, like every field above them; `default` lets a shorter blob decode.
@@ -397,37 +429,56 @@ impl UserAccount {
     /// this is still FOR is pinning that contrast in tests — asserting that a clamped reading would
     /// have reported 0 where the honest surfaces report the deficit.
     #[inline]
-    pub fn visible_perp_wallet_balance(&self) -> u64 {
-        if self.perp_wallet_balance <= 0 {
-            0
-        } else {
-            self.perp_wallet_balance as u64
-        }
+    pub fn visible_perp_wallet_balance(&self) -> u128 {
+        // `max(0)` then `unsigned_abs`: exact, no narrowing.
+        self.perp_wallet_balance.max(0).unsigned_abs()
     }
 
-    /// Adds positive perp wallet balance.
+    /// Adds positive perp wallet balance — the USER money-in credit (`transferToPerp`,
+    /// `internalTransfer` to the perp wallet, `removePositionMargin`, `withdrawInsuranceFund`).
+    ///
+    /// Refused, before anything is written, when `amount` exceeds `i64::MAX` (a per-operation amount
+    /// cap) or when the credit would take the wallet past [`MAX_PERP_WALLET_BALANCE`] — the ceiling
+    /// these entry points have always enforced (it used to be the `i64` add's overflow; now that the
+    /// field is `i128` it is stated explicitly, with the same message). The arithmetic itself is
+    /// `i128` and cannot overflow.
+    ///
+    /// Engine-internal credits that must never fail (the fee recipient's) use
+    /// [`Self::credit_perp_total`] instead.
     #[inline]
     pub fn credit_perp(&mut self, amount: u64) -> Result<(), PerpError> {
-        let amount =
-            i64::try_from(amount).map_err(|_| perp_err("perp wallet: amount exceeds i64::MAX"))?;
-        self.perp_wallet_balance = self
-            .perp_wallet_balance
-            .checked_add(amount)
-            .ok_or_else(|| perp_err("perp wallet: balance overflow"))?;
+        if i64::try_from(amount).is_err() {
+            return Err(perp_err("perp wallet: amount exceeds i64::MAX"));
+        }
+        let next = self.perp_wallet_balance + i128::from(amount);
+        if next > i128::from(MAX_PERP_WALLET_BALANCE) {
+            return Err(perp_err("perp wallet: balance overflow"));
+        }
+        self.perp_wallet_balance = next;
         Ok(())
+    }
+
+    /// Adds `amount` to the perp wallet with NO cap — the engine-internal fee sink (the fee
+    /// recipient's trading-fee credits, folded or flushed). Total: `i128` plus a `u64` cannot
+    /// overflow in any reachable number of operations (see [`Self::perp_wallet_balance`]), so the
+    /// fee recipient's balance can never make another user's trade fail.
+    #[inline]
+    pub fn credit_perp_total(&mut self, amount: u64) {
+        self.perp_wallet_balance += i128::from(amount);
     }
 
     /// Debits perp wallet balance, allowing the internal value to go negative — a normal state for
     /// a cross account (see [`Self::perp_wallet_balance`]). No affordability rule lives here: the
     /// caller's gate (`A` for orders, `X` for money out) decides whether the debit may happen.
+    ///
+    /// The only refusal is an `amount` above `i64::MAX` (a per-operation amount cap, checked before
+    /// the write); the `i128` subtraction itself cannot overflow.
     #[inline]
     pub fn debit_perp(&mut self, amount: u64) -> Result<(), PerpError> {
-        let amount =
-            i64::try_from(amount).map_err(|_| perp_err("perp wallet: amount exceeds i64::MAX"))?;
-        self.perp_wallet_balance = self
-            .perp_wallet_balance
-            .checked_sub(amount)
-            .ok_or_else(|| perp_err("perp wallet: balance underflow"))?;
+        if i64::try_from(amount).is_err() {
+            return Err(perp_err("perp wallet: amount exceeds i64::MAX"));
+        }
+        self.perp_wallet_balance -= i128::from(amount);
         Ok(())
     }
 }
@@ -604,7 +655,7 @@ pub struct ApiKey {
 mod tests {
     use super::*;
 
-    fn acct(perp_wallet_balance: i64) -> UserAccount {
+    fn acct(perp_wallet_balance: i128) -> UserAccount {
         UserAccount {
             perp_wallet_balance,
             ..UserAccount::default()
@@ -816,8 +867,98 @@ mod tests {
         assert_eq!(a.perp_wallet_balance, -15, "no affordability rule here");
         a.credit_perp(5).unwrap();
         assert_eq!(a.perp_wallet_balance, -10);
-        // Above i64::MAX is still refused outright rather than wrapping.
+        // An amount above i64::MAX is still refused outright, and the user credit keeps its
+        // ceiling at MAX_PERP_WALLET_BALANCE (= i64::MAX), refused before the write.
         assert!(acct(0).debit_perp(i64::MAX as u64 + 1).is_err());
-        assert!(acct(i64::MAX).credit_perp(1).is_err());
+        assert!(acct(0).credit_perp(i64::MAX as u64 + 1).is_err());
+        let mut at_cap = acct(i128::from(i64::MAX));
+        assert_eq!(at_cap.credit_perp(1).unwrap_err(), perp_err("perp wallet: balance overflow"));
+        assert_eq!(at_cap.perp_wallet_balance, i128::from(i64::MAX), "nothing written");
+        // The debit is exact in i128: a wallet at i64::MIN goes below it instead of failing.
+        let mut deep = acct(i128::from(i64::MIN));
+        deep.debit_perp(1).unwrap();
+        assert_eq!(deep.perp_wallet_balance, i128::from(i64::MIN) - 1);
+    }
+
+    /// The fee-sink credit is uncapped and exact: it can take the wallet past i64::MAX (and past
+    /// u64::MAX) where the user credit refuses.
+    #[test]
+    fn the_fee_sink_credit_is_total_past_the_user_ceiling() {
+        let mut a = acct(i128::from(i64::MAX));
+        a.credit_perp_total(u64::MAX);
+        assert_eq!(a.perp_wallet_balance, i128::from(i64::MAX) + i128::from(u64::MAX));
+        a.credit_perp_total(u64::MAX);
+        assert_eq!(a.perp_wallet_balance, i128::from(i64::MAX) + 2 * i128::from(u64::MAX));
+        assert_eq!(a.visible_perp_wallet_balance(), a.perp_wallet_balance.unsigned_abs());
+        // Past the ceiling the user credit refuses and writes nothing.
+        let before = a.perp_wallet_balance;
+        assert!(a.credit_perp(1).is_err());
+        assert_eq!(a.perp_wallet_balance, before);
+    }
+
+    /// The two widened fields are encoded COMPACTLY: an `i64`-range value is byte-identical to the
+    /// former `i64` encoding (so the widening moves no stored byte in range), a value past it is
+    /// rmp's 16-byte `bin`, and both decode back exactly — including at the switch points ±2^63 and
+    /// at the `i128` extremes.
+    #[test]
+    fn the_widened_account_fields_encode_compactly_and_round_trip() {
+        use crate::codec::{decode, encode};
+        // The in-range bytes, against a mirror of the old layout with `i64` fields.
+        #[derive(Serialize)]
+        struct Old {
+            usdc_balance: AsBinStr,
+            perp_wallet_balance: i64,
+            maker_fee_ppm: i64,
+            taker_fee_ppm: u64,
+            nonce: u64,
+            total_position_margin: i64,
+            #[serde(with = "crate::as_bin::opt_address_bin")]
+            master: Option<Address>,
+            sub_count: u8,
+            liq_flags: u8,
+            open_position_count: u8,
+        }
+        for (w, pm) in [
+            (0i64, 0i64),
+            (-5, 7),
+            (i64::MAX, i64::MIN),
+            (i64::MIN, i64::MAX),
+            (1 << 40, -(1 << 33)),
+        ] {
+            let new = UserAccount {
+                perp_wallet_balance: i128::from(w),
+                total_position_margin: i128::from(pm),
+                nonce: 3,
+                ..UserAccount::default()
+            };
+            let old = Old {
+                usdc_balance: "0".into(),
+                perp_wallet_balance: w,
+                maker_fee_ppm: 0,
+                taker_fee_ppm: 0,
+                nonce: 3,
+                total_position_margin: pm,
+                master: None,
+                sub_count: 0,
+                liq_flags: 0,
+                open_position_count: 0,
+            };
+            assert_eq!(encode(&new).unwrap(), encode(&old).unwrap(), "({w}, {pm})");
+        }
+        let edge = 1i128 << 63;
+        for v in [edge, edge - 1, -edge, -edge - 1, i128::MAX, i128::MIN, i128::from(u64::MAX) + 1]
+        {
+            let a = UserAccount {
+                perp_wallet_balance: v,
+                total_position_margin: -(v / 2),
+                ..UserAccount::default()
+            };
+            let bytes = encode(&a).unwrap();
+            assert_eq!(decode::<UserAccount>(&bytes).unwrap(), a, "{v}");
+        }
+        // Past i64 the field is the 16-byte bin (2 header bytes + 16 = 18) where an i64 is 9 bytes.
+        let small = encode(&acct(i128::from(i64::MAX))).unwrap();
+        let big = encode(&acct(i128::from(i64::MAX) + 1)).unwrap();
+        assert_eq!(big.len(), small.len() + 9);
     }
 }

@@ -453,7 +453,7 @@ fn run_cross_golden_scenario() -> (B256, CrossSnapshot) {
     assert_eq!(ended[0].totalCrossMaintMargin, 0, "no cross position left");
     let fund = evs::<InsuranceFundChanged>(&logs);
     assert_eq!(fund.iter().map(|f| f.delta).collect::<Vec<_>>(), vec![-100_000_000]);
-    let rows: Vec<(u8, i64)> = evs::<AccountBalanceChanged>(&logs)
+    let rows: Vec<(u8, i128)> = evs::<AccountBalanceChanged>(&logs)
         .into_iter()
         .filter(|r| r.user == DAVE)
         .map(|r| (r.reason, r.totalCrossWalletBalance))

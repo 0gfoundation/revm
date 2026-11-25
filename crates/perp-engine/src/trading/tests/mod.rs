@@ -122,9 +122,7 @@ fn fund(ctx: &mut TestCtx, user: Address, amount: u64) {
 }
 
 fn wallet(ctx: &mut TestCtx, user: Address) -> u64 {
-    storage::load_account(ctx, user)
-        .unwrap()
-        .visible_perp_wallet_balance()
+    u64::try_from(storage::load_account(ctx, user).unwrap().visible_perp_wallet_balance()).unwrap()
 }
 
 fn pos(ctx: &mut TestCtx, user: Address) -> PerpPosition {
@@ -171,8 +169,8 @@ fn assert_event_matches_get_account(ctx: &mut TestCtx, event: &AccountBalanceCha
         ),
         (
             a.usdcBalance,
-            a.totalWalletBalance,
-            a.totalCrossWalletBalance,
+            i128::from(a.totalWalletBalance),
+            i128::from(a.totalCrossWalletBalance),
         ),
         "AccountBalanceChanged and getAccount disagree for {:?}",
         event.user
@@ -228,7 +226,7 @@ fn available(ctx: &mut TestCtx, user: Address) -> i128 {
 fn set_available(ctx: &mut TestCtx, user: Address, target: i64) {
     let current = available(ctx, user);
     let mut acc = storage::load_account(ctx, user).unwrap();
-    acc.perp_wallet_balance += (target as i128 - current) as i64;
+    acc.perp_wallet_balance += target as i128 - current;
     storage::save_account(ctx, user, acc, AccountUpdateReason::Adjustment).unwrap();
     assert_eq!(available(ctx, user), target as i128);
 }
@@ -852,7 +850,7 @@ fn lock_tripwire_counter() -> std::sync::MutexGuard<'static, ()> {
 #[derive(Debug, PartialEq)]
 struct PerpStateSnapshot {
     positions: Vec<(Address, PerpPosition)>,
-    wallets: Vec<(Address, i64)>,
+    wallets: Vec<(Address, i128)>,
     buy_entries: Vec<(Address, Vec<OrderEntry>)>,
     sell_entries: Vec<(Address, Vec<OrderEntry>)>,
     bid_prices: Vec<u64>,
@@ -2209,18 +2207,18 @@ fn matched_call_publishes_one_snapshot_per_economic_event() {
     let alice = events.iter().find(|e| e.user == ALICE).unwrap();
     assert_eq!(
         alice.totalCrossWalletBalance,
-        (WALLET - INIT_MARGIN) as i64,
+        (WALLET - INIT_MARGIN) as i128,
         "the debit has landed"
     );
     // `Σ isolatedWallet` carries the silo into `totalWalletBalance`, so the settled gross wallet is
     // back to `WALLET`: the money is in the silo instead of the wallet, counted once.
     // (This market's `mark_price` is 0, so the mark-derived totals — PIM, MM — are 0 here by
     // construction; `margin::view::tests` covers them at a live mark.)
-    assert_eq!(alice.totalWalletBalance, WALLET as i64);
+    assert_eq!(alice.totalWalletBalance, WALLET as i128);
     assert!(
         events
             .iter()
-            .all(|e| e.totalWalletBalance != (WALLET + INIT_MARGIN) as i64),
+            .all(|e| e.totalWalletBalance != (WALLET + INIT_MARGIN) as i128),
         "the half-updated pre-debit snapshot must not reach the stream at all"
     );
 
@@ -2326,7 +2324,7 @@ fn maker_open_fill_funds_its_fee_from_margin_needing_no_free_wallet() {
     place(&mut ctx, BOB, 1, PRICE, QTY, 0, 0); // resting ask, no escrow taken
                                                // Exactly the opening margin, nothing spare for a fee.
     let mut bob = storage::load_account(&mut ctx, BOB).unwrap();
-    bob.perp_wallet_balance = INIT_MARGIN as i64;
+    bob.perp_wallet_balance = INIT_MARGIN as i128;
     storage::save_account(&mut ctx, BOB, bob, AccountUpdateReason::Adjustment).unwrap();
 
     place(&mut ctx, ALICE, 0, PRICE, QTY, 0, 0); // taker buy fills him
@@ -2384,7 +2382,7 @@ fn an_unfundable_maker_fill_still_fills_and_the_silo_is_short_not_the_wallet() {
     // BOB is then drained to ONE UNIT SHORT of the opening margin — reachable in production via a
     // fee, a funding charge or an adverse mark move between admission and fill.
     let mut bob = storage::load_account(&mut ctx, BOB).unwrap();
-    bob.perp_wallet_balance = INIT_MARGIN as i64 - 1;
+    bob.perp_wallet_balance = INIT_MARGIN as i128 - 1;
     storage::save_account(&mut ctx, BOB, bob, AccountUpdateReason::Adjustment).unwrap();
 
     let taker = place(&mut ctx, ALICE, 0, PRICE, QTY, 0, 0);
@@ -2426,8 +2424,8 @@ fn an_unfundable_maker_fill_still_fills_and_the_silo_is_short_not_the_wallet() {
         storage::load_account(&mut ctx, BOB)
             .unwrap()
             .perp_wallet_balance
-            + bob_pos.margin,
-        INIT_MARGIN as i64 - 1
+            + i128::from(bob_pos.margin),
+        INIT_MARGIN as i128 - 1
     );
 
     // The taker got its FULL fill from BOB, so it never reached CAROL — the walk no longer skips
@@ -2485,7 +2483,7 @@ fn a_short_silo_lowers_the_maintenance_buffer_it_is_measured_against() {
 
     place(&mut ctx, BOB, 1, PRICE, QTY, 0, 0);
     let mut bob = storage::load_account(&mut ctx, BOB).unwrap();
-    bob.perp_wallet_balance = (INIT_MARGIN - SHORTFALL) as i64;
+    bob.perp_wallet_balance = (INIT_MARGIN - SHORTFALL) as i128;
     storage::save_account(&mut ctx, BOB, bob, AccountUpdateReason::Adjustment).unwrap();
     place(&mut ctx, ALICE, 0, PRICE, QTY, 0, 0);
 
@@ -2648,7 +2646,7 @@ fn a_maker_close_fee_is_the_only_remaining_way_to_a_negative_wallet() {
         "the close's row, drained at the end, then the clearance's own row"
     );
     assert_eq!(
-        bob_events[0].totalCrossWalletBalance, -maker_fee,
+        bob_events[0].totalCrossWalletBalance, -i128::from(maker_fee),
         "the wallet went negative by EXACTLY the commission and no more — no margin shortfall \
          reaches it any more (that is the M1 cap), only a fee with nothing left to absorb it. The \
          event reports the DEFICIT: under the retired `uint64 perpWalletBalance` this read 0 and \
@@ -2666,7 +2664,7 @@ fn a_maker_close_fee_is_the_only_remaining_way_to_a_negative_wallet() {
     // BOB is flat with no orders, so he has left the market index entirely: the event's totals are
     // an EMPTY fold plus the raw wallet.
     assert_eq!(
-        bob_events[0].totalWalletBalance, -maker_fee,
+        bob_events[0].totalWalletBalance, -i128::from(maker_fee),
         "no silos left"
     );
     // ── Q8: flat with a negative wallet ⇒ the insurance fund clears it, in its own row ──────────
@@ -3252,7 +3250,7 @@ fn fill_rejects_when_taker_wallet_cannot_cover_opening_margin() {
     place(&mut ctx, BOB, 1, PRICE, QTY, 0, 0); // resting ask
 
     let mut alice = storage::load_account(&mut ctx, ALICE).unwrap();
-    alice.perp_wallet_balance = (INIT_MARGIN - 1) as i64;
+    alice.perp_wallet_balance = (INIT_MARGIN - 1) as i128;
     storage::save_account(&mut ctx, ALICE, alice, AccountUpdateReason::Adjustment).unwrap();
 
     let input = placeOrderCall {
@@ -3463,10 +3461,9 @@ fn decode_position_changes(
 /// cross-check it against the emitted event, so a divergence between this and the real producer
 /// (`margin::view::index_account_wallet_balances`) cannot hide.
 fn wb(ctx: &mut TestCtx, user: Address) -> i64 {
-    storage::load_account(ctx, user)
+    let w = storage::load_account(ctx, user).unwrap().perp_wallet_balance;
+    i64::try_from(w + i128::from(storage::load_position(ctx, user, MARKET_ID).unwrap().margin))
         .unwrap()
-        .perp_wallet_balance
-        + storage::load_position(ctx, user, MARKET_ID).unwrap().margin
 }
 
 /// THE APPORTIONMENT, on a fixture built so that the division actually truncates.
@@ -4784,7 +4781,7 @@ fn rejected_taker_wallet_cover_emits_no_logs() {
     place(&mut ctx, BOB, 1, PRICE, QTY, 0, 0); // resting ask
 
     let mut alice = storage::load_account(&mut ctx, ALICE).unwrap();
-    alice.perp_wallet_balance = (INIT_MARGIN - 1) as i64;
+    alice.perp_wallet_balance = (INIT_MARGIN - 1) as i128;
     storage::save_account(&mut ctx, ALICE, alice, AccountUpdateReason::Adjustment).unwrap();
     take_event_names(&mut ctx);
 

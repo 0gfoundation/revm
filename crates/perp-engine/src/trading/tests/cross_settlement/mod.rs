@@ -124,7 +124,7 @@ fn make_ctx() -> TestCtx {
     }
     for u in [ALICE, BOB, CAROL] {
         let a = UserAccount {
-            perp_wallet_balance: WALLET,
+            perp_wallet_balance: i128::from(WALLET),
             maker_fee_ppm: MAKER_PPM,
             taker_fee_ppm: TAKER_PPM,
             ..UserAccount::default()
@@ -217,7 +217,7 @@ fn set_mark(ctx: &mut TestCtx, market: u64, mark: u64) {
 }
 
 fn set_wallet(ctx: &mut TestCtx, user: Address, w: i64) {
-    storage::mutate_account(ctx, user, |a| a.perp_wallet_balance = w).unwrap();
+    storage::mutate_account(ctx, user, |a| a.perp_wallet_balance = i128::from(w)).unwrap();
 }
 
 fn set_taker_fee(ctx: &mut TestCtx, user: Address, ppm: u64) {
@@ -225,7 +225,7 @@ fn set_taker_fee(ctx: &mut TestCtx, user: Address, ppm: u64) {
 }
 
 fn wallet(ctx: &mut TestCtx, user: Address) -> i64 {
-    storage::load_account(ctx, user).unwrap().perp_wallet_balance
+    i64::try_from(storage::load_account(ctx, user).unwrap().perp_wallet_balance).unwrap()
 }
 
 fn pos(ctx: &mut TestCtx, user: Address, market: u64) -> crate::types::PerpPosition {
@@ -517,7 +517,10 @@ fn a_mixed_account_funds_its_isolated_silo_and_nothing_for_its_cross_leg() {
     let silo = n / 2 - fee(n, TAKER_PPM);
     assert_eq!(pos(&mut ctx, ALICE, M1).margin, 0);
     assert_eq!(pos(&mut ctx, ALICE, M2).margin, silo);
-    assert_eq!(storage::load_account(&mut ctx, ALICE).unwrap().total_position_margin, silo);
+    assert_eq!(
+        storage::load_account(&mut ctx, ALICE).unwrap().total_position_margin,
+        i128::from(silo)
+    );
     assert_eq!(wallet(&mut ctx, ALICE), WALLET - fee(n, TAKER_PPM) - n / 2);
 
     set_mark(&mut ctx, M1, px(120));
@@ -615,7 +618,11 @@ fn cross_funding_settles_into_the_wallet_as_a_balance_only_push() {
     let header = header_at(&logs, i + 1).expect("the funding group's header follows FundingSettled");
     assert_eq!(header.user, ALICE);
     assert_eq!(header.reason, AccountUpdateReason::FundingFee.code());
-    assert_eq!(header.totalCrossWalletBalance, w0 + owed, "the header carries the moved wallet");
+    assert_eq!(
+        header.totalCrossWalletBalance,
+        i128::from(w0 + owed),
+        "the header carries the moved wallet"
+    );
     assert!(!is_position_row(&logs, i + 2), "a cross funding settle publishes NO position row");
 }
 
@@ -647,7 +654,7 @@ fn a_cross_maker_receives_funding_into_the_wallet_before_its_fill() {
     let (i, settled) = &rows[0];
     assert_eq!(settled.amount, owed);
     let header = header_at(&logs, i + 1).unwrap();
-    assert_eq!((header.user, header.totalCrossWalletBalance), (ALICE, w0 + owed));
+    assert_eq!((header.user, header.totalCrossWalletBalance), (ALICE, i128::from(w0 + owed)));
     assert!(!is_position_row(&logs, i + 2));
 }
 

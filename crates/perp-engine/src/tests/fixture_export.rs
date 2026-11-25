@@ -2434,7 +2434,7 @@ mod random_trace {
 }
 
 /// `AccountBalanceChanged` rows of `user` with `reason`, as `totalCrossWalletBalance`s.
-fn balance_rows(r: &Recorder, user: Address, reason: u8) -> Vec<i64> {
+fn balance_rows(r: &Recorder, user: Address, reason: u8) -> Vec<i128> {
     let mut out = Vec::new();
     for c in &r.calls {
         for (_, l) in &c.logs {

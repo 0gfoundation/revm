@@ -299,7 +299,7 @@ fn enroll(ctx: &mut TestCtx, u: Address, w: i64) {
 /// edge). Not a call — the conservation check of the NEXT call starts from the new value.
 fn set_wallet(ctx: &mut TestCtx, u: Address, w: i64) {
     let mut a = storage::load_account(ctx, u).unwrap();
-    a.perp_wallet_balance = w;
+    a.perp_wallet_balance = i128::from(w);
     storage::save_account(ctx, u, a, AccountUpdateReason::Adjustment).unwrap();
     let _ = take_logs(ctx);
 }

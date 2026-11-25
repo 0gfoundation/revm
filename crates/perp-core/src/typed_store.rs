@@ -54,7 +54,7 @@ use crate::error::PerpError;
 #[derive(Clone, Debug)]
 pub struct CrossHealthMemo {
     /// The `perp_wallet_balance` it was priced with.
-    pub wallet: i64,
+    pub wallet: i128,
     /// The legs it was priced from (held — see the type doc).
     pub legs: Arc<CrossLegs>,
     /// [`TypedPerpStore::market_epoch`] when it was priced.

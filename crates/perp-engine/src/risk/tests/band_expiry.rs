@@ -548,7 +548,7 @@ fn a_mass_expiry_moves_no_money_and_publishes_no_account_snapshot() {
         }
         assert!(n < 3);
     }
-    let wallets_before: Vec<i64> = users
+    let wallets_before: Vec<i128> = users
         .iter()
         .map(|u| {
             storage::load_account(&mut ctx, *u)
@@ -579,7 +579,7 @@ fn a_mass_expiry_moves_no_money_and_publishes_no_account_snapshot() {
          survive; expiring them would be the mass-kill this scoping exists to avoid"
     );
 
-    let wallets_after: Vec<i64> = users
+    let wallets_after: Vec<i128> = users
         .iter()
         .map(|u| {
             storage::load_account(&mut ctx, *u)

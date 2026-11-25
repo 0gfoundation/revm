@@ -253,16 +253,19 @@ pub(crate) fn compute_funding_settlement_unless_faulted<H: PerpHost>(
 
 /// Whether [`compute_funding_settlement`] can settle `pos`'s pending funding at cumulative index
 /// `index` onto `account` — the holder's own, freshly loaded copy — without an arithmetic fault:
-/// the payment itself ([`pending_funding_payment`]), where it lands (the silo or the cross wallet),
-/// and the group header it publishes (`cw + Σ pos.margin`). Pure, no storage.
+/// the payment itself ([`pending_funding_payment`]) and, for an ISOLATED position, the silo it
+/// lands in (`pos.margin` is `i64`). Pure, no storage.
 ///
 /// The same expressions as the settle, through the same helper ([`funding_settle_arithmetic`]), so
 /// `true` means the settle's only remaining failure is the storage layer. Used where the settle
 /// would otherwise `Err` after another user's writes — an ADL winner (`risk::adl`) and a maker
 /// the match walk reaches (`trading::settlement::MatchRegistry::get_or_load`) — so such a holder is
-/// passed over instead (second-round review, adl-skip-3 / q7-funding-1). The HEADER is part of it:
-/// a holder whose total balance sits within its pending funding credit of `i64::MAX` cannot be
-/// settled either, and used to halt the sweep through the header alone.
+/// passed over instead (second-round review, adl-skip-3 / q7-funding-1).
+///
+/// The cross WALLET landing and the group HEADER (`cw + Σ pos.margin`) are no part of it any more:
+/// both are `i128` and total, so a holder whose total balance sits near `i64::MAX` is settled like
+/// any other (it used to be passed over — and before that, to halt the sweep through the header
+/// alone).
 pub(crate) fn funding_settlement_fits(
     index: i128,
     pos: &PerpPosition,
@@ -279,40 +282,32 @@ pub(crate) fn funding_settlement_fits(
                 == crate::types::MarginType::Crossed,
             pos.margin,
             account.perp_wallet_balance,
-            account.total_position_margin,
         )
         .is_ok()
 }
 
 /// The arithmetic of settling a non-zero `payment`: `(margin, cross wallet)` after it lands — on the
-/// cross wallet for a `cross` position, on the silo otherwise — checked, together with the group
-/// header it publishes: `total_position_margin` is the STORED `Σ pos.margin` (pre-funding, like
-/// `margin`), so `Σ_other = total_position_margin − margin` and `wb = cw' + Σ_other + margin'`
-/// ([`crate::margin::view::total_wallet_balance`]). An `Err` here is the settle's only arithmetic
-/// failure; [`settle_funding_in_memory`] runs it first and [`funding_settlement_fits`] alone.
+/// cross wallet for a `cross` position, on the silo otherwise. An `Err` here is the settle's only
+/// arithmetic failure, and it can only be the ISOLATED silo's (`pos.margin` is `i64`):
+/// [`settle_funding_in_memory`] runs it first and [`funding_settlement_fits`] alone.
+///
+/// The cross wallet is `i128`, so its landing is exact (`|payment| ≤ 2^63`). The group header the
+/// settle publishes (`wb = cw' + Σ_other + margin'`, [`crate::margin::view::total_wallet_balance`])
+/// is `i128` and total, so it is not checked here any more.
 fn funding_settle_arithmetic(
     payment: i64,
     cross: bool,
     margin: i64,
-    cross_wallet: i64,
-    total_position_margin: i64,
-) -> Result<(i64, i64), PerpError> {
-    let (margin_after, wallet_after) = if cross {
-        let wallet = cross_wallet
-            .checked_add(payment)
-            .ok_or_else(|| perp_err("funding: cross wallet overflow"))?;
-        (margin, wallet)
+    cross_wallet: i128,
+) -> Result<(i64, i128), PerpError> {
+    if cross {
+        Ok((margin, cross_wallet + i128::from(payment)))
     } else {
         let margin_after = margin
             .checked_add(payment)
             .ok_or_else(|| perp_err("funding: position margin overflow"))?;
-        (margin_after, cross_wallet)
-    };
-    let other_market_margin = total_position_margin
-        .checked_sub(margin)
-        .ok_or_else(|| perp_err("funding: Σ position margin underflow"))?;
-    crate::margin::view::total_wallet_balance(wallet_after, other_market_margin, margin_after)?;
-    Ok((margin_after, wallet_after))
+        Ok((margin_after, cross_wallet))
+    }
 }
 
 /// The body of [`compute_funding_settlement`], on a `FundingState` the caller has read.
@@ -356,24 +351,21 @@ fn settle_funding_in_memory<H: PerpHost>(
                      belongs to the cross wallet)",
                 ));
             };
-            // The landing and the header's sums, checked in one place (`funding_settlement_fits`
-            // runs the same helper), so the header built below cannot fail.
+            // The landing, through the helper `funding_settlement_fits` runs (exact for a cross
+            // wallet). The header built below is total.
             let (_, wallet) = funding_settle_arithmetic(
                 payment,
                 true,
                 margin_before,
                 account.perp_wallet_balance,
-                account.total_position_margin,
             )?;
             account.perp_wallet_balance = wallet;
+            let other_market_margin = account.total_position_margin - i128::from(margin_before);
             crate::margin::view::wallet_balances_from_parts(
                 account,
-                account
-                    .total_position_margin
-                    .checked_sub(margin_before)
-                    .ok_or_else(|| perp_err("funding: Σ position margin underflow"))?,
+                other_market_margin,
                 pos.margin,
-            )?
+            )
         } else {
             // ISOLATED: the WHOLE payment, either sign, lands on the position's own margin. A
             // credit makes the receiver safer; a charge bites the position that owes it — through
@@ -395,17 +387,13 @@ fn settle_funding_in_memory<H: PerpHost>(
                 false,
                 margin_before,
                 account.perp_wallet_balance,
-                account.total_position_margin,
             )?;
             pos.margin = margin;
             crate::margin::view::wallet_balances_from_parts(
                 account,
-                account
-                    .total_position_margin
-                    .checked_sub(margin_before)
-                    .ok_or_else(|| perp_err("funding: Σ position margin underflow"))?,
+                account.total_position_margin - i128::from(margin_before),
                 pos.margin,
-            )?
+            )
         };
         pending = Some(PendingFunding {
             payment,

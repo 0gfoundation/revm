@@ -99,7 +99,7 @@ fn make_ctx() -> TestCtx {
         storage::save_market(&mut ctx, &market(id)).unwrap();
     }
     for u in USERS {
-        let a = UserAccount { perp_wallet_balance: WALLET, ..UserAccount::default() };
+        let a = UserAccount { perp_wallet_balance: i128::from(WALLET), ..UserAccount::default() };
         storage::save_account(&mut ctx, u, a, AccountUpdateReason::Adjustment).unwrap();
     }
     storage::flush_account_snapshots(&mut ctx).unwrap();
@@ -149,7 +149,7 @@ fn set_type(ctx: &mut TestCtx, user: Address, m: u64, t: u8) {
 }
 
 fn set_wallet(ctx: &mut TestCtx, user: Address, w: i64) {
-    storage::mutate_account(ctx, user, |a| a.perp_wallet_balance = w).unwrap();
+    storage::mutate_account(ctx, user, |a| a.perp_wallet_balance = i128::from(w)).unwrap();
 }
 
 fn pos(ctx: &mut TestCtx, user: Address, m: u64) -> crate::types::PerpPosition {
@@ -509,7 +509,7 @@ fn a_multi_loser_adl_tick_is_the_same_with_and_without_the_memo() {
         assert!(!out.reverted, "call reverted: {reason}");
     };
     let wallet = |h: &mut InMemoryHost, u: Address, w: i64| {
-        storage::mutate_account(h, u, |a| a.perp_wallet_balance = w).unwrap();
+        storage::mutate_account(h, u, |a| a.perp_wallet_balance = i128::from(w)).unwrap();
     };
     let tick_at = |h: &mut InMemoryHost, m: u64, index: u64, ts: u64| {
         storage::save_last_traded_price(h, m, 0).unwrap();

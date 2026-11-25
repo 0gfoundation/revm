@@ -27,7 +27,11 @@
 //!
 //! `InsuranceFundChanged(−covered, fund)` when the fund paid anything,
 //! `InsuranceFundDepleted(market, uncovered)` when it could not pay everything — `market` is the
-//! one whose close made the account flat — and the account's own `AccountBalanceChanged` with
+//! one whose close made the account flat. The wallet is `i128`, so the deficit can pass both
+//! `2^63` and `u64::MAX`; the two rows carry an `int64 delta` and a `uint64 badDebt`, so each is
+//! published in pieces that fit (one row whenever the amount fits, as always) — the convention of
+//! `risk::insurance::absorb_bad_debt_into_insurance_fund` and of ADL's bad-debt split. Then the
+//! account's own `AccountBalanceChanged` with
 //! reason `INSURANCE_CLEAR` (7), a 0-position group: Binance's `ACCOUNT_UPDATE` with
 //! `m = INSURANCE_CLEAR`. It follows the row the call published for the account's last state, so a
 //! consumer sees the deficit appear and then cleared (Binance R11 shows exactly that pair three
@@ -61,33 +65,44 @@ pub(crate) fn clear_negative_wallet<H: PerpHost>(
         if account.open_position_count != 0 || account.perp_wallet_balance >= 0 {
             return Ok(());
         }
-        // `|i64::MIN| = 2^63` fits a `u64`.
+        // `|W|` of an `i128` fits a `u128` exactly.
         account.perp_wallet_balance.unsigned_abs()
     };
     let fund = storage::load_insurance_fund(context)?;
-    let covered = deficit.min(fund);
-    let uncovered = deficit - covered;
+    // `min(deficit, fund)`, exact: a deficit past `u64::MAX` is past the fund too.
+    let covered = u64::try_from(deficit).map_or(fund, |d| d.min(fund));
+    let uncovered = deficit - u128::from(covered);
+    let new_fund = fund - covered;
     if covered > 0 {
-        storage::save_insurance_fund(context, fund - covered)?;
+        storage::save_insurance_fund(context, new_fund)?;
     }
     // Silent writer: the row below is published directly, with its own reason.
     storage::mutate_account(context, user, |a| a.perp_wallet_balance = 0)?;
-    if covered > 0 {
+    // In pieces of at most `2^63` (a negative `int64 delta` reaches `i64::MIN`), each with the
+    // balance after it: `new_fund + left ≤ fund`, a `u64`. One row whenever `covered ≤ 2^63`.
+    let mut left = covered;
+    while left > 0 {
+        let piece = left.min(1 << 63);
+        left -= piece;
         context.log(Log {
             address: PERP_DEX_ADDRESS,
             data: IPerpDex::InsuranceFundChanged {
-                // `covered ≤ 2^63`; only `2^63` itself has no positive `i64`, and its negation is
+                // `piece ≤ 2^63`; only `2^63` itself has no positive `i64`, and its negation is
                 // exactly `i64::MIN`.
-                delta: i64::try_from(covered).map(|c| -c).unwrap_or(i64::MIN),
-                newBalance: fund - covered,
+                delta: i64::try_from(piece).map(|p| -p).unwrap_or(i64::MIN),
+                newBalance: new_fund + left,
             }
             .to_log_data(),
         });
     }
-    if uncovered > 0 {
+    // In `uint64` pieces; one row whenever the shortfall fits.
+    let mut left = uncovered;
+    while left > 0 {
+        let piece = u64::try_from(left).unwrap_or(u64::MAX);
+        left -= u128::from(piece);
         context.log(Log {
             address: PERP_DEX_ADDRESS,
-            data: IPerpDex::InsuranceFundDepleted { marketId: market_id, badDebt: uncovered }
+            data: IPerpDex::InsuranceFundDepleted { marketId: market_id, badDebt: piece }
                 .to_log_data(),
         });
     }

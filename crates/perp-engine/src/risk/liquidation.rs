@@ -356,8 +356,9 @@ pub(crate) fn liquidate_position<H: PerpHost>(
     let post_amount = storage::load_position_ref(context, user, market_id)?.amount;
     let closed_quantity = liquidation_quantity.saturating_sub(post_amount.unsigned_abs());
     let post_close_wallet = storage::load_account_ref(context, user)?.perp_wallet_balance;
-    let close_credit = (post_close_wallet as i128 - pre_close_wallet as i128).max(0);
-    let fee_cap = close_credit.min(post_close_wallet.max(0) as i128);
+    // `i128` wallets (exact): no cast.
+    let close_credit = (post_close_wallet - pre_close_wallet).max(0);
+    let fee_cap = close_credit.min(post_close_wallet.max(0));
     let clearance_fee = charge_clearance_fee(
         context,
         user,
@@ -425,9 +426,11 @@ pub(crate) fn clearance_fee_due(market: &Market, mark_price: u64, closed_quantit
 /// Binance's "no clearance fee for a bankrupt position" up to that dust (devnet: 33 and 99 on
 /// 0.01 BTC, against 2_000_000 and 3_163_005 due).
 ///
-/// TOTAL (J4) beyond the storage layer: the fee is further bounded so the wallet debit stays an
-/// `i64` and the fund a `u64`, so neither `debit_perp` nor the fund credit can fail. A fee of `0`
-/// writes nothing and emits nothing.
+/// TOTAL (J4) beyond the storage layer: the fee is further bounded to `i64::MAX` (the per-operation
+/// amount `debit_perp` takes, and the `int64 delta` of `InsuranceFundChanged`) and so the fund stays
+/// a `u64`, so neither `debit_perp` nor the fund credit can fail. The wallet itself is `i128`, so
+/// the debit needs no room check (it used to be clamped to `W − i64::MIN`, a silent waiver of the
+/// fee on a deeply negative cross wallet). A fee of `0` writes nothing and emits nothing.
 pub(crate) fn charge_clearance_fee<H: PerpHost>(
     context: &mut H,
     user: Address,
@@ -441,11 +444,9 @@ pub(crate) fn charge_clearance_fee<H: PerpHost>(
     }
     let old_if = storage::load_insurance_fund(context)?;
     let mut account = storage::load_account(context, user)?;
-    // `W − fee ≥ i64::MIN` (a cross wallet may already be negative) and `IF + fee ≤ u64::MAX`.
-    let wallet_room = (account.perp_wallet_balance as i128 - i64::MIN as i128) as u128;
+    // `IF + fee ≤ u64::MAX`. (No wallet bound: `W` is `i128`, and `W − fee` is exact.)
     let fee = clearance_fee_due(market, mark_price, closed_quantity)
         .min(cap as u128)
-        .min(wallet_room)
         .min(i64::MAX as u128)
         .min((u64::MAX - old_if) as u128) as u64;
     if fee == 0 {
@@ -672,7 +673,8 @@ const ADL_BUDGET_PER_UPDATE: u32 = 128;
 ///
 /// Both are TOTAL in their valuation (J4): a position or leg that cannot be valued is skipped,
 /// never an `Err`. An `Err` that either still returns before writing is the storage layer's (or,
-/// for an isolated position, an account aggregate past `i64` in the funding header); that, or any
+/// for an isolated position, a funding payment its `i64` silo cannot hold — the account header is
+/// `i128` and total since the T1 widening); that, or any
 /// `Err` after the first write (a commit-only invariant failure), aborts the node rather than
 /// allowing a partial write set.
 fn run_liquidation_sweep<H: PerpHost>(

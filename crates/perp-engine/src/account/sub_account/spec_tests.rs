@@ -124,7 +124,7 @@ fn setup_market(ctx: &mut TestCtx) {
         ctx,
         ALICE,
         UserAccount {
-            perp_wallet_balance: USER_WALLET as i64,
+            perp_wallet_balance: USER_WALLET as i128,
             ..UserAccount::default()
         },
         AccountUpdateReason::Adjustment,
@@ -134,7 +134,7 @@ fn setup_market(ctx: &mut TestCtx) {
         ctx,
         MAKER,
         UserAccount {
-            perp_wallet_balance: MAKER_WALLET as i64,
+            perp_wallet_balance: MAKER_WALLET as i128,
             ..UserAccount::default()
         },
         AccountUpdateReason::Adjustment,
@@ -541,7 +541,7 @@ fn signed_buy(
 // ── State helpers ────────────────────────────────────────────────────────────────────────
 
 /// Plants `spot` / `perp` on `user`, keeping every other field (a sub keeps its `master`).
-fn seed(ctx: &mut TestCtx, user: Address, spot: u64, perp: i64) {
+fn seed(ctx: &mut TestCtx, user: Address, spot: u64, perp: i128) {
     let mut a = storage::load_account(ctx, user).unwrap();
     a.usdc_balance = U256::from(spot).into();
     a.perp_wallet_balance = perp;
@@ -577,7 +577,7 @@ fn spot(ctx: &mut TestCtx, user: Address) -> u64 {
     s.to::<u64>()
 }
 
-fn perp(ctx: &mut TestCtx, user: Address) -> i64 {
+fn perp(ctx: &mut TestCtx, user: Address) -> i128 {
     storage::load_account(ctx, user).unwrap().perp_wallet_balance
 }
 
@@ -594,7 +594,7 @@ fn fees(ctx: &mut TestCtx, user: Address) -> (i64, u64) {
 fn money(ctx: &mut TestCtx, users: &[Address]) -> i128 {
     users
         .iter()
-        .map(|&u| spot(ctx, u) as i128 + perp(ctx, u) as i128)
+        .map(|&u| spot(ctx, u) as i128 + perp(ctx, u))
         .sum()
 }
 
@@ -619,7 +619,7 @@ fn available(ctx: &mut TestCtx, user: Address) -> i64 {
 }
 
 /// `(user, reason, usdcBalance, totalWalletBalance, totalCrossWalletBalance)` per row.
-fn balance_rows(logs: &[primitives::Log]) -> Vec<(Address, u8, U256, i64, i64)> {
+fn balance_rows(logs: &[primitives::Log]) -> Vec<(Address, u8, U256, i128, i128)> {
     decode_events::<AccountBalanceChanged>(logs)
         .into_iter()
         .map(|e| {
@@ -1116,7 +1116,7 @@ fn the_as_sub_account_whitelist_matches_the_spec_for_every_selector_in_the_table
     let mut ctx = ctx();
     assert_eq!(create(&mut ctx, MA, "desk"), SA0);
     // Money on the sub, so a misrouted money selector would have something to move.
-    seed(&mut ctx, SA0, 1_000 * ONE_USDC, 1_000 * ONE_USDC as i64);
+    seed(&mut ctx, SA0, 1_000 * ONE_USDC, 1_000 * ONE_USDC as i128);
     for (name, selector, class) in table {
         let input = as_sub(SA0, selector.to_vec());
         let out = match class {
@@ -1232,7 +1232,7 @@ fn every_whitelisted_action_lands_on_the_sub_and_never_on_the_master() {
 
     // transferToPerp
     wrap(&mut ctx, transferToPerpCall { amount: 2_000 * ONE_USDC }.abi_encode());
-    assert_eq!((spot(&mut ctx, SA0), perp(&mut ctx, SA0)), (1_000 * ONE_USDC, 2_000 * ONE_USDC as i64));
+    assert_eq!((spot(&mut ctx, SA0), perp(&mut ctx, SA0)), (1_000 * ONE_USDC, 2_000 * ONE_USDC as i128));
 
     // setLeverage
     wrap(&mut ctx, setLeverageCall { marketId: MARKET_ID, leverage: 2 }.abi_encode());
@@ -1400,7 +1400,7 @@ fn as_sub_account_bills_inner_plus_overhead_and_one_gas_short_is_a_clean_out_of_
     assert_eq!(storage::load_api_key(&mut ctx, SA0, 0).unwrap(), None);
     assert_eq!(
         (spot(&mut ctx, SA0), perp(&mut ctx, SA0)),
-        (2_000 * ONE_USDC - 1 + 1, 1_000 * ONE_USDC as i64 - 1)
+        (2_000 * ONE_USDC - 1 + 1, 1_000 * ONE_USDC as i128 - 1)
     );
     assert_eq!(spot(&mut ctx, MA), 2_000 * ONE_USDC + 1);
     // Below the wrapper's own floor nothing is even decoded.
@@ -1415,7 +1415,7 @@ fn two_subs_at_the_same_nonce_get_distinct_order_ids_and_neither_overwrites() {
     assert_eq!(create(&mut ctx, MA, "a"), SA0);
     assert_eq!(create(&mut ctx, MA, "b"), SA1);
     for u in [MA, SA0, SA1] {
-        seed(&mut ctx, u, 0, 1_000 * ONE_USDC as i64);
+        seed(&mut ctx, u, 0, 1_000 * ONE_USDC as i128);
     }
     for (who, wrapped, expected) in
         [(MA, false, OID_MA_0), (SA0, true, OID_SA0_0), (SA1, true, OID_SA1_0)]
@@ -1532,7 +1532,7 @@ fn a_sub_s_api_key_signs_for_that_sub_only() {
     assert_eq!(create(&mut ctx, MA, "a"), SA0);
     assert_eq!(create(&mut ctx, MA, "b"), SA1);
     for u in [MA, SA0, SA1] {
-        seed(&mut ctx, u, 0, 1_000 * ONE_USDC as i64);
+        seed(&mut ctx, u, 0, 1_000 * ONE_USDC as i128);
     }
     let k_sa0 = SigningKey::from_bytes(&[0x51; 32]);
     let k_sa1 = SigningKey::from_bytes(&[0x52; 32]);
@@ -1596,7 +1596,7 @@ fn internal_transfer_moves_every_wallet_combination_inside_a_family() {
     assert_eq!(create(&mut ctx, MA, "a"), SA0);
     assert_eq!(create(&mut ctx, MA, "b"), SA1);
     for u in [MA, SA0, SA1] {
-        seed(&mut ctx, u, 1_000 * ONE_USDC, 1_000 * ONE_USDC as i64);
+        seed(&mut ctx, u, 1_000 * ONE_USDC, 1_000 * ONE_USDC as i128);
     }
     let family = [MA, SA0, SA1];
     let total = money(&mut ctx, &family);
@@ -1615,8 +1615,8 @@ fn internal_transfer_moves_every_wallet_combination_inside_a_family() {
         for (fw, tw) in [(SPOT, SPOT), (SPOT, PERP), (PERP, SPOT), (PERP, PERP)] {
             let label = format!("{from} w{fw} → {to} w{tw}");
             let (mut f, mut t) = (wallets(&mut ctx, from), wallets(&mut ctx, to));
-            if fw == SPOT { f.0 -= AMT } else { f.1 -= AMT as i64 }
-            if tw == SPOT { t.0 += AMT } else { t.1 += AMT as i64 }
+            if fw == SPOT { f.0 -= AMT } else { f.1 -= AMT as i128 }
+            if tw == SPOT { t.0 += AMT } else { t.1 += AMT as i128 }
             let inner = xfer(to, fw, tw, AMT);
             let (input, gas) =
                 if wrapped { (as_sub(from, inner), 50_000 + OVERHEAD) } else { (inner, 50_000) };
@@ -1649,7 +1649,7 @@ fn internal_transfer_moves_every_wallet_combination_inside_a_family() {
     for (who, wrapped) in [(SA0, true), (MA, false)] {
         for (fw, tw) in [(SPOT, PERP), (PERP, SPOT)] {
             let mut w = wallets(&mut ctx, who);
-            if fw == SPOT { w.0 -= AMT; w.1 += AMT as i64 } else { w.0 += AMT; w.1 -= AMT as i64 }
+            if fw == SPOT { w.0 -= AMT; w.1 += AMT as i128 } else { w.0 += AMT; w.1 -= AMT as i128 }
             let inner = xfer(who, fw, tw, AMT);
             let input = if wrapped { as_sub(who, inner) } else { inner };
             let (_, logs) = ok(&mut ctx, MA, &input);
@@ -1672,7 +1672,7 @@ fn internal_transfer_external_rules_and_every_reject() {
     assert_eq!(create(&mut ctx, MB, "b"), SB0);
     const BAL: u64 = 10 * ONE_USDC;
     for u in [MA, MB, X, SA0, SB0] {
-        seed(&mut ctx, u, BAL, BAL as i64);
+        seed(&mut ctx, u, BAL, BAL as i128);
     }
     let everyone = [MA, MB, X, SA0, SB0];
     let total = money(&mut ctx, &everyone);
@@ -1732,8 +1732,8 @@ fn internal_transfer_external_rules_and_every_reject() {
     assert_eq!(
         balance_rows(&logs),
         vec![
-            (MA, 8, U256::from(BAL - ONE_USDC), BAL as i64, BAL as i64),
-            (X, 8, U256::from(BAL + ONE_USDC), BAL as i64, BAL as i64),
+            (MA, 8, U256::from(BAL - ONE_USDC), BAL as i128, BAL as i128),
+            (X, 8, U256::from(BAL + ONE_USDC), BAL as i128, BAL as i128),
         ]
     );
     assert_eq!(account_update_reasons(&logs), vec![(MA, R::InternalTransfer), (X, R::InternalTransfer)]);
@@ -1746,7 +1746,7 @@ fn internal_transfer_external_rules_and_every_reject() {
     assert_eq!((spot(&mut ctx, MB), spot(&mut ctx, X)), (0, 2 * BAL + ONE_USDC));
     // `from == to` is the account's own family: below the minimum is fine
     let (_, logs) = ok(&mut ctx, X, &xfer(X, SPOT, PERP, 5));
-    assert_eq!(balance_rows(&logs), vec![(X, 8, U256::from(2 * BAL + ONE_USDC - 5), BAL as i64 + 5, BAL as i64 + 5)]);
+    assert_eq!(balance_rows(&logs), vec![(X, 8, U256::from(2 * BAL + ONE_USDC - 5), BAL as i128 + 5, BAL as i128 + 5)]);
     assert_eq!(money(&mut ctx, &everyone), total, "Σ spot + Σ perp over every account");
 }
 

@@ -873,7 +873,7 @@ fn available_balance_is_reported_negative_not_clamped() {
         &mut ctx2,
         ALICE,
         UserAccount {
-            perp_wallet_balance: -(3 * USD as i64),
+            perp_wallet_balance: -(3 * USD as i128),
             ..UserAccount::default()
         },
         AccountUpdateReason::Adjustment,
@@ -897,7 +897,7 @@ fn cross_wallet_and_margin_balance_are_signed_where_a_clamped_reading_would_not_
         &mut ctx,
         ALICE,
         UserAccount {
-            perp_wallet_balance: -(7 * USD as i64),
+            perp_wallet_balance: -(7 * USD as i128),
             ..UserAccount::default()
         },
         AccountUpdateReason::Adjustment,
@@ -1260,7 +1260,7 @@ fn get_account_reports_a_negative_cross_wallet_unclamped() {
         &mut ctx,
         ALICE,
         UserAccount {
-            perp_wallet_balance: -(7 * USD as i64),
+            perp_wallet_balance: -(7 * USD as i128),
             ..UserAccount::default()
         },
         AccountUpdateReason::Adjustment,
@@ -2149,8 +2149,8 @@ fn the_event_and_get_account_agree_field_for_field_on_the_same_state() {
         (
             ALICE,
             a.usdcBalance,
-            a.totalWalletBalance,
-            a.totalCrossWalletBalance,
+            i128::from(a.totalWalletBalance),
+            i128::from(a.totalCrossWalletBalance),
         ),
         "the event and getAccount must be the same numbers on every field they share — two folds \
          (`index_account_wallet_balances` and `index_account_scalars`) over one market set (the \
