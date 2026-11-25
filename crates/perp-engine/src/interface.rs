@@ -3046,7 +3046,10 @@ sol! {
         ///     or `Trade` row of the attempt exists);
         ///   * 2 — a trigger fire: right after its `AlgoOrderTriggered` and
         ///     `AlgoOrderCancelled(reason 12)`, which spent the trigger — this row carries the text;
-        ///   * 3 — an out-of-band expiry: the resting order STAYS resting and is retried next pass.
+        ///   * 3 — an out-of-band expiry: the resting order STAYS resting and is retried next pass
+        ///     (`user` is zero when the order's own record could not be read: it names the owner).
+        ///     At most 4 per side of the book per pass; they spend none of the 64-order expiry
+        ///     budget and are never deferred work.
         ///
         /// `itemId`: zero for a liquidation candidate, the `algoId` for a trigger fire, the
         /// `orderId` for an expiry. `marketId` is the market whose sweep ran.
