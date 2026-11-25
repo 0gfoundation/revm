@@ -729,7 +729,35 @@ fn assert_skip_exact<H: SweepHost>(
             assert!(!quarantined(base), "{what}: the candidate was quarantined already");
             assert!(quarantined(&reference), "{what}: the skip did not quarantine {rec:?}");
         }
-        SkipKind::TriggerFire | SkipKind::BandExpiry => {
+        SkipKind::TriggerFire => {
+            assert!(!rec.quarantined, "{what}: only a liquidation candidate is quarantined");
+            // The order-lifecycle terminal IMMEDIATELY precedes the skip row: the fire spent its
+            // trigger with `TriggerFaulted` (12).
+            let at = trial_logs
+                .iter()
+                .position(|l| IPerpDex::SweepItemSkipped::decode_log_data(&l.data).is_ok())
+                .unwrap();
+            let cancel = at
+                .checked_sub(1)
+                .and_then(|i| IPerpDex::AlgoOrderCancelled::decode_log_data(&trial_logs[i].data).ok())
+                .unwrap_or_else(|| panic!("{what}: no AlgoOrderCancelled right before the skip row"));
+            assert_eq!(
+                (cancel.user, cancel.marketId, cancel.algoId.0, cancel.reason),
+                (
+                    rec.user,
+                    rec.market_id,
+                    rec.item_id,
+                    crate::types::CancelReason::TriggerFaulted as u8
+                ),
+                "{what}: the faulted fire's cancel"
+            );
+            let mut h = reference.fork();
+            assert!(
+                crate::storage::load_order(&mut h, &rec.item_id).unwrap().is_none(),
+                "{what}: the faulted fire's trigger is not spent"
+            );
+        }
+        SkipKind::BandExpiry => {
             assert!(!rec.quarantined, "{what}: only a liquidation candidate is quarantined");
         }
     }

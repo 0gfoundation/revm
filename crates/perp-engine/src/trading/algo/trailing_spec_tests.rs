@@ -3694,3 +3694,104 @@ fn ro_cap_a_market_stop_still_closes_at_the_cap() {
         }
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+// T4: a trailing fire whose placement FAULTS after writing
+// ═════════════════════════════════════════════════════════════════════════════════════════════
+
+/// **G (trailing).** Fifty stops (the shared budget) fire on the tick and defer two more: F's and
+/// G's. Before the drain F pays a 1% taker fee and the fee recipient is unset
+/// (`save_admin(ZERO)`; the drain is permissionless, an oracle tick would be refused), so F's
+/// fired market sell fails AFTER its fill was flushed (`credit_fee_recipient`). The fire's own
+/// checkpoint rolls it back — no `Trade` of F's, F's position untouched, BOB's bid intact — and the
+/// stop is spent with `AlgoOrderCancelled(TriggerFaulted = 12)` + `SweepItemSkipped` (kind 2); the
+/// walk goes on and G's stop (no fee) fills the same bid. The walk's unlink and meta save before F's
+/// fire stay, as for any spent fire.
+#[test]
+fn t4_a_faulted_trailing_fire_is_spent_with_12_and_the_walk_continues() {
+    use crate::interface::IPerpDex::SweepItemSkipped;
+    use crate::sweep_skip::{last_perp_sweep_skip, SkipKind};
+    let _lock = crate::trading::tests::lock_tripwire_counter();
+    let _allow = crate::sweep_skip::allow_sweep_skip();
+    let mut ctx = fresh();
+    let crowd_ids = crowd(&mut ctx, BUDGET, 0);
+    let f = new_user(&mut ctx, 200);
+    let g = new_user(&mut ctx, 201);
+    seed_pos(&mut ctx, f, 100, 1);
+    seed_pos(&mut ctx, g, 100, 1);
+    let f_id = trail(&mut ctx, f, SELL, 0, 100, 1);
+    let g_id = trail(&mut ctx, g, SELL, 0, 100, 1);
+
+    let c = tick(&mut ctx, 9_900);
+    assert_eq!(ids_of(&triggered(&c.logs)), crowd_ids, "the budget fires the crowd first");
+    assert!(deferred(&mut ctx));
+
+    rest(&mut ctx, BOB, BUY, 9_900, 2);
+    storage::save_user_fee_rates(
+        &mut ctx,
+        f,
+        crate::types::UserFeeRates { maker_fee_ppm: 0, taker_fee_ppm: 10_000 },
+    )
+    .unwrap();
+    storage::save_admin(&mut ctx, Address::ZERO).unwrap();
+    let _ = take_logs(&mut ctx);
+    let (skips_before, _, _) = last_perp_sweep_skip();
+
+    let (more, c) = drain(&mut ctx);
+    assert!(!more, "a faulted fire is spent, never deferred");
+    assert_eq!(triggered(&c.logs), vec![(f_id, 9_900, 9_900), (g_id, 9_900, 9_900)]);
+    assert_eq!(algo_cancels(&c.logs), vec![(f_id, 12)], "F's stop is spent with TriggerFaulted");
+    let skips = evs::<SweepItemSkipped>(&c.logs);
+    assert_eq!(skips.len(), 1);
+    assert_eq!(
+        (skips[0].user, skips[0].marketId, skips[0].itemId.0, skips[0].kind, skips[0].quarantined),
+        (f, MARKET_ID, f_id, SkipKind::TriggerFire as u8, false)
+    );
+    assert_eq!(skips[0].reason, "placeOrder: fee recipient not initialised");
+    assert!(placed(&c.logs).iter().all(|p| p.0 != f_id), "nothing of F's child survived");
+    assert_eq!(trades(&c.logs), vec![(g, BOB, 9_900, 1)], "the walk went on to G");
+    assert_eq!((amount(&mut ctx, f), amount(&mut ctx, g)), (100, 99));
+    algo_gone(&mut ctx, f_id);
+    algo_gone(&mut ctx, g_id);
+    assert!(!deferred(&mut ctx));
+    assert_eq!(last_perp_sweep_skip(), (skips_before + 1, SkipKind::TriggerFire as u8, MARKET_ID));
+}
+
+/// Fault sweep (the test-only `fault-inject` feature; `tests::fault_sweep`): an oracle tick whose
+/// TRAILING stop fires into a bid. A fault injected after one of the fire's ITEM writes (the child's
+/// match and settlement) is absorbed as the fire's exact skip, verified against a forced-skip
+/// reference; one in the walk's own structure writes (the unlink, the meta save) or the fire's
+/// retirement writes still reverts the tick whole (amendment A11).
+#[cfg(feature = "fault-inject")]
+#[test]
+fn t4_fault_sweep_a_trailing_fire_tick() {
+    use crate::tests::fault_sweep::{maybe_sweep, Sweeping};
+    let mut ctx = fresh();
+    seed_pos(&mut ctx, ALICE, 10, 1);
+    let t = trail(&mut ctx, ALICE, SELL, 0, 100, 1);
+    rest(&mut ctx, BOB, BUY, 9_900, 5);
+    // `tick`, with the sweep before the real call.
+    storage::save_last_traded_price(&mut ctx, MARKET_ID, 0).unwrap();
+    let ts = current_ts(&mut ctx) + INTERVAL;
+    ctx.block.timestamp = U256::from(ts);
+    let input =
+        updateIndexPriceCall { marketId: MARKET_ID, indexPrice: 9_900, timestamp: ts }.abi_encode();
+    let _ = take_logs(&mut ctx);
+
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    let sweeping = Sweeping::start(1);
+    maybe_sweep(&ctx, ADMIN, &input, GAS);
+    let s = sweeping.finish();
+    println!("fault sweep trailing fire tick: {s:?}");
+    assert!(
+        s.absorbed.fire_skip > 0 && s.absorbed.fire_skip == s.fatal_in_item.fire,
+        "every in-fire fault is the fire's exact skip: {s:?}"
+    );
+    assert!(s.rejects > 0 && s.fatals > 0, "{s:?}");
+
+    // The real tick, un-armed: the stop fires and sells into BOB's bid.
+    let c = ok(&mut ctx, ADMIN, &input);
+    assert_eq!(ids_of(&triggered(&c.logs)), vec![t]);
+    assert_eq!(trades(&c.logs), vec![(ALICE, BOB, 9_900, 1)]);
+    assert_eq!(amount(&mut ctx, ALICE), 9);
+}

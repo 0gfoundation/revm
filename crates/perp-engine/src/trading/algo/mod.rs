@@ -106,6 +106,7 @@ use crate::interface::IPerpDex::{
     self, cancelAlgoOrderCall, cancelAlgoOrderSignedCall, getAlgoOrderCall, getOpenAlgoOrdersCall,
     placeAlgoOrderCall, placeAlgoOrderSignedCall,
 };
+use crate::sweep_skip::{self, SkipKind};
 use crate::types::{
     AlgoOrderType, CancelReason, Order, OrderKind, OrderStatus, OrderType, Side, StpMode,
     TimeInForce, WorkingType, ALGO_TYPE_CONDITIONAL,
@@ -1009,8 +1010,9 @@ pub(crate) fn run_trigger_sweep<H: PerpHost>(
     // a Q3 `maxQuantity` tranche that filled in full with more to close (re-armed for the next
     // tranche — `maxQuantity`, not the market, stopped it). Nothing else in here is a deferral: a
     // stale index entry is cleaned up in passing, a trigger that fired but could not fill is EXPIRED
-    // by the ordinary market path, and one the matcher REFUSED is cancelled (`TriggerRejected`) —
-    // each a final outcome (the Binance-parity one), not a backlog.
+    // by the ordinary market path, one the matcher REFUSED is cancelled (`TriggerRejected`), and one
+    // whose placement FAULTED after writing is rolled back and cancelled (`TriggerFaulted`, 12, T4 —
+    // a drain would only meet the same fault) — each a final outcome, not a backlog.
     //
     // Termination: each call fires a re-armed id at most once (above) and every fire costs one unit
     // of the shared budget. Across calls at a fixed mark, every capped fire removed exactly
@@ -1051,11 +1053,12 @@ pub(crate) fn fire_trailing<H: PerpHost>(
 /// Execute one triggered conditional order.
 ///
 /// ⚠️ VALIDATE-THEN-APPLY is mandatory here, not stylistic: a fire runs inside the ORACLE tick, and
-/// a reject after the fire's first write fails the whole tick (the call's undo backstop rolls it
-/// back, the index and mark writes included), so anything that can fail must fail BEFORE the first
-/// write — a write-clean reject is the trigger's own terminal outcome (`TriggerRejected`) and the
-/// tick carries on. Hence the capacity pre-check — `place_order_core` would otherwise reject a
-/// reduce-only order it cannot fit, after having written.
+/// what can fail must fail BEFORE the first write — a write-clean reject is the trigger's own
+/// terminal outcome (`TriggerRejected`) and the tick carries on. Hence the capacity pre-check —
+/// `place_order_core` would otherwise reject a reduce-only order it cannot fit, after having
+/// written. A reject AFTER the placement's first write is an engine fault (a bug or an overflow):
+/// it is rolled back by the fire's own checkpoint and spends the trigger with `TriggerFaulted`
+/// (12); the tick and its prices stand (T4, below).
 ///
 /// # A placement the matcher refuses is an OUTCOME, not an error
 ///
@@ -1072,8 +1075,34 @@ pub(crate) fn fire_trailing<H: PerpHost>(
 /// and `AlgoOrderCancelled(TriggerRejected)` follows `AlgoOrderTriggered`, the same two-event shape
 /// as the `qty == 0` expiry below (Binance: ALGO_UPDATE `REJECTED`, "denied by the matching
 /// engine"). A placement reject is write-clean AND log-clean (its `OrderPlaced` is buffered and
-/// never emitted), so nothing of the refused order survives. Anything else — a reject AFTER a
-/// write, or a `Fatal` — still propagates: that is a real leak or a halt, not a market outcome.
+/// never emitted), so nothing of the refused order survives.
+///
+/// # A placement that FAULTS after writing is rolled back, and the trigger spent (T4)
+///
+/// The placement and its re-arm are the fire's ITEM ([`place_fired`]), run under the fire's OWN
+/// checkpoint; the retirement writes and `AlgoOrderTriggered` before it are not (they happen for
+/// every fire). A `Reject` from the item after it had started writing — an `[INVARIANT]` in the
+/// match, settlement or flush, a fee credit refused after the flush, an overflow, a failed re-arm —
+/// is an engine fault, never a market outcome. Owner decision (2026-11-25): one faulted item never
+/// fails a system transaction. So the checkpoint is REVERTED — every write and log of the
+/// placement is gone (its `OrderPlaced`, `Trade`s, `OrderExpired`, `PositionChanged`, per-fill
+/// `AccountBalanceChanged`, its touched and settle marks) — the conditional record left under the
+/// id is deleted, and `AlgoOrderCancelled(TriggerFaulted = 12)` follows `AlgoOrderTriggered`, then
+/// `SweepItemSkipped` (kind 2, the reason text). The tick, its prices and every later item stand;
+/// the sweep charges the fire its one budget unit as usual and reports no deferral for it
+/// (`sweep_skip::record_sweep_skip` counts it, and in the engine's own tests the strict check
+/// panics). A `Fatal` (a node-local storage fault) is never caught: the checkpoint is closed and it
+/// propagates.
+///
+/// Until T2's maker-side validate-then-apply hoists land, a maker-side arithmetic error in the
+/// placement's zero-write walk is write-clean, so it spends the stop with 10, not 12.
+///
+/// Known whole-tick failure modes (amendment A11, structural, outside every item): a fixed
+/// trigger's own record not decoding (`load_order` in [`run_trigger_sweep`]), a corrupt trigger
+/// index (its price lists or levels), and this function's own pre-item reads and retirement writes
+/// (the position, the capacity walk, the index removal, the user's conditional list) — and, for a
+/// trailing stop, its directory, queues, links and meta. They fail the whole tick, every tick,
+/// until a release fixes them.
 ///
 /// # The Q1 touch cap: RE-ARM, and defer
 ///
@@ -1270,8 +1299,111 @@ fn fire<H: PerpHost>(
     // fill-time band, fees, and — for the `_MARKET` pair — EXPIRING whatever the band would not
     // let through, which is Binance's behaviour for an unfilled market order and which we get for
     // free by not special-casing it.
+    //
+    // ── THE ITEM (T4): the placement and its re-arm, under the fire's OWN checkpoint ──
+    //
+    // Everything above — the retirement writes and `AlgoOrderTriggered` — stays outside it: they
+    // happen for every fire, whatever the placement does. A `Reject` from inside is rolled back
+    // exactly (writes, logs, touched/settle marks) and the trigger is spent below; the tick and its
+    // prices stand. Every path closes `cp`: `place_fired` keeps every `?` inside it.
+    let cp = context.checkpoint();
     let writes_before = context.perp_write_count();
-    let placed = crate::trading::place_order_core(
+    crate::fault::note_item(Some(SkipKind::TriggerFire));
+    // The fault sweeps' forced-skip reference (`crate::fault`): fail THIS fire at its start, as if
+    // its placement had faulted after writing. Always `None` in a node build.
+    let forced =
+        crate::fault::take_forced_skip(SkipKind::TriggerFire, owner, market_id, *algo_id).is_some();
+    let placed = if forced {
+        Err(perp_err(crate::fault::FAULT_REASON))
+    } else {
+        place_fired(context, market_id, algo_id, order, from, owner, kind, qty, tranche)
+    };
+    crate::fault::note_item(None);
+    match placed {
+        Ok(rearmed) => {
+            context.checkpoint_commit();
+            Ok(rearmed)
+        }
+        Err(PerpError::Reject(msg)) => {
+            // The write witness is monotonic across rollbacks, so it is read BEFORE the revert.
+            let wrote = forced || context.perp_write_count() != writes_before;
+            // A no-op for perp state when write-clean; otherwise every write and log of the
+            // placement (its `OrderPlaced`, `Trade`s, `OrderExpired`, `PositionChanged` and per-fill
+            // `AccountBalanceChanged`) and of a failed re-arm is gone.
+            context.checkpoint_revert(cp);
+            let reason = if wrote {
+                CancelReason::TriggerFaulted
+            } else {
+                // A write-clean `[INVARIANT]` would be absorbed here exactly as the batch driver
+                // absorbs one; make it loud where it can be (tests, the correctness gate), not in an
+                // oracle tx.
+                debug_assert!(
+                    !msg.starts_with("[INVARIANT] "),
+                    "a triggered placement hit an invariant: {msg}"
+                );
+                CancelReason::TriggerRejected
+            };
+            // The revert left the CONDITIONAL record under `algo_id` (the retirement writes above
+            // took it out of every index already): spend it.
+            storage::delete_order(context, algo_id)?;
+            context.log(Log {
+                address: PERP_DEX_ADDRESS,
+                data: IPerpDex::AlgoOrderCancelled {
+                    user: owner,
+                    marketId: market_id,
+                    algoId: FixedBytes(*algo_id),
+                    reason: reason as u8,
+                }
+                .to_log_data(),
+            });
+            if wrote {
+                // An engine fault, not a market outcome: the reason text rides on the skip row.
+                context.log(sweep_skip::skip_log(
+                    SkipKind::TriggerFire,
+                    owner,
+                    market_id,
+                    *algo_id,
+                    false,
+                    &msg,
+                ));
+                sweep_skip::record_sweep_skip(&sweep_skip::Skip {
+                    kind: SkipKind::TriggerFire,
+                    user: owner,
+                    market_id,
+                    item_id: *algo_id,
+                    spent: 0,
+                    quarantined: false,
+                    reason: &msg,
+                    locals: sweep_skip::SkipLocals::default(),
+                });
+            }
+            // Spent either way: never a deferral.
+            Ok(false)
+        }
+        Err(e) => {
+            // `Fatal` (a node-local storage fault) and the shell-only variants: never caught.
+            context.checkpoint_revert(cp);
+            Err(e)
+        }
+    }
+}
+
+/// The ITEM of one fire ([`fire`]): the fired order's placement and, when it re-arms, the re-arm
+/// ([`rearm`]). Returns whether the conditional was re-armed. Runs under the fire's checkpoint,
+/// which [`fire`] opens and closes on every path — so every `?` stays in here.
+#[allow(clippy::too_many_arguments)]
+fn place_fired<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+    algo_id: &[u8; 32],
+    order: &Order,
+    from: FireFrom,
+    owner: Address,
+    kind: OrderKind,
+    qty: u64,
+    tranche: bool,
+) -> Result<bool, PerpError> {
+    let p = crate::trading::place_order_core(
         owner,
         *algo_id,
         market_id,
@@ -1289,45 +1421,20 @@ fn fire<H: PerpHost>(
         crate::trading::TouchBudget::SINGLE,
         &mut 0,
         context,
-    );
-    match placed {
-        Ok(p) if p.touch_capped => {
-            rearm(context, market_id, algo_id, order, from, p.filled)?;
-            Ok(true)
-        }
-        // Q3: a tranche that filled IN FULL leaves quantity the trigger still covers; re-arm for the
-        // next tranche. One that did not (book or band liquidity, an STP `EXPIRE_TAKER` stop) falls
-        // through as terminal, exactly as a fire at or below `maxQuantity` does — so no re-arm is
-        // ever zero-progress. A capped tranche took the arm above: same re-arm, and the next fire
-        // re-sizes either way.
-        Ok(p) if tranche && p.status == OrderStatus::Filled => {
+    )?;
+    // Q1: the touch cap stopped the child — re-arm for what is left. Q3: a tranche that filled IN
+    // FULL leaves quantity the trigger still covers — re-arm for the next tranche. One that did not
+    // (book or band liquidity, an STP `EXPIRE_TAKER` stop) is terminal, exactly as a fire at or
+    // below `maxQuantity` is — so no re-arm is ever zero-progress. A capped tranche takes the
+    // same re-arm, and the next fire re-sizes either way.
+    if p.touch_capped || (tranche && p.status == OrderStatus::Filled) {
+        if !p.touch_capped {
             debug_assert_eq!(p.filled, qty, "a tranche fills exactly what it placed");
-            rearm(context, market_id, algo_id, order, from, p.filled)?;
-            Ok(true)
         }
-        Ok(_) => Ok(false),
-        Err(PerpError::Reject(msg)) if context.perp_write_count() == writes_before => {
-            // A write-clean `[INVARIANT]` would be absorbed here exactly as the batch driver absorbs
-            // one; make it loud where it can be (tests, the correctness gate), not in an oracle tx.
-            debug_assert!(
-                !msg.starts_with("[INVARIANT] "),
-                "a triggered placement hit an invariant: {msg}"
-            );
-            storage::delete_order(context, algo_id)?;
-            context.log(Log {
-                address: PERP_DEX_ADDRESS,
-                data: IPerpDex::AlgoOrderCancelled {
-                    user: owner,
-                    marketId: market_id,
-                    algoId: FixedBytes(*algo_id),
-                    reason: CancelReason::TriggerRejected as u8,
-                }
-                .to_log_data(),
-            });
-            Ok(false)
-        }
-        Err(e) => Err(e),
+        rearm(context, market_id, algo_id, order, from, p.filled)?;
+        return Ok(true);
     }
+    Ok(false)
 }
 
 /// Put a fired conditional back into the FIXED trigger index for what it did not close (see

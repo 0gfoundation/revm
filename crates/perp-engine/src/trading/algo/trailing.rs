@@ -1150,6 +1150,9 @@ pub(crate) fn run_fire_sweep<H: PerpHost>(
             match storage::load_order(context, &id)? {
                 Some(order) => {
                     // Re-armed by the Q1 touch cap (into the FIXED index): the rest is deferred.
+                    // A fire whose placement faulted after writing is rolled back by the fire's own
+                    // checkpoint and spent (`TriggerFaulted`, T4): the unlink and the meta save
+                    // above stay, exactly as for any spent fire, and the walk goes on.
                     if crate::trading::algo::fire_trailing(
                         context, market_id, market, mark, &id, &order, stop,
                     )? {
