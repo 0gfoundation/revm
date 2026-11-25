@@ -1,0 +1,497 @@
+//! End to end: the PerpDEX undo through the REAL revm handler.
+//!
+//! A `PerpPrecompiles` provider routes `0x…1003` to the stateful precompile
+//! (`revm::precompile::stateful_precompiles::run_stateful_precompile`) and maps its result the
+//! way the node's provider does: a reverted output is a `Revert`, a `Fatal` is the provider's
+//! `Err(String)` (the handler then discards the transaction), any other error a precompile
+//! failure. Every transaction goes through `transact_one`, so the perp undo is exercised exactly
+//! where it binds on chain: the call's frame checkpoint, the shell's own savepoint, the
+//! handler's `discard_tx`, and the sticky signed-call burn.
+//!
+//! The faults come from the engine's test-only failpoint (`perp_engine::fault`, enabled by this
+//! crate's dev-dependency on `perp-engine/fault-inject`): the `k`-th perp write of a transaction
+//! fails, for every `k` that transaction reaches.
+
+use alloy_sol_types::{SolCall, SolError};
+use ed25519_dalek::{Signer, SigningKey};
+use perp_engine::{
+    fault::{self, FaultKind},
+    interface::IPerpDex::{
+        addMarketCall, depositCall, initAdminCall, placeOrderCall, placeOrderSignedCall,
+        registerApiKeyCall, transferToPerpCall,
+    },
+    storage::keys::erc20_balance_slot,
+    PERP_DEX_ADDRESS, USDC_ADDRESS,
+};
+use revm::{
+    context::{BlockEnv, CfgEnv, Context, ContextTr, Evm, Journal, JournalTr, TxEnv},
+    context_interface::{
+        result::{EVMError, ExecutionResult},
+        Cfg, LocalContextTr,
+    },
+    database::InMemoryDB,
+    database_interface::{DBErrorMarker, Database},
+    handler::{instructions::EthInstructions, EthFrame, EthPrecompiles, PrecompileProvider},
+    interpreter::{
+        interpreter::EthInterpreter, CallInput, Gas, InputsImpl, InstructionResult,
+        InterpreterResult,
+    },
+    precompile::{stateful_precompiles::run_stateful_precompile, PrecompileError},
+    primitives::{address, hardfork::SpecId, Address, FixedBytes, TxKind, B256, U256},
+    state::{AccountInfo, Bytecode},
+    ExecuteEvm, MainBuilder, MainContext,
+};
+
+const ADMIN: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+const ALICE: Address = address!("1111111111111111111111111111111111111111");
+const BOB: Address = address!("2222222222222222222222222222222222222222");
+const COINBASE: Address = address!("c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0");
+/// A beneficiary nothing has loaded yet: the DB is asked for it only at the reward.
+const FRESH_COINBASE: Address = address!("c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1");
+const MARKET_ID: u64 = 1;
+const PRICE: u64 = 50_000;
+const NOW: u64 = 1_700_000_000;
+const TX_GAS: u64 = 5_000_000;
+const USD: u64 = 1_000_000;
+
+// ── The provider ────────────────────────────────────────────────────────────────────────────
+
+/// Mainnet precompiles plus the PerpDEX stateful precompile at `0x…1003`.
+#[derive(Debug, Clone, Default)]
+struct PerpPrecompiles {
+    inner: EthPrecompiles,
+}
+
+impl<CTX: ContextTr> PrecompileProvider<CTX> for PerpPrecompiles {
+    type Output = InterpreterResult;
+
+    fn set_spec(&mut self, spec: <CTX::Cfg as Cfg>::Spec) -> bool {
+        <EthPrecompiles as PrecompileProvider<CTX>>::set_spec(&mut self.inner, spec)
+    }
+
+    fn run(
+        &mut self,
+        context: &mut CTX,
+        address: &Address,
+        inputs: &InputsImpl,
+        is_static: bool,
+        gas_limit: u64,
+    ) -> Result<Option<InterpreterResult>, String> {
+        if *address != PERP_DEX_ADDRESS {
+            return self.inner.run(context, address, inputs, is_static, gas_limit);
+        }
+        let input = match &inputs.input {
+            CallInput::SharedBuffer(range) => context
+                .local()
+                .shared_memory_buffer_slice(range.clone())
+                .map(|s| s.to_vec())
+                .unwrap_or_default(),
+            CallInput::Bytes(b) => b.to_vec(),
+        };
+        let mut result = InterpreterResult {
+            result: InstructionResult::Return,
+            gas: Gas::new(gas_limit),
+            output: Default::default(),
+        };
+        match run_stateful_precompile(
+            *address,
+            &input,
+            gas_limit,
+            inputs.caller_address,
+            inputs.call_value,
+            is_static,
+            context,
+        ) {
+            Ok(out) => {
+                if !result.gas.record_cost(out.gas_used) {
+                    result.result = InstructionResult::PrecompileOOG;
+                } else {
+                    result.result = if out.reverted {
+                        InstructionResult::Revert
+                    } else {
+                        InstructionResult::Return
+                    };
+                    result.output = out.bytes;
+                }
+            }
+            // A halt-class error: the handler discards the whole transaction.
+            Err(PrecompileError::Fatal(e)) => return Err(e),
+            Err(e) => {
+                result.result = if e.is_oog() {
+                    InstructionResult::PrecompileOOG
+                } else {
+                    InstructionResult::PrecompileError
+                };
+            }
+        }
+        Ok(Some(result))
+    }
+
+    fn warm_addresses(&self) -> Box<impl Iterator<Item = Address>> {
+        let mut all: Vec<Address> =
+            <EthPrecompiles as PrecompileProvider<CTX>>::warm_addresses(&self.inner).collect();
+        all.push(PERP_DEX_ADDRESS);
+        Box::new(all.into_iter())
+    }
+
+    fn contains(&self, address: &Address) -> bool {
+        *address == PERP_DEX_ADDRESS
+            || <EthPrecompiles as PrecompileProvider<CTX>>::contains(&self.inner, address)
+    }
+}
+
+// ── A database that can fail one account read ──────────────────────────────────────────────
+
+/// The injected database error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unavailable(Address);
+
+impl core::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "account {} unavailable", self.0)
+    }
+}
+
+impl core::error::Error for Unavailable {}
+impl DBErrorMarker for Unavailable {}
+
+/// [`InMemoryDB`] whose `basic(fail)` errors.
+#[derive(Debug, Clone, Default)]
+struct FlakyDb {
+    inner: InMemoryDB,
+    fail: Option<Address>,
+}
+
+impl Database for FlakyDb {
+    type Error = Unavailable;
+
+    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Unavailable> {
+        if self.fail == Some(address) {
+            return Err(Unavailable(address));
+        }
+        Ok(self.inner.basic(address).expect("infallible"))
+    }
+    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Unavailable> {
+        Ok(self.inner.code_by_hash(code_hash).expect("infallible"))
+    }
+    fn storage(&mut self, address: Address, index: U256) -> Result<U256, Unavailable> {
+        Ok(self.inner.storage(address, index).expect("infallible"))
+    }
+    fn block_hash(&mut self, number: u64) -> Result<B256, Unavailable> {
+        Ok(self.inner.block_hash(number).expect("infallible"))
+    }
+}
+
+type Ctx = Context<BlockEnv, TxEnv, CfgEnv, FlakyDb, Journal<FlakyDb>, ()>;
+type PerpEvm = Evm<Ctx, (), EthInstructions<EthInterpreter, Ctx>, PerpPrecompiles, EthFrame>;
+
+// ── The chain ───────────────────────────────────────────────────────────────────────────────
+
+fn chain() -> PerpEvm {
+    let mut db = FlakyDb::default();
+    for (user, dollars) in [(ALICE, 10_000), (BOB, 10_000)] {
+        db.inner
+            .insert_account_storage(
+                USDC_ADDRESS,
+                erc20_balance_slot(user).into(),
+                U256::from(dollars * USD),
+            )
+            .unwrap();
+    }
+    Context::mainnet()
+        .with_db(db)
+        .modify_cfg_chained(|c| {
+            c.spec = SpecId::CANCUN;
+            c.disable_nonce_check = true;
+        })
+        .modify_block_chained(|b| {
+            b.beneficiary = COINBASE;
+            b.basefee = 0;
+            b.gas_limit = 30_000_000;
+            b.timestamp = U256::from(NOW);
+        })
+        .build_mainnet()
+        .with_precompiles(PerpPrecompiles::default())
+}
+
+/// One transaction from `from` to `0x…1003`.
+fn send(
+    evm: &mut PerpEvm,
+    from: Address,
+    input: &[u8],
+) -> Result<ExecutionResult, EVMError<Unavailable>> {
+    evm.transact_one(
+        TxEnv::builder()
+            .caller(from)
+            .kind(TxKind::Call(PERP_DEX_ADDRESS))
+            .data(input.to_vec().into())
+            .gas_limit(TX_GAS)
+            .gas_price(0)
+            .build_fill(),
+    )
+}
+
+#[track_caller]
+fn ok(evm: &mut PerpEvm, from: Address, input: &[u8]) -> ExecutionResult {
+    let r = send(evm, from, input).expect("not a hard failure");
+    assert!(r.is_success(), "{from}: {r:?}");
+    r
+}
+
+fn revert_reason(r: &ExecutionResult) -> String {
+    match r {
+        ExecutionResult::Revert { output, .. } => alloy_sol_types::Revert::abi_decode(output)
+            .map(|r| r.reason)
+            .unwrap_or_else(|_| format!("{output}")),
+        other => panic!("not a revert: {other:?}"),
+    }
+}
+
+/// What a failed transaction must leave untouched: the block's net perp delta (both tiers) and
+/// the USDC token's storage, as the journal holds them between transactions.
+#[derive(Debug, PartialEq, Eq)]
+struct Print {
+    delta: Vec<(B256, Vec<u8>)>,
+    usdc: Vec<(U256, U256)>,
+}
+
+fn print(evm: &PerpEvm) -> Print {
+    let mut ctx = evm.ctx.clone();
+    let mut delta: Vec<_> =
+        ctx.journal_mut().take_perp_delta().into_iter().map(|(k, e)| (k, e.bytes)).collect();
+    delta.sort();
+    let mut usdc: Vec<_> = evm
+        .ctx
+        .journal_ref()
+        .state
+        .get(&USDC_ADDRESS)
+        .map(|a| {
+            a.storage
+                .iter()
+                .filter(|(_, s)| s.present_value != s.original_value)
+                .map(|(k, s)| (*k, s.present_value))
+                .collect()
+        })
+        .unwrap_or_default();
+    usdc.sort();
+    Print { delta, usdc }
+}
+
+fn place(side: u8, price: u64, qty: u64, tif: u8) -> Vec<u8> {
+    placeOrderCall {
+        marketId: MARKET_ID,
+        side,
+        price,
+        quantity: qty,
+        orderType: 0,
+        tif,
+        clientOrderId: FixedBytes::default(),
+        flags: 0,
+    }
+    .abi_encode()
+}
+
+/// Roles, one market, ALICE and BOB funded on their perp wallets, BOB resting an ask at `PRICE`
+/// (case 1: a successful perp transaction through the handler).
+fn world() -> PerpEvm {
+    let mut evm = chain();
+    ok(&mut evm, ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
+    ok(
+        &mut evm,
+        ADMIN,
+        &addMarketCall {
+            marketId: MARKET_ID,
+            baseDecimals: 5,
+            priceDecimals: 2,
+            tickSize: 10,
+            stepSize: 1,
+            minQuantity: 1,
+            maxQuantity: 100_000_000,
+            maxPrice: 1_000_000_000,
+            priceUpdateInterval: 15,
+            fundingInterval: 0,
+            interestRate: 0,
+            liquidationFeeRateBps: 0,
+            initialMarkPrice: PRICE,
+            priceBandBps: 1_000_000,
+        }
+        .abi_encode(),
+    );
+    for user in [ALICE, BOB] {
+        ok(&mut evm, user, &depositCall { amount: U256::from(5_000 * USD) }.abi_encode());
+        ok(&mut evm, user, &transferToPerpCall { amount: 4_000 * USD }.abi_encode());
+    }
+    let before = print(&evm);
+    let r = ok(&mut evm, BOB, &place(1, PRICE, 3, 0));
+    assert!(!r.logs().is_empty(), "the resting ask published its events");
+    assert_ne!(print(&evm), before, "the order is in the block's perp delta");
+    evm
+}
+
+/// Sweeps every perp write of `from`'s transaction `input` with `kind`, on `evm` itself: each
+/// faulted transaction must leave [`Print`] exactly as it was. Ends with the un-faulted
+/// transaction (the first `k` past its last write), which must succeed. Returns the writes swept.
+fn sweep(evm: &mut PerpEvm, from: Address, input: &[u8], kind: FaultKind) -> u64 {
+    let pre = print(evm);
+    for k in 1u64.. {
+        assert!(k < 10_000, "runaway sweep");
+        let (r, tripped) = {
+            let _armed = fault::arm(k, kind);
+            let r = send(evm, from, input);
+            (r, fault::take_tripped())
+        };
+        assert!(!fault::armed());
+        if !tripped {
+            let r = r.expect("the un-faulted transaction");
+            assert!(r.is_success(), "the un-faulted transaction failed: {r:?}");
+            assert_ne!(print(evm), pre, "it wrote");
+            return k - 1;
+        }
+        match (kind, r) {
+            // A reject: a reverted receipt, nothing of the call left.
+            (FaultKind::Reject, Ok(r)) => {
+                assert!(
+                    matches!(r, ExecutionResult::Revert { .. }),
+                    "Reject at write {k}: {r:?}"
+                );
+                assert_eq!(revert_reason(&r), fault::FAULT_REASON);
+            }
+            // A halt: the provider's error, the transaction discarded by the handler.
+            (FaultKind::Fatal, Err(EVMError::Custom(e))) => {
+                assert!(e.contains(fault::FAULT_REASON), "Fatal at write {k}: {e}");
+            }
+            (kind, other) => panic!("{kind:?} at write {k}: unexpected {other:?}"),
+        }
+        assert_eq!(print(evm), pre, "{kind:?} at write {k}: the transaction left a trace");
+        assert_eq!(evm.ctx.journal_ref().depth, 0, "{kind:?} at write {k}: depth");
+        assert!(evm.ctx.journal_ref().logs.is_empty(), "{kind:?} at write {k}: logs");
+    }
+    unreachable!()
+}
+
+// ── Cases ───────────────────────────────────────────────────────────────────────────────────
+
+/// Case 2: an injected reject after any write of a crossing placement — the receipt reverts,
+/// and the block's perp delta, the logs and the depth are exactly as before.
+#[test]
+fn perp_undo_a_reject_after_any_write_reverts_the_receipt_and_leaves_no_trace() {
+    let mut evm = world();
+    let writes = sweep(&mut evm, ALICE, &place(0, PRICE, 2, 0), FaultKind::Reject);
+    assert!(writes > 5, "the crossing placement wrote only {writes} times");
+}
+
+/// Case 4: an injected `Fatal` after any write — of a deposit (an ERC-20 leg in the EVM journal
+/// plus the internal balance) and of a crossing placement: `transact_one` returns the error, the
+/// handler's `discard_tx` rolls the transaction back (before T3 it asserted), nothing panics.
+#[test]
+fn perp_undo_a_fatal_after_any_write_is_discarded_by_the_handler() {
+    let mut evm = world();
+    let deposit = sweep(
+        &mut evm,
+        ALICE,
+        &depositCall { amount: U256::from(100 * USD) }.abi_encode(),
+        FaultKind::Fatal,
+    );
+    assert!(deposit >= 2, "the deposit wrote only {deposit} times");
+    let placement = sweep(&mut evm, ALICE, &place(0, PRICE, 2, 0), FaultKind::Fatal);
+    assert!(placement > 5, "the placement wrote only {placement} times");
+}
+
+/// Case 3: a GENUINE signed reject after the burn (a FOK with nothing to fill) — the receipt
+/// reverts, only the replay guard's keys (`seen` / `snbk`) moved, and the same signature is then
+/// a duplicate.
+#[test]
+fn perp_undo_a_signed_reject_keeps_only_its_sticky_burn() {
+    let mut evm = world();
+    let sk = SigningKey::from_bytes(&[7u8; 32]);
+    ok(
+        &mut evm,
+        ALICE,
+        &registerApiKeyCall {
+            keyId: 0,
+            pubkey: FixedBytes(sk.verifying_key().to_bytes()),
+            expiry: 0,
+        }
+        .abi_encode(),
+    );
+    // A FOK buy under BOB's ask: nothing crosses, so it is refused — after the burn.
+    let (price, qty, order_type, tif) = (PRICE - 1_000, 1u64, 0u8, 2u8);
+    let chain_id = evm.ctx.cfg().chain_id();
+    let mut msg = Vec::new();
+    msg.extend_from_slice(b"perpdex_v1_order");
+    msg.extend_from_slice(&chain_id.to_be_bytes());
+    msg.extend_from_slice(ALICE.as_slice());
+    msg.extend_from_slice(&MARKET_ID.to_be_bytes());
+    msg.push(0); // side: buy
+    msg.extend_from_slice(&price.to_be_bytes());
+    msg.extend_from_slice(&qty.to_be_bytes());
+    msg.extend_from_slice(&[order_type, tif]);
+    msg.extend_from_slice(&[0u8; 16]);
+    msg.extend_from_slice(&NOW.to_be_bytes());
+    msg.extend_from_slice(&60u64.to_be_bytes());
+    msg.extend_from_slice(&[0, 0]); // keyId, flags
+    assert_eq!(msg.len(), 105);
+    let input = placeOrderSignedCall {
+        account: ALICE,
+        marketId: MARKET_ID,
+        side: 0,
+        price,
+        quantity: qty,
+        orderType: order_type,
+        tif,
+        clientOrderId: FixedBytes::default(),
+        timestamp: NOW,
+        recvWindow: 60,
+        keyId: 0,
+        flags: 0,
+        signature: sk.sign(&msg).to_bytes().to_vec().into(),
+    }
+    .abi_encode();
+
+    let before = print(&evm);
+    // Relayed: anyone may send a signed order.
+    let r = send(&mut evm, BOB, &input).unwrap();
+    let reason = revert_reason(&r);
+    assert!(!reason.contains("duplicate"), "{reason}");
+    let after = print(&evm);
+    assert_eq!(after.usdc, before.usdc);
+    let moved: Vec<B256> = {
+        let a: std::collections::BTreeMap<_, _> = before.delta.into_iter().collect();
+        let b: std::collections::BTreeMap<_, _> = after.delta.into_iter().collect();
+        let mut keys: Vec<B256> = a.keys().chain(b.keys()).copied().collect();
+        keys.sort();
+        keys.dedup();
+        keys.retain(|k| a.get(k) != b.get(k));
+        keys
+    };
+    assert!(!moved.is_empty(), "the burn landed");
+    assert!(
+        moved.iter().all(|k| &k[..4] == b"seen" || &k[..4] == b"snbk"),
+        "a non-replay-guard key moved under a rejected signed call: {moved:?}"
+    );
+    let r = send(&mut evm, BOB, &input).unwrap();
+    assert!(revert_reason(&r).contains("duplicate signature"), "{r:?}");
+}
+
+/// Case 5: the perp call SUCCEEDS, then the handler fails after it — the beneficiary's account
+/// cannot be read for the gas reward (post-execution). `transact_one` returns the database
+/// error and `discard_tx` rolls back the perp writes the call's committed frame left.
+#[test]
+fn perp_undo_a_post_execution_error_discards_the_committed_perp_writes() {
+    let mut evm = world();
+    let pre = print(&evm);
+    evm.ctx.modify_block(|b| b.beneficiary = FRESH_COINBASE);
+    evm.ctx.db_mut().fail = Some(FRESH_COINBASE);
+    let r = send(&mut evm, ALICE, &place(0, PRICE, 2, 0));
+    assert!(
+        matches!(r, Err(EVMError::Database(Unavailable(a))) if a == FRESH_COINBASE),
+        "{r:?}"
+    );
+    assert_eq!(print(&evm), pre, "the discarded transaction's perp writes are gone");
+    assert_eq!(evm.ctx.journal_ref().depth, 0);
+
+    // The same transaction once the beneficiary is readable: it lands.
+    evm.ctx.db_mut().fail = None;
+    ok(&mut evm, ALICE, &place(0, PRICE, 2, 0));
+    assert_ne!(print(&evm), pre);
+}

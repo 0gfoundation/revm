@@ -3957,7 +3957,9 @@ version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
+ "ed25519-dalek",
  "op-revm",
+ "perp-engine",
  "revm",
  "rstest",
  "serde",

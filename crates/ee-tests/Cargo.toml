@@ -24,6 +24,16 @@ rstest = { workspace = true }
 alloy-sol-types = { workspace = true }
 sha2 = { workspace = true }
 alloy-primitives = { workspace = true }
+# The PerpDEX end-to-end undo tests (`perp_undo_tests`): the engine's test-only failpoint, and an
+# ed25519 key for a genuine signed call. TEST-ONLY: cargo unifies `fault-inject` into every crate
+# of a build that compiles these dev-dependencies (e.g. `cargo test --workspace`) — harmless, an
+# un-armed failpoint never fires — so it must never move to [dependencies].
+perp-engine = { workspace = true, features = ["fault-inject"] }
+ed25519-dalek = { workspace = true }
+# `std` for the test build: the fork's 0G precompiles (DA signers, wA0GI base, the PerpDEX
+# adapter) need it, and nothing else enables it when this crate is built alone
+# (`cargo test -p revm-ee-tests`).
+revm = { workspace = true, features = ["std", "serde"] }
 
 [features]
 default = []
