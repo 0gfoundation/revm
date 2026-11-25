@@ -201,14 +201,16 @@ pub(crate) fn emit_position_changed_at_mark<H: PerpHost>(
 // `checkpoint_revert` truncates a SUFFIX of the log vector, so a `PositionChanged` that survives a
 // revert keeps the header immediately before it (headers are adjacent to their rows by construction).
 // The only way stale state could produce a FALSE failure is a reverted range that both opens/closes a
-// group and is followed by more logs inside the same group. There are two production reverts. The
-// call shell's undo backstop reverts the WHOLE call on failure and then resets this state
-// (`reset_log_group_guard`), so nothing of a failed call carries into the next one. The liquidation
-// sweep (`risk::run_liquidation_sweep`) reverts only `AboveMaintenance` / `NoPosition` candidates,
-// which return before `apply_funding_settlement` and therefore emit ZERO logs, and execution
-// continues. Belt-and-braces, `storage::begin_perp_call` resets the state, so no group can ever span
-// two calls; that is strictly STRICTER (a call whose first `PositionChanged` is an orphan still
-// fails).
+// group and is followed by more logs inside the same group. Production reverts come in two kinds.
+// The call shell's undo backstop reverts the WHOLE call on failure and then resets this state
+// (`reset_log_group_guard`), so nothing of a failed call carries into the next one. And a
+// system-tx sweep reverts ONE faulted item under its own checkpoint (T4 — a liquidation candidate,
+// `risk::run_liquidation_sweep`; healthy candidates open no checkpoint at all), after which
+// execution continues: the truncated range may well have opened a group, but the very next log is
+// the skip's own PerpDEX row (`SweepItemSkipped`), which closes any open group, so the stale state
+// can only make the guard more permissive, never fail it. Belt-and-braces,
+// `storage::begin_perp_call` resets the state, so no group can ever span two calls; that is
+// strictly STRICTER (a call whose first `PositionChanged` is an orphan still fails).
 //
 // Non-PerpDEX logs are ignored entirely rather than treated as terminators: an indexer filters this
 // stream by address, so a foreign log cannot end a group it cannot see.

@@ -35,6 +35,12 @@ mod undo_backstop;
 #[cfg(test)]
 mod fatal_scan;
 
+/// T4 on the standalone host: a liquidation candidate's pre-checkpoint failure — a storage error
+/// is `Fatal` (never a skip), a decode error a skip without a flag — and only a candidate that will
+/// write opens a checkpoint.
+#[cfg(test)]
+mod sweep_skip;
+
 /// The fault sweeps (`fault-inject` feature): a failpoint after every perp write of every call of
 /// both golden scenarios, the fixture scenarios and the remaining signed selectors — each fault
 /// rolled back exactly (`Reject` → a clean revert, `Fatal` → a discarded transaction), and each

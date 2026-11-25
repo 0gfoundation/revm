@@ -167,7 +167,7 @@ fn in_memory_host_checkpoint_restores_a_key_written_on_both_sides() {
 // ── The failpoint host ──────────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Reject,
     Fatal,
 }
@@ -183,21 +183,60 @@ struct Trip {
     balances_moved: bool,
 }
 
-/// An [`InMemoryHost`] whose `at`-th fallible host access fails with `kind`.
-struct Faulty {
-    inner: InMemoryHost,
+/// An [`InMemoryHost`] whose `at`-th fallible host access fails with `kind` — every access, or
+/// only those of one key ([`Faulty::only`]). It also counts the checkpoints opened on it.
+pub(super) struct Faulty {
+    pub(super) inner: InMemoryHost,
     arm: Option<(u64, Kind)>,
+    /// `Some(key)`: only the byte / decoded reads of `key` count (and can fail).
+    only_key: Option<B256>,
     hits: u64,
     writes_at_arm: u64,
     balances_at_arm: HashMap<(Address, Address), U256>,
     trip: Option<Trip>,
+    /// `checkpoint()` calls so far.
+    pub(super) checkpoints: u64,
 }
 
 impl Faulty {
-    fn new(inner: InMemoryHost, at: u64, kind: Kind) -> Self {
+    pub(super) fn new(inner: InMemoryHost, at: u64, kind: Kind) -> Self {
         let writes_at_arm = inner.perp_write_count();
         let balances_at_arm = inner.balances.clone();
-        Self { inner, arm: Some((at, kind)), hits: 0, writes_at_arm, balances_at_arm, trip: None }
+        Self {
+            inner,
+            arm: Some((at, kind)),
+            only_key: None,
+            hits: 0,
+            writes_at_arm,
+            balances_at_arm,
+            trip: None,
+            checkpoints: 0,
+        }
+    }
+
+    /// Never fails; counts checkpoints.
+    pub(super) fn passive(inner: InMemoryHost) -> Self {
+        let mut f = Self::new(inner, 1, Kind::Reject);
+        f.arm = None;
+        f
+    }
+
+    /// Only `key`'s reads count toward `at` (and fail).
+    pub(super) fn only(mut self, key: B256) -> Self {
+        self.only_key = Some(key);
+        self
+    }
+
+    /// The failpoint fired.
+    pub(super) fn tripped(&self) -> bool {
+        self.trip.is_some()
+    }
+
+    fn hit_key(&mut self, key: Option<B256>) -> Result<(), PerpError> {
+        if self.only_key.is_some() && self.only_key != key {
+            return Ok(());
+        }
+        self.hit()
     }
 
     fn hit(&mut self) -> Result<(), PerpError> {
@@ -227,7 +266,7 @@ impl PerpHost for Faulty {
         self.inner.live()
     }
     fn perp_load(&mut self, key: B256) -> Result<Vec<u8>, PerpError> {
-        self.hit()?;
+        self.hit_key(Some(key))?;
         self.inner.perp_load(key)
     }
     fn perp_store(&mut self, key: B256, value: Vec<u8>) {
@@ -237,7 +276,7 @@ impl PerpHost for Faulty {
         self.inner.perp_store_sticky(key, value)
     }
     fn perp_load_arc(&mut self, key: B256) -> Result<Option<Arc<PerpBlob>>, PerpError> {
-        self.hit()?;
+        self.hit_key(Some(key))?;
         self.inner.perp_load_arc(key)
     }
     fn log(&mut self, log: Log) {
@@ -250,7 +289,7 @@ impl PerpHost for Faulty {
         self.inner.chain_id()
     }
     fn external_balance(&mut self, token: Address, owner: Address) -> Result<U256, PerpError> {
-        self.hit()?;
+        self.hit_key(None)?;
         self.inner.external_balance(token, owner)
     }
     /// Fails AFTER the write landed (a host whose bookkeeping errs once the slot is written), so
@@ -262,9 +301,10 @@ impl PerpHost for Faulty {
         value: U256,
     ) -> Result<(), PerpError> {
         self.inner.set_external_balance(token, owner, value)?;
-        self.hit()
+        self.hit_key(None)
     }
     fn checkpoint(&mut self) -> MemCheckpoint {
+        self.checkpoints += 1;
         self.inner.checkpoint()
     }
     fn checkpoint_commit(&mut self) {

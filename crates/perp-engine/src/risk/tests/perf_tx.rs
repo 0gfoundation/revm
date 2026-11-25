@@ -9,9 +9,10 @@ use super::{
 use crate::tests::tx_frame::{self as txf, TxFramer};
 
 /// One oracle tick that liquidates `N` underwater isolated longs (ADL against the absorbing
-/// short): the sweep opens a host checkpoint per candidate, which under T3 is a savepoint per
-/// candidate. Each repetition rebuilds the world (untimed, committed as its own tx) and times the
-/// one framed tick.
+/// short): the sweep opens a host checkpoint per LIQUIDATABLE candidate (T4: a healthy one opens
+/// none — here every candidate but the absorbing short liquidates), which under T3 is a savepoint
+/// per candidate. Each repetition rebuilds the world (untimed, committed as its own tx) and times
+/// the one framed tick. (The report label is kept as it was, so the A/B logs stay comparable.)
 #[test]
 #[ignore = "T3 A/B tx-framed perf; run with --release --ignored --nocapture"]
 fn perf_tx_update_index_liq() {

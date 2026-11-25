@@ -71,9 +71,12 @@
 //!
 //! # TOTAL
 //!
-//! The sweep PANICS on any `Err` (a mid-apply failure; written under commit-only, when it would
-//! have left a partial write set — the call's undo backstop now rolls a failed call back, and the
-//! sweep's panics are revisited separately). Everything here uses the total health check
+//! An `Err` inside the sweep is a whole-episode skip plus an ACCOUNT quarantine (T4,
+//! `LIQ_FLAG_QUARANTINED`): the candidate's own checkpoint rolls the attempt back, the account is
+//! passed over by every sweep, `liquidate()` and ADL ranking — and trades reduce-only — until its
+//! last cross position closes ([`end_flag_without_cross_position`]). Only `Fatal` propagates. The
+//! episode must still not turn a market condition into an `Err`, which is what the rest of this
+//! section is about. Everything here uses the total health check
 //! (`margin::view::cross_health`, the TOTAL policy of `margin::view::cross_fold` on the account's
 //! stored cross legs — cross P4), skips what it cannot evaluate (a leg naming a market that does
 //! not exist, a leg whose arithmetic faulted, a mark of 0), clamps instead of failing (the
@@ -109,11 +112,43 @@ pub(crate) const STALE_MULT: u64 = 3;
 /// gone; what it leaves is recorded as a continuation, exactly like the sweep's.
 pub(crate) const MANUAL_CROSS_STEP_BUDGET: u32 = 16;
 
+/// The write-free account-level CHECK of an episode ([`check_cross_account`]): the total health
+/// check and the liquidation flag, read before any checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CrossCheck {
+    pub(crate) health: CrossHealth,
+    /// The account is in liquidation (`LIQ_FLAG_IN_LIQUIDATION`): an earlier episode is unfinished.
+    pub(crate) flagged: bool,
+}
+
+impl CrossCheck {
+    /// The episode will WRITE: the account is below cross maintenance (it is flagged, cancelled
+    /// and closed), or it is flagged and healthy again (the flag is cleared — `Recovered`).
+    /// Otherwise it is `Healthy` and the episode writes nothing, so the sweep opens no checkpoint
+    /// for it and `liquidate()` refuses.
+    pub(crate) fn will_write(&self) -> bool {
+        self.health.below_cross_maintenance() || self.flagged
+    }
+}
+
+/// The CHECK of `user`'s account: the TOTAL health check (cross P4 — the account, its cross-leg
+/// blob and its legs' markets, no index, no position: the whole cost of a healthy candidate, which
+/// is what almost every sweep candidate is) and the liquidation flag. Writes nothing.
+pub(crate) fn check_cross_account<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+) -> Result<CrossCheck, PerpError> {
+    Ok(CrossCheck {
+        health: cross_health(context, user, None)?,
+        flagged: storage::load_account_ref(context, user)?.in_liquidation(),
+    })
+}
+
 /// What [`liquidate_cross_account`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CrossLiquidationOutcome {
-    /// At or above cross maintenance and not flagged: NOTHING written. The sweep reverts its
-    /// checkpoint; `liquidate()` refuses.
+    /// At or above cross maintenance and not flagged: NOTHING written. The sweep never opens a
+    /// checkpoint for it ([`CrossCheck::will_write`]); `liquidate()` refuses.
     Healthy,
     /// Flagged by an earlier episode, healthy again: the flag was cleared (`CrossLiquidationEnded`)
     /// and nothing else was written.
@@ -141,6 +176,10 @@ pub(crate) struct EpisodeCaller {
 
 /// One cross liquidation EPISODE for `user`, starting at `start_market` — see the module docs.
 ///
+/// `check` is the caller's [`check_cross_account`] of this account, read on the state the episode
+/// starts from (nothing written since). The caller never passes a QUARANTINED account (T4: the
+/// sweep's probe passes it over, `liquidate()` refuses it); nothing here re-reads that.
+///
 /// `budget` / `adl_budget` are the caller's step and ADL-fill budgets, spent here. `deferred` is
 /// OR-ed with `true` when work this call could not finish belongs to `caller.sweep_market` (the
 /// sweep reports it as its own deferral); work belonging to any other market sets that market's
@@ -151,6 +190,7 @@ pub(crate) fn liquidate_cross_account<H: PerpHost>(
     user: Address,
     start_market: u64,
     caller: EpisodeCaller,
+    check: CrossCheck,
     budget: &mut u32,
     adl_budget: &mut u32,
     deferred: &mut bool,
@@ -158,12 +198,9 @@ pub(crate) fn liquidate_cross_account<H: PerpHost>(
     // ── (a) VALIDATE — the account-level predicate on the TOTAL health check; NO write before a
     // refusal ──
     //
-    // The health check prices the account from its stored cross legs (cross P4): the account,
-    // its cross-leg blob and its legs' markets, no index, no position — the whole cost of a
-    // healthy candidate, which is what almost every sweep candidate is. No per-leg terms on this
-    // path either.
-    let health = cross_health(context, user, None)?;
-    let flagged = storage::load_account_ref(context, user)?.in_liquidation();
+    // The caller's `check_cross_account` (the sweep runs it BEFORE the candidate's checkpoint, so
+    // a healthy candidate opens none). No per-leg terms on this path.
+    let CrossCheck { health, flagged } = check;
     if !health.below_cross_maintenance() {
         if !flagged {
             return Ok(CrossLiquidationOutcome::Healthy);

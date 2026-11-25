@@ -170,8 +170,10 @@ pub(crate) struct SkipLocals {
     pub(crate) deferred_at_fault: bool,
 }
 
-/// One skipped item, as [`record_sweep_skip`] records it.
+/// One skipped item, as [`record_sweep_skip`] records it. (Without the `fault-inject` feature
+/// some fields are read by nothing but this type's `Debug`: the fault sweeps' skip log reads them.)
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "fault-inject"), allow(dead_code))]
 pub(crate) struct Skip<'a> {
     pub(crate) kind: SkipKind,
     pub(crate) user: Address,

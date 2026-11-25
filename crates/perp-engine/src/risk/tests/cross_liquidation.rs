@@ -48,7 +48,9 @@ use crate::{
         AlgoOrderCancelled, CrossLiquidationEnded, CrossLiquidationStarted, InsuranceFundChanged,
         InsuranceFundDepleted, Liquidation, OrderCancelled, OrderPlaced, Trade,
     },
-    risk::cross_liquidation::{liquidate_cross_account, CrossLiquidationOutcome, EpisodeCaller},
+    risk::cross_liquidation::{
+        check_cross_account, liquidate_cross_account, CrossLiquidationOutcome, EpisodeCaller,
+    },
     run_perp_dex_call, storage,
     types::{
         AccountUpdateReason, FundingState, IndexPriceState, MarginTiers, MarginType, Market,
@@ -993,11 +995,13 @@ fn an_episode_out_of_budget_records_a_continuation_the_drain_resumes() {
 
     let caller = EpisodeCaller { sweep_market: None, fresh_market: None, liquidator: KEEPER };
     let (mut budget, mut adl_budget, mut deferred) = (2, 128, false);
+    let check = check_cross_account(&mut ctx, ALICE).unwrap();
     let out = liquidate_cross_account(
         &mut ctx,
         ALICE,
         M1,
         caller,
+        check,
         &mut budget,
         &mut adl_budget,
         &mut deferred,
@@ -1056,11 +1060,13 @@ fn budgeted_episode(
 ) -> CrossLiquidationOutcome {
     let caller = EpisodeCaller { sweep_market: None, fresh_market: None, liquidator: KEEPER };
     let (mut budget, mut adl_budget, mut deferred) = (budget, 128, false);
+    let check = check_cross_account(ctx, user).unwrap();
     let out = liquidate_cross_account(
         ctx,
         user,
         start,
         caller,
+        check,
         &mut budget,
         &mut adl_budget,
         &mut deferred,
@@ -1865,11 +1871,13 @@ fn a_drained_episode_closing_the_last_position_clears_the_negative_wallet() {
 
     let caller = EpisodeCaller { sweep_market: None, fresh_market: None, liquidator: KEEPER };
     let (mut budget, mut adl_budget, mut deferred) = (1, 128, false);
+    let check = check_cross_account(&mut ctx, ALICE).unwrap();
     liquidate_cross_account(
         &mut ctx,
         ALICE,
         M1,
         caller,
+        check,
         &mut budget,
         &mut adl_budget,
         &mut deferred,
@@ -2973,4 +2981,132 @@ fn the_episode_start_carries_a_cross_margin_balance_past_i64_min_exactly() {
     assert_eq!(bad_debt, -e_end, "every unit of it, in uint64 rows");
     assert_eq!(storage::load_account(&mut ctx, ALICE).unwrap().perp_wallet_balance, 0);
     assert!(!flagged(&mut ctx, ALICE));
+}
+
+// ── T4: a faulted cross candidate is skipped and its ACCOUNT quarantined ───────────────────────
+//
+// The vehicle (no `fault-inject`): a fee-charging maker on M1's book with the fee recipient unset.
+// The episode writes first (the flag, `CrossLiquidationStarted`, the funding settle) and its IOC
+// then reaches that maker, whose fee credit refuses: a fault after writes, rolled back by the
+// candidate's own checkpoint. With the admin unset no tick is accepted, so the mark is a fixture
+// and the sweep runs through `drainDeferredWork` (its bit set as a fixture too).
+
+const FEE_FAULT: &str = "placeOrder: fee recipient not initialised";
+
+/// ALICE CROSSED long 10 on M1 at $100 ($300 wallet: `E = $100 < Σ MM` at $80); MAKER (maker fee
+/// 0.1%) bids 10 @ $80; mark $80; the fee recipient unset; M1's deferred bit set. `flags` is
+/// ALICE's `liq_flags` before the sweep (`1` = an episode already open).
+fn faulted_cross_world(flags: u8) -> TestCtx {
+    let mut ctx = make_ctx();
+    long_10_on_m1(&mut ctx, usd(300));
+    storage::save_user_fee_rates(
+        &mut ctx,
+        MAKER,
+        crate::types::UserFeeRates { maker_fee_ppm: 1_000, taker_fee_ppm: 0 },
+    )
+    .unwrap();
+    rest(&mut ctx, MAKER, M1, BUY, px(80), 10);
+    set_mark(&mut ctx, M1, px(80));
+    storage::mutate_account(&mut ctx, ALICE, |a| a.liq_flags = flags).unwrap();
+    storage::save_admin(&mut ctx, Address::ZERO).unwrap();
+    storage::save_deferred_work(&mut ctx, M1, true).unwrap();
+    storage::flush_account_snapshots(&mut ctx).unwrap();
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    ctx
+}
+
+fn liq_flags(ctx: &mut TestCtx, user: Address) -> u8 {
+    storage::load_account(ctx, user).unwrap().liq_flags
+}
+
+/// **E3.** The episode's IOC hits the fee-charging maker after the episode wrote: the attempt is
+/// rolled back (no `CrossLiquidationStarted` survives), the ACCOUNT is quarantined (`liq_flags`
+/// bit 1), `liquidate()` refuses it through any market, and the quarantine ends — silently — with
+/// the account's last cross position. With an episode already open (bit 0) the flags read `0b11`,
+/// and that last close ends the episode too, with `CrossLiquidationEnded`.
+#[test]
+fn a_cross_candidate_that_fails_after_writing_is_skipped_and_the_account_quarantined() {
+    use crate::interface::IPerpDex::SweepItemSkipped;
+    let _lock = crate::trading::tests::lock_tripwire_counter();
+    let _allow = crate::sweep_skip::allow_sweep_skip();
+    for pre in [0u8, crate::types::LIQ_FLAG_IN_LIQUIDATION] {
+        let mut ctx = faulted_cross_world(pre);
+        let before = world(&mut ctx);
+        let (n0, _, _) = crate::sweep_skip::last_perp_sweep_skip();
+
+        let logs = ok(&mut ctx, KEEPER, &drainDeferredWorkCall { marketId: M1 }.abi_encode());
+        let s = evs::<SweepItemSkipped>(&logs);
+        assert_eq!(s.len(), 1, "pre {pre}");
+        assert_eq!(
+            (s[0].user, s[0].marketId, s[0].kind, s[0].quarantined, s[0].reason.as_str()),
+            (ALICE, M1, 1, true, FEE_FAULT),
+            "pre {pre}"
+        );
+        assert!(evs::<CrossLiquidationStarted>(&logs).is_empty(), "pre {pre}: rolled back");
+        assert!(evs::<Liquidation>(&logs).is_empty() && evs::<Trade>(&logs).is_empty());
+        assert_eq!(liq_flags(&mut ctx, ALICE), pre | crate::types::LIQ_FLAG_QUARANTINED);
+        assert_eq!(crate::sweep_skip::last_perp_sweep_skip(), (n0 + 1, 1, M1));
+        // Nothing else moved: ALICE's position, MAKER's bid.
+        let mut want = before.clone();
+        let mut after = world(&mut ctx);
+        // (ALICE's account line carries the flag byte; compare it apart.)
+        want.remove(0);
+        after.remove(0);
+        assert_eq!(after, want, "pre {pre}: the attempt left a trace");
+
+        // Through ANY market: refused, write-clean.
+        for m in MARKETS {
+            rejects(
+                &mut ctx,
+                KEEPER,
+                &liquidate(ALICE, m),
+                crate::risk::LIQUIDATE_ACCOUNT_QUARANTINED_REJECT,
+            );
+        }
+        // A later sweep passes the account over at no cost.
+        storage::save_deferred_work(&mut ctx, M1, true).unwrap();
+        let logs = ok(&mut ctx, KEEPER, &drainDeferredWorkCall { marketId: M1 }.abi_encode());
+        assert!(evs::<SweepItemSkipped>(&logs).is_empty());
+        assert_eq!(crate::sweep_skip::last_perp_sweep_skip().0, n0 + 1);
+
+        // ALICE closes her last cross position, reduce-only (the fee recipient restored).
+        storage::save_admin(&mut ctx, ADMIN).unwrap();
+        let logs = ok(&mut ctx, ALICE, &order_flags(M1, SELL, px(80), 10, IOC, RO));
+        assert_eq!(pos(&mut ctx, ALICE, M1).amount, 0);
+        assert_eq!(liq_flags(&mut ctx, ALICE), 0, "pre {pre}: both bits end with it");
+        let ended = evs::<CrossLiquidationEnded>(&logs);
+        assert_eq!(ended.len(), (pre != 0) as usize, "pre {pre}: the quarantine ends silently");
+    }
+}
+
+/// **E8.** A FLAGGED account whose ISOLATED position in M2 is quarantined: a keeper's
+/// `liquidate(ALICE, M2)` is not refused for that position — the account's episode resumes
+/// through that market (here it has recovered, so the call ends it). The quarantined isolated
+/// position is left alone.
+#[test]
+fn a_flagged_account_with_a_quarantined_isolated_position_resumes_its_episode_through_that_market()
+{
+    let mut ctx = make_ctx();
+    set_type(&mut ctx, ALICE, M2, ISOLATED);
+    trade(&mut ctx, M2, ALICE, CAROL, BUY, px(100), 1);
+    long_10_on_m1(&mut ctx, usd(300));
+    storage::quarantine_position(&mut ctx, ALICE, M2).unwrap();
+    storage::mutate_account(&mut ctx, ALICE, |a| a.liq_flags = crate::types::LIQ_FLAG_IN_LIQUIDATION)
+        .unwrap();
+    let m2_before = pos(&mut ctx, ALICE, M2);
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+
+    let logs = ok(&mut ctx, KEEPER, &liquidate(ALICE, M2));
+    let ended = evs::<CrossLiquidationEnded>(&logs);
+    assert_eq!((ended.len(), ended[0].user), (1, ALICE), "the episode ran and ended (recovered)");
+    assert!(!flagged(&mut ctx, ALICE));
+    assert_eq!(pos(&mut ctx, ALICE, M2), m2_before, "the quarantined position is untouched");
+    assert!(m2_before.liq_quarantined);
+    // Unflagged now, the same call is the isolated route again: the quarantine refuses it.
+    rejects(
+        &mut ctx,
+        KEEPER,
+        &liquidate(ALICE, M2),
+        crate::risk::LIQUIDATE_POSITION_QUARANTINED_REJECT,
+    );
 }

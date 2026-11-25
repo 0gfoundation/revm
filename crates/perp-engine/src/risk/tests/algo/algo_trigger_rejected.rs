@@ -195,7 +195,11 @@ fn fault_sweep_an_oracle_tick_whose_trigger_fire_fails_rolls_back_the_prices_too
         plain.max_writes
     );
     assert!(s.rejects > plain.rejects && s.fatals > plain.fatals, "{s:?}");
-    assert_eq!(s.t4_panics, 0, "no liquidation candidate here: {s:?}");
+    assert_eq!(
+        (s.absorbed.liquidation_skip, s.fatal_in_item.liquidation),
+        (0, 0),
+        "no liquidation candidate here: {s:?}"
+    );
 
     // The real tick, un-armed: the stop fires and closes ALICE's long into MAKER's bid.
     tick_through_shell(&mut ctx);

@@ -621,6 +621,11 @@ pub fn run_perp_dex_call<H: PerpHost>(
     // before it writes — and this is what guarantees that an overflow or any other unexpected
     // error fails only its own transaction and never leaves a partial perp write set behind.
     //
+    // Below it, a SYSTEM transaction's sweeps catch a faulted ITEM themselves (T4,
+    // `crate::sweep_skip`): the item's own checkpoint rolls it back and the loop skips it, so one
+    // bad liquidation candidate never reaches this backstop and the tick stands. A `Fatal` is
+    // caught by neither.
+    //
     // Taken before `begin_perp_call`, the call's first touch of the live store: a store installed
     // by this call is covered too (it starts with an empty undo log; see the journal's
     // `perp_live_init`).

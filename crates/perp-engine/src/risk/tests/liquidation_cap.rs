@@ -137,7 +137,7 @@ pub(super) fn oracle_update_at(ctx: &mut TestCtx, index: u64, ts: u64) {
 /// WHALE the opposite short at 1x (wallet 0, healthy at any mark below $100 — the only ADL
 /// counterparty), and `makers` distinct accounts each bidding 1 @ $90. Mark $100, band 0, funding
 /// off (`setup_market`).
-fn maker_capped_fixture(ctx: &mut TestCtx, qty: u64, makers: usize) {
+pub(super) fn maker_capped_fixture(ctx: &mut TestCtx, qty: u64, makers: usize) {
     setup_market(ctx);
     let entry_value = calc_value(ENTRY_PRICE, qty, 0, PRICE_DECIMALS).unwrap();
     assert_eq!(entry_value, qty * 100_000_000);

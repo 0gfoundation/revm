@@ -21,11 +21,21 @@
 //!   is EXACTLY as before, burn included; the call then re-runs exactly like the reference.
 //! * **Absorbed** (`Ok`, not reverted, after an injected `Reject`) is accepted only where the
 //!   contract absorbs a reject by design, each listed in [`Absorbed`]: the signed calls'
-//!   best-effort seen-bucket GC. A BATCH never absorbs one (T4): every hook fires right after a
-//!   counted write, so a fault inside a batch item is after that item's first write, and the whole
-//!   call must revert (`reject_mid_batch`); an absorbed one would mean the per-item write witness
-//!   missed a write. Anything else fails the sweep.
-//! * **Panics** only the known liquidation-sweep `panic!`s (`"liquidation sweep:"`, T4), counted.
+//!   best-effort seen-bucket GC, and a SYSTEM-LOOP ITEM's skip (T4 — a liquidation candidate whose
+//!   attempt faulted inside its own checkpoint is rolled back, skipped and quarantined; the tick
+//!   stands). A skip is verified EXACTLY ([`assert_skip_exact`]): the trial must equal a
+//!   FORCED-SKIP REFERENCE — the same call, on the same state, with the same item skipped at its
+//!   start (`fault::force_skip`) — in output, logs, state and cache, which proves the item's
+//!   partial writes and logs were rolled back exactly, its locals restored and charged, and every
+//!   later item ran the same; and the skip must have quarantined the candidate. A BATCH never
+//!   absorbs one (T4): every hook fires right after a counted write, so a fault inside a batch item
+//!   is after that item's first write, and the whole call must revert (`reject_mid_batch`); an
+//!   absorbed one would mean the per-item write witness missed a write. Anything else fails the
+//!   sweep.
+//! * **A `Fatal` inside an item** is never caught: it closes the item's checkpoint and propagates
+//!   (`fatal_in_item`), and the `Fatal` arm's exact rollback — the journal depth included — is the
+//!   oracle for every inner checkpoint being closed.
+//! * **Panics**: never accepted (T4 deleted the liquidation sweep's `panic!`s).
 //!
 //! Size: the two golden scenarios (and their fixture replays) sweep every call; the other fixture
 //! scenarios every `PERP_FAULT_SWEEP_STRIDE`-th (default 7). The `#[ignore]`d `full::*` tests
@@ -244,8 +254,18 @@ pub(crate) struct Stats {
     pub reject_mid_batch: u64,
     /// Absorbed `Reject`s, by kind.
     pub absorbed: Absorbed,
-    /// The known liquidation-sweep `panic!`s (T4).
-    pub t4_panics: u64,
+    /// `Fatal` trips inside a system-loop item, by kind: each propagated (never caught) after
+    /// closing the item's checkpoint. Equal to the matching `absorbed` skips: both kinds trip at
+    /// the same hooked writes.
+    pub fatal_in_item: InItem,
+    /// Largest `spent` (steps the attempt had spent before its fault) of an absorbed skip.
+    pub max_skip_spent: u32,
+    /// Absorbed liquidation skips whose attempt had spent ADL fills before the fault — the
+    /// `adl_budget` restore exercised (amendment A10).
+    pub adl_restores: u64,
+    /// Absorbed liquidation skips whose attempt had set the deferral before the fault — the
+    /// `deferred` restore exercised (amendment A10).
+    pub deferred_restores: u64,
     /// Largest number of hooked writes one call made.
     pub max_writes: u64,
 }
@@ -257,6 +277,32 @@ pub(crate) struct Absorbed {
     /// A signed call's best-effort seen-bucket GC (`signing::gc_seen_buckets_best_effort`): the
     /// GC is storage bounding only, and its partial deletes are sticky replay-guard writes.
     pub signed_gc: u64,
+    /// A liquidation candidate's skip (T4): rolled back by its own checkpoint, quarantined, and
+    /// verified against the forced-skip reference.
+    pub liquidation_skip: u64,
+    /// A trigger fire's skip (T4).
+    pub fire_skip: u64,
+    /// An out-of-band expiry's skip (T4).
+    pub expiry_skip: u64,
+}
+
+/// Per system-loop item kind.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InItem {
+    pub liquidation: u64,
+    pub fire: u64,
+    pub expiry: u64,
+}
+
+impl InItem {
+    fn bump(&mut self, kind: crate::sweep_skip::SkipKind) {
+        use crate::sweep_skip::SkipKind::*;
+        match kind {
+            IsolatedLiquidation | CrossLiquidation => self.liquidation += 1,
+            TriggerFire => self.fire += 1,
+            BandExpiry => self.expiry += 1,
+        }
+    }
 }
 
 struct Mode {
@@ -344,7 +390,15 @@ pub(crate) fn maybe_sweep<H: SweepHost>(h: &H, caller: Address, input: &[u8], ga
         s.fatal_mid_batch += stats.fatal_mid_batch;
         s.reject_mid_batch += stats.reject_mid_batch;
         s.absorbed.signed_gc += stats.absorbed.signed_gc;
-        s.t4_panics += stats.t4_panics;
+        s.absorbed.liquidation_skip += stats.absorbed.liquidation_skip;
+        s.absorbed.fire_skip += stats.absorbed.fire_skip;
+        s.absorbed.expiry_skip += stats.absorbed.expiry_skip;
+        s.fatal_in_item.liquidation += stats.fatal_in_item.liquidation;
+        s.fatal_in_item.fire += stats.fatal_in_item.fire;
+        s.fatal_in_item.expiry += stats.fatal_in_item.expiry;
+        s.max_skip_spent = s.max_skip_spent.max(stats.max_skip_spent);
+        s.adl_restores += stats.adl_restores;
+        s.deferred_restores += stats.deferred_restores;
         s.max_writes = s.max_writes.max(stats.max_writes);
     });
 }
@@ -420,9 +474,9 @@ fn tx<H: SweepHost>(
     (out, logs, print)
 }
 
-/// Sweeps one call (module docs). Holds the backstop opt-out for the trials, and leaves the
-/// process-wide backstop counter as it found it: the scenarios pin that their REAL calls never
-/// needed the backstop.
+/// Sweeps one call (module docs). Holds the backstop and sweep-skip opt-outs for the trials, and
+/// leaves the process-wide backstop and skip counters as it found them: the scenarios pin that
+/// their REAL calls never needed the backstop and never skipped an item.
 fn sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64, stats: &mut Stats) {
     use core::sync::atomic::Ordering::Relaxed;
     let sel = effective_selector(input);
@@ -436,7 +490,9 @@ fn sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64, stat
     drop(reference);
 
     let _allow = crate::call::allow_backstop();
+    let _allow_skip = crate::sweep_skip::allow_sweep_skip();
     let backstop_before = crate::call::last_perp_write_then_revert();
+    let skips_before = crate::sweep_skip::snapshot();
     let what_call = format!("{caller} {:#010x}", u32::from_be_bytes(sel));
 
     let n_logs = base.logs().len();
@@ -444,12 +500,19 @@ fn sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64, stat
         for k in 1u64.. {
             assert!(k < 100_000, "{what_call}: runaway sweep");
             let mut trial = base.fork();
-            let (res, tripped, hits, in_batch) = {
+            let (res, tripped, hits, in_batch, in_item, skips) = {
                 let _armed = fault::arm(k, kind);
                 let res = catch_unwind(AssertUnwindSafe(|| {
                     run_perp_dex_call(input, gas, caller, U256::ZERO, false, &mut trial)
                 }));
-                (res, fault::take_tripped(), fault::hits(), fault::tripped_in_batch())
+                (
+                    res,
+                    fault::take_tripped(),
+                    fault::hits(),
+                    fault::tripped_in_batch(),
+                    fault::tripped_in_item(),
+                    fault::take_skip_log(),
+                )
             };
             assert!(!fault::armed(), "the trial guard did not disarm");
             if !tripped {
@@ -459,20 +522,17 @@ fn sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64, stat
                     panic!("{what_call}: an un-tripped trial panicked: {}", panic_message(&*p))
                 });
                 assert_eq!(out, ref_out, "{what_call}: an un-tripped trial is not the reference");
+                assert!(skips.is_empty(), "{what_call}: an un-tripped trial skipped {skips:?}");
                 stats.max_writes = stats.max_writes.max(hits);
                 break;
             }
             stats.trips += 1;
             let what = format!("{what_call}: {kind:?} after hooked write {k}");
-            let out = match res {
-                Ok(out) => out,
-                Err(p) => {
-                    let msg = panic_message(&*p);
-                    assert!(msg.starts_with("liquidation sweep:"), "{what}: panicked: {msg}");
-                    stats.t4_panics += 1;
-                    continue;
-                }
-            };
+            let out = res.unwrap_or_else(|p| panic!("{what}: panicked: {}", panic_message(&*p)));
+            // A skip absorbs a `Reject` and only a `Reject`: anything else left the log empty.
+            if !matches!((kind, &out), (FaultKind::Reject, Ok(o)) if !o.reverted) {
+                assert!(skips.is_empty(), "{what}: skipped {skips:?} yet came back {out:?}");
+            }
             // The state the call left, inside its transaction.
             let post = trial.print();
             assert!(!post.attached, "{what}: the working set is still attached");
@@ -483,6 +543,13 @@ fn sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64, stat
             }
             match (kind, out) {
                 (FaultKind::Reject, Ok(o)) if o.reverted => {
+                    // A `Reject` inside a system-loop item is that item's skip, never the call's.
+                    assert!(
+                        in_item.is_none(),
+                        "{what}: a Reject inside a {in_item:?} item reverted the whole call: \
+                         {}",
+                        revert_reason(&o)
+                    );
                     stats.rejects += 1;
                     stats.reject_mid_batch += in_batch as u64;
                     trial.tx_commit();
@@ -512,7 +579,28 @@ fn sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64, stat
                     let logs = trial.logs()[n_logs..].to_vec();
                     trial.tx_commit();
                     let after = trial.print();
-                    if batch && in_batch {
+                    if !skips.is_empty() {
+                        // A system-loop item's skip (T4): exactly the one item the fault landed in.
+                        assert_eq!(skips.len(), 1, "{what}: one fault, {} skips: {skips:?}", skips.len());
+                        let rec = &skips[0];
+                        assert_eq!(Some(rec.kind), in_item, "{what}: the skip is not the faulted item");
+                        assert_eq!(rec.reason, fault::FAULT_REASON, "{what}: {rec:?}");
+                        assert_skip_exact(
+                            &what, &base, caller, input, gas, &Ok(o), &logs, &after, rec,
+                        );
+                        stats.max_skip_spent = stats.max_skip_spent.max(rec.spent);
+                        stats.adl_restores += (rec.adl_at_fault < rec.adl_before) as u64;
+                        stats.deferred_restores +=
+                            (rec.deferred_at_fault && !rec.deferred_before) as u64;
+                        use crate::sweep_skip::SkipKind::*;
+                        match rec.kind {
+                            IsolatedLiquidation | CrossLiquidation => {
+                                stats.absorbed.liquidation_skip += 1
+                            }
+                            TriggerFire => stats.absorbed.fire_skip += 1,
+                            BandExpiry => stats.absorbed.expiry_skip += 1,
+                        }
+                    } else if batch && in_batch {
                         // The fault fired right after a counted write of an item: the WHOLE call
                         // must revert (T4), never pass as a write-clean `Rejected` — that would
                         // mean the per-item write witness missed its write and the batch carried
@@ -538,6 +626,11 @@ fn sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64, stat
                     }
                 }
                 (FaultKind::Fatal, Err(PerpError::Fatal(_))) => {
+                    // Never caught: an item's `Fatal` closed its checkpoint and propagated (the
+                    // depth in `post == pre` below is the oracle for that).
+                    if let Some(k) = in_item {
+                        stats.fatal_in_item.bump(k);
+                    }
                     assert!(
                         post == pre || (signed && post.eq_but_replay_guard(&pre)),
                         "{what}: the shell's revert left a trace: keys {:?}",
@@ -560,6 +653,86 @@ fn sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64, stat
     assert!(!fault::armed());
     crate::call::PERP_WRITE_THEN_REVERT_COUNT.store(backstop_before.0, Relaxed);
     crate::call::LAST_WRITE_THEN_REVERT_SELECTOR.store(backstop_before.1, Relaxed);
+    crate::sweep_skip::restore(&skips_before);
+}
+
+/// The EXACT oracle of an absorbed skip (T4): `base` replayed with the same item skipped at its
+/// start (`fault::force_skip(rec)`, charging the same steps) must give exactly the trial's output,
+/// logs, state and cache. The faulted item's partial writes and logs were therefore rolled back
+/// exactly, the sweep's locals restored and charged (the ADL budget, the deferral, the step budget
+/// through `spent`), and every LATER item ran identically. Then, explicitly: the trial emitted
+/// exactly one `SweepItemSkipped` for the item, and a liquidation skip quarantined its candidate.
+#[allow(clippy::too_many_arguments)]
+fn assert_skip_exact<H: SweepHost>(
+    what: &str,
+    base: &H,
+    caller: Address,
+    input: &[u8],
+    gas: u64,
+    trial_out: &Result<PerpOutput, PerpError>,
+    trial_logs: &[Log],
+    trial_print: &Print,
+    rec: &fault::SkipRecord,
+) {
+    use alloy_sol_types::SolEvent;
+    use crate::sweep_skip::SkipKind;
+
+    let mut reference = base.fork();
+    let (out, logs, print, log) = {
+        let _forced = fault::force_skip(rec);
+        let (out, logs, print) = tx(&mut reference, caller, input, gas);
+        assert!(fault::forced_skip_consumed(), "{what}: the forced skip never reached {rec:?}");
+        (out, logs, print, fault::take_skip_log())
+    };
+    assert_eq!(
+        log.iter().map(|r| r.outcome()).collect::<Vec<_>>(),
+        vec![rec.outcome()],
+        "{what}: the forced-skip reference skipped something else"
+    );
+    assert_eq!(&out, trial_out, "{what}: the skip's output is not the forced-skip reference's");
+    assert_eq!(logs, trial_logs, "{what}: the skip's logs are not the forced-skip reference's");
+    assert_eq!(
+        &print,
+        trial_print,
+        "{what}: the skip's state is not the forced-skip reference's: keys {:?}",
+        print.delta_diff(trial_print)
+    );
+    assert_same_cache(what, "the skip (against its forced-skip reference)", trial_print, &print);
+
+    // Exactly one skip event, the item's.
+    let events: Vec<_> = trial_logs
+        .iter()
+        .filter_map(|l| IPerpDex::SweepItemSkipped::decode_log_data(&l.data).ok())
+        .collect();
+    assert_eq!(events.len(), 1, "{what}: {} SweepItemSkipped rows", events.len());
+    let ev = &events[0];
+    assert_eq!(
+        (ev.user, ev.marketId, ev.itemId.0, ev.kind, ev.quarantined, ev.reason.as_str()),
+        (rec.user, rec.market_id, rec.item_id, rec.kind as u8, rec.quarantined, fault::FAULT_REASON),
+        "{what}: the skip event"
+    );
+
+    // A liquidation candidate's skip quarantined it: the faulted attempt ran inside its checkpoint.
+    match rec.kind {
+        SkipKind::IsolatedLiquidation | SkipKind::CrossLiquidation => {
+            assert!(rec.quarantined, "{what}: an apply-stage liquidation skip must quarantine");
+            let quarantined = |h: &H| {
+                let mut h = h.fork();
+                if rec.kind == SkipKind::CrossLiquidation {
+                    crate::storage::load_account_ref(&mut h, rec.user).unwrap().liq_quarantined()
+                } else {
+                    crate::storage::load_position_ref(&mut h, rec.user, rec.market_id)
+                        .unwrap()
+                        .liq_quarantined
+                }
+            };
+            assert!(!quarantined(base), "{what}: the candidate was quarantined already");
+            assert!(quarantined(&reference), "{what}: the skip did not quarantine {rec:?}");
+        }
+        SkipKind::TriggerFire | SkipKind::BandExpiry => {
+            assert!(!rec.quarantined, "{what}: only a liquidation candidate is quarantined");
+        }
+    }
 }
 
 /// The transaction continues identically: the same call, un-armed, on the rolled-back trial gives
@@ -601,14 +774,21 @@ fn report(name: &str, s: &Stats) {
 }
 
 /// Coverage every sweep must reach: calls swept, faults injected, both kinds landing — and the
-/// batch symmetry: every hooked write inside a batch's items that a `Fatal` trial hit, a `Reject`
-/// trial hit too, and it reverted the whole call (T4).
+/// two symmetries (T4), since a `Reject` and a `Fatal` trial trip at the same hooked writes: every
+/// hooked write inside a batch's items that a `Fatal` trial hit, a `Reject` trial hit too, and it
+/// reverted the whole call; and every one inside a system-loop item that a `Fatal` trial hit, a
+/// `Reject` trial hit too, and it was absorbed as that item's exact skip.
 fn assert_covered(name: &str, s: &Stats) {
     assert!(s.swept > 0 && s.trips > 0, "{name}: nothing was swept: {s:?}");
     assert!(s.rejects > 0 && s.fatals > 0, "{name}: a fault kind never landed: {s:?}");
     assert_eq!(
         s.reject_mid_batch, s.fatal_mid_batch,
         "{name}: an in-batch Reject did not revert the whole call: {s:?}"
+    );
+    assert_eq!(
+        (s.absorbed.liquidation_skip, s.absorbed.fire_skip, s.absorbed.expiry_skip),
+        (s.fatal_in_item.liquidation, s.fatal_in_item.fire, s.fatal_in_item.expiry),
+        "{name}: an in-item Reject was not absorbed as that item's skip: {s:?}"
     );
 }
 
@@ -623,6 +803,11 @@ fn isolated_golden() {
     assert_covered("isolated golden", &s);
     assert_eq!(s.swept, s.calls, "every call is swept");
     assert!(s.kept_burn > 0, "no signed call kept its burn through a rollback: {s:?}");
+    // Every hooked write inside a liquidation candidate's attempt is now an exact skip (T4). Until
+    // T4 each such trial PANICKED the sweep: 94 panics here, one per kind at each of 47 writes —
+    // the hooked-write positions did not move, so the skips are exactly half of them.
+    assert_eq!(s.absorbed.liquidation_skip, 47, "{s:?}");
+    assert!(s.adl_restores > 0, "no skip exercised the ADL-budget restore: {s:?}");
 }
 
 /// The cross golden scenario, every call swept; it still ends at its pins.
@@ -634,6 +819,10 @@ fn cross_golden() {
     report("cross golden", &s);
     assert_covered("cross golden", &s);
     assert_eq!(s.swept, s.calls, "every call is swept");
+    // T4: 124 liquidation-sweep panics before, one per kind at each of 62 hooked writes inside a
+    // candidate's attempt (see `isolated_golden`); a cross episode charges the steps it had spent.
+    assert_eq!(s.absorbed.liquidation_skip, 62, "{s:?}");
+    assert!(s.max_skip_spent >= 2, "no faulted episode had spent steps: {s:?}");
 }
 
 /// Runs a fixture exporter un-swept, then swept at `stride`: the swept run must build the

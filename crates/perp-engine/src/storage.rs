@@ -1620,8 +1620,6 @@ fn position_state_fields(
 /// It runs BETWEEN candidates (after the faulted one's revert), so no caller holds a copy of the
 /// position across it, and [`save_position`] — which carries the stored flag and clears it when the
 /// position's life ends — sees it on its next read.
-// The liquidation sweep (T4 E6) is its first production caller.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn quarantine_position<H: PerpHost>(
     context: &mut H,
     user: Address,

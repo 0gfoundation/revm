@@ -5,7 +5,8 @@ use super::*;
 
 // ── Liquidation ───────────────────────────────────────────────────────────────
 
-/// Result of a single `liquidate_position` attempt.
+/// Result of a single `liquidate_position` attempt (the test-only check-then-apply wrapper).
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LiquidationOutcome {
     /// Position was closed; carries the pre-close signed amount and the clearance
@@ -19,6 +20,9 @@ pub(crate) enum LiquidationOutcome {
     /// settles into, the notional or the maintenance requirement overflowed — so the position
     /// cannot be judged: nothing written (J4, the cross episode's rule for a leg it cannot price).
     Faulted,
+    /// The position is QUARANTINED (T4: the sweep's attempt on it faulted and was rolled back):
+    /// nothing written; no sweep or `liquidate()` touches it until its life ends.
+    Quarantined,
 }
 
 /// The ISOLATED maintenance verdict on `pos` at `mark_price`, with its pending funding at
@@ -28,8 +32,9 @@ pub(crate) enum LiquidationOutcome {
 /// Pure arithmetic, no storage: the same `pending_funding_payment`, the same `checked_add` onto
 /// `pos.margin` as `compute_funding_settlement`'s ISOLATED branch, and the same predicate on the
 /// result — so `Some(_)` is exactly the verdict the settled position gets. It runs FIRST so that an
-/// arithmetic fault is told apart from a storage error (`PerpError` does not distinguish them) and
-/// becomes a skip instead of an `Err` the sweep would halt on.
+/// arithmetic fault in VALUING the position — a property of the price, not a bug — is a write-free
+/// `Faulted` refusal rather than an `Err`: inside the sweep an `Err` is a skipped candidate (T4),
+/// and one after the candidate's checkpoint opened quarantines it, which a price move must not do.
 ///
 /// The equity itself must be representable too. `is_above_maintenance_margin` sums it in `i128`
 /// (so a MAKER's K9 check cannot fault on it), but the close that follows a `Some(false)` values
@@ -67,25 +72,115 @@ fn isolated_maintenance_verdict(
     .ok()
 }
 
-/// Core ISOLATED liquidation logic, shared by the manual `liquidate` entry point
-/// (`run_liquidate`) and the protocol-automatic sweep (inside
-/// `run_update_index_price`). The caller must already hold the loaded `market`
-/// and a non-zero `mark_price` (the mark==0 degenerate case is rejected by the
-/// wrapper). A position CROSSED in force is never brought here: both callers route it to the
-/// account-level episode (`cross_liquidation::liquidate_cross_account`). Judges the position with
-/// its pending funding folded in (so the charge counts toward insolvency), writing nothing, then:
-/// - `amount == 0`  → `NoPosition`;
-/// - not valuable at the mark (an arithmetic fault in that judgement) → `Faulted` (J4);
-/// - above maintenance → `AboveMaintenance`;
-/// - otherwise settles the funding, closes through the orderbook, hands the rest the book cannot
-///   take to ADL, charges the clearance fee to the IF, emits `Liquidation`, and returns
-///   `Liquidated`.
+/// The write-free half of an ISOLATED liquidation: the CHECK ([`check_isolated_liquidation`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum IsolatedCheck {
+    /// No open position (`amount == 0`) — nothing to do.
+    NoPosition,
+    /// The position is QUARANTINED (T4): an earlier sweep attempt on it faulted after its
+    /// checkpoint opened and was rolled back. No sweep, `liquidate()` or ADL ranking touches it
+    /// until its life ends (a full close or a flip, by any route), which ends the quarantine.
+    Quarantined,
+    /// Valuation at the mark left the representable range — the pending funding, the margin it
+    /// settles into, the notional or the maintenance requirement overflowed — so the position
+    /// cannot be judged (J4, the cross episode's rule for a leg it cannot price).
+    Faulted,
+    /// At or above the maintenance-margin threshold — not liquidatable.
+    AboveMaintenance,
+    /// Below maintenance: the position as loaded, for [`apply_isolated_liquidation`].
+    Liquidatable(crate::types::PerpPosition),
+}
+
+/// The CHECK of an ISOLATED liquidation of `user` in `market_id` at `mark_price`: ZERO writes on
+/// every return. The caller holds the loaded `market` and a non-zero `mark_price`.
 ///
-/// TOTAL in its valuation (J4): the three refusals write NOTHING, and an arithmetic fault in
-/// valuing the position is the `Faulted` refusal, never an `Err`. What can still `Err` before the
-/// first write is the storage layer (and the account aggregates the funding header sums, which
-/// every later write of that account would fail on too); an `Err` after it is a validate-then-apply
-/// invariant failure. The sweep halts on both.
+/// A position CROSSED in force is never brought here: both callers route it to the account-level
+/// episode (`cross_liquidation`). Everything an ISOLATED liquidation does — a per-position
+/// maintenance test on the silo, a close of this one market, a clearance fee capped at what this
+/// close returns — is undefined for it (it has no silo: `pos.margin == 0`, so the predicate would
+/// call it insolvent on its first unit of loss, and its losses settle against the shared wallet).
+/// So that is unreachable, and answered `AboveMaintenance` with no write rather than with an `Err`
+/// (inside the sweep an `Err` is a skipped candidate, T4).
+///
+/// TOTAL in its valuation (J4): the position is judged with its pending funding folded in
+/// ([`isolated_maintenance_verdict`], pure arithmetic — so the charge counts toward insolvency, a
+/// funding DEBT included), and a valuation that leaves the representable range is `Faulted`, never
+/// an `Err`. What can still `Err` is the storage layer (a node fault: `Fatal`) and a blob that does
+/// not decode (a `Reject` — inside the sweep, a pre-checkpoint skip with no quarantine). A healthy
+/// candidate costs its position (`_ref`, no clone) and the market's funding state — never the
+/// account: the funding header is built only for a position found liquidatable.
+pub(crate) fn check_isolated_liquidation<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market_id: u64,
+    market: &crate::types::Market,
+    mark_price: u64,
+) -> Result<IsolatedCheck, PerpError> {
+    let pos = storage::load_position_ref(context, user, market_id)?;
+    if pos.amount == 0 {
+        return Ok(IsolatedCheck::NoPosition);
+    }
+    if crate::margin::margin_type::effective_margin_type(&pos)
+        == crate::types::MarginType::Crossed
+    {
+        debug_assert!(false, "check_isolated_liquidation: a CROSSED position must be routed to the episode");
+        return Ok(IsolatedCheck::AboveMaintenance);
+    }
+    if pos.liq_quarantined {
+        return Ok(IsolatedCheck::Quarantined);
+    }
+    // validate-then-apply (#23): the verdict is computed IN MEMORY (funding writes nothing), so an
+    // AboveMaintenance outcome leaves ZERO writes — what makes the sweep's healthy-candidate scan
+    // write-free (it opens no checkpoint for one at all, T4) and manual `liquidate()` refuse
+    // cleanly. The verdict reads the index from `FundingState` as the settlement does.
+    let funding_index = storage::load_funding_state(context, market_id)?.cumulative_funding_index;
+    Ok(match isolated_maintenance_verdict(market, mark_price, &pos, funding_index) {
+        None => IsolatedCheck::Faulted,
+        Some(true) => IsolatedCheck::AboveMaintenance,
+        Some(false) => IsolatedCheck::Liquidatable((*pos).clone()),
+    })
+}
+
+/// The test-only CHECK-then-APPLY of one ISOLATED liquidation, mapped onto [`LiquidationOutcome`]
+/// (the sweep and `liquidate()` call the two halves themselves).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn liquidate_position<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market_id: u64,
+    market: &crate::types::Market,
+    mark_price: u64,
+    liquidator: Address,
+    adl_budget: &mut u32,
+    deferred: &mut bool,
+) -> Result<LiquidationOutcome, PerpError> {
+    Ok(match check_isolated_liquidation(context, user, market_id, market, mark_price)? {
+        IsolatedCheck::NoPosition => LiquidationOutcome::NoPosition,
+        IsolatedCheck::Quarantined => LiquidationOutcome::Quarantined,
+        IsolatedCheck::Faulted => LiquidationOutcome::Faulted,
+        IsolatedCheck::AboveMaintenance => LiquidationOutcome::AboveMaintenance,
+        IsolatedCheck::Liquidatable(pos) => {
+            let (amount, reward) = apply_isolated_liquidation(
+                context, user, market_id, market, mark_price, liquidator, pos, adl_budget,
+                deferred,
+            )?;
+            LiquidationOutcome::Liquidated { amount, reward }
+        }
+    })
+}
+
+/// The APPLY of an ISOLATED liquidation of `pos` (what [`check_isolated_liquidation`] found
+/// `Liquidatable`, nothing written since): settles the funding, closes through the orderbook, hands
+/// the rest the book cannot take to ADL, charges the clearance fee to the IF and emits
+/// `Liquidation`. Returns `(amount, clearance_fee)`: the pre-close signed amount and the fee
+/// credited to the Insurance Fund. Shared by the manual `liquidate` entry point (`run_liquidate`)
+/// and the protocol-automatic sweep (`run_liquidation_sweep`).
+///
+/// It writes almost at once (the funding settle, the cancel-all). Every refusal is the check's, so
+/// an `Err` from here is an engine fault — inside the sweep it runs under the candidate's own
+/// checkpoint, is rolled back by it, and the candidate is skipped and quarantined (T4); in
+/// `liquidate()` it reverts the call.
 ///
 /// One call is one PASS, and a pass need not close the whole position. When the book leg stops
 /// on the distinct-maker cap ([`crate::trading::MAX_LIQUIDATION_MAKER_ACCOUNTS`]) after filling
@@ -98,77 +193,29 @@ fn isolated_maintenance_verdict(
 /// `liquidator` is recorded verbatim in the `Liquidation` event (the caller for a
 /// manual liquidation; a system address for the sweep). Bad debt from the close
 /// legs is routed to the IF inside the close paths, not here.
-pub(crate) fn liquidate_position<H: PerpHost>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_isolated_liquidation<H: PerpHost>(
     context: &mut H,
     user: Address,
     market_id: u64,
     market: &crate::types::Market,
     mark_price: u64,
     liquidator: Address,
+    mut pos: crate::types::PerpPosition,
     adl_budget: &mut u32,
     // `deferred`: OR-ed with `true` when this liquidation left work a LATER ATTEMPT IN THE SAME
     // BLOCK could finish — i.e. it stopped on a per-call budget, not on the market's actual state.
-    // Threaded like `adl_budget` rather than returned, because `LiquidationOutcome` is also the
-    // AboveMaintenance/NoPosition answer and neither of those says anything about deferral.
+    // Threaded like `adl_budget` rather than returned.
     deferred: &mut bool,
-) -> Result<LiquidationOutcome, PerpError> {
-    let mut pos = storage::load_position(context, user, market_id)?;
-
-    if pos.amount == 0 {
-        return Ok(LiquidationOutcome::NoPosition);
-    }
-    // ── ISOLATED only ─────────────────────────────────────────────────────────────────────────
-    //
-    // Everything below is the ISOLATED liquidation: a per-position maintenance test on the silo,
-    // a close of this one market, a clearance fee capped at what this close returns. None of it is
-    // defined for a position CROSSED in force — it has no silo (`pos.margin == 0`), so the
-    // predicate would call it insolvent on its first unit of loss, and its losses settle against
-    // the shared wallet. Both callers route such a position to the account-level episode instead
-    // (`cross_liquidation`), so this is unreachable; answered with NO write — before the funding
-    // compute, which for a cross position needs the account this path does not load — rather than
-    // with an `Err`, because the sweep halts the node on an `Err` from this function (it cannot
-    // tell a storage error or a failure after the first write from anything else).
-    if crate::margin::margin_type::effective_margin_type(&pos)
-        == crate::types::MarginType::Crossed
-    {
-        debug_assert!(false, "liquidate_position: a CROSSED position must be routed to the episode");
-        return Ok(LiquidationOutcome::AboveMaintenance);
-    }
-    // validate-then-apply (#23): compute accrued funding IN MEMORY first (funding writes nothing),
-    // so the maintenance check sees the post-funding position — including a funding DEBT, which is
-    // what lets funding alone liquidate a position held up by profit — but an AboveMaintenance
-    // outcome leaves ZERO writes. This is what makes the liquidation sweep's healthy-candidate scan
-    // write-free (previously every scanned healthy account wrote a funding settle that only
-    // checkpoint_revert discarded) and makes manual liquidate reject cleanly without relying on
-    // undo.
-    //
-    // Funding settles against `pos.margin` only, so this path no longer loads/writes the account at
-    // all: the load existed solely to hand the wallet to the settlement, and the matching
-    // `save_account` below would have re-written a byte-identical blob (and emitted a spurious
+) -> Result<(i64, u64), PerpError> {
+    // Funding settles against `pos.margin` only, so this path does not load/write the account for
+    // it: the load existed solely to hand the wallet to the settlement, and the matching
+    // `save_account` would have re-written a byte-identical blob (and emitted a spurious
     // `AccountBalanceChanged` for a balance that did not move). The liquidation's real wallet
     // movements happen inside the close legs, which write the account themselves.
     //
-    // ── TOTAL (J4): the verdict first, on pure arithmetic ─────────────────────────────────────
-    //
-    // The sweep halts the node on any `Err` from this function, so the CHECK phase must not turn
-    // an arithmetic fault into one: a position whose valuation at the mark leaves the
-    // representable range (a notional past `i64` at an extreme mark, a funding payment past `i64`)
-    // is `Faulted` — skipped, nothing written — exactly as the cross episode skips a leg it cannot
-    // price. Storage errors still propagate (the cross TOTAL policy: "the only `Err` left is the
-    // storage layer's"); turning those into skips would hide a node-local fault behind a silent
-    // divergence. The verdict reads the index from `FundingState` as the settlement does, and
-    // the funding header is built only for a position found liquidatable, so a healthy candidate
-    // in the O(N) scan reads its position and the funding state, never the account.
-    //
-    // `None` (in `compute_funding_settlement`): this path deliberately does NOT load the account
-    // (the load was removed when funding stopped touching the wallet — see the note above), and the
-    // header the funding group needs is only built when funding actually moved money.
-    let funding_index = storage::load_funding_state(context, market_id)?.cumulative_funding_index;
-    match isolated_maintenance_verdict(market, mark_price, &pos, funding_index) {
-        None => return Ok(LiquidationOutcome::Faulted),
-        Some(true) => return Ok(LiquidationOutcome::AboveMaintenance),
-        Some(false) => {}
-    }
+    // `None` (in `compute_funding_settlement`): this path deliberately does NOT load the account,
+    // and the header the funding group needs is only built when funding actually moved money.
     let pending_funding = compute_funding_settlement(context, user, market, &mut pos, None)?;
     debug_assert!(
         matches!(
@@ -383,10 +430,7 @@ pub(crate) fn liquidate_position<H: PerpHost>(
         .to_log_data(),
     });
 
-    Ok(LiquidationOutcome::Liquidated {
-        amount: liq_amount,
-        reward: clearance_fee,
-    })
+    Ok((liq_amount, clearance_fee))
 }
 
 /// The liquidation CLEARANCE FEE due on `closed_quantity` closed in `market` at `mark_price` —
@@ -479,15 +523,19 @@ pub(crate) fn charge_clearance_fee<H: PerpHost>(
 /// `liquidate(address user, uint64 marketId)`
 ///
 /// Anyone can call this to liquidate an under-margined position. Thin wrapper over
-/// [`liquidate_position`]: decodes calldata, loads the market + mark price (refusing
-/// a market with no oracle price), and maps the core outcome to the caller-facing
-/// result. `caller` is recorded as the liquidator.
+/// [`check_isolated_liquidation`] and [`apply_isolated_liquidation`]: decodes calldata, loads the
+/// market + mark price (refusing a market with no oracle price), and maps the check to the
+/// caller-facing result. `caller` is recorded as the liquidator.
 ///
 /// An ISOLATED position is closed in one pass, which can leave a rest open: the book leg stopped
-/// on the distinct-maker cap (never ADL'd — see [`liquidate_position`]), or the ADL budget ran
-/// out. Either sets the market's `deferred_work`, the sweep's rule, so `drainDeferredWork`
+/// on the distinct-maker cap (never ADL'd — see [`apply_isolated_liquidation`]), or the ADL budget
+/// ran out. Either sets the market's `deferred_work`, the sweep's rule, so `drainDeferredWork`
 /// finishes it without waiting for the next tick. One that cannot be valued at the mark (J4) is
-/// refused write-free with [`LIQUIDATE_FAULTED_REJECT`], as the sweep skips it.
+/// refused write-free with [`LIQUIDATE_FAULTED_REJECT`], as the sweep skips it. A QUARANTINED one
+/// (T4 — the sweep's attempt on it faulted, `SweepItemSkipped`) is refused write-free with
+/// [`LIQUIDATE_POSITION_QUARANTINED_REJECT`]; a CROSSED position whose ACCOUNT is quarantined
+/// with [`LIQUIDATE_ACCOUNT_QUARANTINED_REJECT`]. A quarantine lasts until the position (CROSSED:
+/// the account's last cross position) closes.
 ///
 /// A position CROSSED in force is judged on its ACCOUNT instead (cross P3): the account-level
 /// check, then — below cross maintenance — the liquidation episode starting at `marketId`, with a
@@ -523,14 +571,15 @@ pub fn run_liquidate<H: PerpHost>(
     // having recovered, ends) from any market, so a keeper need not know which markets it holds.
     // (A flag cannot outlive the account's last cross position — the end of the call that closed
     // it ends the episode, `cross_liquidation::end_flag_without_cross_position` — so this route
-    // is a resume, not the only way out.)
+    // is a resume, not the only way out.) A QUARANTINED account (T4) takes the same route, from
+    // any market where it holds nothing, so the refusal names the quarantine.
     let route_to_episode = {
         let pos = storage::load_position_ref(context, args.user, args.marketId)?;
         if pos.amount != 0 {
             crate::margin::margin_type::effective_margin_type(&pos)
                 == crate::types::MarginType::Crossed
         } else {
-            storage::load_account_ref(context, args.user)?.in_liquidation()
+            storage::load_account_ref(context, args.user)?.has_liq_flags()
         }
     };
     if route_to_episode {
@@ -544,17 +593,19 @@ pub fn run_liquidate<H: PerpHost>(
     // owns this call, so the bit is the only way the drain learns of it: discarded, a maker-capped
     // rest would wait for the next tick (before Q6 this call ADL'd it at once).
     let mut deferred = false;
-    match liquidate_position(
-        context,
-        args.user,
-        args.marketId,
-        &market,
-        mark_price,
-        caller,
-        &mut adl_budget,
-        &mut deferred,
-    )? {
-        LiquidationOutcome::Liquidated { .. } => {
+    match check_isolated_liquidation(context, args.user, args.marketId, &market, mark_price)? {
+        IsolatedCheck::Liquidatable(pos) => {
+            apply_isolated_liquidation(
+                context,
+                args.user,
+                args.marketId,
+                &market,
+                mark_price,
+                caller,
+                pos,
+                &mut adl_budget,
+                &mut deferred,
+            )?;
             // The sweep's own rule (`run_liquidation_sweep`'s result), written only on the
             // transition like `run_deferred_sweeps` and the cross episode's `mark_deferred`.
             if deferred || adl_budget == 0 {
@@ -566,20 +617,22 @@ pub fn run_liquidate<H: PerpHost>(
             }
             Ok(Bytes::new())
         }
-        LiquidationOutcome::NoPosition => Err(perp_err("liquidate: no open position")),
-        // An ISOLATED position above its own maintenance, or one that cannot be valued at the mark
-        // (J4): nothing written (`liquidate_position` validates before it writes). For a FLAGGED
-        // account the call is the episode's instead — a keeper told "any `marketId`" may well pick
-        // the market of a healthy isolated position (P3 review) — and the episode judges the
-        // account for itself.
-        outcome @ (LiquidationOutcome::AboveMaintenance | LiquidationOutcome::Faulted) => {
+        IsolatedCheck::NoPosition => Err(perp_err("liquidate: no open position")),
+        // An ISOLATED position above its own maintenance, one that cannot be valued at the mark
+        // (J4), or a quarantined one (T4): nothing written (the check writes nothing). For a
+        // FLAGGED account the call is the episode's instead — a keeper told "any `marketId`" may
+        // well pick the market of a healthy (or quarantined) isolated position (P3 review) — and
+        // the episode judges the account for itself.
+        outcome @ (IsolatedCheck::AboveMaintenance
+        | IsolatedCheck::Faulted
+        | IsolatedCheck::Quarantined) => {
             if storage::load_account_ref(context, args.user)?.in_liquidation() {
                 return run_liquidate_episode(context, args.user, args.marketId, caller);
             }
-            Err(perp_err(if outcome == LiquidationOutcome::Faulted {
-                LIQUIDATE_FAULTED_REJECT
-            } else {
-                "liquidate: position is above maintenance margin"
+            Err(perp_err(match outcome {
+                IsolatedCheck::Faulted => LIQUIDATE_FAULTED_REJECT,
+                IsolatedCheck::Quarantined => LIQUIDATE_POSITION_QUARANTINED_REJECT,
+                _ => "liquidate: position is above maintenance margin",
             }))
         }
     }
@@ -591,15 +644,32 @@ pub fn run_liquidate<H: PerpHost>(
 pub(crate) const LIQUIDATE_FAULTED_REJECT: &str =
     "liquidate: position cannot be valued at the mark price";
 
+/// `liquidate()`'s refusal for a QUARANTINED ISOLATED position (T4: the sweep's attempt on it
+/// faulted after its checkpoint opened and was rolled back, `SweepItemSkipped` kind 0): nothing
+/// written. It lasts until the position's life ends.
+pub(crate) const LIQUIDATE_POSITION_QUARANTINED_REJECT: &str = "liquidate: position quarantined";
+
+/// `liquidate()`'s refusal for an account whose CROSS liquidation is QUARANTINED (T4, the
+/// account's `LIQ_FLAG_QUARANTINED` — `SweepItemSkipped` kind 1): nothing written, through any
+/// market. It lasts until the account's last cross position closes.
+pub(crate) const LIQUIDATE_ACCOUNT_QUARANTINED_REJECT: &str = "liquidate: account quarantined";
+
 /// `liquidate()`'s cross route: the account-level episode for `user` starting at `market_id`, with
 /// a fresh [`cross_liquidation::MANUAL_CROSS_STEP_BUDGET`] steps and [`ADL_BUDGET_PER_UPDATE`] ADL
-/// fills. A healthy, unflagged account is refused before any write.
+/// fills. A quarantined account (T4), and a healthy, unflagged one, are refused before any write.
 fn run_liquidate_episode<H: PerpHost>(
     context: &mut H,
     user: Address,
     market_id: u64,
     liquidator: Address,
 ) -> Result<Bytes, PerpError> {
+    if storage::load_account_ref(context, user)?.liq_quarantined() {
+        return Err(perp_err(LIQUIDATE_ACCOUNT_QUARANTINED_REJECT));
+    }
+    let check = cross_liquidation::check_cross_account(context, user)?;
+    if !check.will_write() {
+        return Err(perp_err(LIQUIDATE_CROSS_HEALTHY_REJECT));
+    }
     let mut budget = cross_liquidation::MANUAL_CROSS_STEP_BUDGET;
     let mut adl_budget = ADL_BUDGET_PER_UPDATE;
     // No sweep owns this call: the episode writes any continuation to its market's `deferred_work`
@@ -615,10 +685,12 @@ fn run_liquidate_episode<H: PerpHost>(
         user,
         market_id,
         caller,
+        check,
         &mut budget,
         &mut adl_budget,
         &mut deferred,
     )? {
+        // Unreachable after `will_write` (kept total: the same refusal, still write-free).
         cross_liquidation::CrossLiquidationOutcome::Healthy => {
             Err(perp_err(LIQUIDATE_CROSS_HEALTHY_REJECT))
         }
@@ -637,7 +709,7 @@ pub(crate) const LIQUIDATE_CROSS_HEALTHY_REJECT: &str =
 /// expensive half — each step cancels or closes through the book + writes — but NOT the
 /// registry scan itself: the loop still visits every registered candidate until it
 /// has spent this many, so a sweep over N mostly-healthy positions is O(N)
-/// (load + funding-settle + revert per healthy candidate). That O(N) scan on the
+/// (load + pure check per healthy candidate, no checkpoint). That O(N) scan on the
 /// (delayed-execution) newPayload critical path is a known scale limit; the real fix
 /// is the tick-bucket candidate index (auto-liq Phase E), which visits only
 /// liquidatable candidates. Overflow of THIS cap defers to the next update: the
@@ -666,24 +738,55 @@ const ADL_BUDGET_PER_UPDATE: u32 = 128;
 /// the market's open-position registry and liquidates every candidate below
 /// maintenance at the new mark.
 ///
-/// Each candidate is attempted under its own journal checkpoint:
-/// - an ISOLATED position ([`liquidate_position`]): `Liquidated` → commit the writes; healthy /
-///   stale / unvaluable (`AboveMaintenance` / `NoPosition` / `Faulted`, J4) → revert (the sweep
-///   leaves no trace — no event, no deferral, as the cross episode does for a leg it cannot price);
-/// - a position CROSSED in force: judged on its ACCOUNT (`E < Σ_C MM`, the total health check
-///   `margin::view::cross_health` — the account, its cross-leg blob and the legs' markets, no
-///   position walk, cross P4) by the cross episode (`cross_liquidation::liquidate_cross_account`),
-///   which starts at this market and spends the same step budget — `Healthy` → revert, anything
-///   else → commit. The registry is a SET, so an account is processed at most once per sweep,
-///   however many of its markets an episode touches.
+/// # Each candidate in three stages (T4)
 ///
-/// Both are TOTAL in their valuation (J4): a position or leg that cannot be valued is skipped,
-/// never an `Err`. An `Err` that either still returns before writing is the storage layer's (or,
-/// for an isolated position, a funding payment its `i64` silo cannot hold — the account header is
-/// `i128` and total since the T1 widening); that, or any
-/// `Err` after the first write, still panics here rather than continuing the sweep past a
-/// half-applied candidate. (The call shell's undo backstop would roll such a write set back;
-/// turning these panics into a per-candidate rollback is a later step.)
+/// 1. **PROBE** — write-free: its kind (an ISOLATED position, or one CROSSED in force, whose
+///    ACCOUNT is the candidate) and its quarantine. A quarantined candidate is passed over at no
+///    cost: no budget, no checkpoint, no deferral.
+/// 2. **CHECK** — write-free, BEFORE any checkpoint: the ISOLATED maintenance verdict
+///    ([`check_isolated_liquidation`]), or the account-level health check
+///    (`cross_liquidation::check_cross_account` — `E < Σ_C MM`, the total health check
+///    `margin::view::cross_health`: the account, its cross-leg blob and the legs' markets, no
+///    position walk, cross P4). Healthy, stale or unvaluable (J4) candidates end here, leaving no
+///    trace — no checkpoint, no event, no deferral — so almost every candidate costs its reads alone.
+/// 3. **APPLY** — under the candidate's OWN checkpoint, only for one that will write:
+///    [`apply_isolated_liquidation`], or the cross episode
+///    (`cross_liquidation::liquidate_cross_account`), which starts at this market and spends the
+///    same step budget. The registry is a SET, so an account is processed at most once per sweep,
+///    however many of its markets an episode touches.
+///
+/// # A faulted candidate is SKIPPED, never the tick (owner decisions 2026-11-25)
+///
+/// Every refusal is decided in the CHECK and is write-free, so an `Err` is an engine fault (a bug
+/// or an arithmetic overflow, never a market condition). `Fatal` (a node-local storage fault) is
+/// never caught: the candidate's checkpoint is closed and it propagates. A `Reject`:
+///
+/// * in the APPLY stage: the candidate's checkpoint is REVERTED — every write and log of the
+///   attempt is gone, no `Liquidation`, `CrossLiquidationStarted`, `Adl`, `OrderCancelled` or
+///   `Trade` row of it survives — the sweep's shared locals are restored
+///   ([`settle_skip_locals`]: the ADL budget and the deferral as before the attempt, the step
+///   budget charged `max(1, steps the attempt spent)` so the per-tick step bound holds), the
+///   candidate is permanently QUARANTINED (its ISOLATED position's `liq_quarantined`, or its
+///   ACCOUNT's `LIQ_FLAG_QUARANTINED`: no sweep, `liquidate()` or ADL ranking touches it, and it
+///   trades reduce-only, until what it protects closes), and `SweepItemSkipped(quarantined = true)`
+///   is emitted AFTER the revert. After [`MAX_APPLY_FAULTS_PER_SWEEP`] such skips the sweep stops
+///   trying candidates in this call (amendment A2): a SHARED or third-party fault — a maker every
+///   candidate's book leg reaches, an ADL winner, the fee recipient — would otherwise quarantine
+///   every candidate that reaches it, so the worst case is per CANDIDATE, bounded at 4 per tick,
+///   not one per bug. The untried candidates are untouched and the stop reports no deferral of its
+///   own. (T2's maker-side validate-then-apply hoists, which remove the known maker-side post-write
+///   faults, ship in the same release, before any deploy.)
+/// * BEFORE the checkpoint (the probe or the check: the candidate's own record, or a shared one its
+///   check reads — a `FundingState`, a leg's `Market` — does not decode): the candidate is skipped
+///   with no flag, no budget charge and no deferral — nothing was written or spent — and is
+///   re-reported on every pass (amendment A3). Quarantining on it would mass-quarantine innocent
+///   candidates over one corrupt SHARED blob. At most [`MAX_PRECHECK_SKIP_EVENTS_PER_SWEEP`] such
+///   skips per call emit `SweepItemSkipped(quarantined = false)`; the rest are counted node-locally
+///   only. They never count toward the apply cap.
+///
+/// Both skip kinds go through `sweep_skip::record_sweep_skip` (node-local counters, and a STRICT
+/// panic in the engine's own tests unless the test opted in). Structural faults — the registry
+/// itself not decoding — still fail the whole tick (amendment A11).
 fn run_liquidation_sweep<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -697,6 +800,10 @@ fn run_liquidation_sweep<H: PerpHost>(
     // cross episode's stale-mark guard. `false` on a drain.
     fresh_mark: bool,
 ) -> Result<bool, PerpError> {
+    use crate::sweep_skip::{
+        record_sweep_skip, skip_log, Skip, SkipLocals, MAX_APPLY_FAULTS_PER_SWEEP,
+        MAX_PRECHECK_SKIP_EVENTS_PER_SWEEP,
+    };
     // Snapshot the registry (owned Vec, deterministic insertion order). Liquidations
     // mutate the live registry via save_position, but iterating the snapshot is stable;
     // a candidate already closed by an earlier cascade in this sweep resolves to
@@ -710,121 +817,355 @@ fn run_liquidation_sweep<H: PerpHost>(
     // rather than ADL'd, for the drain to walk the book again (Q6); the shared ADL budget is read
     // directly below, since it lives here.
     let mut deferred = false;
+    // T4: APPLY-stage skips so far (A2's cap), and pre-checkpoint skip EVENTS so far (A3's cap).
+    let mut apply_faults = 0u32;
+    let mut precheck_events = 0u32;
     for user in candidates {
-        if *budget == 0 {
-            // Stopped on the cap with at least one candidate unexamined. Conservative: that
-            // candidate may well be healthy, so this can report deferral where none exists — the
-            // drain then finds nothing and clears the bit. Reporting a FALSE NEGATIVE here would be
-            // the harmful direction, and the `break` cannot produce one.
-            return Ok(true);
-        }
-        // ── A position CROSSED in force: the ACCOUNT is the candidate ──
-        let crossed = {
-            let pos = storage::load_position_ref(context, user, market_id)?;
-            pos.amount != 0
-                && crate::margin::margin_type::effective_margin_type(&pos)
-                    == crate::types::MarginType::Crossed
-        };
-        // Healthy candidates are write-free (funding is computed in memory and only applied when
-        // liquidatable), so reverting their checkpoint is a no-op for perp state by construction —
-        // it only balances the EVM side (warm marks); the `cfg(test)` guard below pins that. A
-        // liquidation that FAILS mid-apply still halts loudly rather than skip silently (the
-        // panics below — a per-candidate rollback that continues the sweep is a later step). An
-        // `Err` before the first write is never a valuation fault (the check phases are total,
-        // J4): halted on too.
-        #[cfg(test)]
-        let undo_before = context.perp_undo_len();
-        let cp = context.checkpoint();
-        let wrote = if crossed {
-            let caller = cross_liquidation::EpisodeCaller {
-                sweep_market: Some(market_id),
-                fresh_market: fresh_mark.then_some(market_id),
-                liquidator: Address::ZERO,
-            };
-            match cross_liquidation::liquidate_cross_account(
-                context,
-                user,
-                market_id,
-                caller,
-                budget,
-                &mut adl_budget,
-                &mut deferred,
-            ) {
-                // Healthy: zero perp writes were made.
-                Ok(cross_liquidation::CrossLiquidationOutcome::Healthy) => false,
-                // The episode spent its own steps out of `budget`.
-                Ok(_) => true,
-                Err(e) => {
-                    panic!(
-                        "liquidation sweep: the cross liquidation episode failed mid-apply \
-                         (commit-only invariant): {e:?}"
-                    );
+        let before = SweepLocals { budget: *budget, adl_budget, deferred };
+        // The candidate's checkpoint: opened INSIDE `sweep_candidate`, closed HERE on every path —
+        // committed on `Ok`, reverted on any `Err` (a `Fatal` included). `kind` is known once the
+        // probe has classified the candidate.
+        let mut cp: Option<H::Checkpoint> = None;
+        let mut kind: Option<CandidateKind> = None;
+        let r = sweep_candidate(
+            context,
+            user,
+            market_id,
+            market,
+            mark_price,
+            fresh_mark,
+            budget,
+            &mut adl_budget,
+            &mut deferred,
+            &mut cp,
+            &mut kind,
+        );
+        crate::fault::note_item(None);
+        let applying = cp.is_some();
+        let reason = match r {
+            Ok(Step::Next) => {
+                if cp.take().is_some() {
+                    context.checkpoint_commit();
+                }
+                continue;
+            }
+            Ok(Step::Stop) => {
+                // Stopped on the cap with at least one live candidate unexamined. Conservative:
+                // that candidate may well be healthy, so this can report deferral where none
+                // exists — the drain then finds nothing and clears the bit. Reporting a FALSE
+                // NEGATIVE here would be the harmful direction, and the return cannot produce one.
+                // (A quarantined candidate is passed over before this, so it never causes it.)
+                debug_assert!(cp.is_none(), "the cap stops before any checkpoint");
+                return Ok(true);
+            }
+            Err(e) => {
+                // FIRST, on every error — a `Fatal` included, so the journal depth stays balanced.
+                if let Some(c) = cp.take() {
+                    context.checkpoint_revert(c);
+                }
+                match e {
+                    PerpError::Reject(m) => m,
+                    // Fatal (a node-local storage fault) and the shell-only variants: never caught.
+                    other => return Err(other),
                 }
             }
+        };
+        // ── THE SKIP (owner decision 3) — after the revert ──
+        // A candidate whose position record does not decode cannot be classified: reported as an
+        // isolated one.
+        let kind = kind.unwrap_or(CandidateKind::Isolated).skip_kind();
+        if !applying {
+            // PRE-CHECKPOINT (A3): the probe or the check failed write-free. Nothing was written or
+            // spent, so nothing is restored, charged or flagged; it is re-reported every pass.
+            debug_assert_eq!(
+                SweepLocals { budget: *budget, adl_budget, deferred },
+                before,
+                "a write-free probe/check spent nothing"
+            );
+            if precheck_events < MAX_PRECHECK_SKIP_EVENTS_PER_SWEEP {
+                precheck_events += 1;
+                context.log(skip_log(kind, user, market_id, [0; 32], false, &reason));
+            }
+            record_sweep_skip(&Skip {
+                kind,
+                user,
+                market_id,
+                item_id: [0; 32],
+                spent: 0,
+                quarantined: false,
+                reason: &reason,
+                locals: SkipLocals {
+                    adl_before: before.adl_budget,
+                    adl_at_fault: adl_budget,
+                    deferred_before: before.deferred,
+                    deferred_at_fault: deferred,
+                },
+            });
+            continue;
+        }
+        // APPLY: restore and charge the locals, quarantine, then the event.
+        let locals = SkipLocals {
+            adl_before: before.adl_budget,
+            adl_at_fault: adl_budget,
+            deferred_before: before.deferred,
+            deferred_at_fault: deferred,
+        };
+        let spent = settle_skip_locals(before, budget, &mut adl_budget, &mut deferred);
+        let quarantined = quarantine_candidate(context, user, market_id, kind)?;
+        context.log(skip_log(kind, user, market_id, [0; 32], quarantined, &reason));
+        record_sweep_skip(&Skip {
+            kind,
+            user,
+            market_id,
+            item_id: [0; 32],
+            spent,
+            quarantined,
+            reason: &reason,
+            locals,
+        });
+        apply_faults += 1;
+        if apply_faults >= MAX_APPLY_FAULTS_PER_SWEEP {
+            // A2: stop trying candidates in this call. No deferral of its own: the untried
+            // candidates are retried by the next tick, and a drain would only meet the same fault.
+            break;
+        }
+    }
+    // Walked every candidate without hitting the cap (or stopped on A2's fault cap).
+    //
+    // ⚠️ That is NOT "there is nothing liquidatable". This function reports CAP PRESSURE — work a
+    // LATER ATTEMPT IN THE SAME BLOCK could finish because a budget, not the market, stopped it:
+    //
+    //   * the shared sweep budget       -> the early `return Ok(true)` above
+    //   * the shared ADL fill budget    -> `adl_budget == 0` here
+    //   * the per-match distinct-maker cap -> `deferred`, set by the book leg
+    //
+    // All three reset on the next call, so `drainDeferredWork` genuinely makes progress on each.
+    // For the maker cap that progress is the book itself: the capped rest was not ADL'd, each
+    // capped pass takes at least 128 resting orders off the in-band book, and a pass is deferred
+    // only when it also closed something (`apply_isolated_liquidation`), so the cap stops a
+    // bounded number of passes and the rest then reaches ADL.
+    // What this does NOT report, deliberately, is a residual with no eligible counterparty: that
+    // outcome is identical until the mark, the book or the position set changes, so flagging it
+    // would spin a keeper's `while (drain())` forever for nothing. Nor a skip: a skipped
+    // candidate's own deferral and ADL fills were restored with it.
+    //
+    // `adl_budget == 0` can be a false POSITIVE (the last fill may have been the last one needed);
+    // the drain then finds nothing and clears the bit. A false NEGATIVE would be the harmful
+    // direction and neither term can produce one.
+    Ok(adl_budget == 0 || deferred)
+}
+
+/// The liquidation sweep's shared locals — the step budget, the ADL-fill budget and the deferral —
+/// as they were before one candidate ([`settle_skip_locals`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SweepLocals {
+    pub(super) budget: u32,
+    pub(super) adl_budget: u32,
+    pub(super) deferred: bool,
+}
+
+/// What the PROBE found a candidate to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CandidateKind {
+    /// Its position in the sweep's market, ISOLATED in force.
+    Isolated,
+    /// Its ACCOUNT: the position is CROSSED in force.
+    Cross,
+}
+
+impl CandidateKind {
+    fn skip_kind(self) -> crate::sweep_skip::SkipKind {
+        match self {
+            CandidateKind::Isolated => crate::sweep_skip::SkipKind::IsolatedLiquidation,
+            CandidateKind::Cross => crate::sweep_skip::SkipKind::CrossLiquidation,
+        }
+    }
+}
+
+/// How [`sweep_candidate`] left the sweep.
+enum Step {
+    /// Go on with the next candidate (its checkpoint, if one was opened, is committed).
+    Next,
+    /// The step budget is spent and a live candidate is left: return a deferral.
+    Stop,
+}
+
+/// What the CHECK decided a candidate's APPLY will do.
+enum Attempt {
+    Isolated(crate::types::PerpPosition),
+    Cross(cross_liquidation::CrossCheck),
+}
+
+/// One candidate of [`run_liquidation_sweep`]: the PROBE and the CHECK (write-free, no checkpoint),
+/// then — only for a candidate that will write — the APPLY under the checkpoint it opens into
+/// `cp`. It never closes that checkpoint itself: the caller commits or reverts it on every path,
+/// `?` exits included (no `?` stands between its opening and the caller's match). `kind` is set as
+/// soon as the probe has classified the candidate.
+#[allow(clippy::too_many_arguments)]
+fn sweep_candidate<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market_id: u64,
+    market: &crate::types::Market,
+    mark_price: u64,
+    fresh_mark: bool,
+    budget: &mut u32,
+    adl_budget: &mut u32,
+    deferred: &mut bool,
+    cp: &mut Option<H::Checkpoint>,
+    kind: &mut Option<CandidateKind>,
+) -> Result<Step, PerpError> {
+    // The probe and the check below must write NOTHING, and push no undo record (a touched/settle
+    // mark is one): they run outside any checkpoint, so a write here could not be rolled back with
+    // the candidate. Pinned in the engine's tests on both counters.
+    #[cfg(test)]
+    let w0 = (context.perp_undo_len(), context.perp_write_count());
+
+    // ── (1) PROBE: what the candidate is, and whether it is quarantined ──
+    let (k, quarantined) = {
+        let pos = storage::load_position_ref(context, user, market_id)?;
+        if pos.amount != 0
+            && crate::margin::margin_type::effective_margin_type(&pos)
+                == crate::types::MarginType::Crossed
+        {
+            // The account is the candidate. Resident for the health check anyway.
+            debug_assert!(!pos.liq_quarantined, "a CROSSED position is never quarantined itself");
+            *kind = Some(CandidateKind::Cross);
+            (CandidateKind::Cross, storage::load_account_ref(context, user)?.liq_quarantined())
         } else {
-            match liquidate_position(
+            *kind = Some(CandidateKind::Isolated);
+            (CandidateKind::Isolated, pos.liq_quarantined)
+        }
+    };
+    if quarantined {
+        return Ok(Step::Next);
+    }
+    if *budget == 0 {
+        return Ok(Step::Stop);
+    }
+
+    // ── (2) CHECK: before any checkpoint ──
+    let attempt = match k {
+        CandidateKind::Isolated => {
+            match check_isolated_liquidation(context, user, market_id, market, mark_price)? {
+                IsolatedCheck::Liquidatable(pos) => Some(Attempt::Isolated(pos)),
+                IsolatedCheck::Quarantined => {
+                    debug_assert!(false, "the probe passes a quarantined candidate over");
+                    None
+                }
+                // Healthy, stale (closed by an earlier cascade) or unvaluable (J4): no trace.
+                IsolatedCheck::NoPosition
+                | IsolatedCheck::AboveMaintenance
+                | IsolatedCheck::Faulted => None,
+            }
+        }
+        CandidateKind::Cross => {
+            let check = cross_liquidation::check_cross_account(context, user)?;
+            check.will_write().then_some(Attempt::Cross(check))
+        }
+    };
+    #[cfg(test)]
+    assert_eq!(
+        (context.perp_undo_len(), context.perp_write_count()),
+        w0,
+        "the write-free liquidation probe/check of {user} in market {market_id} wrote perp state \
+         or pushed an undo record outside the candidate's checkpoint"
+    );
+    let Some(attempt) = attempt else {
+        return Ok(Step::Next);
+    };
+
+    // ── (3) APPLY: only a candidate that will write gets a checkpoint ──
+    *cp = Some(context.checkpoint());
+    crate::fault::note_item(Some(k.skip_kind()));
+    // The fault sweeps' forced-skip reference (`crate::fault`): skip THIS candidate at its start,
+    // charging the steps the faulted trial had spent. Always `None` in a node build.
+    if let Some(spent) = crate::fault::take_forced_skip(k.skip_kind(), user, market_id, [0; 32]) {
+        *budget = budget.saturating_sub(spent);
+        return Err(perp_err(crate::fault::FAULT_REASON));
+    }
+    match attempt {
+        Attempt::Isolated(pos) => {
+            apply_isolated_liquidation(
                 context,
                 user,
                 market_id,
                 market,
                 mark_price,
                 Address::ZERO,
-                &mut adl_budget,
-                &mut deferred,
-            ) {
-                Ok(LiquidationOutcome::Liquidated { .. }) => {
-                    *budget -= 1;
-                    true
-                }
-                // AboveMaintenance / NoPosition / Faulted: zero perp writes were made.
-                Ok(_) => false,
-                Err(e) => {
-                    panic!(
-                        "liquidation sweep: an isolated liquidation failed — a storage-layer error, \
-                         or an error after its first write (commit-only invariant): {e:?}"
-                    );
-                }
-            }
-        };
-        if wrote {
-            context.checkpoint_commit();
-        } else {
-            // The revert below must be a no-op for perp state: no write on either tier and no
-            // touched/settle mark since the checkpoint (all of those push undo records, which a
-            // rollback would undo — silently changing what this outcome left behind). Undo
-            // lengths, not write counts, so the call-scoped marks are covered too.
-            #[cfg(test)]
-            assert_eq!(
-                context.perp_undo_len(),
-                undo_before,
-                "no-write liquidation outcome for {user} left perp undo records: its revert \
-                 would roll back state the outcome claims it never touched"
+                pos,
+                adl_budget,
+                deferred,
+            )?;
+            *budget -= 1;
+        }
+        Attempt::Cross(check) => {
+            let caller = cross_liquidation::EpisodeCaller {
+                sweep_market: Some(market_id),
+                fresh_market: fresh_mark.then_some(market_id),
+                liquidator: Address::ZERO,
+            };
+            // The episode spends its own steps out of `budget`.
+            let _out = cross_liquidation::liquidate_cross_account(
+                context,
+                user,
+                market_id,
+                caller,
+                check,
+                budget,
+                adl_budget,
+                deferred,
+            )?;
+            debug_assert_ne!(
+                _out,
+                cross_liquidation::CrossLiquidationOutcome::Healthy,
+                "a candidate that will write is not Healthy"
             );
-            context.checkpoint_revert(cp);
         }
     }
-    // Walked every candidate without hitting the cap.
-    //
-    // ⚠️ That is NOT "there is nothing liquidatable". This function reports CAP PRESSURE — work a
-    // LATER ATTEMPT IN THE SAME BLOCK could finish because a budget, not the market, stopped it:
-    //
-    //   * the shared sweep budget            -> the early `return Ok(true)` above
-    //   * the shared ADL fill budget         -> `adl_budget == 0` here
-    //   * the per-match distinct-maker cap   -> `deferred`, set by the book leg
-    //
-    // All three reset on the next call, so `drainDeferredWork` genuinely makes progress on each.
-    // For the maker cap that progress is the book itself: the capped rest was not ADL'd, each
-    // capped pass takes at least 128 resting orders off the in-band book, and a pass is deferred
-    // only when it also closed something (`liquidate_position`), so the cap stops a bounded number
-    // of passes and the rest then reaches ADL.
-    // What this does NOT report, deliberately, is a residual with no eligible counterparty: that
-    // outcome is identical until the mark, the book or the position set changes, so flagging it
-    // would spin a keeper's `while (drain())` forever for nothing.
-    //
-    // `adl_budget == 0` can be a false POSITIVE (the last fill may have been the last one needed);
-    // the drain then finds nothing and clears the bit. A false NEGATIVE would be the harmful
-    // direction and neither term can produce one.
-    Ok(adl_budget == 0 || deferred)
+    Ok(Step::Next)
+}
+
+/// After an APPLY-stage skip: restores the ADL budget and the deferral to what they were before
+/// the faulted attempt (owner decision), and charges the step budget `max(1, spent)` — the steps
+/// the attempt had spent (a cross episode's; an isolated attempt charges its step only on success,
+/// so 0), at least one, so the per-tick step bound is unchanged. Returns `spent`.
+pub(super) fn settle_skip_locals(
+    before: SweepLocals,
+    budget: &mut u32,
+    adl_budget: &mut u32,
+    deferred: &mut bool,
+) -> u32 {
+    debug_assert!(before.budget >= 1 && *budget <= before.budget);
+    let spent = before.budget.saturating_sub(*budget);
+    *budget = before.budget.saturating_sub(spent.max(1));
+    *adl_budget = before.adl_budget;
+    *deferred = before.deferred;
+    spent
+}
+
+/// After an APPLY-stage skip's revert: QUARANTINES the candidate — its ISOLATED position
+/// (`storage::quarantine_position`), or the ACCOUNT of a CROSSED one (`LIQ_FLAG_QUARANTINED`
+/// through `mutate_account`, the flags' silent writer). Both writes are silent (no snapshot mark,
+/// no event; the skip's own event is the record). `Ok(false)` when the record does not decode (a
+/// `Reject`: it cannot carry the flag); a `Fatal` propagates.
+fn quarantine_candidate<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market_id: u64,
+    kind: crate::sweep_skip::SkipKind,
+) -> Result<bool, PerpError> {
+    let r = match kind {
+        crate::sweep_skip::SkipKind::CrossLiquidation => storage::mutate_account(context, user, |a| {
+            a.liq_flags |= crate::types::LIQ_FLAG_QUARANTINED
+        }),
+        _ => storage::quarantine_position(context, user, market_id),
+    };
+    match r {
+        Ok(()) => Ok(true),
+        Err(PerpError::Reject(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// The two capped sweeps, in order, plus the `Market::deferred_work` bookkeeping they share.
