@@ -3060,8 +3060,10 @@ sol! {
         /// protects closes (the position, or the account's last CROSSED position), which ends the
         /// quarantine. Until then it is REDUCE-ONLY: the account (kind 1) or the position (kind 0)
         /// accepts only reduce-only and closePosition orders, like `-2023`. There is no re-arm and
-        /// no admin path; a release fixes the fault. At most 4 quarantining rows per sweep: past
-        /// them the sweep stops trying candidates in that call (the rest are retried next tick).
+        /// no admin path; a release fixes the fault. At most 4 quarantining rows per sweep CALL:
+        /// past them the sweep stops trying candidates in that call (the rest are retried by the
+        /// next one). An oracle tick is one call and so is each `drainDeferredWork`, so drains in
+        /// the same block, while `deferredWork` is set for other work, add up to 4 each.
         /// A liquidation candidate that faulted BEFORE its checkpoint — its own record, or a shared
         /// one its check reads, does not decode — is skipped with `quarantined = false` and is
         /// reported again on every pass (at most 4 such rows per sweep call).

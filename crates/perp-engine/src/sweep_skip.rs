@@ -33,11 +33,11 @@
 //! A liquidation candidate is judged in two write-free stages BEFORE its checkpoint (the probe of
 //! its kind and quarantine, then the maintenance check) and only applied under its own checkpoint.
 //! A fault in the APPLY stage quarantines the candidate (`PerpPosition::liq_quarantined`, or the
-//! account's `LIQ_FLAG_QUARANTINED`); at most [`MAX_APPLY_FAULTS_PER_SWEEP`] such skips per sweep,
-//! after which the sweep stops trying candidates in that call. A fault BEFORE the checkpoint is a
-//! skip without a flag, a budget charge or a deferral, re-reported every pass; at most
-//! [`MAX_PRECHECK_SKIP_EVENTS_PER_SWEEP`] of those emit an event per sweep call. See
-//! `risk::liquidation::run_liquidation_sweep`.
+//! account's `LIQ_FLAG_QUARANTINED`); at most [`MAX_APPLY_FAULTS_PER_SWEEP`] such skips per sweep
+//! CALL (an oracle tick, or each drain), after which the sweep stops trying candidates in that
+//! call. A fault BEFORE the checkpoint is a skip without a flag, a budget charge or a deferral,
+//! re-reported every pass; at most [`MAX_PRECHECK_SKIP_EVENTS_PER_SWEEP`] of those emit an event
+//! per sweep call. See `risk::liquidation::run_liquidation_sweep`.
 //!
 //! # Trigger fires and out-of-band expiries
 //!
@@ -108,13 +108,20 @@ pub const MAX_SKIP_REASON_BYTES: usize = 256;
 
 /// Per `run_liquidation_sweep` call: after this many APPLY-stage skips — each one a quarantine —
 /// the sweep stops attempting candidates in that call and returns (amendment A2). The untried
-/// candidates are left untouched for the next tick, and the stop reports no deferral of its own.
+/// candidates are left untouched for the next sweep, and the stop reports no deferral of its own.
 ///
 /// It bounds the blast radius of a SHARED or third-party fault — a maker every candidate's book leg
 /// reaches, an ADL winner, the fee recipient, the insurance fund: every candidate that reaches it
-/// would fault and be quarantined, so without a cap one bug could quarantine a whole market in a
-/// few ticks. With it the worst case is this many candidates per tick, and the per-tick work stays
+/// would fault and be quarantined, so without a cap one bug could quarantine a whole market at
+/// once. With it the worst case is this many candidates per SWEEP CALL, and each call's work stays
 /// bounded too (a faulted attempt's ADL fills are restored to the shared budget).
+///
+/// ⚠️ Per CALL, not per tick or per block: the count is a local of the sweep. An oracle tick is one
+/// call, and so is every `drainDeferredWork` — so while the market's `deferred_work` bit stays set
+/// by the sweep's OTHER work (a step-budget stop, an exhausted ADL budget, the maker cap, or the
+/// trigger, trailing, activation or out-of-band expiry legs), each drain in the same block is a
+/// fresh call and can quarantine up to this many more. The stop itself never sets the bit, so a
+/// market whose only pending work is the fault is not drained again before its next tick.
 pub const MAX_APPLY_FAULTS_PER_SWEEP: u32 = 4;
 
 /// Per `run_liquidation_sweep` call: at most this many PRE-CHECKPOINT skips (a candidate whose

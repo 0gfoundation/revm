@@ -772,9 +772,11 @@ const ADL_BUDGET_PER_UPDATE: u32 = 128;
 ///   is emitted AFTER the revert. After [`MAX_APPLY_FAULTS_PER_SWEEP`] such skips the sweep stops
 ///   trying candidates in this call (amendment A2): a SHARED or third-party fault — a maker every
 ///   candidate's book leg reaches, an ADL winner, the fee recipient — would otherwise quarantine
-///   every candidate that reaches it, so the worst case is per CANDIDATE, bounded at 4 per tick,
-///   not one per bug. The untried candidates are untouched and the stop reports no deferral of its
-///   own. (T2's maker-side validate-then-apply hoists, which remove the known maker-side post-write
+///   every candidate that reaches it, so the worst case is per CANDIDATE, bounded at 4 per sweep
+///   call, not one per bug. Per CALL: an oracle tick is one, and so is each `drainDeferredWork`
+///   while the market's deferred bit stays set for other work, so drains in the same block add up
+///   to 4 each (`MAX_APPLY_FAULTS_PER_SWEEP`). The untried candidates are untouched and the stop
+///   reports no deferral of its own. (T2's maker-side validate-then-apply hoists, which remove the known maker-side post-write
 ///   faults, ship in the same release, before any deploy.)
 /// * BEFORE the checkpoint (the probe or the check: the candidate's own record, or a shared one its
 ///   check reads — a `FundingState`, a leg's `Market` — does not decode): the candidate is skipped
@@ -926,7 +928,8 @@ fn run_liquidation_sweep<H: PerpHost>(
         apply_faults += 1;
         if apply_faults >= MAX_APPLY_FAULTS_PER_SWEEP {
             // A2: stop trying candidates in this call. No deferral of its own: the untried
-            // candidates are retried by the next tick, and a drain would only meet the same fault.
+            // candidates are retried by the next sweep — the next tick, or a drain the bit allows
+            // for other work — and a drain for this stop alone would only meet the same fault.
             break;
         }
     }
