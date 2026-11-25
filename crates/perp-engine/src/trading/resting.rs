@@ -663,10 +663,14 @@ pub(super) fn rest_in_book<H: PerpHost>(
     // (`settlement::cancel_same_side_orders_until_wallet_covers`).
     match side {
         Side::Buy => {
-            storage::mutate_buy_orders(context, user, market_id, |list| {
-                let i = list.partition_point(|e| e.price >= price);
-                list.insert(i, new_entry);
-            })?;
+            storage::insert_order_entry(
+                context,
+                Side::Buy,
+                user,
+                market_id,
+                &|list| list.partition_point(|e| e.price >= price),
+                new_entry,
+            )?;
             storage::insert_bid_price(context, market_id, price)?;
             // push_bid_order also bumps the level's live count (folded into the level blob).
             storage::push_bid_order(context, market_id, price, *order_id)?;
@@ -679,10 +683,14 @@ pub(super) fn rest_in_book<H: PerpHost>(
             }
         }
         Side::Sell => {
-            storage::mutate_sell_orders(context, user, market_id, |list| {
-                let i = list.partition_point(|e| e.price <= price);
-                list.insert(i, new_entry);
-            })?;
+            storage::insert_order_entry(
+                context,
+                Side::Sell,
+                user,
+                market_id,
+                &|list| list.partition_point(|e| e.price <= price),
+                new_entry,
+            )?;
             storage::insert_ask_price(context, market_id, price)?;
             // push_ask_order also bumps the level's live count (folded into the level blob).
             storage::push_ask_order(context, market_id, price, *order_id)?;

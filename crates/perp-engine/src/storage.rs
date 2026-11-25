@@ -15,7 +15,7 @@ use crate::{
         AccountUpdateReason, ApiKey, FundingState, IndexModeState, IndexPriceHistory,
         IndexPriceState, Market,
         MarketHot, Order, OrderEntry, PerpPosition, PremiumIndexAccumulator, PriceBasisEwma, PriceBasisWindow,
-        UserAccount, UserFeeRates, MAX_USER_MARKETS,
+        Side, UserAccount, UserFeeRates, MAX_USER_MARKETS,
     },
     PerpError,
 };
@@ -981,7 +981,7 @@ pub fn save_order_owned<H: PerpHost>(
     Ok(())
 }
 
-/// In-place RMW of a user's account blob (mirror of [`mutate_buy_orders`]): fast-path mutates the
+/// In-place RMW of a user's account blob (mirror of [`mutate_market_hot`]): fast-path mutates the
 /// deferred `Struct` already in the overlay (zero clone — no `usdc_balance` String copy); slow-path
 /// loads once → mutate → store. Used by the folded fee-rate / nonce setters AND by wallet
 /// credit/debit sites that previously did `load_account` (owned clone) → mutate → `save_account`
@@ -1636,7 +1636,7 @@ fn registry_remove<H: PerpHost>(
 //
 // Maintained by [`sync_user_market_membership`], called from the write choke points of the
 // activity predicate: [`save_position`] (position leg), [`save_buy_orders`] /
-// [`save_sell_orders`] / [`mutate_buy_orders`] / [`mutate_sell_orders`] (order-list legs) and
+// [`save_sell_orders`] / [`insert_order_entry`] / [`remove_order_entry`] (order-list legs) and
 // [`save_user_algo_orders`] (the conditional-order leg).
 // NOTHING reads it yet — it is deliberately inert until the derived-ooIM admission path lands.
 
@@ -2004,7 +2004,7 @@ pub fn load_buy_orders<H: PerpHost>(
 
 /// Zero-copy user buy-order-entry list (点1): `Arc<std::collections::VecDeque<OrderEntry>>`, no per-read clone. PURE reads
 /// only (opposite-side snapshot in reservation calc / `.last()` / iteration). List edits use
-/// [`mutate_buy_orders`].
+/// [`insert_order_entry`] / [`remove_order_entry`].
 pub fn load_buy_orders_ref<H: PerpHost>(
     context: &mut H,
     user: Address,
@@ -2055,7 +2055,7 @@ pub fn load_sell_orders<H: PerpHost>(
 }
 
 /// Zero-copy user sell-order-entry list (点1): `Arc<std::collections::VecDeque<OrderEntry>>`, no per-read clone. PURE reads
-/// only. List edits use [`mutate_sell_orders`].
+/// only. List edits use [`insert_order_entry`] / [`remove_order_entry`].
 pub fn load_sell_orders_ref<H: PerpHost>(
     context: &mut H,
     user: Address,
@@ -2088,61 +2088,85 @@ pub fn save_sell_orders<H: PerpHost>(
     Ok(())
 }
 
-/// In-place mutate the user's buy-order list (#21 靶子2): if it's resident in the typed store, run
-/// `f` on the live `&mut Vec` (CoW lift on first write, no load/store clone round-trip); otherwise
-/// load it (cache/cold) → run `f` → store. `f`'s return value passes through (e.g. the recomputed
-/// reservation, computed inside the borrow so it sees the post-mutation list). The result is
-/// byte-identical to load→modify→`save_buy_orders` since the block-end ser is the same msgpack.
-pub fn mutate_buy_orders<H: PerpHost, R>(
+// ── Order-list edits (op-specific) ────────────────────────────────────────────
+// The two edits a per-user order list ever takes — rest (insert at) and cancel (remove at). Each
+// runs IN PLACE on a live-resident list through the typed store's op (CoW lift on the first write,
+// no load/store clone round-trip; #21 靶子2), else loads the list (cache/cold), edits it and stores
+// it back with `set_*_orders`. Both paths keep the side effects the former closure-based
+// `mutate_buy_orders`/`mutate_sell_orders` had, exactly: the key is written (+1) even when a
+// cancel's locate fails, and the per-user market index follows the list's emptiness before/after.
+// Byte-identical to load → modify → `save_*_orders`: the block-end serialization is the same
+// msgpack.
+
+/// The order-list namespace's slow path: load (cache/cold) → `edit` → `set_*_orders`. Returns the
+/// edit's result and the list's emptiness before/after.
+fn edit_order_list_slow<H: PerpHost, R>(
     context: &mut H,
+    side: Side,
     user: Address,
     market_id: u64,
-    f: impl FnOnce(&mut std::collections::VecDeque<OrderEntry>) -> R,
-) -> Result<R, PerpError> {
-    // Emptiness before/after the edit drives the per-user market index (free here: the list is
-    // already borrowed, so neither probe costs a storage access).
-    let (r, was_active, now_active) =
-        if let Some(entries) = typed_store_mut(context).buy_orders_mut(user, market_id) {
-            let was = !entries.is_empty();
-            let r = f(entries);
-            let now = !entries.is_empty();
-            (r, was, now)
-        } else {
-            let mut entries = load_buy_orders(context, user, market_id)?;
-            let was = !entries.is_empty();
-            let r = f(&mut entries);
-            let now = !entries.is_empty();
-            typed_store_mut(context).set_buy_orders(user, market_id, entries);
-            (r, was, now)
-        };
-    sync_user_market_membership(context, user, market_id, was_active, now_active)?;
-    Ok(r)
+    edit: impl FnOnce(&mut std::collections::VecDeque<OrderEntry>) -> R,
+) -> Result<(R, bool, bool), PerpError> {
+    let mut entries = match side {
+        Side::Buy => load_buy_orders(context, user, market_id)?,
+        Side::Sell => load_sell_orders(context, user, market_id)?,
+    };
+    let was = !entries.is_empty();
+    let r = edit(&mut entries);
+    let now = !entries.is_empty();
+    match side {
+        Side::Buy => typed_store_mut(context).set_buy_orders(user, market_id, entries),
+        Side::Sell => typed_store_mut(context).set_sell_orders(user, market_id, entries),
+    }
+    Ok((r, was, now))
 }
 
-/// In-place mutate the user's sell-order list (#21 靶子2). See [`mutate_buy_orders`].
-pub fn mutate_sell_orders<H: PerpHost, R>(
+/// Inserts `entry` into `user`'s `side` order list in `market_id` at `locate(&list)` (rest).
+pub fn insert_order_entry<H: PerpHost>(
     context: &mut H,
+    side: Side,
     user: Address,
     market_id: u64,
-    f: impl FnOnce(&mut std::collections::VecDeque<OrderEntry>) -> R,
-) -> Result<R, PerpError> {
-    // See [`mutate_buy_orders`] for the emptiness before/after that drives the market index.
-    let (r, was_active, now_active) =
-        if let Some(entries) = typed_store_mut(context).sell_orders_mut(user, market_id) {
-            let was = !entries.is_empty();
-            let r = f(entries);
-            let now = !entries.is_empty();
-            (r, was, now)
-        } else {
-            let mut entries = load_sell_orders(context, user, market_id)?;
-            let was = !entries.is_empty();
-            let r = f(&mut entries);
-            let now = !entries.is_empty();
-            typed_store_mut(context).set_sell_orders(user, market_id, entries);
-            (r, was, now)
+    locate: &impl Fn(&std::collections::VecDeque<OrderEntry>) -> usize,
+    entry: OrderEntry,
+) -> Result<(), PerpError> {
+    // Emptiness before/after drives the per-user market index (free here: the list is in hand).
+    let (was_active, now_active) =
+        match typed_store_mut(context).orders_insert(side, user, market_id, locate, entry) {
+            Some(was) => (was, true),
+            None => {
+                let ((), was, now) =
+                    edit_order_list_slow(context, side, user, market_id, |list| {
+                        list.insert(locate(list), entry);
+                    })?;
+                (was, now)
+            }
+        };
+    sync_user_market_membership(context, user, market_id, was_active, now_active)
+}
+
+/// Removes the entry at `locate(&list)` from `user`'s `side` order list in `market_id` (cancel)
+/// and returns it, or `locate`'s error. A failed locate still writes the (unchanged) list — the
+/// key is marked on the fast path, re-stored on the slow one — as the closure form always did.
+/// A market-index error outranks `locate`'s.
+pub fn remove_order_entry<H: PerpHost>(
+    context: &mut H,
+    side: Side,
+    user: Address,
+    market_id: u64,
+    locate: &impl Fn(&std::collections::VecDeque<OrderEntry>) -> Result<usize, PerpError>,
+) -> Result<OrderEntry, PerpError> {
+    let (removed, was_active, now_active) =
+        match typed_store_mut(context).orders_remove(side, user, market_id, locate) {
+            Some((was, removed, now)) => (removed, was, now),
+            None => edit_order_list_slow(context, side, user, market_id, |list| {
+                locate(list).map(|at| {
+                    list.remove(at).expect("a located order-list index is in bounds")
+                })
+            })?,
         };
     sync_user_market_membership(context, user, market_id, was_active, now_active)?;
-    Ok(r)
+    removed
 }
 
 // ── Full Order struct ─────────────────────────────────────────────────────────
@@ -2324,7 +2348,7 @@ pub fn load_market_hot<H: PerpHost>(
     Ok(arc.map(|h| (*h).clone()).unwrap_or_default())
 }
 
-/// In-place RMW of a market's hot scalars (mirror of [`mutate_buy_orders`]): fast-path mutates the
+/// In-place RMW of a market's hot scalars (mirror of [`mutate_account`]): fast-path mutates the
 /// value resident in the typed store (CoW lift on first write, one write coalesced across scalar
 /// setters); slow-path loads once → mutate → store. Byte-identical final blob to a load→modify→save.
 fn mutate_market_hot<H: PerpHost, R>(
@@ -2407,26 +2431,8 @@ pub fn save_open_interest<H: PerpHost>(
 //   * asks — best = min = `.first()`; walk lowest-first = `.iter()`.
 //   * bids — best = max = `.last()`;  walk highest-first = `.iter().rev()`.
 
-/// Insert `x` into a sorted (ascending) `Vec` if absent; returns `true` if newly inserted.
-/// O(log n) `binary_search` + O(n) memmove — the sorted-Vec analogue of `BTreeSet::insert`.
-#[inline]
-fn sorted_insert(v: &mut Vec<u64>, x: u64) -> bool {
-    match v.binary_search(&x) {
-        Ok(_) => false,
-        Err(i) => {
-            v.insert(i, x);
-            true
-        }
-    }
-}
-
-/// Remove `x` from a sorted `Vec` if present. O(log n) search + O(n) memmove.
-#[inline]
-fn sorted_remove(v: &mut Vec<u64>, x: u64) {
-    if let Ok(i) = v.binary_search(&x) {
-        v.remove(i);
-    }
-}
+// The insert / remove themselves live in perp-core (`typed_store::{sorted_insert, sorted_remove}`,
+// driven by `TypedPerpStore::{prices_insert, prices_remove}`).
 
 /// Fills the typed store's bid-price index from the cold store if not resident this block.
 fn ensure_bid_prices_resident<H: PerpHost>(
@@ -2716,37 +2722,8 @@ pub fn save_ask_prices<H: PerpHost>(
     Ok(())
 }
 
-// ── In-place orderbook mutation (catalog #21, generalized) ──────────────────────
-// Mirror of `mutate_buy_orders`/`mutate_sell_orders`: fast-path mutates the deferred `Struct`
-// already in the block overlay IN PLACE (zero clone, zero re-encode); slow-path (first touch this
-// block) loads once (选项A: one Arc clone from the committed store, no re-deserialize) and stores
-// the struct back into the overlay. Byte-identical final bytes → commitment unchanged.
-// These variants ALWAYS write on the slow path — matching the callers whose pre-#21 form ended in an
-// UNCONDITIONAL `save_*` (remove_*_price, level detach). Conditional-write callers (insert_*_price)
-// are handled inline to preserve their "no write when unchanged" delta semantics (golden).
-
-fn mutate_bid_prices<H: PerpHost, R>(
-    context: &mut H,
-    market_id: u64,
-    f: impl FnOnce(&mut Vec<u64>) -> R,
-) -> Result<R, PerpError> {
-    // Unconditional write (matches the old load→f→save): materialize (cold-fill if first touch)
-    // then mutate the resident Vec in place with an auto-mark.
-    ensure_bid_prices_resident(context, market_id)?;
-    Ok(f(typed_store_mut(context).bid_prices_mut(market_id)))
-}
-
-fn mutate_ask_prices<H: PerpHost, R>(
-    context: &mut H,
-    market_id: u64,
-    f: impl FnOnce(&mut Vec<u64>) -> R,
-) -> Result<R, PerpError> {
-    ensure_ask_prices_resident(context, market_id)?;
-    Ok(f(typed_store_mut(context).ask_prices_mut(market_id)))
-}
-
-// (Removed the key-based `mutate_level` — superseded by side-aware `mutate_bid_level` /
-// `mutate_ask_level` on the typed store; the RAW-codec level path no longer flows through the
+// (Removed the key-based `mutate_level` — superseded by the typed store's op-specific level edits,
+// `TypedPerpStore::{level_push, level_decr}`; the RAW-codec level path no longer flows through the
 // type-erased overlay.)
 
 // ── Order book: FIFO queue at a price level ───────────────────────────────────
@@ -2819,32 +2796,31 @@ fn ask_level_blob<H: PerpHost>(
     Ok(arc.unwrap_or_else(|| std::sync::Arc::new(LevelBlob::default())))
 }
 
-/// In-place RMW of a bid level (count + ids), auto-marking dirty (matches the old unconditional
-/// mutate_level→save_level). Materializes (cold-fill if first touch) then mutates in place.
-fn mutate_bid_level<H: PerpHost, R>(
+/// Makes the `side` level at (`market_id`, `price`) resident in the typed store (cold-fill on the
+/// block's first touch) — the precondition of the level ops (`level_push` / `level_decr`).
+fn ensure_level_resident<H: PerpHost>(
     context: &mut H,
+    side: Side,
     market_id: u64,
     price: u64,
-    f: impl FnOnce(&mut LevelBlob) -> R,
-) -> Result<R, PerpError> {
-    if !typed_store_mut(context).bid_level_resident(market_id, price) {
-        let arc = cold_load_level(context, bid_level_key(market_id, price))?;
-        typed_store_mut(context).fill_bid_level(market_id, price, arc);
+) -> Result<(), PerpError> {
+    let resident = match side {
+        Side::Buy => typed_store_mut(context).bid_level_resident(market_id, price),
+        Side::Sell => typed_store_mut(context).ask_level_resident(market_id, price),
+    };
+    if !resident {
+        match side {
+            Side::Buy => {
+                let arc = cold_load_level(context, bid_level_key(market_id, price))?;
+                typed_store_mut(context).fill_bid_level(market_id, price, arc);
+            }
+            Side::Sell => {
+                let arc = cold_load_level(context, ask_level_key(market_id, price))?;
+                typed_store_mut(context).fill_ask_level(market_id, price, arc);
+            }
+        }
     }
-    Ok(f(typed_store_mut(context).bid_level_mut(market_id, price)))
-}
-
-fn mutate_ask_level<H: PerpHost, R>(
-    context: &mut H,
-    market_id: u64,
-    price: u64,
-    f: impl FnOnce(&mut LevelBlob) -> R,
-) -> Result<R, PerpError> {
-    if !typed_store_mut(context).ask_level_resident(market_id, price) {
-        let arc = cold_load_level(context, ask_level_key(market_id, price))?;
-        typed_store_mut(context).fill_ask_level(market_id, price, arc);
-    }
-    Ok(f(typed_store_mut(context).ask_level_mut(market_id, price)))
+    Ok(())
 }
 
 /// Reads a bid level's FIFO ids (for tests / callers that only need the ids).
@@ -2929,14 +2905,11 @@ pub fn insert_bid_price<H: PerpHost>(
     market_id: u64,
     price: u64,
 ) -> Result<(), PerpError> {
-    // Conditional write: dirty-mark (delta membership) fires ONLY when the price is newly inserted,
-    // preserving the "no store when already present" commitment semantics. Materialize first, then
-    // sorted_insert via the no-mark handle and mark iff it changed.
+    // Conditional write: the key is marked (delta membership) ONLY when the price is newly
+    // inserted, preserving the "no store when already present" commitment semantics. Materialize
+    // first (cold fill), then the store's op.
     ensure_bid_prices_resident(context, market_id)?;
-    let changed = sorted_insert(typed_store_mut(context).bid_prices_mut_nomark(market_id), price);
-    if changed {
-        typed_store_mut(context).mark_bid_prices(market_id);
-    }
+    typed_store_mut(context).prices_insert(Side::Buy, market_id, price);
     Ok(())
 }
 
@@ -2947,47 +2920,45 @@ pub fn insert_ask_price<H: PerpHost>(
     price: u64,
 ) -> Result<(), PerpError> {
     ensure_ask_prices_resident(context, market_id)?;
-    let changed = sorted_insert(typed_store_mut(context).ask_prices_mut_nomark(market_id), price);
-    if changed {
-        typed_store_mut(context).mark_ask_prices(market_id);
-    }
+    typed_store_mut(context).prices_insert(Side::Sell, market_id, price);
     Ok(())
 }
 
 /// Remove `price` from the active bid price set (call when level becomes empty). O(log n).
+/// An unconditional write (marked even when the price is absent), like the old load → remove → save.
 pub fn remove_bid_price<H: PerpHost>(
     context: &mut H,
     market_id: u64,
     price: u64,
 ) -> Result<(), PerpError> {
-    mutate_bid_prices(context, market_id, |prices| {
-        sorted_remove(prices, price);
-    })
+    ensure_bid_prices_resident(context, market_id)?;
+    typed_store_mut(context).prices_remove(Side::Buy, market_id, price);
+    Ok(())
 }
 
 /// Remove `price` from the active ask price set (call when level becomes empty). O(log n).
+/// An unconditional write, see [`remove_bid_price`].
 pub fn remove_ask_price<H: PerpHost>(
     context: &mut H,
     market_id: u64,
     price: u64,
 ) -> Result<(), PerpError> {
-    mutate_ask_prices(context, market_id, |prices| {
-        sorted_remove(prices, price);
-    })
+    ensure_ask_prices_resident(context, market_id)?;
+    typed_store_mut(context).prices_remove(Side::Sell, market_id, price);
+    Ok(())
 }
 
 /// Rest an order at a bid level: push its id to the FIFO AND bump the live count, in ONE in-place
-/// blob mutate (was push + a separate incr_level_count on a separate key).
+/// blob write (was push + a separate incr_level_count on a separate key).
 pub fn push_bid_order<H: PerpHost>(
     context: &mut H,
     market_id: u64,
     price: u64,
     order_id: [u8; 32],
 ) -> Result<(), PerpError> {
-    mutate_bid_level(context, market_id, price, |b| {
-        b.ids.push(order_id);
-        b.count += 1;
-    })
+    ensure_level_resident(context, Side::Buy, market_id, price)?;
+    typed_store_mut(context).level_push(Side::Buy, market_id, price, order_id);
+    Ok(())
 }
 
 /// Rest an order at an ask level. See [`push_bid_order`].
@@ -2997,10 +2968,9 @@ pub fn push_ask_order<H: PerpHost>(
     price: u64,
     order_id: [u8; 32],
 ) -> Result<(), PerpError> {
-    mutate_ask_level(context, market_id, price, |b| {
-        b.ids.push(order_id);
-        b.count += 1;
-    })
+    ensure_level_resident(context, Side::Sell, market_id, price)?;
+    typed_store_mut(context).level_push(Side::Sell, market_id, price, order_id);
+    Ok(())
 }
 
 // ── Per-level live-order count (lazy-queue) ────────────────────────────────────
@@ -3033,22 +3003,12 @@ pub fn load_ask_count<H: PerpHost>(
 pub fn decr_level_count<H: PerpHost>(
     context: &mut H,
     market_id: u64,
-    side: crate::types::Side,
+    side: Side,
     price: u64,
     n: u64,
 ) -> Result<u64, PerpError> {
-    use crate::types::Side;
-    let f = |b: &mut LevelBlob| {
-        b.count = b.count.saturating_sub(n);
-        if b.count == 0 {
-            b.ids.clear();
-        }
-        b.count
-    };
-    match side {
-        Side::Buy => mutate_bid_level(context, market_id, price, f),
-        Side::Sell => mutate_ask_level(context, market_id, price, f),
-    }
+    ensure_level_resident(context, side, market_id, price)?;
+    Ok(typed_store_mut(context).level_decr(side, market_id, price, n))
 }
 
 // ── Best bid / ask cache ──────────────────────────────────────────────────────

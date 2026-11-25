@@ -94,7 +94,7 @@ pub(super) const MAX_BAND_EXPIRIES_PER_UPDATE: u32 = crate::batch::MAX_BATCH_PLA
 /// `assuming_price` via `release_open_order_margin` — never by the limit price.
 ///
 /// Per-order cost is O(1) writes, NOT O(k) blob rewrites, so expiring k orders of one user is not
-/// O(k²): `mutate_buy_orders`/`mutate_sell_orders` edit the resident `VecDeque` IN PLACE and
+/// O(k²): `storage::remove_order_entry` edits the resident `VecDeque` IN PLACE and
 /// `save_position_reservation_only` sets the aggregates on the resident position struct, with
 /// serialization deferred to one write per key at block end. No per-user grouping is needed to get
 /// that, which is why the loop is free to run in the deterministic order the event stream wants:

@@ -220,7 +220,7 @@ pub(super) fn release_open_order_margin<H: PerpHost>(
     let mut pos = storage::load_position(context, user, market_id)?;
     let (bd, pd) = (market.base_decimals, market.price_decimals);
 
-    // #B: the cancelled order's price (O(1) warm load) lets remove_order_entry_by_price binary-search
+    // #B: the cancelled order's price (O(1) warm load) lets locate_order_entry_by_price binary-search
     // to it (O(log n)) instead of an O(n) id scan over the account's list.
     let price = storage::load_order_ref(context, order_id)?
         .map(|o| o.price)
@@ -230,12 +230,12 @@ pub(super) fn release_open_order_margin<H: PerpHost>(
     // the cancelled entry (or raises the not-found invariant). Only
     // the cancelled side's key is written. Cancel has no reject, so this is a pure apply.
     let cancelled_entry = match side {
-        Side::Buy => storage::mutate_buy_orders(context, user, market_id, |list| {
-            remove_order_entry_by_price(list, order_id, price, true, "buy")
-        })??,
-        Side::Sell => storage::mutate_sell_orders(context, user, market_id, |list| {
-            remove_order_entry_by_price(list, order_id, price, false, "sell")
-        })??,
+        Side::Buy => storage::remove_order_entry(context, Side::Buy, user, market_id, &|list| {
+            locate_order_entry_by_price(list, order_id, price, true, "buy")
+        })?,
+        Side::Sell => storage::remove_order_entry(context, Side::Sell, user, market_id, &|list| {
+            locate_order_entry_by_price(list, order_id, price, false, "sell")
+        })?,
     };
 
     // Subtract exactly the per-order-floored term this entry contributed — at its FROZEN

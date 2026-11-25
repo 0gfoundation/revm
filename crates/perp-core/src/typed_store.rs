@@ -30,7 +30,7 @@ use std::vec::Vec;
 use crate::codec::{encode, pack_level, LevelBlob};
 use crate::keys;
 use crate::types::{
-    AccountUpdateReason, CrossLegs, Market, MarketHot, Order, OrderEntry, PerpPosition,
+    AccountUpdateReason, CrossLegs, Market, MarketHot, Order, OrderEntry, PerpPosition, Side,
     UserAccount,
 };
 use crate::error::PerpError;
@@ -128,6 +128,37 @@ impl<'a, T> Resident<'a, T> {
 /// [`Resident::Deleted`] instead of falling through to the stale committed store; the block delta
 /// emits empty bytes). `Some` = live value.
 type Slot<T> = Option<Arc<T>>;
+
+// ── Sorted-`Vec<u64>` set helpers (the per-market price indexes) ─────────────────
+// Ascending `Vec<u64>` + `binary_search`: O(log n) search, O(n) memmove of contiguous u64 — the
+// representation `perp_engine::storage` documents (catalog #22 revert: it beats `BTreeSet` at every
+// depth, and an ascending Vec serializes to the same msgpack bytes as the BTreeSet did).
+
+/// Inserts `x` into a sorted (ascending) `Vec` if absent; returns `true` if newly inserted.
+/// O(log n) `binary_search` + O(n) memmove — the sorted-Vec analogue of `BTreeSet::insert`.
+#[inline]
+pub fn sorted_insert(v: &mut Vec<u64>, x: u64) -> bool {
+    match v.binary_search(&x) {
+        Ok(_) => false,
+        Err(i) => {
+            v.insert(i, x);
+            true
+        }
+    }
+}
+
+/// Removes `x` from a sorted `Vec` if present; returns `true` if it was present. O(log n) search +
+/// O(n) memmove.
+#[inline]
+pub fn sorted_remove(v: &mut Vec<u64>, x: u64) -> bool {
+    match v.binary_search(&x) {
+        Ok(i) => {
+            v.remove(i);
+            true
+        }
+        Err(_) => false,
+    }
+}
 
 /// Batch-scoped single-initiator working-set (the "batch single-user working-set" optimization).
 ///
@@ -678,41 +709,6 @@ impl TypedPerpStore {
         self.buy_orders.get(&(user, market_id)).and_then(|s| s.clone())
     }
 
-    /// Mutable access; marks dirty (see [`Self::account_mut`]).
-    #[inline]
-    pub fn buy_orders_mut(&mut self, user: Address, market_id: u64) -> Option<&mut std::collections::VecDeque<OrderEntry>> {
-        if self.batch.as_ref().is_some_and(|b| b.owner == user) {
-            let main = self.buy_orders.get(&(user, market_id));
-            let b = self.batch.as_mut().unwrap();
-            // Clone only when seeding (see [`Self::position_mut`]).
-            if !b.buy.contains_key(&market_id) {
-                if let Some(slot) = main {
-                    b.buy.insert(market_id, slot.clone());
-                }
-            }
-            return match b.buy.get_mut(&market_id) {
-                Some(Some(v)) => {
-                    b.buy_dirty.insert(market_id);
-                    b.write_count += 1;
-                    Some(Arc::make_mut(v))
-                }
-                _ => None,
-            };
-        }
-        match self.buy_orders.get_mut(&(user, market_id)) {
-            Some(Some(v)) => {
-                self.dirty.insert(
-                    keys::user_buy_orders_key(user, market_id),
-                    StoreSlot::BuyOrders(user, market_id),
-                );
-                self.write_count += 1;
-                self.tx_dirty = true;
-                Some(Arc::make_mut(v))
-            }
-            _ => None,
-        }
-    }
-
     /// Inserts/overwrites and marks dirty. NOTE: an EMPTY list is a legitimate stored value
     /// (encodes to msgpack `0x90`, key stays present) — never converted to a delete.
     #[inline]
@@ -782,45 +778,6 @@ impl TypedPerpStore {
         self.sell_orders.get(&(user, market_id)).and_then(|s| s.clone())
     }
 
-    /// Mutable access; marks dirty (see [`Self::account_mut`]).
-    #[inline]
-    pub fn sell_orders_mut(
-        &mut self,
-        user: Address,
-        market_id: u64,
-    ) -> Option<&mut std::collections::VecDeque<OrderEntry>> {
-        if self.batch.as_ref().is_some_and(|b| b.owner == user) {
-            let main = self.sell_orders.get(&(user, market_id));
-            let b = self.batch.as_mut().unwrap();
-            // Clone only when seeding (see [`Self::position_mut`]).
-            if !b.sell.contains_key(&market_id) {
-                if let Some(slot) = main {
-                    b.sell.insert(market_id, slot.clone());
-                }
-            }
-            return match b.sell.get_mut(&market_id) {
-                Some(Some(v)) => {
-                    b.sell_dirty.insert(market_id);
-                    b.write_count += 1;
-                    Some(Arc::make_mut(v))
-                }
-                _ => None,
-            };
-        }
-        match self.sell_orders.get_mut(&(user, market_id)) {
-            Some(Some(v)) => {
-                self.dirty.insert(
-                    keys::user_sell_orders_key(user, market_id),
-                    StoreSlot::SellOrders(user, market_id),
-                );
-                self.write_count += 1;
-                self.tx_dirty = true;
-                Some(Arc::make_mut(v))
-            }
-            _ => None,
-        }
-    }
-
     /// Inserts/overwrites and marks dirty (empty list stays a stored `0x90`, see buy side).
     #[inline]
     pub fn set_sell_orders(&mut self, user: Address, market_id: u64, value: std::collections::VecDeque<OrderEntry>) {
@@ -854,6 +811,152 @@ impl TypedPerpStore {
             }
         }
         self.sell_orders.entry((user, market_id)).or_insert(value);
+    }
+
+    // ── Order-list ops (op-specific mutators) ───────────────────────────────────
+    // A per-(user, market, side) `OrderEntry` list (≤ 200 entries) is edited ONLY through these ops
+    // (or replaced whole by `set_*_orders`), never through a raw `&mut VecDeque`: each op names its
+    // exact edit — insert at, remove at — so an undo can record the inverse of the edit instead of
+    // a snapshot of the list. They do exactly what the former `buy_orders_mut`/`sell_orders_mut`
+    // plus a closure did:
+    //
+    // * the batch working-set's owner is routed to the ws (seeded from main only while the ws slot
+    //   is untouched and main is resident; ws dirty flag + ws write count), everyone else to a LIVE
+    //   resident main list (dirty mark + write count);
+    // * the mark and the count land BEFORE the edit, so a failed locate still leaves the key marked
+    //   (+1 write) — the side effect the `[INVARIANT] … not found during cancel` path has always had;
+    // * `None` = the list is not live-resident (miss, tombstone, cold-absent): nothing is marked
+    //   and the caller takes the load → edit → `set_*_orders` path.
+
+    /// Key + slot of `user`'s `side` order list in `market_id`.
+    #[inline]
+    fn orders_key(side: Side, user: Address, market_id: u64) -> (B256, StoreSlot) {
+        match side {
+            Side::Buy => (
+                keys::user_buy_orders_key(user, market_id),
+                StoreSlot::BuyOrders(user, market_id),
+            ),
+            Side::Sell => (
+                keys::user_sell_orders_key(user, market_id),
+                StoreSlot::SellOrders(user, market_id),
+            ),
+        }
+    }
+
+    /// The batch working-set half: the owner's live ws list, seeded from main only when the ws slot
+    /// is untouched and main is RESIDENT (a resident tombstone seeds a tombstone; an absent main
+    /// leaves the ws non-resident so a later read still Misses to the cold path). Bumps the ws
+    /// dirty flag + write count iff the list is live. Clones (an Arc bump) only when seeding.
+    #[inline]
+    fn ws_orders_mut(
+        &mut self,
+        side: Side,
+        user: Address,
+        market_id: u64,
+    ) -> Option<&mut std::collections::VecDeque<OrderEntry>> {
+        let main = match side {
+            Side::Buy => self.buy_orders.get(&(user, market_id)),
+            Side::Sell => self.sell_orders.get(&(user, market_id)),
+        };
+        let b = self.batch.as_mut()?;
+        let (lists, dirty) = match side {
+            Side::Buy => (&mut b.buy, &mut b.buy_dirty),
+            Side::Sell => (&mut b.sell, &mut b.sell_dirty),
+        };
+        if !lists.contains_key(&market_id) {
+            if let Some(slot) = main {
+                lists.insert(market_id, slot.clone());
+            }
+        }
+        match lists.get_mut(&market_id) {
+            Some(Some(v)) => {
+                dirty.insert(market_id);
+                b.write_count += 1;
+                Some(Arc::make_mut(v))
+            }
+            _ => None,
+        }
+    }
+
+    /// The main-store half: the LIVE resident list (`Some(Some)`), with its dirty mark + write
+    /// count. CoW: clones iff the Arc is shared (first write after a cold fill), in place after.
+    #[inline]
+    fn main_orders_mut(
+        &mut self,
+        side: Side,
+        user: Address,
+        market_id: u64,
+    ) -> Option<&mut std::collections::VecDeque<OrderEntry>> {
+        let map = match side {
+            Side::Buy => &mut self.buy_orders,
+            Side::Sell => &mut self.sell_orders,
+        };
+        match map.get_mut(&(user, market_id)) {
+            Some(Some(v)) => {
+                // Inlined `mark` (disjoint-field borrows: `v` holds the order-list map).
+                let (key, slot) = Self::orders_key(side, user, market_id);
+                self.dirty.insert(key, slot);
+                self.write_count += 1;
+                self.tx_dirty = true;
+                Some(Arc::make_mut(v))
+            }
+            _ => None,
+        }
+    }
+
+    /// The live list an order-list op edits: the ws for the batch owner, else main.
+    #[inline]
+    fn orders_live_mut(
+        &mut self,
+        side: Side,
+        user: Address,
+        market_id: u64,
+    ) -> Option<&mut std::collections::VecDeque<OrderEntry>> {
+        if self.batch.as_ref().is_some_and(|b| b.owner == user) {
+            self.ws_orders_mut(side, user, market_id)
+        } else {
+            self.main_orders_mut(side, user, market_id)
+        }
+    }
+
+    /// Inserts `entry` into `user`'s live `side` list in `market_id` at `locate(&list)` (marks the
+    /// key — see the section notes). Returns `Some(was_active)` (the list held an entry before), or
+    /// `None` when the list is not live-resident: nothing is marked, and the caller inserts on the
+    /// load → `set_*_orders` path instead.
+    #[inline]
+    pub fn orders_insert(
+        &mut self,
+        side: Side,
+        user: Address,
+        market_id: u64,
+        locate: &impl Fn(&std::collections::VecDeque<OrderEntry>) -> usize,
+        entry: OrderEntry,
+    ) -> Option<bool> {
+        let list = self.orders_live_mut(side, user, market_id)?;
+        let was_active = !list.is_empty();
+        let at = locate(list);
+        list.insert(at, entry);
+        Some(was_active)
+    }
+
+    /// Removes the entry at `locate(&list)` from `user`'s live `side` list in `market_id` (marks the
+    /// key BEFORE locating — a failed locate leaves the list untouched but the key marked, +1
+    /// write, exactly the old fast path). Returns `Some((was_active, removed, now_active))`, where
+    /// `removed` is the entry or `locate`'s error; `None` when the list is not live-resident
+    /// (nothing marked: the caller takes the load → `set_*_orders` path).
+    #[inline]
+    pub fn orders_remove<E>(
+        &mut self,
+        side: Side,
+        user: Address,
+        market_id: u64,
+        locate: &impl Fn(&std::collections::VecDeque<OrderEntry>) -> Result<usize, E>,
+    ) -> Option<(bool, Result<OrderEntry, E>, bool)> {
+        let list = self.orders_live_mut(side, user, market_id)?;
+        let was_active = !list.is_empty();
+        let removed = locate(list)
+            .map(|at| list.remove(at).expect("a located order-list index is in bounds"));
+        Some((was_active, removed, !list.is_empty()))
     }
 
     // ── per-order records (delete-on-terminal) ──────────────────────────────
@@ -925,40 +1028,6 @@ impl TypedPerpStore {
         self.bid_prices.entry(market_id).or_insert(value);
     }
 
-    /// `&mut` to the resident index (materialize empty if deleted/absent), AUTO-marking dirty —
-    /// for the UNCONDITIONAL mutate (remove_*_price / mutate_bid_prices, which always write).
-    #[inline]
-    pub fn bid_prices_mut(&mut self, market_id: u64) -> &mut Vec<u64> {
-        self.dirty
-            .insert(keys::bid_prices_key(market_id), StoreSlot::BidPrices(market_id));
-        self.write_count += 1;
-        self.tx_dirty = true;
-        Arc::make_mut(
-            self.bid_prices
-                .entry(market_id)
-                .or_insert_with(|| Some(Arc::new(Vec::new())))
-                .get_or_insert_with(|| Arc::new(Vec::new())),
-        )
-    }
-
-    /// `&mut` to the resident index WITHOUT marking — the caller marks (via [`Self::mark_bid_prices`])
-    /// only if it actually changed, preserving `insert_*_price`'s conditional-write delta semantics.
-    #[inline]
-    pub fn bid_prices_mut_nomark(&mut self, market_id: u64) -> &mut Vec<u64> {
-        Arc::make_mut(
-            self.bid_prices
-                .entry(market_id)
-                .or_insert_with(|| Some(Arc::new(Vec::new())))
-                .get_or_insert_with(|| Arc::new(Vec::new())),
-        )
-    }
-
-    /// Marks the bid-price index dirty (delta membership). Pair with [`Self::bid_prices_mut_nomark`].
-    #[inline]
-    pub fn mark_bid_prices(&mut self, market_id: u64) {
-        self.mark(keys::bid_prices_key(market_id), StoreSlot::BidPrices(market_id));
-    }
-
     /// Three-state read of the ask price index (see [`Resident`]).
     #[inline]
     pub fn ask_prices(&self, market_id: u64) -> Resident<'_, Vec<u64>> {
@@ -988,36 +1057,65 @@ impl TypedPerpStore {
         self.ask_prices.entry(market_id).or_insert(value);
     }
 
-    /// `&mut` to the resident index, AUTO-marking dirty (unconditional mutate). See bid side.
+    // ── Price-index ops (op-specific mutators) ──────────────────────────────────
+    // A price index (up to ~20k levels) is edited ONLY through these two ops (or replaced whole by
+    // `set_*_prices`): each names its exact edit, so an undo can record the inverse instead of a
+    // snapshot of the index. The caller has made the index resident first (cold fill).
+
+    /// Key + slot of the `side` price index of `market_id`.
     #[inline]
-    pub fn ask_prices_mut(&mut self, market_id: u64) -> &mut Vec<u64> {
-        self.dirty
-            .insert(keys::ask_prices_key(market_id), StoreSlot::AskPrices(market_id));
-        self.write_count += 1;
-        self.tx_dirty = true;
-        Arc::make_mut(
-            self.ask_prices
-                .entry(market_id)
-                .or_insert_with(|| Some(Arc::new(Vec::new())))
-                .get_or_insert_with(|| Arc::new(Vec::new())),
-        )
+    fn prices_key(side: Side, market_id: u64) -> (B256, StoreSlot) {
+        match side {
+            Side::Buy => (keys::bid_prices_key(market_id), StoreSlot::BidPrices(market_id)),
+            Side::Sell => (keys::ask_prices_key(market_id), StoreSlot::AskPrices(market_id)),
+        }
     }
 
-    /// `&mut` WITHOUT marking (caller marks conditionally). See bid side.
+    /// Inserts `price` into the `side` index of `market_id`; returns whether it was newly inserted.
+    ///
+    /// A CONDITIONAL write: only a real insert marks the key (+1 write) — an index that already
+    /// holds the price is binary-searched BEFORE any `Arc::make_mut`, so a no-op insert mutates,
+    /// clones and marks nothing (a shared index is not copied for nothing). A tombstone /
+    /// cold-absent slot materializes as an empty index, which always takes the insert.
     #[inline]
-    pub fn ask_prices_mut_nomark(&mut self, market_id: u64) -> &mut Vec<u64> {
-        Arc::make_mut(
-            self.ask_prices
-                .entry(market_id)
-                .or_insert_with(|| Some(Arc::new(Vec::new())))
-                .get_or_insert_with(|| Arc::new(Vec::new())),
-        )
+    pub fn prices_insert(&mut self, side: Side, market_id: u64, price: u64) -> bool {
+        let map = match side {
+            Side::Buy => &mut self.bid_prices,
+            Side::Sell => &mut self.ask_prices,
+        };
+        let slot = map.entry(market_id).or_insert_with(|| Some(Arc::new(Vec::new())));
+        let at = match slot.as_deref().map(|v| v.binary_search(&price)) {
+            Some(Ok(_)) => return false,
+            Some(Err(at)) => at,
+            None => 0,
+        };
+        Arc::make_mut(slot.get_or_insert_with(|| Arc::new(Vec::new()))).insert(at, price);
+        let (key, slot) = Self::prices_key(side, market_id);
+        self.mark(key, slot);
+        true
     }
 
-    /// Marks the ask-price index dirty. Pair with [`Self::ask_prices_mut_nomark`].
+    /// Removes `price` from the `side` index of `market_id`; returns whether it was present.
+    ///
+    /// An UNCONDITIONAL write, like the load → remove → save it replaced: the key is marked (+1
+    /// write) even when the price is absent, a tombstone / cold-absent slot materializes as an empty
+    /// index, and a shared index is lifted (copy-on-write).
     #[inline]
-    pub fn mark_ask_prices(&mut self, market_id: u64) {
-        self.mark(keys::ask_prices_key(market_id), StoreSlot::AskPrices(market_id));
+    pub fn prices_remove(&mut self, side: Side, market_id: u64, price: u64) -> bool {
+        let (key, slot) = Self::prices_key(side, market_id);
+        self.mark(key, slot);
+        let map = match side {
+            Side::Buy => &mut self.bid_prices,
+            Side::Sell => &mut self.ask_prices,
+        };
+        sorted_remove(
+            Arc::make_mut(
+                map.entry(market_id)
+                    .or_insert_with(|| Some(Arc::new(Vec::new())))
+                    .get_or_insert_with(|| Arc::new(Vec::new())),
+            ),
+            price,
+        )
     }
 
     // ── per-(market, price) level FIFO blobs (bidl / askl), RAW pack_level codec ──
@@ -1060,22 +1158,6 @@ impl TypedPerpStore {
         self.bid_levels.entry((market_id, price)).or_insert(value);
     }
 
-    /// `&mut` to the resident blob (materialize empty default if deleted/absent), AUTO-marking dirty
-    /// — for the in-place mutators (push / decr). CoW: clone iff shared.
-    #[inline]
-    pub fn bid_level_mut(&mut self, market_id: u64, price: u64) -> &mut LevelBlob {
-        self.dirty
-            .insert(keys::bid_level_key(market_id, price), StoreSlot::BidLevel(market_id, price));
-        self.write_count += 1;
-        self.tx_dirty = true;
-        Arc::make_mut(
-            self.bid_levels
-                .entry((market_id, price))
-                .or_insert_with(|| Some(Arc::new(LevelBlob::default())))
-                .get_or_insert_with(|| Arc::new(LevelBlob::default())),
-        )
-    }
-
     /// Resident ask level blob (`None` = not resident). See bid side.
     #[inline]
     pub fn ask_level(&self, market_id: u64, price: u64) -> Option<&LevelBlob> {
@@ -1109,19 +1191,59 @@ impl TypedPerpStore {
         self.ask_levels.entry((market_id, price)).or_insert(value);
     }
 
-    /// `&mut` (materialize empty default), AUTO-marking dirty. See bid side.
+    // ── Level ops (op-specific mutators) ────────────────────────────────────────
+    // A level FIFO (thousands of ids at a deep level) is edited ONLY through these two ops (or
+    // replaced whole by `set_*_level`): each names its exact edit, so an undo can record the inverse
+    // (count + FIFO length) instead of a snapshot of the ids. Both are one UNCONDITIONAL write: the
+    // key is marked (+1 write), a tombstone / cold-absent slot materializes as the empty default
+    // blob, and a shared blob is lifted (copy-on-write). The caller has made the level resident
+    // first (cold fill).
+
+    /// The `side` level blob at (`market_id`, `price`), marked dirty and materialized.
     #[inline]
-    pub fn ask_level_mut(&mut self, market_id: u64, price: u64) -> &mut LevelBlob {
-        self.dirty
-            .insert(keys::ask_level_key(market_id, price), StoreSlot::AskLevel(market_id, price));
+    fn level_mut(&mut self, side: Side, market_id: u64, price: u64) -> &mut LevelBlob {
+        let (key, slot, map) = match side {
+            Side::Buy => (
+                keys::bid_level_key(market_id, price),
+                StoreSlot::BidLevel(market_id, price),
+                &mut self.bid_levels,
+            ),
+            Side::Sell => (
+                keys::ask_level_key(market_id, price),
+                StoreSlot::AskLevel(market_id, price),
+                &mut self.ask_levels,
+            ),
+        };
+        // Inlined `mark` (disjoint-field borrows: `map` holds the level map).
+        self.dirty.insert(key, slot);
         self.write_count += 1;
         self.tx_dirty = true;
         Arc::make_mut(
-            self.ask_levels
-                .entry((market_id, price))
+            map.entry((market_id, price))
                 .or_insert_with(|| Some(Arc::new(LevelBlob::default())))
                 .get_or_insert_with(|| Arc::new(LevelBlob::default())),
         )
+    }
+
+    /// Rests `order_id` at the `side` level (`market_id`, `price`): pushes it onto the FIFO and
+    /// bumps the live count, in one write.
+    #[inline]
+    pub fn level_push(&mut self, side: Side, market_id: u64, price: u64, order_id: [u8; 32]) {
+        let b = self.level_mut(side, market_id, price);
+        b.ids.push(order_id);
+        b.count += 1;
+    }
+
+    /// Lowers the `side` level's live count by `n` (saturating at 0) and returns the new count. At
+    /// 0 the level is EMPTY: its FIFO ids are cleared so the blob packs to empty bytes (the delete).
+    #[inline]
+    pub fn level_decr(&mut self, side: Side, market_id: u64, price: u64, n: u64) -> u64 {
+        let b = self.level_mut(side, market_id, price);
+        b.count = b.count.saturating_sub(n);
+        if b.count == 0 {
+            b.ids.clear();
+        }
+        b.count
     }
 
     // ── per-user market index (umkt), sorted Vec<u64> ───────────────────────
@@ -1908,5 +2030,162 @@ mod tests {
         let delta = store.take_delta().unwrap();
         assert_eq!(delta.len(), 1, "same key written twice → one delta entry");
         assert_eq!(delta[0].1, encode(&a2).unwrap(), "last write wins");
+    }
+
+    // ── Op-specific mutators: the side effects of the `&mut` accessors they replaced ─────────────
+
+    fn entry(price: u64, tag: u8) -> OrderEntry {
+        OrderEntry {
+            order_id: [tag; 32],
+            price,
+            amount: 1,
+            maker_fee_ppm: 0,
+            assuming_price: price,
+            reduce_only: false,
+            stp: Default::default(),
+        }
+    }
+
+    fn writes(s: &TypedPerpStore) -> u64 {
+        PerpStore::write_count(s)
+    }
+
+    fn buy_slot(p: u64) -> impl Fn(&std::collections::VecDeque<OrderEntry>) -> usize {
+        move |l| l.partition_point(|e| e.price >= p)
+    }
+
+    fn sell_slot(p: u64) -> impl Fn(&std::collections::VecDeque<OrderEntry>) -> usize {
+        move |l| l.partition_point(|e| e.price <= p)
+    }
+
+    fn find(tag: u8) -> impl Fn(&std::collections::VecDeque<OrderEntry>) -> Result<usize, &'static str> {
+        move |l| l.iter().position(|e| e.order_id == [tag; 32]).ok_or("missing")
+    }
+
+    /// prices_insert is a CONDITIONAL write: a present price is a no-op that neither counts, marks
+    /// nor copies a shared index. prices_remove is UNCONDITIONAL: +1 and marked even when absent.
+    #[test]
+    fn price_ops_count_like_the_accessors_they_replaced() {
+        let mut s = TypedPerpStore::default();
+        s.fill_bid_prices(1, None); // cold-absent: materializes empty, so the insert is real
+        assert!(s.prices_insert(Side::Buy, 1, 30));
+        assert!(s.prices_insert(Side::Buy, 1, 10));
+        assert!(s.prices_insert(Side::Buy, 1, 20));
+        assert_eq!(s.bid_prices(1).hit().unwrap(), &vec![10, 20, 30]);
+        assert_eq!(writes(&s), 3);
+        s.take_delta().unwrap();
+
+        let held = s.bid_prices_arc(1).unwrap(); // a reader holds the index
+        assert!(!s.prices_insert(Side::Buy, 1, 20));
+        assert_eq!(writes(&s), 3, "an insert of a present price is not a write");
+        assert_eq!(s.dirty_len(), 0, "… marks nothing");
+        assert!(
+            Arc::ptr_eq(&held, &s.bid_prices_arc(1).unwrap()),
+            "… and does not copy the shared index"
+        );
+
+        assert!(!s.prices_remove(Side::Buy, 1, 15));
+        assert_eq!((writes(&s), s.dirty_len()), (4, 1), "an absent remove still writes");
+        assert!(s.prices_remove(Side::Buy, 1, 20));
+        assert_eq!(s.bid_prices(1).hit().unwrap(), &vec![10, 30]);
+        assert_eq!(held.as_slice(), &[10, 20, 30], "the shared index was lifted, not edited");
+        // Never-resident ask index: the remove materializes it empty (stored `0x90`, not a delete).
+        assert!(!s.prices_remove(Side::Sell, 1, 5));
+        assert_eq!(s.ask_prices(1).hit().unwrap(), &Vec::<u64>::new());
+        assert_eq!(writes(&s), 6);
+        let delta = s.take_delta().unwrap();
+        assert_eq!(delta.len(), 2);
+        assert!(delta.contains(&(keys::ask_prices_key(1), encode(&Vec::<u64>::new()).unwrap())));
+    }
+
+    /// One write per level op; a decr keeps the lazy queue's ids until the count reaches 0, which
+    /// clears the FIFO so the blob packs to the delete.
+    #[test]
+    fn level_ops_are_one_write_each_and_an_empty_level_is_a_delete() {
+        let mut s = TypedPerpStore::default();
+        s.fill_ask_level(1, 100, None);
+        s.level_push(Side::Sell, 1, 100, [1; 32]);
+        s.level_push(Side::Sell, 1, 100, [2; 32]);
+        let b = s.ask_level(1, 100).unwrap();
+        assert_eq!((b.count, b.ids.len()), (2, 2));
+        assert_eq!(s.level_decr(Side::Sell, 1, 100, 1), 1);
+        assert_eq!(s.ask_level(1, 100).unwrap().ids.len(), 2, "lazy queue: ids stay");
+        assert_eq!(s.level_decr(Side::Sell, 1, 100, 5), 0, "saturates at 0");
+        assert!(s.ask_level(1, 100).unwrap().ids.is_empty(), "an empty level drops its FIFO");
+        assert_eq!(writes(&s), 4);
+        assert_eq!(s.take_delta().unwrap(), vec![(keys::ask_level_key(1, 100), Vec::new())]);
+        // A never-resident bid level materializes the default blob.
+        s.level_push(Side::Buy, 1, 99, [3; 32]);
+        assert_eq!(s.bid_level(1, 99).unwrap().count, 1);
+        assert_eq!(writes(&s), 5);
+    }
+
+    /// The order-list ops mark BEFORE the edit (a failed locate still writes) and return `None`,
+    /// marking nothing, for a list that is not live-resident.
+    #[test]
+    fn order_list_ops_mark_before_the_edit_and_skip_non_live_lists() {
+        let mut s = TypedPerpStore::default();
+        let u = addr(0x44);
+        assert_eq!(s.orders_insert(Side::Buy, u, 1, &buy_slot(10), entry(10, 1)), None, "miss");
+        s.fill_buy_orders(u, 1, None);
+        assert_eq!(s.orders_insert(Side::Buy, u, 1, &buy_slot(10), entry(10, 1)), None, "absent");
+        assert!(s.orders_remove(Side::Buy, u, 1, &find(1)).is_none());
+        assert_eq!((writes(&s), s.dirty_len()), (0, 0));
+
+        s.set_buy_orders(u, 1, Default::default());
+        assert_eq!(s.orders_insert(Side::Buy, u, 1, &buy_slot(10), entry(10, 1)), Some(false));
+        assert_eq!(s.orders_insert(Side::Buy, u, 1, &buy_slot(30), entry(30, 2)), Some(true));
+        assert_eq!(s.orders_insert(Side::Buy, u, 1, &buy_slot(20), entry(20, 3)), Some(true));
+        let prices: Vec<u64> = s.buy_orders(u, 1).hit().unwrap().iter().map(|e| e.price).collect();
+        assert_eq!(prices, vec![30, 20, 10], "buys DESC");
+        assert_eq!(writes(&s), 4);
+
+        let (was, removed, now) = s.orders_remove(Side::Buy, u, 1, &find(3)).unwrap();
+        assert_eq!((was, removed.unwrap().price, now), (true, 20, true));
+        assert_eq!(writes(&s), 5);
+        s.take_delta().unwrap();
+        let (_, removed, _) = s.orders_remove(Side::Buy, u, 1, &find(9)).unwrap();
+        assert!(matches!(removed, Err("missing")));
+        assert_eq!((writes(&s), s.dirty_len()), (6, 1), "a failed locate still writes the key");
+        assert_eq!(s.buy_orders(u, 1).hit().unwrap().len(), 2, "… and leaves the list as it was");
+
+        s.orders_remove(Side::Buy, u, 1, &find(1)).unwrap().1.unwrap();
+        let (was, _, now) = s.orders_remove(Side::Buy, u, 1, &find(2)).unwrap();
+        assert_eq!((was, now), (true, false), "the last entry leaves the list inactive");
+        assert_eq!(
+            s.take_delta().unwrap(),
+            vec![(keys::user_buy_orders_key(u, 1), encode(&std::collections::VecDeque::<OrderEntry>::new()).unwrap())],
+            "an emptied list stays a stored empty list"
+        );
+    }
+
+    /// Inside a batch the owner's list ops go to the working set (ws count, no main mark), seeded
+    /// from main only while untouched — a main tombstone seeds a tombstone — and everyone else's go
+    /// to main.
+    #[test]
+    fn order_list_ops_route_the_batch_owner_to_the_working_set() {
+        let mut s = TypedPerpStore::default();
+        let (owner, other) = (addr(0x55), addr(0x66));
+        s.set_sell_orders(owner, 1, [entry(10, 1)].into());
+        s.set_sell_orders(other, 1, [entry(10, 2)].into());
+        s.fill_sell_orders(owner, 2, None);
+        s.take_delta().unwrap();
+        s.begin_batch(owner);
+
+        assert_eq!(s.orders_insert(Side::Sell, owner, 1, &sell_slot(20), entry(20, 3)), Some(true));
+        assert_eq!((writes(&s), s.dirty_len()), (3, 0), "a ws write counts but marks nothing in main");
+        assert_eq!(s.sell_orders_arc(owner, 1).unwrap().len(), 2, "reads see the ws");
+        assert_eq!(s.orders_insert(Side::Sell, owner, 2, &sell_slot(20), entry(20, 4)), None);
+        assert_eq!(s.sell_orders(owner, 2), Resident::Deleted, "the main tombstone was seeded");
+        assert_eq!(writes(&s), 3);
+
+        assert_eq!(s.orders_insert(Side::Sell, other, 1, &sell_slot(20), entry(20, 5)), Some(true));
+        assert_eq!((writes(&s), s.dirty_len()), (4, 1), "a non-owner goes to main");
+
+        s.flush_batch();
+        let delta = s.take_delta().unwrap();
+        assert_eq!(delta.len(), 2, "the owner's list (flushed) and the other's");
+        let owner_list: std::collections::VecDeque<OrderEntry> = [entry(10, 1), entry(20, 3)].into();
+        assert!(delta.contains(&(keys::user_sell_orders_key(owner, 1), encode(&owner_list).unwrap())));
     }
 }

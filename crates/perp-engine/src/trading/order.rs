@@ -849,15 +849,27 @@ pub(super) fn remove_order_entry_by_price(
     buy_side: bool,
     side_label: &str,
 ) -> Result<OrderEntry, PerpError> {
-    let idx = find_entry_by_price_id(entries, order_id, price, buy_side).ok_or_else(|| {
+    let idx = locate_order_entry_by_price(entries, order_id, price, buy_side, side_label)?;
+    Ok(entries
+        .remove(idx)
+        .expect("index from find_entry_by_price_id is in bounds"))
+}
+
+/// The index [`remove_order_entry_by_price`] removes at — [`find_entry_by_price_id`], or the
+/// `[INVARIANT]` not-found error — for the in-place `storage::remove_order_entry` op.
+pub(super) fn locate_order_entry_by_price(
+    entries: &std::collections::VecDeque<OrderEntry>,
+    order_id: &[u8; 32],
+    price: u64,
+    buy_side: bool,
+    side_label: &str,
+) -> Result<usize, PerpError> {
+    find_entry_by_price_id(entries, order_id, price, buy_side).ok_or_else(|| {
         perp_invariant_err(format!(
             "{side_label} entry for order {:?} not found during cancel",
             order_id
         ))
-    })?;
-    Ok(entries
-        .remove(idx)
-        .expect("index from find_entry_by_price_id is in bounds"))
+    })
 }
 
 /// A **rough, conservative, pre-walk** filter that refuses limit orders which cannot POSSIBLY be
