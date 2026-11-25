@@ -8,6 +8,10 @@
 //! * **probe C** — `depositInsuranceFund` refused "balance overflow" AFTER the admin wallet's debit
 //!   was written.
 //!
+//! And **probe D**, its mirror: `withdrawInsuranceFund` wrote the fund's debit BEFORE the admin
+//! wallet's capped credit could refuse — reachable once the uncapped fee sink takes the admin wallet
+//! near or past `i64::MAX`.
+//!
 //! Each checks the value it moves is conserved, to the unit, and that `getInsuranceFund` (`uint128`)
 //! and `InsuranceFundChanged.newBalance` (`uint128`) report the exact balance.
 
@@ -114,4 +118,74 @@ fn probe_c_deposit_and_withdraw_move_a_fund_past_u64_exactly() {
     assert_eq!(fund_rows(&logs), [(-i64::try_from(AMOUNT).unwrap(), if0)]);
     assert_eq!(storage::load_account(&mut ctx, ADMIN).unwrap().perp_wallet_balance, 1_000_000);
     assert_eq!(total(&mut ctx), before, "the withdrawal conserves wallet + fund");
+}
+
+/// **Probe D.** `withdrawInsuranceFund` to an admin wallet the credit would take past `i64::MAX` —
+/// the ceiling `credit_perp` keeps on user money-in, reachable for the admin because the fee sink
+/// credits the fee recipient uncapped — is refused BEFORE any write. It used to write the fund's
+/// debit first and refuse the credit after it, so under commit-only the fund lost `amount` with no
+/// matching credit on a reverted call. Now the fund, the wallet, the write counter and the log are
+/// all as they were; one unit less fits and lands exactly.
+#[test]
+fn probe_d_a_withdrawal_the_admin_wallet_cannot_take_writes_nothing() {
+    const AMOUNT: u64 = 400_000;
+    for wallet in [
+        i128::from(i64::MAX) - i128::from(AMOUNT) + 1,
+        i128::from(i64::MAX),
+        i128::from(i64::MAX) + 1_000,
+    ] {
+        let mut ctx = make_ctx();
+        setup_market(&mut ctx);
+        storage::save_account(
+            &mut ctx,
+            ADMIN,
+            UserAccount { perp_wallet_balance: wallet, ..UserAccount::default() },
+            AccountUpdateReason::Adjustment,
+        )
+        .unwrap();
+        let if0 = u128::from(u64::MAX) + 5;
+        storage::save_insurance_fund(&mut ctx, if0).unwrap();
+        let _ = JournalTr::take_logs(ctx.journal_mut());
+        let writes = ctx.perp_write_count();
+
+        let err = run_withdraw_insurance_fund(
+            &withdrawInsuranceFundCall { amount: AMOUNT }.abi_encode(),
+            ADMIN,
+            &mut ctx,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("perp wallet: balance overflow"), "W {wallet}: {err}");
+        assert_eq!(ctx.perp_write_count(), writes, "W {wallet}: the refused call wrote");
+        assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), if0, "W {wallet}: the fund");
+        assert_eq!(
+            storage::load_account(&mut ctx, ADMIN).unwrap().perp_wallet_balance,
+            wallet,
+            "W {wallet}: the admin wallet"
+        );
+        assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty(), "W {wallet}: no event");
+    }
+
+    // At the brim exactly, the credit fits: fund and wallet move together, to the unit.
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    let wallet = i128::from(i64::MAX) - i128::from(AMOUNT);
+    storage::save_account(
+        &mut ctx,
+        ADMIN,
+        UserAccount { perp_wallet_balance: wallet, ..UserAccount::default() },
+        AccountUpdateReason::Adjustment,
+    )
+    .unwrap();
+    storage::save_insurance_fund(&mut ctx, u128::from(AMOUNT)).unwrap();
+    run_withdraw_insurance_fund(
+        &withdrawInsuranceFundCall { amount: AMOUNT }.abi_encode(),
+        ADMIN,
+        &mut ctx,
+    )
+    .unwrap();
+    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), 0);
+    assert_eq!(
+        storage::load_account(&mut ctx, ADMIN).unwrap().perp_wallet_balance,
+        i128::from(i64::MAX)
+    );
 }

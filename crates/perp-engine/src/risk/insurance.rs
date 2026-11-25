@@ -77,10 +77,13 @@ pub fn run_withdraw_insurance_fund<H: PerpHost>(
         ));
     }
     let new_balance = balance - amount;
-    storage::save_insurance_fund(context, new_balance)?;
-
+    // The admin wallet's credit is validated on the copy BEFORE the fund write: `credit_perp`
+    // refuses a wallet the credit would take past `i64::MAX`, and the fee sink credits the admin
+    // (fee recipient) uncapped, so that refusal is reachable. It used to come after the fund write,
+    // which under commit-only kept the fund's debit with no matching credit on the reverted call.
     let mut account = storage::load_account(context, caller)?;
     account.credit_perp(args.amount)?;
+    storage::save_insurance_fund(context, new_balance)?;
     // `InsuranceClear` — see `depositInsuranceFund`.
     storage::save_account(context, caller, account, AccountUpdateReason::InsuranceClear)?;
 
