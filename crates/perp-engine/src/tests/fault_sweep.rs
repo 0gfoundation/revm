@@ -1,0 +1,905 @@
+//! **Fault sweeps**: the undo backstop under a failpoint after EVERY perp write of every call of
+//! the pinned scenarios (`crate::fault`, the test-only `fault-inject` feature).
+//!
+//! The scenarios' own choke points — the isolated golden's `dex_call` / `dex_call_expect_revert`,
+//! the cross golden's `run` / `refused`, the fixture exporter's `Recorder::send` — call
+//! [`maybe_sweep`] before their real call. While a sweep is active on the thread ([`Sweeping`]),
+//! that sweeps the call on COPIES of the host, at a fresh transaction boundary: for each kind
+//! (`Reject`, `Fatal`) and `k = 1, 2, …`, the `k`-th hooked write of a trial copy fails, until
+//! `k` is past the call's last write. The real call then runs un-armed on the real host, so each
+//! scenario still ends at its pinned values — which every sweep test asserts.
+//!
+//! What a trial must give, against the copy's state before the call ([`Print`]: the block's net
+//! perp delta on both tiers, the ERC-20 balances, the logs, the batch working set, the depth):
+//!
+//! * **`Reject`** → `Ok(reverted)`, and the state exactly as before — except that a SIGNED call may
+//!   keep its replay burn (`seen` / `snbk` keys: sticky writes). The transaction then continues
+//!   identically: the same call, un-armed, gives exactly the un-armed reference's output, logs and
+//!   state — or, once the signature is burned, reverts as a duplicate.
+//! * **`Fatal`** → `Err(Fatal)` (never swallowed), and after the handler's `discard_tx` the state
+//!   is EXACTLY as before, burn included; the call then re-runs exactly like the reference.
+//! * **Absorbed** (`Ok`, not reverted, after an injected `Reject`) is accepted only where the
+//!   contract absorbs a reject by design, each listed in [`Absorbed`]: a batch's per-item reject
+//!   / abort-forward (unchanged by T3) and the signed calls' best-effort seen-bucket GC. Anything
+//!   else fails the sweep.
+//! * **Panics** only the known liquidation-sweep `panic!`s (`"liquidation sweep:"`, T4), counted.
+//!
+//! Size: the two golden scenarios (and their fixture replays) sweep every call; the other fixture
+//! scenarios every `PERP_FAULT_SWEEP_STRIDE`-th (default 7). The `#[ignore]`d `full::*` tests
+//! sweep every call of those too, under `PERP_FAULT_SWEEP_FULL=1` (release CI).
+//!
+//! Run: `cargo test -p perp-engine --lib --features fault-inject fault_sweep`. The oracle-tick
+//! trigger sweep lives with its fixture (`risk::tests::algo::algo_trigger_rejected`).
+
+use std::cell::{Cell, RefCell};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+use alloy_sol_types::{SolCall, SolError};
+use context::{BlockEnv, CfgEnv, Context, ContextTr, Journal, JournalTr, TxEnv};
+use database::InMemoryDB;
+use primitives::{Address, Log, B256, U256};
+
+use crate::{
+    fault::{self, FaultKind},
+    host::{InMemoryHost, PerpHost},
+    interface::IPerpDex,
+    run_perp_dex_call, PerpError, PerpOutput, USDC_ADDRESS,
+};
+
+/// The concrete revm context the golden scenarios run on.
+pub(crate) type TestCtx = Context<BlockEnv, TxEnv, CfgEnv, InMemoryDB, Journal<InMemoryDB>, ()>;
+
+// ── What a failed call must leave untouched ──────────────────────────────────────────────────
+
+/// A host's observable state at a transaction boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Print {
+    /// The block's net perp delta so far (both tiers), sorted by key.
+    delta: Vec<(B256, Vec<u8>)>,
+    /// The external ERC-20 balances, sorted: the journal's USDC slots that differ from the
+    /// database, the standalone host's whole balance map.
+    erc20: Vec<(B256, U256)>,
+    /// Logs of the current transaction (the journal clears them at its tx boundary; the standalone
+    /// host keeps a block-long stream, which only ever grows or is truncated).
+    logs: usize,
+    /// A batch working set is attached.
+    attached: bool,
+    /// The journal depth.
+    depth: usize,
+}
+
+impl Print {
+    /// The keys whose bytes differ between the two deltas (present in either).
+    fn delta_diff(&self, other: &Print) -> Vec<B256> {
+        let a: std::collections::BTreeMap<_, _> = self.delta.iter().cloned().collect();
+        let b: std::collections::BTreeMap<_, _> = other.delta.iter().cloned().collect();
+        let mut keys: Vec<B256> = a.keys().chain(b.keys()).copied().collect();
+        keys.sort();
+        keys.dedup();
+        keys.retain(|k| a.get(k) != b.get(k));
+        keys
+    }
+
+    /// Equal except in the signed-call replay guard's keys (`seen` / `snbk`) — the sticky writes.
+    fn eq_but_replay_guard(&self, other: &Print) -> bool {
+        self.erc20 == other.erc20
+            && self.logs == other.logs
+            && self.attached == other.attached
+            && self.depth == other.depth
+            && self.delta_diff(other).iter().all(is_replay_guard_key)
+    }
+}
+
+/// A key of the signed-call replay guard: a seen-signature marker or a seen bucket.
+fn is_replay_guard_key(k: &B256) -> bool {
+    matches!(&k.0[..4], b"seen" | b"snbk")
+}
+
+/// A host the sweep can copy, frame and fingerprint.
+pub(crate) trait SweepHost: PerpHost + Sized {
+    /// A copy of the host at a fresh transaction boundary.
+    fn fork(&self) -> Self;
+    /// Transaction boundary (`commit_tx`).
+    fn tx_commit(&mut self);
+    /// Discards the current transaction (the handler's `discard_tx`).
+    fn tx_discard(&mut self);
+    /// The state fingerprint.
+    fn print(&self) -> Print;
+    /// The log stream (the current transaction's, for the journal).
+    fn logs(&self) -> &[Log];
+}
+
+impl SweepHost for TestCtx {
+    fn fork(&self) -> Self {
+        let mut c = self.clone();
+        c.journal_mut().commit_tx();
+        c
+    }
+    fn tx_commit(&mut self) {
+        self.journal_mut().commit_tx();
+    }
+    fn tx_discard(&mut self) {
+        self.journal_mut().discard_tx();
+    }
+    fn print(&self) -> Print {
+        let mut c = self.clone();
+        let attached = c.live().batch_attached();
+        let mut delta: Vec<_> =
+            c.journal_mut().take_perp_delta().into_iter().map(|(k, e)| (k, e.bytes)).collect();
+        delta.sort();
+        let j = self.journal_ref();
+        let mut erc20: Vec<(B256, U256)> = j
+            .state
+            .get(&USDC_ADDRESS)
+            .map(|a| {
+                a.storage
+                    .iter()
+                    .filter(|(_, s)| s.present_value != s.original_value)
+                    .map(|(k, s)| (B256::from(k.to_be_bytes::<32>()), s.present_value))
+                    .collect()
+            })
+            .unwrap_or_default();
+        erc20.sort();
+        Print { delta, erc20, logs: j.logs.len(), attached, depth: j.depth }
+    }
+    fn logs(&self) -> &[Log] {
+        &self.journal_ref().logs
+    }
+}
+
+impl SweepHost for InMemoryHost {
+    fn fork(&self) -> Self {
+        let mut c = self.clone();
+        c.commit_tx();
+        c
+    }
+    fn tx_commit(&mut self) {
+        self.commit_tx();
+    }
+    fn tx_discard(&mut self) {
+        self.discard_tx();
+    }
+    fn print(&self) -> Print {
+        // The delta is the live store's and the overlay's alone: no need to copy the committed map.
+        let mut c = InMemoryHost::default();
+        c.live = self.live.clone();
+        c.overlay = self.overlay.clone();
+        let attached = c.live.batch_attached();
+        let mut delta: Vec<_> = c.end_block().into_iter().map(|(k, e)| (k, e.bytes)).collect();
+        delta.sort();
+        let mut erc20: Vec<(B256, U256)> = self
+            .balances
+            .iter()
+            .map(|((token, owner), v)| {
+                let mut k = [0u8; 32];
+                k[..20].copy_from_slice(owner.as_slice());
+                k[20..].copy_from_slice(&token.as_slice()[..12]);
+                (B256::new(k), *v)
+            })
+            .collect();
+        erc20.sort();
+        Print { delta, erc20, logs: self.logs.len(), attached, depth: self.call_depth() }
+    }
+    fn logs(&self) -> &[Log] {
+        &self.logs
+    }
+}
+
+// ── The sweep mode (thread-local) ────────────────────────────────────────────────────────────
+
+/// Totals of one sweep run.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Stats {
+    /// Calls the scenario made through a hooked choke point.
+    pub calls: u64,
+    /// Calls swept.
+    pub swept: u64,
+    /// Trials whose failpoint fired.
+    pub trips: u64,
+    /// `Reject` trips that reverted with the exact rollback.
+    pub rejects: u64,
+    /// … of which the signed call kept its replay burn.
+    pub kept_burn: u64,
+    /// `Fatal` trips that came back as `Err(Fatal)` and were discarded exactly.
+    pub fatals: u64,
+    /// … of which landed while a batch working set was attached (inside a batch's items).
+    pub fatal_mid_batch: u64,
+    /// Absorbed `Reject`s, by kind.
+    pub absorbed: Absorbed,
+    /// The known liquidation-sweep `panic!`s (T4).
+    pub t4_panics: u64,
+    /// Largest number of hooked writes one call made.
+    pub max_writes: u64,
+}
+
+/// Injected `Reject`s a call absorbed by contract.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Absorbed {
+    /// A batch item's per-item reject, or abort-forward (the batch contract; unchanged by T3).
+    pub batch: u64,
+    /// A signed call's best-effort seen-bucket GC (`signing::gc_seen_buckets_best_effort`): the
+    /// GC is storage bounding only, and its partial deletes are sticky replay-guard writes.
+    pub signed_gc: u64,
+}
+
+struct Mode {
+    stride: u64,
+    stats: Stats,
+}
+
+std::thread_local! {
+    static MODE: RefCell<Option<Mode>> = const { RefCell::new(None) };
+    /// Re-entrancy guard: the sweep's own reference and continuation calls are not swept.
+    static INSIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// RAII sweep mode on this thread; [`Sweeping::finish`] returns the totals.
+#[must_use]
+pub(crate) struct Sweeping(());
+
+impl Sweeping {
+    /// Sweeps every `stride`-th call (`1` = every call).
+    pub(crate) fn start(stride: u64) -> Sweeping {
+        assert!(stride >= 1);
+        MODE.with(|m| {
+            let prev = m.borrow_mut().replace(Mode { stride, stats: Stats::default() });
+            assert!(prev.is_none(), "nested sweep mode");
+        });
+        Sweeping(())
+    }
+
+    /// Ends the mode and returns its totals.
+    pub(crate) fn finish(self) -> Stats {
+        let mode = MODE.with(|m| m.borrow_mut().take()).expect("sweep mode on");
+        std::mem::forget(self);
+        assert!(!fault::armed(), "a sweep left the failpoint armed");
+        mode.stats
+    }
+}
+
+impl Drop for Sweeping {
+    fn drop(&mut self) {
+        MODE.with(|m| m.borrow_mut().take());
+    }
+}
+
+/// The strided fixture scenarios' stride: `PERP_FAULT_SWEEP_STRIDE` (default 7).
+pub(crate) fn fixture_stride() -> u64 {
+    std::env::var("PERP_FAULT_SWEEP_STRIDE").ok().and_then(|s| s.parse().ok()).unwrap_or(7).max(1)
+}
+
+/// `PERP_FAULT_SWEEP_FULL=1`: the `#[ignore]`d `full::*` sweeps run (every call of every fixture).
+fn full_mode() -> bool {
+    std::env::var("PERP_FAULT_SWEEP_FULL").is_ok_and(|v| v == "1")
+}
+
+/// The choke-point hook: sweeps `caller`'s call `input` on copies of `h` when a sweep is active on
+/// this thread and this call is on its stride. The caller holds
+/// `trading::tests::lock_tripwire_counter()` (the scenarios do, for their own pin).
+pub(crate) fn maybe_sweep<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64) {
+    if INSIDE.get() {
+        return;
+    }
+    let due = MODE.with(|m| {
+        let mut m = m.borrow_mut();
+        let Some(mode) = m.as_mut() else { return false };
+        mode.stats.calls += 1;
+        (mode.stats.calls - 1) % mode.stride == 0
+    });
+    if !due {
+        return;
+    }
+    INSIDE.set(true);
+    let mut stats = Stats::default();
+    let r = catch_unwind(AssertUnwindSafe(|| sweep_call(h, caller, input, gas, &mut stats)));
+    INSIDE.set(false);
+    if let Err(p) = r {
+        std::panic::resume_unwind(p);
+    }
+    MODE.with(|m| {
+        let mut m = m.borrow_mut();
+        let s = &mut m.as_mut().expect("sweep mode on").stats;
+        s.swept += 1;
+        s.trips += stats.trips;
+        s.rejects += stats.rejects;
+        s.kept_burn += stats.kept_burn;
+        s.fatals += stats.fatals;
+        s.fatal_mid_batch += stats.fatal_mid_batch;
+        s.absorbed.batch += stats.absorbed.batch;
+        s.absorbed.signed_gc += stats.absorbed.signed_gc;
+        s.t4_panics += stats.t4_panics;
+        s.max_writes = s.max_writes.max(stats.max_writes);
+    });
+}
+
+// ── The sweep of one call ────────────────────────────────────────────────────────────────────
+
+/// The selector a call's handler runs (an `asSubAccount` envelope's INNER one).
+fn effective_selector(input: &[u8]) -> [u8; 4] {
+    let sel: [u8; 4] = input[..4].try_into().unwrap();
+    if sel == IPerpDex::asSubAccountCall::SELECTOR {
+        if let Ok(c) = IPerpDex::asSubAccountCall::abi_decode(input) {
+            if let Some(inner) = c.data.get(..4) {
+                return inner.try_into().unwrap();
+            }
+        }
+    }
+    sel
+}
+
+fn is_batch(sel: [u8; 4]) -> bool {
+    use IPerpDex::*;
+    [
+        batchPlaceOrdersCall::SELECTOR,
+        batchCancelOrdersCall::SELECTOR,
+        batchPlaceOrdersSignedCall::SELECTOR,
+        batchCancelOrdersSignedCall::SELECTOR,
+    ]
+    .contains(&sel)
+}
+
+fn is_signed(sel: [u8; 4]) -> bool {
+    use IPerpDex::*;
+    [
+        placeOrderSignedCall::SELECTOR,
+        cancelOrderSignedCall::SELECTOR,
+        batchPlaceOrdersSignedCall::SELECTOR,
+        batchCancelOrdersSignedCall::SELECTOR,
+        setLeverageSignedCall::SELECTOR,
+        setMarginTypeSignedCall::SELECTOR,
+        transferToPerpSignedCall::SELECTOR,
+        transferFromPerpSignedCall::SELECTOR,
+        placeAlgoOrderSignedCall::SELECTOR,
+        cancelAlgoOrderSignedCall::SELECTOR,
+    ]
+    .contains(&sel)
+}
+
+fn revert_reason(out: &PerpOutput) -> String {
+    alloy_sol_types::Revert::abi_decode(&out.bytes)
+        .map(|r| r.reason)
+        .unwrap_or_else(|_| format!("0x{}", primitives::hex::encode(&out.bytes)))
+}
+
+fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<String>()
+        .cloned()
+        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_else(|| "<non-string panic>".into())
+}
+
+/// One un-armed call as its own transaction: the result, the call's logs, the state after.
+fn tx<H: SweepHost>(
+    h: &mut H,
+    caller: Address,
+    input: &[u8],
+    gas: u64,
+) -> (Result<PerpOutput, PerpError>, Vec<Log>, Print) {
+    let n = h.logs().len();
+    let out = run_perp_dex_call(input, gas, caller, U256::ZERO, false, h);
+    let logs = h.logs()[n..].to_vec();
+    h.tx_commit();
+    let print = h.print();
+    (out, logs, print)
+}
+
+/// Sweeps one call (module docs). Holds the backstop opt-out and the batch abort-counter lock for
+/// the trials, and leaves the process-wide backstop counter as it found it: the scenarios pin
+/// that their REAL calls never needed the backstop.
+fn sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64, stats: &mut Stats) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let sel = effective_selector(input);
+    let (batch, signed) = (is_batch(sel), is_signed(sel));
+
+    let base = h.fork();
+    let pre = base.print();
+    // The un-armed reference.
+    let mut reference = base.fork();
+    let (ref_out, ref_logs, ref_print) = tx(&mut reference, caller, input, gas);
+    drop(reference);
+
+    let _abort = crate::trading::tests::batch_cancel::lock_abort_counter();
+    let _allow = crate::call::allow_backstop();
+    let backstop_before = crate::call::last_perp_write_then_revert();
+    let what_call = format!("{caller} {:#010x}", u32::from_be_bytes(sel));
+
+    let n_logs = base.logs().len();
+    for kind in [FaultKind::Reject, FaultKind::Fatal] {
+        for k in 1u64.. {
+            assert!(k < 100_000, "{what_call}: runaway sweep");
+            let mut trial = base.fork();
+            let (res, tripped, hits, in_batch) = {
+                let _armed = fault::arm(k, kind);
+                let res = catch_unwind(AssertUnwindSafe(|| {
+                    run_perp_dex_call(input, gas, caller, U256::ZERO, false, &mut trial)
+                }));
+                (res, fault::take_tripped(), fault::hits(), fault::tripped_in_batch())
+            };
+            assert!(!fault::armed(), "the trial guard did not disarm");
+            if !tripped {
+                // `k` is past the call's last hooked write: the trial ran the un-armed call.
+                assert_eq!(hits, k - 1, "{what_call}: hook count");
+                let out = res.unwrap_or_else(|p| {
+                    panic!("{what_call}: an un-tripped trial panicked: {}", panic_message(&*p))
+                });
+                assert_eq!(out, ref_out, "{what_call}: an un-tripped trial is not the reference");
+                stats.max_writes = stats.max_writes.max(hits);
+                break;
+            }
+            stats.trips += 1;
+            let what = format!("{what_call}: {kind:?} after hooked write {k}");
+            let out = match res {
+                Ok(out) => out,
+                Err(p) => {
+                    let msg = panic_message(&*p);
+                    assert!(msg.starts_with("liquidation sweep:"), "{what}: panicked: {msg}");
+                    stats.t4_panics += 1;
+                    continue;
+                }
+            };
+            // The state the call left, inside its transaction.
+            let post = trial.print();
+            assert!(!post.attached, "{what}: the working set is still attached");
+            match (kind, out) {
+                (FaultKind::Reject, Ok(o)) if o.reverted => {
+                    stats.rejects += 1;
+                    trial.tx_commit();
+                    if post == pre {
+                        continue_like_reference(
+                            &mut trial, caller, input, gas, &what, &ref_out, &ref_logs, &ref_print,
+                        );
+                    } else {
+                        assert!(
+                            signed && post.eq_but_replay_guard(&pre),
+                            "{what}: the reverted call left a trace: keys {:?}\n  pre  {pre:?}\n  \
+                             post {post:?}",
+                            post.delta_diff(&pre)
+                        );
+                        stats.kept_burn += 1;
+                        let (again, _, _) = tx(&mut trial, caller, input, gas);
+                        let again =
+                            again.unwrap_or_else(|e| panic!("{what}: re-run hard failure {e:?}"));
+                        assert!(
+                            again.reverted && revert_reason(&again).contains("duplicate signature"),
+                            "{what}: the burned signature replays: {again:?}"
+                        );
+                    }
+                }
+                (FaultKind::Reject, Ok(o)) => {
+                    // Absorbed: only where a reject is absorbed by contract (`Absorbed`).
+                    let logs = trial.logs()[n_logs..].to_vec();
+                    trial.tx_commit();
+                    let after = trial.print();
+                    if batch {
+                        stats.absorbed.batch += 1;
+                    } else if signed
+                        && Ok(&o) == ref_out.as_ref()
+                        && logs == ref_logs
+                        && after.eq_but_replay_guard(&ref_print)
+                    {
+                        stats.absorbed.signed_gc += 1;
+                    } else {
+                        panic!(
+                            "{what}: an injected reject was absorbed outside the listed \
+                             absorbers: {o:?} (reference {ref_out:?}), keys off the reference \
+                             {:?}",
+                            after.delta_diff(&ref_print)
+                        );
+                    }
+                }
+                (FaultKind::Fatal, Err(PerpError::Fatal(_))) => {
+                    assert!(
+                        post == pre || (signed && post.eq_but_replay_guard(&pre)),
+                        "{what}: the shell's revert left a trace: keys {:?}",
+                        post.delta_diff(&pre)
+                    );
+                    trial.tx_discard();
+                    let discarded = trial.print();
+                    assert_eq!(discarded, pre, "{what}: discard_tx did not restore the tx start");
+                    stats.fatals += 1;
+                    stats.fatal_mid_batch += in_batch as u64;
+                    continue_like_reference(
+                        &mut trial, caller, input, gas, &what, &ref_out, &ref_logs, &ref_print,
+                    );
+                }
+                (_, other) => panic!("{what}: unexpected outcome {other:?}"),
+            }
+        }
+    }
+    assert!(!fault::armed());
+    crate::call::PERP_WRITE_THEN_REVERT_COUNT.store(backstop_before.0, Relaxed);
+    crate::call::LAST_WRITE_THEN_REVERT_SELECTOR.store(backstop_before.1, Relaxed);
+}
+
+/// The transaction continues identically: the same call, un-armed, on the rolled-back trial gives
+/// exactly the reference's output, logs and state.
+#[allow(clippy::too_many_arguments)]
+fn continue_like_reference<H: SweepHost>(
+    trial: &mut H,
+    caller: Address,
+    input: &[u8],
+    gas: u64,
+    what: &str,
+    ref_out: &Result<PerpOutput, PerpError>,
+    ref_logs: &[Log],
+    ref_print: &Print,
+) {
+    let (out, logs, print) = tx(trial, caller, input, gas);
+    assert_eq!(&out, ref_out, "{what}: the continuation's output differs");
+    assert_eq!(logs, ref_logs, "{what}: the continuation's logs differ");
+    assert_eq!(
+        &print,
+        ref_print,
+        "{what}: the continuation's state differs: keys {:?}",
+        print.delta_diff(ref_print)
+    );
+}
+
+// ── The sweeps ───────────────────────────────────────────────────────────────────────────────
+
+fn report(name: &str, s: &Stats) {
+    println!("fault sweep {name}: {s:?}");
+}
+
+/// Coverage every sweep must reach: calls swept, faults injected, both kinds landing.
+fn assert_covered(name: &str, s: &Stats) {
+    assert!(s.swept > 0 && s.trips > 0, "{name}: nothing was swept: {s:?}");
+    assert!(s.rejects > 0 && s.fatals > 0, "{name}: a fault kind never landed: {s:?}");
+}
+
+/// The isolated golden scenario, every call swept; it still ends at its pinned commitment and
+/// business snapshot.
+#[test]
+fn isolated_golden() {
+    let sweeping = Sweeping::start(1);
+    crate::trading::tests::golden::run_and_assert_pins();
+    let s = sweeping.finish();
+    report("isolated golden", &s);
+    assert_covered("isolated golden", &s);
+    assert_eq!(s.swept, s.calls, "every call is swept");
+    assert!(s.kept_burn > 0, "no signed call kept its burn through a rollback: {s:?}");
+}
+
+/// The cross golden scenario, every call swept; it still ends at its pins.
+#[test]
+fn cross_golden() {
+    let sweeping = Sweeping::start(1);
+    super::cross_golden::run_and_assert_pins();
+    let s = sweeping.finish();
+    report("cross golden", &s);
+    assert_covered("cross golden", &s);
+    assert_eq!(s.swept, s.calls, "every call is swept");
+}
+
+/// Runs a fixture exporter un-swept, then swept at `stride`: the swept run must build the
+/// byte-identical fixture (the real calls ran un-armed on the real host).
+fn fixture(name: &str, export: fn(), stride: u64) -> Stats {
+    use super::fixture_export::take_last_json;
+    export();
+    let plain = take_last_json().expect("the exporter emitted its fixture");
+    let sweeping = Sweeping::start(stride);
+    export();
+    let s = sweeping.finish();
+    let swept = take_last_json().expect("the exporter emitted its fixture");
+    assert!(plain == swept, "{name}: the swept run built a different fixture");
+    report(&format!("fixture {name} (stride {stride})"), &s);
+    assert_covered(name, &s);
+    s
+}
+
+use super::fixture_export as fx;
+
+/// The fixture scenarios at their default stride: the two golden replays every call, the others
+/// every `PERP_FAULT_SWEEP_STRIDE`-th (default 7).
+mod fixtures {
+    use super::*;
+
+    #[test]
+    fn isolated_golden() {
+        let s = fixture("isolated_golden", fx::fixture_export_isolated_golden, 1);
+        assert!(s.kept_burn > 0, "{s:?}");
+    }
+    #[test]
+    fn cross_golden() {
+        fixture("cross_golden", fx::fixture_export_cross_golden, 1);
+    }
+    #[test]
+    fn mixed_random() {
+        fixture("mixed_random", fx::fixture_export_mixed_random, fixture_stride());
+    }
+    #[test]
+    fn isolated_random() {
+        fixture("isolated_random", fx::fixture_export_isolated_random, fixture_stride());
+    }
+    #[test]
+    fn isolated_random_m2() {
+        fixture("isolated_random_m2", fx::fixture_export_isolated_random_m2, fixture_stride());
+    }
+    #[test]
+    fn cross_scenes() {
+        fixture("cross_scenes", fx::fixture_export_cross_scenes, fixture_stride());
+    }
+    #[test]
+    fn cross_episodes() {
+        fixture("cross_episodes", fx::fixture_export_cross_episodes, fixture_stride());
+    }
+    #[test]
+    fn cross_adl_window() {
+        fixture("cross_adl_window", fx::fixture_export_cross_adl_window, fixture_stride());
+    }
+}
+
+/// The strided fixture scenarios with EVERY call swept — release CI
+/// (`PERP_FAULT_SWEEP_FULL=1 cargo test --release -p perp-engine --lib --features fault-inject
+/// fault_sweep -- --include-ignored`). Without `PERP_FAULT_SWEEP_FULL=1` they return at once.
+mod full {
+    use super::*;
+
+    fn full(name: &str, export: fn()) {
+        if !full_mode() {
+            eprintln!("fault sweep full {name}: skipped (set PERP_FAULT_SWEEP_FULL=1)");
+            return;
+        }
+        let s = fixture(name, export, 1);
+        assert_eq!(s.swept, s.calls, "{name}: every call is swept");
+    }
+
+    #[test]
+    #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+    fn mixed_random() {
+        full("mixed_random", fx::fixture_export_mixed_random);
+    }
+    #[test]
+    #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+    fn isolated_random() {
+        full("isolated_random", fx::fixture_export_isolated_random);
+    }
+    #[test]
+    #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+    fn isolated_random_m2() {
+        full("isolated_random_m2", fx::fixture_export_isolated_random_m2);
+    }
+    #[test]
+    #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+    fn cross_scenes() {
+        full("cross_scenes", fx::fixture_export_cross_scenes);
+    }
+    #[test]
+    #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+    fn cross_episodes() {
+        full("cross_episodes", fx::fixture_export_cross_episodes);
+    }
+    #[test]
+    #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+    fn cross_adl_window() {
+        full("cross_adl_window", fx::fixture_export_cross_adl_window);
+    }
+}
+
+// ── The signed selectors the fixtures do not reach ───────────────────────────────────────────
+
+/// `batchPlaceOrdersSigned`, `batchCancelOrdersSigned`, `setMarginTypeSigned`,
+/// `transferToPerpSigned` / `transferFromPerpSigned`, `placeAlgoOrderSigned` and
+/// `cancelAlgoOrderSigned` — the signed selectors none of the fixture scenarios sends — each swept
+/// in full on the standalone host. The clock jumps six seen buckets between two blocks, so the
+/// next signed call's best-effort GC has a bucket to drop and faults land inside it too.
+#[test]
+fn remaining_signed_selectors() {
+    use super::undo_backstop::{item, world, ALICE, BOB, GAS, MARKET_ID, PRICE};
+    use crate::account::signing::{put, write_signed_header};
+    use crate::storage;
+    use ed25519_dalek::{Signer, SigningKey};
+    use primitives::{keccak256, FixedBytes};
+    use IPerpDex::*;
+
+    const RECV: u64 = 60;
+    let sk = SigningKey::from_bytes(&[0x5a; 32]);
+    let mut h = world();
+    storage::save_api_key(
+        &mut h,
+        ALICE,
+        0,
+        crate::types::ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 },
+    )
+    .unwrap();
+    storage::save_mark_price(&mut h, MARKET_ID, PRICE).unwrap();
+    h.end_block();
+    let chain = h.chain_id;
+
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    let sweeping = Sweeping::start(1);
+    // One transaction: swept on copies, then run for real (a relayer, not the signer, sends it).
+    let send = |h: &mut InMemoryHost, input: &[u8]| -> PerpOutput {
+        maybe_sweep(h, BOB, input, GAS);
+        let out = run_perp_dex_call(input, GAS, BOB, U256::ZERO, false, h)
+            .unwrap_or_else(|e| panic!("hard failure {e:?}"));
+        assert!(!out.reverted, "reverted: {}", revert_reason(&out));
+        h.commit_tx();
+        out
+    };
+    let transfer = |prefix: &[u8], amount: u64, ts: u64| -> Vec<u8> {
+        let mut msg = vec![0u8; prefix.len() + 8 + 20 + 8 + 8 + 8 + 1];
+        let mut c = write_signed_header(&mut msg, prefix, chain);
+        c = put(&mut msg, c, ALICE.as_slice());
+        c = put(&mut msg, c, &amount.to_be_bytes());
+        c = put(&mut msg, c, &ts.to_be_bytes());
+        c = put(&mut msg, c, &RECV.to_be_bytes());
+        c = put(&mut msg, c, &[0]);
+        assert_eq!(c, msg.len());
+        sk.sign(&msg).to_bytes().to_vec()
+    };
+
+    // Block 1: the two transfers.
+    let t0 = h.now;
+    let sig = transfer(b"perpdex_v1_xfer_to", 1_000, t0);
+    send(
+        &mut h,
+        &transferToPerpSignedCall {
+            account: ALICE,
+            amount: 1_000,
+            timestamp: t0,
+            recvWindow: RECV,
+            keyId: 0,
+            signature: sig.into(),
+        }
+        .abi_encode(),
+    );
+    let sig = transfer(b"perpdex_v1_xfer_from", 500, t0);
+    send(
+        &mut h,
+        &transferFromPerpSignedCall {
+            account: ALICE,
+            amount: 500,
+            timestamp: t0,
+            recvWindow: RECV,
+            keyId: 0,
+            signature: sig.into(),
+        }
+        .abi_encode(),
+    );
+    // Six seen buckets later: block 1's bucket is the one the next signed call's GC drops.
+    h.end_block();
+    h.now = t0 + crate::storage::SEEN_RETENTION_BUCKETS * crate::storage::SEEN_BUCKET_WIDTH_SECS;
+    let t1 = h.now;
+
+    // setMarginTypeSigned: ALICE goes ISOLATED on the market (flat, no orders there yet).
+    let mut msg = [0u8; 75];
+    let mut c = write_signed_header(&mut msg, b"perpdex_v1_margintype", chain);
+    c = put(&mut msg, c, ALICE.as_slice());
+    c = put(&mut msg, c, &MARKET_ID.to_be_bytes());
+    c = put(&mut msg, c, &[1]);
+    c = put(&mut msg, c, &t1.to_be_bytes());
+    c = put(&mut msg, c, &RECV.to_be_bytes());
+    c = put(&mut msg, c, &[0]);
+    assert_eq!(c, msg.len());
+    send(
+        &mut h,
+        &setMarginTypeSignedCall {
+            account: ALICE,
+            marketId: MARKET_ID,
+            marginType: 1,
+            timestamp: t1,
+            recvWindow: RECV,
+            keyId: 0,
+            signature: sk.sign(&msg).to_bytes().to_vec().into(),
+        }
+        .abi_encode(),
+    );
+
+    // batchPlaceOrdersSigned: one item crosses BOB's ask, one rests.
+    let items = vec![item(0, PRICE, 1), item(0, PRICE - 200, 1)];
+    let msg = crate::trading::batch_place_message(chain, ALICE, 0, t1, RECV, &items);
+    let sig = sk.sign(&msg).to_bytes();
+    send(
+        &mut h,
+        &batchPlaceOrdersSignedCall {
+            account: ALICE,
+            keyId: 0,
+            timestamp: t1,
+            recvWindow: RECV,
+            orders: items,
+            signature: sig.to_vec().into(),
+        }
+        .abi_encode(),
+    );
+    let resting = {
+        let mut buf = [0u8; 68];
+        buf[..64].copy_from_slice(&sig);
+        buf[64..].copy_from_slice(&1u32.to_be_bytes());
+        FixedBytes(keccak256(buf).0)
+    };
+
+    // batchCancelOrdersSigned: the resting one.
+    let ids = vec![resting];
+    let msg = crate::trading::batch_cancel_message(chain, ALICE, 0, t1, RECV, &ids);
+    let out = send(
+        &mut h,
+        &batchCancelOrdersSignedCall {
+            account: ALICE,
+            keyId: 0,
+            timestamp: t1,
+            recvWindow: RECV,
+            orderIds: ids,
+            signature: sk.sign(&msg).to_bytes().to_vec().into(),
+        }
+        .abi_encode(),
+    );
+    assert!(!out.bytes.is_empty());
+
+    // placeAlgoOrderSigned: a reduce-only SELL STOP_MARKET under the mark, on ALICE's new long.
+    let trigger = PRICE - 1_000;
+    let mut msg = [0u8; 114];
+    let mut c = write_signed_header(&mut msg, b"perpdex_v1_algo", chain);
+    c = put(&mut msg, c, ALICE.as_slice());
+    c = put(&mut msg, c, &[0]); // algoType CONDITIONAL
+    c = put(&mut msg, c, &MARKET_ID.to_be_bytes());
+    c = put(&mut msg, c, &[1, crate::types::AlgoOrderType::StopMarket as u8]);
+    c = put(&mut msg, c, &trigger.to_be_bytes());
+    c = put(&mut msg, c, &0u64.to_be_bytes());
+    c = put(&mut msg, c, &1u64.to_be_bytes());
+    c = put(&mut msg, c, &[0, 0]); // tif, workingType MARK_PRICE
+    c = put(&mut msg, c, &[0u8; 16]);
+    c = put(&mut msg, c, &[1]); // reduce-only
+    c = put(&mut msg, c, &t1.to_be_bytes());
+    c = put(&mut msg, c, &RECV.to_be_bytes());
+    c = put(&mut msg, c, &[0]);
+    assert_eq!(c, msg.len());
+    let sig = sk.sign(&msg).to_bytes();
+    send(
+        &mut h,
+        &placeAlgoOrderSignedCall {
+            account: ALICE,
+            algoType: 0,
+            marketId: MARKET_ID,
+            side: 1,
+            orderType: crate::types::AlgoOrderType::StopMarket as u8,
+            triggerPrice: trigger,
+            price: 0,
+            quantity: 1,
+            tif: 0,
+            workingType: 0,
+            clientAlgoId: FixedBytes::default(),
+            flags: 1,
+            timestamp: t1,
+            recvWindow: RECV,
+            keyId: 0,
+            signature: sig.to_vec().into(),
+        }
+        .abi_encode(),
+    );
+    let algo_id = keccak256(sig).0;
+
+    // cancelAlgoOrderSigned.
+    let mut msg = [0u8; 106];
+    let mut c = write_signed_header(&mut msg, b"perpdex_v1_algocancel", chain);
+    c = put(&mut msg, c, ALICE.as_slice());
+    c = put(&mut msg, c, &algo_id);
+    c = put(&mut msg, c, &MARKET_ID.to_be_bytes());
+    c = put(&mut msg, c, &t1.to_be_bytes());
+    c = put(&mut msg, c, &RECV.to_be_bytes());
+    c = put(&mut msg, c, &[0]);
+    assert_eq!(c, msg.len());
+    send(
+        &mut h,
+        &cancelAlgoOrderSignedCall {
+            account: ALICE,
+            algoId: FixedBytes(algo_id),
+            marketId: MARKET_ID,
+            timestamp: t1,
+            recvWindow: RECV,
+            keyId: 0,
+            signature: sk.sign(&msg).to_bytes().to_vec().into(),
+        }
+        .abi_encode(),
+    );
+
+    let s = sweeping.finish();
+    report("remaining signed selectors", &s);
+    assert_covered("remaining signed selectors", &s);
+    assert_eq!((s.calls, s.swept), (7, 7));
+    // Every one of the seven burned its signature before it could fail.
+    assert!(s.kept_burn >= 7, "{s:?}");
+    assert!(s.absorbed.signed_gc > 0, "no fault landed in the seen-bucket GC: {s:?}");
+    assert!(s.fatal_mid_batch > 0, "no Fatal landed inside a signed batch: {s:?}");
+    assert!(storage::load_position(&mut h, ALICE, MARKET_ID).unwrap().amount == 1);
+}

@@ -29,3 +29,10 @@ pub(crate) mod tx_frame;
 /// transaction continues identically.
 #[cfg(test)]
 mod undo_backstop;
+
+/// The fault sweeps (`fault-inject` feature): a failpoint after every perp write of every call of
+/// both golden scenarios, the fixture scenarios and the remaining signed selectors — each fault
+/// rolled back exactly (`Reject` → a clean revert, `Fatal` → a discarded transaction), and each
+/// scenario still ending at its pinned values.
+#[cfg(all(test, feature = "fault-inject"))]
+pub(crate) mod fault_sweep;

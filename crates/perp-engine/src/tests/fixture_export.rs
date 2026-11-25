@@ -341,6 +341,8 @@ impl Recorder {
             // backstop (the strict check in the shell panics on it too; the counter is what a
             // sweep holding `call::allow_backstop()` still sees).
             let _tripwire = crate::trading::tests::lock_tripwire_counter();
+            #[cfg(feature = "fault-inject")]
+            crate::tests::fault_sweep::maybe_sweep(&self.h, from, input, GAS);
             let (trips_before, _) = crate::call::last_perp_write_then_revert();
             let out = run_perp_dex_call(input, GAS, from, U256::ZERO, false, &mut self.h)
                 .unwrap_or_else(|e| panic!("hard failure (not a revert) from {from}: {e:?}"));
@@ -814,6 +816,19 @@ fn to_json(r: &Recorder, scenario: &str, description: &str, seed: Option<u64>) -
     o
 }
 
+#[cfg(feature = "fault-inject")]
+std::thread_local! {
+    /// The last fixture [`emit`] built on this thread — what a fault sweep compares its swept run
+    /// against the un-swept one with.
+    static LAST_JSON: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Takes the last fixture [`emit`] built on this thread.
+#[cfg(feature = "fault-inject")]
+pub(super) fn take_last_json() -> Option<String> {
+    LAST_JSON.with(|j| j.borrow_mut().take())
+}
+
 /// Checks the fixture's own shape, prints its summary, and writes it when `PERP_FIXTURE_OUT` is
 /// set.
 fn emit(r: &Recorder, scenario: &str, description: &str, seed: Option<u64>) {
@@ -836,6 +851,8 @@ fn emit(r: &Recorder, scenario: &str, description: &str, seed: Option<u64>) {
     assert_eq!(expect, r.calls.len());
     let json = to_json(r, scenario, description, seed);
     assert!(json.len() < MAX_FIXTURE_BYTES, "{scenario}: {} bytes", json.len());
+    #[cfg(feature = "fault-inject")]
+    LAST_JSON.with(|j| *j.borrow_mut() = Some(json.clone()));
     let (by_name, detail) = event_counts(&r.calls);
     let ok = r.calls.iter().filter(|c| c.success).count();
     eprintln!(
@@ -1163,7 +1180,7 @@ mod isolated_golden {
 #[test]
 #[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
             fixture_export -- --ignored"]
-fn fixture_export_isolated_golden() {
+pub(super) fn fixture_export_isolated_golden() {
     let mut r = isolated_golden::scenario();
     r.checkpoint("end: the golden scenario's end state");
     assert_eq!(r.blocks.len(), 1, "the golden scenario is one block");
@@ -1380,7 +1397,7 @@ mod cross_golden {
 #[test]
 #[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
             fixture_export -- --ignored"]
-fn fixture_export_cross_golden() {
+pub(super) fn fixture_export_cross_golden() {
     // The scenario as pinned: one block, the clock moving inside it.
     let mut pin = cross_golden::scenario(false);
     pin.end_block();
@@ -2530,7 +2547,7 @@ const ROUTES: &str = "Random blocks of market / IOC / FOK / limit / PostOnly / r
 #[test]
 #[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
             fixture_export -- --ignored"]
-fn fixture_export_mixed_random() {
+pub(super) fn fixture_export_mixed_random() {
     const SEED: u64 = 0x0c20_55ed_2026_1026;
     let r = random_fixture(random_trace::Mode::Mixed, &[0, 1, 2], SEED, 650);
     assert_common_coverage(&r, "mixed_random");
@@ -2564,7 +2581,7 @@ fn fixture_export_mixed_random() {
 #[test]
 #[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
             fixture_export -- --ignored"]
-fn fixture_export_isolated_random() {
+pub(super) fn fixture_export_isolated_random() {
     const SEED: u64 = 0x0150_1a7e_2026_1026;
     let r = random_fixture(random_trace::Mode::Isolated, &[0, 1, 2], SEED, 650);
     assert_common_coverage(&r, "isolated_random");
@@ -2585,7 +2602,7 @@ fn fixture_export_isolated_random() {
 #[test]
 #[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
             fixture_export -- --ignored"]
-fn fixture_export_isolated_random_m2() {
+pub(super) fn fixture_export_isolated_random_m2() {
     const SEED: u64 = 0x0150_1a7e_0002_1026;
     let r = random_fixture(random_trace::Mode::Isolated, &[0], SEED, 650);
     assert_common_coverage(&r, "isolated_random_m2");
@@ -2837,7 +2854,7 @@ mod cross_scenes {
 #[test]
 #[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
             fixture_export -- --ignored"]
-fn fixture_export_cross_scenes() {
+pub(super) fn fixture_export_cross_scenes() {
     let r = cross_scenes::scenario();
     for (key, at_least) in [
         ("CrossLiquidationStarted", 2),
@@ -3114,7 +3131,7 @@ mod cross_episodes {
 #[test]
 #[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
             fixture_export -- --ignored"]
-fn fixture_export_cross_episodes() {
+pub(super) fn fixture_export_cross_episodes() {
     let r = cross_episodes::scenario();
     for (key, at_least) in [
         ("CrossLiquidationStarted", 3),
@@ -3530,7 +3547,7 @@ mod cross_adl_window {
 #[test]
 #[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
             fixture_export -- --ignored"]
-fn fixture_export_cross_adl_window() {
+pub(super) fn fixture_export_cross_adl_window() {
     let r = cross_adl_window::scenario();
     for (key, at_least) in [
         ("CrossLiquidationStarted", 10),

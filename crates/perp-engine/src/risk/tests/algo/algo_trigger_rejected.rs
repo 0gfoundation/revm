@@ -151,3 +151,54 @@ fn a_placeable_fired_gtc_still_rests() {
     assert_eq!(cancelled, 0);
     assert_eq!(position(&mut ctx, KEEPER).amount, 0);
 }
+
+/// Fault sweep (the test-only `fault-inject` feature; `tests::fault_sweep`): an oracle tick whose
+/// trigger FIRE fails after writing rolls back IN FULL. The tick first writes the index and the
+/// mark, then fires ALICE's stop (index removal, `AlgoOrderTriggered`, the fired order's match
+/// against MAKER's bid); a `Reject` or a `Fatal` injected after any one of those writes must leave
+/// the block's perp delta, the logs and the ERC-20 side exactly as before the tick — the price
+/// writes included — and a `Reject` must come back as a clean revert (the fire's write-clean
+/// `TriggerRejected` absorption cannot apply: the fault lands after a write). The same tick with
+/// no conditional order armed makes strictly fewer writes, so the sweep provably reached the fire.
+#[cfg(feature = "fault-inject")]
+#[test]
+fn fault_sweep_an_oracle_tick_whose_trigger_fire_fails_rolls_back_the_prices_too() {
+    use crate::tests::fault_sweep::{maybe_sweep, Sweeping};
+    let tick =
+        updateIndexPriceCall { marketId: MARKET_ID, indexPrice: 9_900, timestamp: 31 }.abi_encode();
+    let world = |armed: bool| {
+        let mut ctx = make_ctx();
+        setup_market(&mut ctx);
+        seed_position_account(&mut ctx, ALICE, QTY, -ENTRY_VALUE, MARGIN, 5, USER_WALLET as i64);
+        // What the fired stop sells into.
+        place_order(&mut ctx, MAKER, Side::Buy as u8, 9_960, QTY as u64 + 5);
+        let id = armed.then(|| arm(&mut ctx, 9_950, TimeInForce::Gtc));
+        let _ = JournalTr::take_logs(ctx.journal_mut());
+        (ctx, id)
+    };
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+
+    let (unarmed, _) = world(false);
+    let sweeping = Sweeping::start(1);
+    maybe_sweep(&unarmed, ADMIN, &tick, 30_000_000);
+    let plain = sweeping.finish();
+
+    let (mut ctx, id) = world(true);
+    let sweeping = Sweeping::start(1);
+    maybe_sweep(&ctx, ADMIN, &tick, 30_000_000);
+    let s = sweeping.finish();
+    println!("fault sweep oracle tick: no trigger {plain:?}\n  with the fire {s:?}");
+    assert!(
+        s.max_writes > plain.max_writes,
+        "the fire added no write to sweep: {} vs {}",
+        s.max_writes,
+        plain.max_writes
+    );
+    assert!(s.rejects > plain.rejects && s.fatals > plain.fatals, "{s:?}");
+    assert_eq!(s.t4_panics, 0, "no liquidation candidate here: {s:?}");
+
+    // The real tick, un-armed: the stop fires and closes ALICE's long into MAKER's bid.
+    tick_through_shell(&mut ctx);
+    assert_eq!(position(&mut ctx, ALICE).amount, 0, "the stop fired and closed the long");
+    assert!(storage::load_order(&mut ctx, &id.unwrap()).unwrap().is_none());
+}

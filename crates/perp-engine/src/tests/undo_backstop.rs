@@ -37,12 +37,12 @@ use crate::{
     PerpError, PerpOutput, USDC_ADDRESS,
 };
 
-const ADMIN: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-const ALICE: Address = address!("2000000000000000000000000000000000000001");
-const BOB: Address = address!("2000000000000000000000000000000000000002");
-const MARKET_ID: u64 = 1;
-const PRICE: u64 = 50_000;
-const GAS: u64 = 30_000_000;
+pub(super) const ADMIN: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+pub(super) const ALICE: Address = address!("2000000000000000000000000000000000000001");
+pub(super) const BOB: Address = address!("2000000000000000000000000000000000000002");
+pub(super) const MARKET_ID: u64 = 1;
+pub(super) const PRICE: u64 = 50_000;
+pub(super) const GAS: u64 = 30_000_000;
 
 fn k(n: u8) -> B256 {
     B256::repeat_byte(n)
@@ -385,7 +385,7 @@ fn place_input(side: u8, price: u64, qty: u64) -> Vec<u8> {
     .abi_encode()
 }
 
-fn item(side: u8, price: u64, qty: u64) -> PlaceItem {
+pub(super) fn item(side: u8, price: u64, qty: u64) -> PlaceItem {
     PlaceItem {
         marketId: MARKET_ID,
         side,
@@ -401,7 +401,7 @@ fn item(side: u8, price: u64, qty: u64) -> PlaceItem {
 /// A market with a resting BOB ask at `PRICE` and a BOB bid below it, ALICE funded on both
 /// wallets, and the block ended — so the calls under test start from cold reads, the way a
 /// block's first touches do.
-fn world() -> InMemoryHost {
+pub(super) fn world() -> InMemoryHost {
     let mut h = InMemoryHost::new(1_700_000_000);
     storage::save_admin(&mut h, ADMIN).unwrap();
     storage::save_market(&mut h, &market()).unwrap();

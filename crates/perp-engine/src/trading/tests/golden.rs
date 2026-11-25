@@ -767,6 +767,8 @@ fn decode_revert(bytes: &[u8]) -> String {
 /// Mutating call through the full entry point; panics with the decoded
 /// revert reason on failure.
 fn dex_call(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> Bytes {
+    #[cfg(feature = "fault-inject")]
+    crate::tests::fault_sweep::maybe_sweep(ctx, caller, input, 10_000_000);
     let out = run_perp_dex_call(input, 10_000_000, caller, U256::ZERO, false, ctx)
         .expect("perp dex call must not hard-fail");
     assert!(
@@ -781,6 +783,8 @@ fn dex_call(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> Bytes {
 /// under a checkpoint that is rolled back on revert, and the commitment
 /// must come out unchanged.
 fn dex_call_expect_revert(ctx: &mut TestCtx, caller: Address, input: &[u8], expect: &str) {
+    #[cfg(feature = "fault-inject")]
+    crate::tests::fault_sweep::maybe_sweep(ctx, caller, input, 10_000_000);
     let c_before = read_commitment(ctx);
     let cp = ctx.journal_mut().checkpoint();
     let out = run_perp_dex_call(input, 10_000_000, caller, U256::ZERO, false, ctx)
@@ -1833,6 +1837,15 @@ fn take_snapshot(ctx: &mut TestCtx, ids: &ScenarioOrderIds) -> BusinessSnapshot 
 }
 
 // ── The guards ─────────────────────────────────────────────────────────
+
+/// Plays the scenario and asserts both pins (the commitment and the business end state) — for
+/// the fault sweep, which runs it with every call swept.
+#[cfg(feature = "fault-inject")]
+pub(crate) fn run_and_assert_pins() {
+    let (commitment, snapshot) = run_golden_scenario();
+    assert_eq!(commitment, GOLDEN_COMMITMENT, "the golden commitment drifted under the sweep");
+    assert_eq!(snapshot, expected_snapshot(), "the golden end state drifted under the sweep");
+}
 
 #[test]
 fn commitment_golden_scenario() {

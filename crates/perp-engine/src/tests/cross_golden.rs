@@ -205,6 +205,8 @@ fn at(ctx: &mut TestCtx, t: u64) {
 /// A call that must succeed; returns its logs.
 #[track_caller]
 fn run(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> Vec<Log> {
+    #[cfg(feature = "fault-inject")]
+    crate::tests::fault_sweep::maybe_sweep(ctx, caller, input, 30_000_000);
     let out = run_perp_dex_call(input, 30_000_000, caller, U256::ZERO, false, ctx)
         .expect("a perp call must not hard-fail");
     assert!(
@@ -219,6 +221,8 @@ fn run(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> Vec<Log> {
 /// checkpoint rolled back afterwards, as the EVM frame of a reverted call is.
 #[track_caller]
 fn refused(ctx: &mut TestCtx, caller: Address, input: &[u8], expect: &str) {
+    #[cfg(feature = "fault-inject")]
+    crate::tests::fault_sweep::maybe_sweep(ctx, caller, input, 30_000_000);
     let cp = ctx.journal_mut().checkpoint();
     let out = run_perp_dex_call(input, 30_000_000, caller, U256::ZERO, false, ctx)
         .expect("a perp call must not hard-fail");
@@ -535,6 +539,15 @@ fn take_snapshot(ctx: &mut TestCtx) -> CrossSnapshot {
             .map(|m| u64::try_from(view(ctx, &getMarketFeeTotalCall { marketId: m })).unwrap()),
         m1_funding: (funding.fundingRate, funding.nextFundingTime),
     }
+}
+
+/// Plays the scenario and asserts both pins — for the fault sweep, which runs it with every call
+/// swept.
+#[cfg(feature = "fault-inject")]
+pub(crate) fn run_and_assert_pins() {
+    let (commitment, snapshot) = run_cross_golden_scenario();
+    assert_eq!(commitment, CROSS_GOLDEN_COMMITMENT, "the cross golden commitment drifted");
+    assert_eq!(snapshot, expected_snapshot(), "the cross business end state drifted");
 }
 
 #[test]
