@@ -323,23 +323,34 @@ pub struct UserAccount {
 
     // ── Cross margin (P2) ───────────────────────────────────────────────────────
     // Appended positionally, like every field above them; `default` lets a shorter blob decode.
-    /// Account-level liquidation flags — bit 0 is [`LIQ_FLAG_IN_LIQUIDATION`], Binance's
-    /// "User in liquidation mode now" (`-2023`). Every other bit is reserved and zero.
+    /// Account-level liquidation flags. Bits 2–7 are reserved and zero.
     ///
-    /// Owned by cross liquidation (P3, `perp_engine::risk::cross_liquidation`): set when an
-    /// episode starts (`CrossLiquidationStarted`), cleared when the account is back at or above
-    /// cross maintenance or holds no cross position (`CrossLiquidationEnded`) — possibly several
-    /// transactions later, when the episode ran out of per-tick budget, and at the latest at the
-    /// end of the call that closes the account's last cross position by any route (so it never
-    /// outlives cross exposure). Read through
-    /// [`Self::in_liquidation`]: `setMarginType`'s `-2023`, every placement entrypoint's `-2023`
-    /// for an order that is not reduce-only, and a resting order of a flagged maker cancelled
-    /// instead of filled unless it can only reduce.
+    /// * **bit 0, [`LIQ_FLAG_IN_LIQUIDATION`]** — Binance's "User in liquidation mode now"
+    ///   (`-2023`). Owned by cross liquidation (P3, `perp_engine::risk::cross_liquidation`): set
+    ///   when an episode starts (`CrossLiquidationStarted`), cleared when the account is back at or
+    ///   above cross maintenance or holds no cross position (`CrossLiquidationEnded`) — possibly
+    ///   several transactions later, when the episode ran out of per-tick budget, and at the latest
+    ///   at the end of the call that closes the account's last cross position by any route (so it
+    ///   never outlives cross exposure). Read through [`Self::in_liquidation`]: `setMarginType`'s
+    ///   `-2023`, every placement entrypoint's `-2023` for an order that is not reduce-only, and a
+    ///   resting order of a flagged maker cancelled instead of filled unless it can only reduce.
+    /// * **bit 1, [`LIQ_FLAG_QUARANTINED`]** (T4) — the account's CROSS liquidation is
+    ///   quarantined: the sweep's attempt on it faulted after the candidate's checkpoint opened (an
+    ///   engine bug or an overflow), was rolled back and skipped. No sweep and no manual
+    ///   `liquidate()` touches the account's cross positions until the account holds no cross
+    ///   position any more: the end of the call that closes its LAST cross position, by any route,
+    ///   clears the bit (silently, no event). Set only by the sweep; no re-arm, no admin path. Read
+    ///   through [`Self::liq_quarantined`]. Independent of bit 0, and of an isolated position's own
+    ///   `PerpPosition::liq_quarantined`.
+    ///
+    /// [`Self::has_liq_flags`] (and [`AccountTotals::has_liq_flags`]) is "either bit": the
+    /// end-of-call settle hook records an account whose cross close may end one of them.
     ///
     /// Like [`Self::total_position_margin`] it is NOT a field a whole-blob `storage::save_account`
     /// may write: that function carries the STORED value over whatever its caller's copy holds, so
-    /// a path that loaded the account before the flag moved cannot clear (or set) it by writing
-    /// the copy back. Its writer goes through `storage::mutate_account`.
+    /// a path that loaded the account before a flag moved cannot clear (or set) it by writing
+    /// the copy back. Its writers go through `storage::mutate_account`. Both bits are a fixint in
+    /// the existing `u8`, so bit 1 moves no encoding.
     #[serde(rename = "LF", default)]
     pub liq_flags: u8,
     /// How many of this user's markets hold a NON-ZERO position, cross AND isolated — the
@@ -391,6 +402,12 @@ impl Default for UserAccount {
 /// `perp_engine::risk::cross_liquidation`).
 pub const LIQ_FLAG_IN_LIQUIDATION: u8 = 1;
 
+/// [`UserAccount::liq_flags`] bit 1 (T4): the account's cross liquidation is QUARANTINED — the
+/// sweep faulted on it and skipped it. Set by the liquidation sweep only; cleared at the end of the
+/// call that closes the account's last cross position
+/// (`perp_engine::risk::cross_liquidation::end_flag_without_cross_position`).
+pub const LIQ_FLAG_QUARANTINED: u8 = 1 << 1;
+
 /// The bit test behind both [`UserAccount::in_liquidation`] and [`AccountTotals::in_liquidation`].
 #[inline]
 fn flags_in_liquidation(liq_flags: u8) -> bool {
@@ -418,6 +435,13 @@ impl AccountTotals<'_> {
     pub fn in_liquidation(&self) -> bool {
         flags_in_liquidation(self.liq_flags)
     }
+
+    /// [`UserAccount::has_liq_flags`] of the account this view is of: in liquidation OR
+    /// quarantined — what `save_position`'s settle record tests on a cross close.
+    #[inline]
+    pub fn has_liq_flags(&self) -> bool {
+        self.liq_flags != 0
+    }
 }
 
 impl UserAccount {
@@ -426,6 +450,20 @@ impl UserAccount {
     #[inline]
     pub fn in_liquidation(&self) -> bool {
         flags_in_liquidation(self.liq_flags)
+    }
+
+    /// Whether [`LIQ_FLAG_QUARANTINED`] is set: the account's cross liquidation is quarantined
+    /// (T4). Total (a bit test).
+    #[inline]
+    pub fn liq_quarantined(&self) -> bool {
+        self.liq_flags & LIQ_FLAG_QUARANTINED != 0
+    }
+
+    /// Whether ANY liquidation flag is set — in liquidation (bit 0) or quarantined (bit 1).
+    /// Total (a byte test).
+    #[inline]
+    pub fn has_liq_flags(&self) -> bool {
+        self.liq_flags != 0
     }
 
     /// The [`AccountTotals`] view of this account.
@@ -884,8 +922,26 @@ mod tests {
         assert_eq!(decode::<UserAccount>(&bytes).unwrap(), flagged);
         assert!(flagged.in_liquidation());
         assert!(!plain.in_liquidation());
-        // Only bit 0 means anything; a reserved bit alone is not "in liquidation".
-        assert!(!UserAccount { liq_flags: 0b10, ..UserAccount::default() }.in_liquidation());
+        // Bit 0 alone is "in liquidation"; bit 1 (the T4 quarantine) alone is not.
+        let quarantined = UserAccount { liq_flags: 0b10, ..UserAccount::default() };
+        assert!(!quarantined.in_liquidation());
+        assert_eq!(LIQ_FLAG_QUARANTINED, 0b10);
+        assert!(quarantined.liq_quarantined() && quarantined.has_liq_flags());
+        assert!(!flagged.liq_quarantined() && flagged.has_liq_flags());
+        assert!(!plain.liq_quarantined() && !plain.has_liq_flags());
+        let both = UserAccount { liq_flags: 0b11, ..UserAccount::default() };
+        assert!(both.in_liquidation() && both.liq_quarantined() && both.has_liq_flags());
+        // The narrowed view agrees, bit for bit.
+        for flags in [0u8, 0b01, 0b10, 0b11] {
+            let mut a = UserAccount { liq_flags: flags, ..UserAccount::default() };
+            let t = a.totals_mut();
+            assert_eq!((t.in_liquidation(), t.has_liq_flags()), (flags & 1 != 0, flags != 0));
+        }
+        // A quarantine bit is a fixint in the same byte: it moves no encoding but the byte itself.
+        let bytes = encode(&quarantined).unwrap();
+        assert_eq!(bytes.len(), plain_bytes.len());
+        assert_eq!(&bytes[bytes.len() - 2..], &[0x02, 0x00]);
+        assert_eq!(decode::<UserAccount>(&bytes).unwrap(), quarantined);
     }
 
     #[test]

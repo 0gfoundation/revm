@@ -220,6 +220,39 @@ pub struct PerpPosition {
     /// under itself. Every other route stores it back verbatim from the blob it loaded.
     #[serde(default, rename = "mt")]
     pub margin_type: u8,
+    /// `lq` — this ISOLATED position is QUARANTINED from liquidation (T4, owner decision 3): the
+    /// liquidation sweep reached it, its attempt faulted after the candidate's checkpoint opened
+    /// (an engine bug or an overflow, never a market condition), the attempt was rolled back and
+    /// the candidate skipped (`SweepItemSkipped`). From then on no sweep and no manual
+    /// `liquidate()` touches it, until the position's life ENDS — a full close or a flip, by any
+    /// route — which clears the flag. There is no re-arm and no admin path: such a fault can only be
+    /// a bug, which a release fixes. (A CROSSED candidate's quarantine is its ACCOUNT's
+    /// `UserAccount::liq_flags` bit 1, `LIQ_FLAG_QUARANTINED`, not this field.)
+    ///
+    /// # Owned by `storage::save_position`, and set by `storage::quarantine_position` alone
+    ///
+    /// Like `generation`: `save_position` carries the STORED value over whatever its caller's copy
+    /// holds, and clears it exactly when the life ends. `quarantine_position` is its only setter —
+    /// a silent write between sweep candidates, after the faulted one's revert — so the flag
+    /// cannot move between a caller's load and its write-back.
+    ///
+    /// # Serialized LAST, and only when set
+    ///
+    /// `skip_serializing_if` drops the element when `false`, and rmp-serde writes the struct's
+    /// positional array header from the NON-skipped field count: an unquarantined position encodes
+    /// byte-identically to the 12-element layout before T4 (fixarray header `0x9c`); a quarantined
+    /// one appends a 13th element, `0xc3` (true), under header `0x9d`. A 12-element blob decodes to
+    /// `false`. This is only sound for the LAST field: a field appended after it must come after
+    /// it with the skip removed (and the goldens re-pinned), or a quarantined position's next field
+    /// would shift onto this slot.
+    #[serde(default, rename = "lq", skip_serializing_if = "is_false")]
+    pub liq_quarantined: bool,
+}
+
+/// `skip_serializing_if` predicate of [`PerpPosition::liq_quarantined`].
+#[inline]
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl PerpPosition {
@@ -291,6 +324,7 @@ impl Default for PerpPosition {
             generation: 0,
             // Binance's default: a position that never chose is CROSSED.
             margin_type: MarginType::Crossed as u8,
+            liq_quarantined: false,
         }
     }
 }
@@ -929,6 +963,63 @@ mod tests {
         let back: PerpPosition = crate::codec::decode(&old).unwrap();
         assert_eq!(back.margin_type, MarginType::Crossed.code());
         assert_eq!(back.amount, 3);
+    }
+
+    // ── Liquidation quarantine (T4) ───────────────────────────────────────
+
+    /// A representative position: every field non-default, `lq` as given.
+    fn representative(liq_quarantined: bool) -> PerpPosition {
+        PerpPosition {
+            amount: -3,
+            v_quote_balance: 150_000,
+            margin: 9_000,
+            leverage: 5,
+            last_funding_index: -(1 << 40),
+            total_buy_qty: 2,
+            total_buy_notional: 1_000,
+            total_sell_qty: 1,
+            total_sell_notional: 500,
+            cumulative_realized_pnl: -7,
+            generation: 2,
+            margin_type: MarginType::Isolated.code(),
+            liq_quarantined,
+        }
+    }
+
+    /// The encoding of [`representative`]`(false)` at umi e0bf2589, the last commit before the
+    /// quarantine field existed: a 12-element positional array — `9c`, then `a` `v` `m` `lv`,
+    /// `fi` (an `i128`: 16-byte bin), `tbq` `tbn` `tsq` `tsn`, `cr` `g` `mt`. (Cross-checked when
+    /// written against a mirror of the e0bf2589 layout.)
+    const REPRESENTATIVE_AT_E0BF2589: &str =
+        "9cfdce000249f0cd232805c410ffffffffffffffffffffff000000000002cd03e801cd01f4f90201";
+
+    /// `lq` is SKIPPED when false: an unquarantined position is the 12-element array (fixarray
+    /// header `0x9c`), byte-identical to its encoding before the field existed — which is why T4
+    /// moves no golden, no fixture and no `BLOCK_COMMITMENT_VERSION` (amendment A7).
+    #[test]
+    fn the_liq_quarantine_flag_is_skipped_when_false() {
+        use crate::codec::encode;
+        let bytes = encode(&representative(false)).unwrap();
+        assert_eq!(bytes[0], 0x9c, "a 12-element fixarray");
+        assert_eq!(primitives::hex::encode(&bytes), REPRESENTATIVE_AT_E0BF2589);
+        // A default position too: the flag never adds a byte while it is false.
+        let d = encode(&PerpPosition::default()).unwrap();
+        assert_eq!(d[0], 0x9c);
+    }
+
+    /// `true` appends ONE element, LAST: header `0x9d` (13), trailing `0xc3`; it decodes back
+    /// `true`, and the pre-T4 12-element blob decodes `false`.
+    #[test]
+    fn the_liq_quarantine_flag_round_trips_last() {
+        use crate::codec::{decode, encode};
+        let plain = encode(&representative(false)).unwrap();
+        let q = encode(&representative(true)).unwrap();
+        assert_eq!(q[0], 0x9d, "a 13-element fixarray");
+        assert_eq!(q.last(), Some(&0xc3), "msgpack `true`, LAST");
+        assert_eq!(q.len(), plain.len() + 1);
+        assert_eq!(&q[1..q.len() - 1], &plain[1..], "every other element unchanged");
+        assert_eq!(decode::<PerpPosition>(&q).unwrap(), representative(true));
+        assert_eq!(decode::<PerpPosition>(&plain).unwrap(), representative(false));
     }
 
     // ── MarginTiers codec ─────────────────────────────────────────────────

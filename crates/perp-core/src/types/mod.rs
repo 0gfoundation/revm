@@ -7,8 +7,8 @@ pub mod position;
 
 pub use account::{
     derive_sub_account, AccountTotals, AccountUpdateReason, ApiKey, UserAccount,
-    LIQ_FLAG_IN_LIQUIDATION, MAX_PERP_WALLET_BALANCE, MAX_SUB_ACCOUNTS, MAX_USER_MARKETS,
-    SUB_ACCOUNT_DOMAIN,
+    LIQ_FLAG_IN_LIQUIDATION, LIQ_FLAG_QUARANTINED, MAX_PERP_WALLET_BALANCE, MAX_SUB_ACCOUNTS,
+    MAX_USER_MARKETS, SUB_ACCOUNT_DOMAIN,
 };
 pub use cross_legs::{CrossLegState, CrossLegs};
 pub use fee::UserFeeRates;

@@ -86,6 +86,7 @@ fn probe_encoded_sizes() {
         cumulative_realized_pnl: -4_200_000,
         generation: 3,
         margin_type: 1,
+        liq_quarantined: false,
     };
     let buf = encode(&pos).unwrap();
     println!(

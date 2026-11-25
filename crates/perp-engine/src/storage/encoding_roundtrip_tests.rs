@@ -111,6 +111,8 @@ fn perp_position_signed_extremes() {
             generation: u64::MAX,
             // ISOLATED: the non-default value, so the round-trip proves it is not dropped.
             margin_type: 1,
+            // Quarantined (T4): the non-default value, serialized as the 13th element.
+            liq_quarantined: true,
         },
     );
     rt(
