@@ -55,7 +55,8 @@ pub const DEFAULT_PRICE_BAND_BPS: u32 = 1_000;
 /// (perp-engine `risk::market`), on top of its `<= 18` on each field. Owner decision 2026-11-20,
 /// replacing the 32 of the same day (the old funding denominator's `i128` edge) after an
 /// independent review reproduced, on an accepted sum-26 market, a funding settlement stuck after
-/// one epoch, a commit-only #23 write-then-revert leak and the liquidation sweep's panic.
+/// one epoch, a write-then-revert leak (under commit-only, before the undo backstop) and the
+/// liquidation sweep's panic.
 ///
 /// Five functions here scale a product by `10^sum`. At a sum of 18 each product fits its integer
 /// for EVERY value of the operands it is built from, or overflows only where the function's own
@@ -1141,9 +1142,10 @@ pub fn calc_entry_price(
 /// underwater at every price the engine can value it at. A funding DEBT gets it there, on a
 /// position within that debt of the Q7 bound: bought at `maxPrice` to `|notional| ≈ i64::MAX`, a
 /// negative `margin` takes `|credit|` past `i64` (review 2026-11-21: this used to be the equity
-/// re-check's `Err` — at ADL the oracle sweep's panic, in `liquidate()` a commit-only #23 leak).
-/// The bound [`position_fits_market`] holds the value at `maxPrice` inside `i64`, so such a `P_b`
-/// is above `maxPrice`, where ADL holds every fill anyway (`perp_engine::risk::adl`).
+/// re-check's `Err` — at ADL the oracle sweep's panic, in `liquidate()` a commit-only
+/// write-then-revert leak, before the undo backstop). The bound [`position_fits_market`] holds the
+/// value at `maxPrice` inside `i64`, so such a `P_b` is above `maxPrice`, where ADL holds every
+/// fill anyway (`perp_engine::risk::adl`).
 ///
 /// Totality matters because the callers sit on the liquidation path, where an `Err` is a stuck
 /// position at best and, inside the oracle's sweep, a panic. ADL reaches the short's 0 and the

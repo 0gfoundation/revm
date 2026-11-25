@@ -42,8 +42,8 @@ mod algo_order_signed;
 /// outcome: `AlgoOrderCancelled(TriggerRejected = 10)` right after `AlgoOrderTriggered`, the record
 /// deleted, and the tick carries on.
 ///
-/// Every tick here goes through the full call shell, whose commit-only tripwire `debug_assert!`s on
-/// a revert that left perp writes behind — so the old behaviour fails these tests loudly even
+/// Every tick here goes through the full call shell, whose strict backstop check (cfg(test)) panics
+/// on a revert that needed the undo backstop — so the old behaviour fails these tests loudly even
 /// before the explicit `!reverted` check.
 mod algo_trigger_rejected;
 

@@ -28,7 +28,7 @@ pub fn run_place_order<H: PerpHost>(
         &mut 0,
         context,
     )?;
-    // Placement succeeded — persist the nonce bump (commit-only: rejected placements above
+    // Placement succeeded — persist the nonce bump (validate-then-apply: rejected placements above
     // returned early and left the nonce untouched).
     commit_order_nonce(context, caller, bumped_nonce)?;
     Ok(Bytes::from(placeOrderCall::abi_encode_returns(
@@ -38,12 +38,12 @@ pub fn run_place_order<H: PerpHost>(
 
 /// `placeOrderSigned(address account, ..., uint64 timestamp, bytes signature) returns (bytes32 orderId)`
 ///
-/// orderId = keccak256(signature). Replay protection lives in the seen-signature set (commit-only
-/// #23): delete-on-terminal removes a filled/cancelled order from the map, so the order-id is no
-/// longer a durable replay witness — the seen-set is. A second submission of the same signature
-/// hits the same seen marker and is rejected. The marker is time-bucketed and reclaimed once the
-/// signature's recv window has fully elapsed (a stale replay is rejected by `check_recv_window`
-/// first, so reclaiming the marker is safe).
+/// orderId = keccak256(signature). Replay protection lives in the seen-signature set (the #23
+/// order-lifecycle redesign): delete-on-terminal removes a filled/cancelled order from the map, so
+/// the order-id is no longer a durable replay witness — the seen-set is. A second submission of the
+/// same signature hits the same seen marker and is rejected. The marker is time-bucketed and
+/// reclaimed once the signature's recv window has fully elapsed (a stale replay is rejected by
+/// `check_recv_window` first, so reclaiming the marker is safe).
 ///
 /// The signature is spent by SUBMISSION, not by success: a rejected placement has spent it just the
 /// same, so it cannot be resubmitted once conditions change. See the note at the burn site.

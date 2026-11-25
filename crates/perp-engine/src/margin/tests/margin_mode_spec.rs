@@ -18,11 +18,11 @@
 //! switch   invalid type → unknown market → −4046 → −4047 → −4048 → −2023 → gate   (§3.6)
 //! ```
 //!
-//! Every call goes through the full shell (`run_perp_dex_call`), so the gas table, the dispatch, the
-//! commit-only #23 tripwire and the event guards are in the loop. Every SUCCESSFUL call is checked
-//! for value conservation (`Σ wallet + margin + vQuote + IF`, to the unit); every REJECTED call for
-//! the exact reason, zero perp writes (or, for a signed call refused after its burn, writes but no
-//! business-state change), no log and a bit-identical world.
+//! Every call goes through the full shell (`run_perp_dex_call`), so the gas table, the dispatch,
+//! the undo backstop's strict test check and the event guards are in the loop. Every SUCCESSFUL
+//! call is checked for value conservation (`Σ wallet + margin + vQuote + IF`, to the unit); every
+//! REJECTED call for the exact reason, zero perp writes (or, for a signed call refused after its
+//! burn, writes but no business-state change), no log and a bit-identical world.
 //!
 //! Cross margin is live since the P3 flip (`CROSS_MARGIN_ENABLED = true`), and the gate-on tests
 //! run on the real gate. The `gated_*` / `mt_gated_*` tests pin the gated engine through the

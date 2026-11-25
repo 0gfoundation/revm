@@ -169,8 +169,8 @@ fn revert_reason(out: &crate::PerpOutput) -> String {
 /// ERC-20 legs and the perp ledger always move together. Asserted at every step: the DEX's ERC-20
 /// custody equals ALICE's claims `spot + W + Σ` to the unit (she is the only depositor), and her
 /// ERC-20 balance plus the custody is the supply. No call here may revert except the three
-/// refusals, each write-free; in a debug build a revert over writes would trip the shell's
-/// commit-only `debug_assert!`.
+/// refusals, each write-free; in a test build a revert over writes would trip the shell's strict
+/// backstop check.
 #[test]
 fn the_drain_leak_custody_chain_moves_ledger_and_custody_together() {
     use crate::interface::IPerpDex::{depositCall, withdrawCall};

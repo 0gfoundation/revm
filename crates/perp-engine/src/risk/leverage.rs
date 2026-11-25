@@ -257,7 +257,7 @@ pub fn run_get_symbol_config<H: PerpHost>(
 /// order's Assuming Price is frozen at PLACEMENT, and a leverage change is not a placement, so
 /// re-freezing here would silently re-price the whole resting book at the current mark. Pure read +
 /// reject: zero writes on either outcome, so this may precede every write on the path
-/// (commit-only).
+/// (validate-then-apply).
 fn rebalance_order_margin_for_leverage<H: PerpHost>(
     context: &mut H,
     user: Address,

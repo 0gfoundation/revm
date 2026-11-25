@@ -12,9 +12,9 @@ use super::*;
 // typed-store key dirty, contributes zero keys to the block delta, and is invisible to the
 // commitment.
 //
-// Atomicity is abort-forward (see the `batch` module docs for why "propagate → whole-batch revert"
-// cannot be implemented under commit-only). Everything that can revert the WHOLE call is checked
-// before the loop and is pre-write, so the commit-only write-then-error tripwire stays clean:
+// Atomicity is abort-forward (see the `batch` module docs for why it was born under commit-only and
+// why it stays for now). Everything that can revert the WHOLE call is checked before the loop and
+// is pre-write (validate-then-apply), so the call's undo backstop has nothing to roll back:
 // bad calldata, `N == 0`, `N > MAX_BATCH_CANCEL`, gas (in `run_perp_dex_call`), `depth() > 1`
 // (likewise), and — for the signed variant — signature/recvWindow/api-key/replay failures.
 

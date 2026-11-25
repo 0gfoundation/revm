@@ -1779,7 +1779,7 @@ fn settle_funding_charge_beyond_margin_drives_margin_negative() {
 
 #[test]
 fn healthy_candidate_scan_is_write_free_even_with_accrued_funding() {
-    // commit-only #23: liquidate_position on a HEALTHY position computes funding in memory and
+    // validate-then-apply: liquidate_position on a HEALTHY position computes funding in memory and
     // returns AboveMaintenance with ZERO writes. Previously it persisted the funding settle
     // (pos/account) and relied on checkpoint_revert/tx-revert to discard it; unit tests never
     // revert, so any pre-reject write is visible here.
@@ -2325,7 +2325,7 @@ fn an_adl_winner_whose_other_markets_pass_i64_is_filled() {
 
 #[test]
 fn add_margin_rejected_after_funding_writes_nothing() {
-    // commit-only #23 (validate-then-apply): a margin op that settles funding IN MEMORY and THEN
+    // validate-then-apply: a margin op that settles funding IN MEMORY and THEN
     // rejects must write nothing — not the settled margin, not the re-anchored index, not one
     // event. (This used to be phrased as "leaves the insurance fund untouched", back when a charge
     // past the silo drew on the fund; funding has no fund leg any more, so the sharp form of the
@@ -3618,7 +3618,7 @@ fn a_replaced_oracle_and_a_revoked_manager_are_refused() {
 }
 
 /// Every invariant gets its OWN error string, and every reject leaves the stored table
-/// untouched (validate-then-apply: perp writes are commit-only).
+/// untouched (validate-then-apply).
 #[test]
 fn set_margin_tiers_rejects_each_invariant_individually() {
     let mut ctx = make_ctx();

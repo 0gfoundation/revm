@@ -84,7 +84,7 @@ fn isolated_maintenance_verdict(
 /// TOTAL in its valuation (J4): the three refusals write NOTHING, and an arithmetic fault in
 /// valuing the position is the `Faulted` refusal, never an `Err`. What can still `Err` before the
 /// first write is the storage layer (and the account aggregates the funding header sums, which
-/// every later write of that account would fail on too); an `Err` after it is a commit-only
+/// every later write of that account would fail on too); an `Err` after it is a validate-then-apply
 /// invariant failure. The sweep halts on both.
 ///
 /// One call is one PASS, and a pass need not close the whole position. When the book leg stops
@@ -134,12 +134,13 @@ pub(crate) fn liquidate_position<H: PerpHost>(
         debug_assert!(false, "liquidate_position: a CROSSED position must be routed to the episode");
         return Ok(LiquidationOutcome::AboveMaintenance);
     }
-    // commit-only #23: compute accrued funding IN MEMORY first (funding writes nothing), so the
-    // maintenance check sees the post-funding position — including a funding DEBT, which is what
-    // lets funding alone liquidate a position held up by profit — but an AboveMaintenance outcome leaves
-    // ZERO writes. This is what makes the liquidation sweep's healthy-candidate scan write-free
-    // (previously every scanned healthy account wrote a funding settle that only checkpoint_revert
-    // discarded) and makes manual liquidate reject cleanly without relying on undo.
+    // validate-then-apply (#23): compute accrued funding IN MEMORY first (funding writes nothing),
+    // so the maintenance check sees the post-funding position — including a funding DEBT, which is
+    // what lets funding alone liquidate a position held up by profit — but an AboveMaintenance
+    // outcome leaves ZERO writes. This is what makes the liquidation sweep's healthy-candidate scan
+    // write-free (previously every scanned healthy account wrote a funding settle that only
+    // checkpoint_revert discarded) and makes manual liquidate reject cleanly without relying on
+    // undo.
     //
     // Funding settles against `pos.margin` only, so this path no longer loads/writes the account at
     // all: the load existed solely to hand the wallet to the settlement, and the matching

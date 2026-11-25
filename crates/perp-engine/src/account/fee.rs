@@ -33,7 +33,7 @@ use crate::{
 /// from its master would let a family route flow to whichever member is cheaper), and a MASTER's
 /// new rates are written to each of its `sub_count` ≤ `MAX_SUB_ACCOUNTS` subs in the same call,
 /// one `UserFeeRatesUpdated` per account written (master first, then subs in index order). Every
-/// reject precedes the first write (commit-only #23).
+/// reject precedes the first write (validate-then-apply).
 pub fn run_set_user_fee_rates<H: PerpHost>(
     input_bytes: &[u8],
     caller: Address,

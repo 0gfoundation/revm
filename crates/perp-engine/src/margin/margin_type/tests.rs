@@ -1,6 +1,6 @@
 //! Margin type (cross P1): the gate and the three reporting surfaces — every call driven through
-//! the full shell (`run_perp_dex_call`), so gas, the EOA gate and the commit-only #23 tripwire (a
-//! `debug_assert` on any write-then-revert) are in the loop.
+//! the full shell (`run_perp_dex_call`), so gas, the EOA gate and the undo backstop's strict test
+//! check (a panic on any write-then-revert) are in the loop.
 use alloy_sol_types::{SolCall, SolError, SolEvent};
 use context::{BlockEnv, CfgEnv, Context, ContextTr, Journal, JournalTr, TxEnv};
 use database::InMemoryDB;
@@ -295,8 +295,8 @@ fn set_type(market_id: u64, margin_type: u8) -> Vec<u8> {
     setMarginTypeCall { marketId: market_id, marginType: margin_type }.abi_encode()
 }
 
-/// A rejected call: reverts with exactly `expect`, wrote NOTHING, logged nothing (commit-only #23,
-/// asserted directly as well as by the shell's tripwire).
+/// A rejected call: reverts with exactly `expect`, wrote NOTHING, logged nothing
+/// (validate-then-apply, asserted directly as well as by the shell's strict backstop check).
 fn rejects(ctx: &mut TestCtx, caller: Address, input: &[u8], expect: &str) -> PerpOutput {
     let _ = JournalTr::take_logs(ctx.journal_mut());
     let writes = JournalTr::perp_write_count(ctx.journal_mut());

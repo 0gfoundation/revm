@@ -2477,7 +2477,7 @@ fn a_randomised_multi_market_run_never_panics_and_detection_is_complete() {
 ///
 /// After EVERY step:
 /// * no panic — every sweep, episode, ADL and end-of-call settlement is total;
-/// * a refused call wrote nothing (commit-only);
+/// * a refused call wrote nothing (validate-then-apply);
 /// * the custody identity holds, opened by exactly what `InsuranceFundDepleted` says the empty fund
 ///   could not pay (isolated bad debt and cleared negative wallets) — nothing else creates value;
 /// * `Σ amount == 0` per market, and no CROSSED position holds a silo;

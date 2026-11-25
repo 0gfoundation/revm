@@ -25,7 +25,7 @@ fn index_state(ctx: &mut TestCtx) -> (u64, u64) {
 }
 
 /// `updateIndexPrice(ts)` by `caller` through the call shell, asserted REFUSED with exactly
-/// `reason`: no log, no perp write (so the commit-only tripwire stays quiet), the index state and
+/// `reason`: no log, no perp write (so the strict backstop check stays quiet), the index state and
 /// the funding state as they were.
 fn refused_as(ctx: &mut TestCtx, caller: Address, ts: u64, reason: &str) {
     let _ = JournalTr::take_logs(ctx.journal_mut());
@@ -211,13 +211,13 @@ fn a_year_of_oracle_silence_settles_one_epoch_and_jumps_to_the_next_boundary() {
 /// The largest multiple of 15: a `fundingInterval` that overflows the funding clock on any push.
 const HUGE_FUNDING_INTERVAL: u64 = u64::MAX - u64::MAX % 15;
 
-/// The funding step's refusals are write-clean: every fallible step of the premium sample and
-/// the epoch rollover runs before the push's first write (commit-only #23). Driven by the funding
+/// The funding step's refusals are write-clean: every fallible step of the premium sample and the
+/// epoch rollover runs before the push's first write (validate-then-apply). Driven by the funding
 /// clock overflowing on a huge interval, with the market saved directly — `updateMarket` now
-/// refuses such an interval ([`MAX_MARKET_INTERVAL_SECS`]): one set BEFORE the first push
-/// overflows `window + interval`; one set AFTER funding started overflows the rollover's next
-/// boundary. Both used to write the index, mode and mark and then revert, which
-/// the call shell's tripwire turns into a panic in a debug build.
+/// refuses such an interval ([`MAX_MARKET_INTERVAL_SECS`]): one set BEFORE the first push overflows
+/// `window + interval`; one set AFTER funding started overflows the rollover's next boundary. Both
+/// used to write the index, mode and mark and then revert, which the call shell's tripwire turns
+/// into a panic in a debug build.
 #[test]
 fn a_push_whose_funding_step_fails_is_refused_with_nothing_written() {
     const OVERFLOW: &str = "index price update: next funding timestamp overflow";

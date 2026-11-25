@@ -14,8 +14,8 @@
 //! The family is two appended `UserAccount` fields and no new key prefix: `master` on the sub,
 //! `sub_count` on the master (subs are `derive(master, i)` for `i < sub_count`).
 //!
-//! Every handler here is validate-then-apply (commit-only #23): every reject precedes the first
-//! write, and the only `?` after it is a DB-error that aborts the block.
+//! Every handler here is validate-then-apply (#23): every reject precedes the first write, and the
+//! only `?` after it is a storage-layer error (a failed call the shell's undo backstop rolls back).
 
 use alloy_primitives::IntoLogData;
 use alloy_sol_types::SolCall;
@@ -177,7 +177,7 @@ pub fn run_create_sub_account<H: PerpHost>(
     let args = createSubAccountCall::abi_decode_validate(input_bytes)
         .map_err(|_| perp_err("createSubAccount: invalid calldata"))?;
 
-    // ── VALIDATE (commit-only #23: every reject before the first write) ───────────────────
+    // ── VALIDATE (validate-then-apply: every reject before the first write) ───────────────
     if args.name.is_empty() {
         return Err(perp_err("createSubAccount: name must not be empty"));
     }
@@ -284,7 +284,8 @@ fn ensure_derived_address_unclaimed<H: PerpHost>(
 /// reaches — so a sub's `placeOrder` IS `placeOrder`, not a re-implementation. What stays with the
 /// OUTER call in `run_perp_dex_call` is everything that must happen once per call: the gas charge
 /// (inner cost + overhead, see [`as_sub_account_dynamic_gas`]), the static check, the EOA depth
-/// guard, the commit-only write tripwire, and the `AccountBalanceChanged` snapshot open/flush. The
+/// guard, the undo backstop (the call's own savepoint), and the `AccountBalanceChanged` snapshot
+/// open/flush. The
 /// inner call therefore cannot re-open or drain the snapshot set early, and its marks (the sub's)
 /// drain with the outer call's, in address order.
 ///
@@ -349,7 +350,7 @@ pub fn run_internal_transfer<H: PerpHost>(
     let to = args.to;
     let (from_wallet, to_wallet, amount) = (args.fromWallet, args.toWallet, args.amount);
 
-    // ── VALIDATE (commit-only #23: every reject before the first write) ───────────────────
+    // ── VALIDATE (validate-then-apply: every reject before the first write) ───────────────
     if from_wallet > WALLET_PERP || to_wallet > WALLET_PERP {
         return Err(perp_err(
             "internalTransfer: unknown wallet (0 = SPOT, 1 = PERP)",

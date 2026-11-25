@@ -19,7 +19,7 @@
 //!
 //! `setMarginType` / `setMarginTypeSigned` ([`run_set_margin_type`],
 //! [`run_set_margin_type_signed`]) are Binance's `POST /fapi/v1/marginType`: validate-then-apply
-//! (commit-only #23), every refusal before the one write, the write through
+//! (#23), every refusal before the one write, the write through
 //! [`storage::save_position_margin_type_only`] (no hooks, no snapshot), then `MarginTypeChanged`.
 //! Only a flat, order-free market can switch, so nothing a balance row carries can move. The gate
 //! is the switch's last refusal: with it off (a test's override; the build before the flip) the

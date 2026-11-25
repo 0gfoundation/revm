@@ -11,9 +11,11 @@ use ed25519_dalek::{Signature, VerifyingKey};
 /// retention margin ago — but it is a fallible WRITE, and it runs after the signature has been
 /// burned. The burn is sticky, so an `Err` here would revert a call whose signature stays spent:
 /// that signature becomes permanently unusable while its work never happened. So an ordinary error
-/// is dropped on the floor (the GC's own deletes are sticky too, so a partial sweep stays). A half-done sweep is harmless by the same retention argument
-/// (`storage::gc_seen_buckets`): the markers it drops can no longer cause a false reject, and a
-/// bucket it fails to finish is re-visited or simply leaks stale markers until a wipe.
+/// is dropped on the floor (the GC's own deletes are sticky too, so a partial sweep stays). A
+/// half-done sweep is harmless by the same retention argument (`storage::gc_seen_buckets`): the
+/// markers it drops can no longer cause a false reject, and a bucket it fails to finish is
+/// re-visited or simply leaks stale markers until a wipe. (The fault sweeps list this as one of the
+/// two places a reject is absorbed by contract.)
 ///
 /// A [`PerpError::Fatal`] still propagates — that is a node/DB fault, not a housekeeping
 /// failure, and it must not be masked (same rule `drive_batch` applies to per-item errors).

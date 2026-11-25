@@ -724,9 +724,9 @@ pub fn run_perp_dex_call<H: PerpHost>(
 /// transaction's outcome (a revert with zero effects) is already correct.
 ///
 /// Under `cfg(test)` it is STRICT: it panics, unless the thread holds [`allow_backstop`]. That
-/// keeps the test-time guarantee the old commit-only tripwire gave — every reject reachable through
-/// the shell in this crate's tests is write-clean — without any production effect. Tests that
-/// provoke a write-then-fail on purpose (the fault sweeps, the backstop test) hold the guard.
+/// keeps the test-time guarantee the retired commit-only tripwire gave — every reject reachable
+/// through the shell in this crate's tests is write-clean — without any production effect. Tests
+/// that provoke a write-then-fail on purpose (the fault sweeps, the backstop test) hold the guard.
 #[cold]
 #[inline(never)]
 fn record_backstop_rollback(

@@ -644,8 +644,9 @@ pub fn run_place_algo_order<H: PerpHost>(
         place_core(context, caller, a.marketId, &market, algo_id, v, a.clientAlgoId, a.flags)?;
     // The nonce bump is persisted only once the placement has succeeded, exactly as on
     // `placeOrder`. It used to be written BEFORE `place_core`, so `place_core`'s two capacity
-    // rejects fired after a perp write — a commit-only #23 leak (the nonce advanced under a reverted
-    // call) that only went unnoticed because the tests drove this handler below the call shell.
+    // rejects fired after a perp write — then a commit-only leak (the nonce advanced under a
+    // reverted call), now a validate-then-apply violation the undo backstop would roll back — that
+    // only went unnoticed because the tests drove this handler below the call shell.
     crate::trading::commit_order_nonce(context, caller, bumped)?;
     Ok(out)
 }
@@ -1047,10 +1048,12 @@ pub(crate) fn fire_trailing<H: PerpHost>(
 
 /// Execute one triggered conditional order.
 ///
-/// ⚠️ VALIDATE-THEN-APPLY is mandatory here, not stylistic: perp writes are commit-only (#23) and
-/// a frame revert does NOT roll them back, so anything that can fail must fail BEFORE the first
-/// write. Hence the capacity pre-check — `place_order_core` would otherwise reject a reduce-only
-/// order it cannot fit, after having written.
+/// ⚠️ VALIDATE-THEN-APPLY is mandatory here, not stylistic: a fire runs inside the ORACLE tick, and
+/// a reject after the fire's first write fails the whole tick (the call's undo backstop rolls it
+/// back, the index and mark writes included), so anything that can fail must fail BEFORE the first
+/// write — a write-clean reject is the trigger's own terminal outcome (`TriggerRejected`) and the
+/// tick carries on. Hence the capacity pre-check — `place_order_core` would otherwise reject a
+/// reduce-only order it cannot fit, after having written.
 ///
 /// # A placement the matcher refuses is an OUTCOME, not an error
 ///

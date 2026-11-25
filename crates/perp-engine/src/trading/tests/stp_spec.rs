@@ -4,7 +4,7 @@
 //! `risk::tests::algo::algo_stp`, `risk::tests::algo::algo_trigger_rejected`, …).
 //!
 //! Every call goes through the full shell (`run_perp_dex_call`), so the gas charge, the EOA depth
-//! guard, the commit-only #23 tripwire (a `debug_assert` on any write-then-revert), the debug event
+//! guard, the undo backstop's strict test check (a panic on any write-then-revert), the debug event
 //! guards in `crate::events` and the end-of-call `AccountBalanceChanged` drain are all in the loop.
 //!
 //! Every rejection is asserted four ways (see [`rejected`]): the exact reason string,

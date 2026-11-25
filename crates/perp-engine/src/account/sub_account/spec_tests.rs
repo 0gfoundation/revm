@@ -2,7 +2,7 @@
 //! writer — NOT from the implementation's own tests** (`sub_account/tests.rs`).
 //!
 //! Every call goes through the full shell (`run_perp_dex_call`), so the gas charge, the static
-//! check, the EOA depth guard, the commit-only #23 tripwire (a `debug_assert` on any
+//! check, the EOA depth guard, the undo backstop's strict test check (a panic on any
 //! write-then-revert) and the end-of-call `AccountBalanceChanged` drain are all in the loop. Every
 //! rejection is asserted four ways (see [`rejected`]): the exact reason string, `perp_write_count`
 //! did not move, the call logged nothing, and every watched account / position / key list / market

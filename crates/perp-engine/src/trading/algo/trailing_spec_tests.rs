@@ -15,10 +15,10 @@
 //! ```
 //!
 //! Every call goes through the full shell (`run_perp_dex_call`), so the gas table, the dispatch,
-//! the commit-only #23 tripwire and the event guards are in the loop. Every SUCCESSFUL call is
-//! checked for value conservation (`Σ wallet + margin + vQuote + IF` over every account the test
-//! created, to the unit); every REJECTED call for the exact reason, zero perp writes, no log and a
-//! bit-identical world.
+//! the undo backstop's strict test check and the event guards are in the loop. Every SUCCESSFUL
+//! call is checked for value conservation (`Σ wallet + margin + vQuote + IF` over every account the
+//! test created, to the unit); every REJECTED call for the exact reason, zero perp writes, no log
+//! and a bit-identical world.
 //!
 //! The oracle in this file publishes `mark == index` exactly: the market has no funding
 //! (`price1 = index`) and the contract-price leg is pinned to the index by clearing `last_traded`
@@ -3219,7 +3219,7 @@ fn signed_cancel(ctx: &mut TestCtx, id: Id) -> Vec<u8> {
 /// entrypoints, before any write. Such a record has status Open, so without the guard the
 /// book-cancel path ran on it: it lowered the live count of the REAL level at (side, price) —
 /// dropping the price from the index once it reached 0 — and only then failed on the missing
-/// per-user entry, after those writes, which commit-only #23 keeps. The record survived, so
+/// per-user entry, after those writes, which commit-only kept. The record survived, so
 /// repeating the call let any account empty any level for one cancel per resting order.
 ///
 /// BOB rests three bids of 1 at 9_900. ALICE, flat, holds a reduce-only limit STOP BUY at 9_900

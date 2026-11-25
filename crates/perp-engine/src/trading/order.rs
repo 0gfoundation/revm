@@ -102,7 +102,7 @@ pub(crate) fn decode_order_flags(flags: u8, sel: &str) -> Result<OrderFlags, Per
 }
 
 /// Allocate the next order ID for `account` using the per-user nonce counter.
-/// Derives the next order id from the CURRENT nonce WITHOUT bumping it (commit-only #23: the
+/// Derives the next order id from the CURRENT nonce WITHOUT bumping it (validate-then-apply: the
 /// nonce write happens only after the placement fully succeeds — a rejected placement leaves the
 /// nonce untouched, so the same id is reused, matching the old revert-rollback behavior).
 /// Returns `(order_id, bumped_nonce)`; the caller persists the bump via
@@ -304,7 +304,7 @@ pub(crate) fn place_order_core<H: PerpHost>(
     // active in — a position can only appear through a fill of an order they placed, and every
     // other position writer (maker fill, liquidation, ADL, funding) acts on a market where the
     // user already holds a position or a resting order. Placed with the other genuine rejects,
-    // BEFORE any write, so the commit-only "no reject after a write" rule holds.
+    // BEFORE any write, so the validate-then-apply "no reject after a write" rule holds.
     storage::ensure_user_market_admission(context, account, market_id, "placeOrder")?;
 
     // ── per-market open-order cap ──────────────────────────────────────────────────────────────
@@ -363,10 +363,11 @@ pub(crate) fn place_order_core<H: PerpHost>(
         quantity
     };
 
-    // commit-only #23: build the Order in memory. The OrderPlaced log is BUFFERED (not emitted):
-    // every genuine reject still lies ahead, and the batch selectors catch a per-item error without
-    // reverting the frame — so the log is flushed by `emit_pending_order_placed` at the first APPLY
-    // point (match flush / rest / the final persist below), keeping its original stream position.
+    // validate-then-apply (#23): build the Order in memory. The OrderPlaced log is BUFFERED (not
+    // emitted): every genuine reject still lies ahead, and the batch selectors catch a per-item
+    // error without reverting the frame — so the log is flushed by `emit_pending_order_placed` at
+    // the first APPLY point (match flush / rest / the final persist below), keeping its original
+    // stream position.
     let (mut taker_order, pending) = announce_new_order(
         account,
         &order_id,
@@ -1402,11 +1403,12 @@ pub(super) fn cancel_order_core<H: PerpHost>(
     }
     // An UNTRIGGERED conditional order shares this id namespace and says `Open`, but it is in no
     // book level and no per-user entry list — it lives only in a trigger index (or the trailing
-    // structure). The book-cancel path below would lower the live count of whatever REAL level
-    // sits at its (side, price), maybe drop that price from the index, and only then fail on the
-    // missing entry: after writes commit-only #23 keeps, with the record left behind to do it
-    // again. Refused here, as a pure read, the mirror of `cancelAlgoOrder`'s "already triggered"
-    // guard. Worded as "not cancellable" so a batch item reports `NotCancellable`.
+    // structure). The book-cancel path below would lower the live count of whatever REAL level sits
+    // at its (side, price), maybe drop that price from the index, and only then fail on the missing
+    // entry: after writes (kept under commit-only; now rolled back by the undo backstop, still a
+    // validate-then-apply violation), with the record left behind to do it again. Refused here, as
+    // a pure read, the mirror of `cancelAlgoOrder`'s "already triggered" guard. Worded as "not
+    // cancellable" so a batch item reports `NotCancellable`.
     if order.trigger_price != 0 {
         return Err(perp_err(
             "cancelOrder: order not cancellable (an untriggered conditional order — use \

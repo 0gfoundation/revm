@@ -1,6 +1,6 @@
 //! Sub-accounts (P1): `createSubAccount`, `asSubAccount`, `internalTransfer`, the two views and the
 //! `setUserFeeRates` push-down — every call driven through the full shell (`run_perp_dex_call`), so
-//! the gas charge, the EOA gate, the commit-only #23 tripwire (a `debug_assert` on any
+//! the gas charge, the EOA gate, the undo backstop's strict test check (a panic on any
 //! write-then-revert) and the end-of-call `AccountBalanceChanged` drain are all in the loop.
 use super::*;
 use alloy_sol_types::{SolCall, SolError, SolEvent};
@@ -105,8 +105,8 @@ fn ok(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> PerpOutput {
     out
 }
 
-/// A rejected call: reverts with `expect` in the reason, AND — the commit-only #23 property —
-/// wrote nothing and logged nothing. (The shell's `debug_assert` tripwire would also fire on a
+/// A rejected call: reverts with `expect` in the reason, AND — the validate-then-apply property —
+/// wrote nothing and logged nothing. (The shell's strict backstop check would also fire on a
 /// write-then-revert; this asserts it directly, independent of that guard.)
 fn rejects(ctx: &mut TestCtx, caller: Address, input: &[u8], expect: &str) {
     let _ = JournalTr::take_logs(ctx.journal_mut());

@@ -1,21 +1,24 @@
 //! Stage A of the live-struct + dirty-set co-design
 //! (see `docs/perpstate-livestruct-codesign-shadow-plan.md`).
 //!
-//! A strongly-typed, per-execution off-trie store — the eventual replacement for the type-erased
-//! `dyn Any` overlay that today lives in `revm-context`'s `PerpSection`. Reads/writes hit a typed
+//! A strongly-typed, per-execution off-trie store — the replacement for the type-erased `dyn Any`
+//! overlay that used to live in `revm-context`'s `PerpSection` (now a byte overlay for the cold
+//! namespaces). Reads/writes hit a typed
 //! sub-map directly (no per-blob `downcast`, no 4-probe overlay dance), and block-end
 //! [`TypedPerpStore::take_delta`] re-derives the canonical `(B256 key, bytes)` pairs from a dirty
 //! set using the SAME [`encode`](crate::codec::encode) the current `save_*` path uses —
 //! so the pairs are byte-identical to the overlay drain and the block commitment
 //! (`compute_block_commitment`) is unchanged.
 //!
-//! ## Staging
+//! ## Where it lives
 //!
-//! Stage A.1 (this file) is **not yet wired into the journal** (that is Stage A.2). It carries the
-//! three representative key-shape patterns — per-user (`accounts`), per-market (`markets`), and
-//! per-(user, market) (`positions`) — with round-trip + byte-identity unit tests. The remaining
-//! off-trie namespaces (orders, price levels, index/funding state, roles, insurance fund, replay
-//! guards, registries) extend the exact same pattern in Stage B, ahead of the storage-layer cutover.
+//! Wired: it is the journal's live tier (`revm-context`'s `JournalInner`, installed on a block's
+//! first perp touch through the `PerpStore` trait, harvested by `take_delta` at block end) and the
+//! standalone host's (`perp-engine`'s `InMemoryHost::live`). The hot namespaces — accounts,
+//! positions, markets and their hot scalars, orders, the per-user order lists, the price indexes
+//! and levels, the per-user market sets and cross legs — are typed sub-maps here; the colder ones
+//! go through the byte overlay beside it. (The staging history — Stage A.1 with three
+//! representative namespaces, then Stage B — is in the design doc above.)
 //!
 //! The design invariant that makes the cutover golden-neutral: a mutable/set/remove touch marks the
 //! entity's canonical key dirty (conservative — any `&mut` is a potential write, matching the
@@ -105,8 +108,7 @@ pub struct CrossHealthMemo {
 
 /// Identifies which typed sub-map + identity a dirty `B256` key refers to, so [`TypedPerpStore::take_delta`]
 /// can read the entity's current value back out (or detect its removal → tombstone) without
-/// re-parsing the packed key. One variant per off-trie namespace (Stage A.1 = the three
-/// representative ones; Stage B adds the rest).
+/// re-parsing the packed key. One variant per namespace this store holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StoreSlot {
     Account(Address),
@@ -370,9 +372,9 @@ struct WriteLog {
     /// Dedup scope: bumped by every savepoint and at every tx / block release; never by a
     /// rollback. Starts at 0 and never reaches [`NO_SNAP`].
     epoch: u64,
-    /// Monotonic main-store write counter — the typed-store half of the commit-only #23 tripwire
-    /// (summed with the overlay's counter by the journal). Never decremented, not even by a
-    /// rollback.
+    /// Monotonic main-store write counter — the typed-store half of the perp write witness (summed
+    /// with the overlay's counter by the journal; the call shell's backstop diagnostic and the
+    /// batch driver diff it). Never decremented, not even by a rollback.
     write_count: u64,
 }
 
@@ -517,7 +519,7 @@ struct BatchWorkingSet {
     pos_dirty: HashSet<u64>,
     buy_dirty: HashSet<u64>,
     sell_dirty: HashSet<u64>,
-    /// Monotonic count of ws WRITES — the working-set half of the #23 commit-only write witness.
+    /// Monotonic count of ws WRITES — the working-set half of the perp write witness.
     /// Folded into [`PerpStore::write_count`] so `drive_batch`'s per-item witness sees initiator
     /// writes with no change to its logic.
     write_count: u64,
@@ -628,7 +630,7 @@ pub struct TypedPerpStore {
 
 impl TypedPerpStore {
     // Every state-changing accessor books its write through [`WriteLog`] (`touch`, or `put` /
-    // `snap` around it): dirty-set entry (delta membership) + tripwire counter + undo record — the
+    // `snap` around it): dirty-set entry (delta membership) + write counter + undo record — the
     // typed-store analogue of the overlay's `store_bytes` bookkeeping.
 
     // ── per-user account ───────────────────────────────────────────────────────
@@ -2316,8 +2318,10 @@ impl PerpStore for TypedPerpStore {
         // NOTE: this is NOT monotonic across `flush_batch` — the ws counts every write while flush
         // marks once per dirty entity, so the total can DROP when the batch detaches. Every consumer
         // is safe: the per-item witness samples deltas strictly inside the loop (pre-flush), and the
-        // whole-call write-then-revert tripwire only cares whether the count MOVED (it never does on
-        // an Ok-returning batch). Do not add a consumer that assumes monotonic growth across a batch.
+        // call shell's backstop diagnostic only cares whether the count MOVED (it may under-count
+        // after a flush, never over-count). It also drops when a rollback crosses `BatchBegin` and
+        // detaches an unflushed ws. Do not add a consumer that assumes monotonic growth across a
+        // batch.
         self.log.write_count + self.batch.as_ref().map_or(0, |b| b.write_count)
     }
 

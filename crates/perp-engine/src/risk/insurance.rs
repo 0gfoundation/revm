@@ -80,7 +80,8 @@ pub fn run_withdraw_insurance_fund<H: PerpHost>(
     // The admin wallet's credit is validated on the copy BEFORE the fund write: `credit_perp`
     // refuses a wallet the credit would take past `i64::MAX`, and the fee sink credits the admin
     // (fee recipient) uncapped, so that refusal is reachable. It used to come after the fund write,
-    // which under commit-only kept the fund's debit with no matching credit on the reverted call.
+    // which under commit-only (before the undo backstop) kept the fund's debit with no matching
+    // credit on the reverted call.
     let mut account = storage::load_account(context, caller)?;
     account.credit_perp(args.amount)?;
     storage::save_insurance_fund(context, new_balance)?;
@@ -128,8 +129,9 @@ pub fn run_get_insurance_fund<H: PerpHost>(
 /// it: one row whenever `absorbed ≤ 2^63`, as always; two past it. Bad debt gets past `2^63` on an
 /// ISOLATED insolvent close whose credit is past `i64` (`apply_position_fill`), and the fund
 /// absorbs that much once it holds `2^63` — a state admin deposits can reach. The amount used to
-/// be narrowed to `i64` AFTER the fund write: the sweep's `panic!`, a commit-only #23
-/// write-then-revert on a user's own close or a taker's fill (review 2026-11-21, round 3).
+/// be narrowed to `i64` AFTER the fund write: the sweep's `panic!`, a write-then-revert (then a
+/// commit-only leak, now a validate-then-apply violation the undo backstop rolls back) on a user's
+/// own close or a taker's fill (review 2026-11-21, round 3).
 pub(crate) fn absorb_bad_debt_into_insurance_fund<H: PerpHost>(
     context: &mut H,
     market_id: u64,

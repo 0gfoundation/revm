@@ -672,8 +672,8 @@ pub fn begin_perp_call<H: PerpHost>(context: &mut H) {
 ///
 /// Called by `call::run_perp_dex_call` on the SUCCESS path only, after the dispatch returns `Ok` —
 /// so every snapshot is a settled post-transaction state and a reverted call publishes nothing.
-/// Top-level by construction: the shell rejects `call_depth() > 1` (commit-only #23, EOA-direct
-/// only), so it cannot be re-entered and there is no inner call that could drain early. The
+/// Top-level by construction: the shell rejects `call_depth() > 1` (EOA-direct only), so it cannot
+/// be re-entered and there is no inner call that could drain early. The
 /// liquidation sweep inside `updateIndexPrice`, and the batch drivers, are plain function calls in
 /// this same frame — their marks coalesce into this one drain, which is exactly the intent.
 ///
@@ -1853,8 +1853,8 @@ pub(crate) fn plant_cross_leg_for_test<H: PerpHost>(
 /// conditional (`"placeAlgoOrder"`) — the only ways a user can enter a market they are not already
 /// in (a position can only appear through a fill of an order they placed; a maker fill, a
 /// liquidation, an ADL or a funding settlement always acts on a market the user is already active
-/// in). Pure read: it writes nothing, so it is a genuine reject in the commit-only sense and may
-/// precede every write on the path.
+/// in). Pure read: it writes nothing, so it is a genuine reject in the validate-then-apply sense
+/// and may precede every write on the path.
 pub fn ensure_user_market_admission<H: PerpHost>(
     context: &mut H,
     user: Address,

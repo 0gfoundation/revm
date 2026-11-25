@@ -105,12 +105,12 @@ use crate::{
 
 use super::run_deferred_sweeps;
 
-/// A funding settlement computed in memory but NOT yet written (commit-only #23). The margin
-/// credit/charge has already been applied to the caller's in-memory `pos`; the `FundingSettled`
-/// payload is carried here for a later [`apply_funding_settlement`], which only LOGS — funding
-/// writes nothing of its own. The split lets a caller REJECT between the computation and the
-/// commit with no event emitted, and places the funding group exactly where the caller wants it in
-/// the event stream.
+/// A funding settlement computed in memory but NOT yet written (validate-then-apply, #23). The
+/// margin credit/charge has already been applied to the caller's in-memory `pos`; the
+/// `FundingSettled` payload is carried here for a later [`apply_funding_settlement`], which only
+/// LOGS — funding writes nothing of its own. The split lets a caller REJECT between the computation
+/// and the commit with no event emitted, and places the funding group exactly where the caller
+/// wants it in the event stream.
 pub(crate) struct PendingFunding {
     payment: i64,
     funding_rate: i64,

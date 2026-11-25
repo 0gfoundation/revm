@@ -173,7 +173,7 @@ fn block_commitment_from_overlay_writes() {
     assert_ne!(expected, U256::ZERO);
 }
 
-/// Signed-order replay guard (commit-only #23, decoupled from the order map): a marked
+/// Signed-order replay guard (#23, decoupled from the order map): a marked
 /// signature reads back seen; an unrelated one does not; and the time-bucket GC reclaims the
 /// marker once the block clock is `RETENTION` buckets past the signature's own bucket.
 #[test]

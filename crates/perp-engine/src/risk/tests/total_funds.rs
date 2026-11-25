@@ -123,9 +123,9 @@ fn probe_c_deposit_and_withdraw_move_a_fund_past_u64_exactly() {
 /// **Probe D.** `withdrawInsuranceFund` to an admin wallet the credit would take past `i64::MAX` —
 /// the ceiling `credit_perp` keeps on user money-in, reachable for the admin because the fee sink
 /// credits the fee recipient uncapped — is refused BEFORE any write. It used to write the fund's
-/// debit first and refuse the credit after it, so under commit-only the fund lost `amount` with no
-/// matching credit on a reverted call. Now the fund, the wallet, the write counter and the log are
-/// all as they were; one unit less fits and lands exactly.
+/// debit first and refuse the credit after it, so under commit-only (before the undo backstop) the
+/// fund lost `amount` with no matching credit on a reverted call. Now the fund, the wallet, the
+/// write counter and the log are all as they were; one unit less fits and lands exactly.
 #[test]
 fn probe_d_a_withdrawal_the_admin_wallet_cannot_take_writes_nothing() {
     const AMOUNT: u64 = 400_000;

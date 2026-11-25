@@ -72,8 +72,8 @@ pub(super) fn match_order<H: PerpHost>(
     // batch charges an item for what its walk did, accepted or not (`place_batch_item`). Must enter
     // as 0; a liquidation close (no cap) leaves it 0.
     touches: &mut u32,
-    // The taker's Order threaded in memory (commit-only #23): NOT yet persisted — the caller
-    // performs the single final save after every genuine reject has passed, so a rejected
+    // The taker's Order threaded in memory (validate-then-apply, #23): NOT yet persisted — the
+    // caller performs the single final save after every genuine reject has passed, so a rejected
     // placement leaves no phantom order (and a signed order's signature is not burned).
     taker_order: &mut Order,
 ) -> Result<MatchOutcome, PerpError> {
@@ -87,7 +87,7 @@ pub(super) fn match_order<H: PerpHost>(
     let mut last_trade_price = None;
     let mut taker_settlement =
         TakerSettlement::load(context, taker_addr, market_id, liquidation_close)?;
-    // commit-only #23 L1: per-user working copies for this match. Each touched maker is loaded
+    // #23 L1: per-user working copies for this match. Each touched maker is loaded
     // once (funding settled at first touch, exactly where the first per-maker settle did it) and
     // saved once at the flush below — same write-key set and net values as the old per-fill saves.
     let mut registry = settlement::MatchRegistry::new();
@@ -785,7 +785,7 @@ pub(super) fn match_order<H: PerpHost>(
         }
     }
 
-    // ── commit-only #23 L2b: the walk above performed ZERO storage writes (all effects live in
+    // ── #23 L2b: the walk above performed ZERO storage writes (all effects live in
     // the registry copies + ordered events), so every genuine reject here leaves state untouched.
 
     // 1. FOK: unfillable → reject with zero writes (previously the whole match committed and the
@@ -835,10 +835,11 @@ pub(super) fn match_order<H: PerpHost>(
 /// It used to end with the APPLY block that is now [`Self::apply`]. For a market/IOC/FOK order or a
 /// liquidation close that is fine — there is nothing after the match, so the caller flushes
 /// immediately and the behaviour is identical. For a **crossing GTC** it was the val0 leak at block
-/// 1,098,719: `rest_in_book` runs after the match, it can REFUSE, and off-trie perp writes are
-/// commit-only (#23 — there is no `PerpUndo`) while `context.log` is EVM-journaled and truncates on
+/// 1,098,719: `rest_in_book` runs after the match, it can REFUSE, and off-trie perp writes were
+/// then commit-only (#23, no perp undo) while `context.log` is EVM-journaled and truncates on
 /// revert. So a refusal after the flush produced a failed receipt with zero logs over silently
-/// mutated positions.
+/// mutated positions. (The call's undo backstop now rolls such a refusal back — the rest decision
+/// still comes first, as validate-then-apply requires.)
 ///
 /// The previous fix expired the remainder so the call succeeded. This one removes the ordering that
 /// created the choice: the rest DECISION is write-free (it always was — `rest_in_book`'s two
@@ -862,7 +863,7 @@ pub(super) fn match_order<H: PerpHost>(
 ///
 /// Dropping a `MatchOutcome` without calling [`Self::apply`] discards the whole match. That is
 /// exactly what a clean reject wants, and it is safe because the walk performs zero storage writes
-/// (see the "commit-only #23 L2b" note above) — there is nothing outside this value to undo.
+/// (see the "#23 L2b" note above) — there is nothing outside this value to undo.
 #[must_use]
 pub(super) struct MatchOutcome {
     /// Unfilled quantity after matching.

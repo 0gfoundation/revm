@@ -534,8 +534,8 @@ fn placement_and_cancel_cannot_move_any_published_field() {
 
 /// **The emit filter is not a revert filter.** A placement refused by the margin gate emits
 /// NOTHING at all — not the (already absent) snapshot, and not `OrderPlaced`/`OrderRested`
-/// either. Validate-then-apply: under commit-only there is no undo, so a log emitted before a
-/// reject would survive in a batch (the batch selectors catch a per-item error and return Ok).
+/// either. Validate-then-apply: a batch item opens no savepoint, so a log emitted before a reject
+/// would survive in a batch (the batch selectors catch a per-item error and return Ok).
 #[test]
 fn a_rejected_placement_emits_nothing() {
     let mut ctx = make_ctx();

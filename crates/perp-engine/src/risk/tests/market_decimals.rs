@@ -186,12 +186,13 @@ fn update_market_rechecks_the_stored_decimals_sum() {
 // The independent review of the 32 bound reproduced three failures on an accepted `(18, 8)` market,
 // a sum of 26: A — one default 100 ppm funding epoch left a $20k long and short unable to settle
 // (`math: funding payment numerator overflow`); B — a fill's maker `PositionChanged` overflowed the
-// entry-price numerator AFTER the fill's perp writes (a commit-only #23 write-then-revert); C — the
-// oracle's liquidation sweep filled a maker into that window and panicked mid-apply. Here are the
-// same three scenarios on markets AT the bound, at the largest position the Q7 bound admits at the
-// market's `maxPrice`, on three splits of 18 — and they all go through. These are the regression
-// pins for "no window is reachable at 18". In a debug build a write-then-revert is itself a panic
-// (`run_perp_dex_call`'s commit-only tripwire), as is the sweep's mid-apply branch in any build.
+// entry-price numerator AFTER the fill's perp writes (a write-then-revert, then a commit-only
+// leak); C — the oracle's liquidation sweep filled a maker into that window and panicked mid-apply.
+// Here are the same three scenarios on markets AT the bound, at the largest position the Q7 bound
+// admits at the market's `maxPrice`, on three splits of 18 — and they all go through. These are the
+// regression pins for "no window is reachable at 18". In a test build a write-then-revert is itself
+// a panic (`run_perp_dex_call`'s strict backstop check), as is the sweep's mid-apply branch in any
+// build.
 //
 // They run on `InMemoryHost`, as the review's probes did, with positions CROSSED unless a test sets
 // ISOLATED through `setMarginType`.
@@ -492,16 +493,16 @@ fn probe_c_at_18_the_sweep_fills_a_maker_to_the_q7_edge_and_completes() {
 
 // ── Review 2026-11-21: an ISOLATED long whose credit is past `i64` ───────────────────────────────
 //
-// Not a `10^sum` window: the same at every decimals sum (the sum-6 market below is the control).
-// A long bought at `maxPrice` to the Q7 edge has `|vQuote| ≈ i64::MAX`; a funding DEBT then
-// takes its margin below zero, so `|vQuote + margin| > i64::MAX` while every valuation of the
-// position (at most its value at `maxPrice`) stays inside `i64`. Its bankruptcy price is therefore
-// past every price whose value `i64` holds, and `calc_bankruptcy_price` used to refuse it at its
-// equity re-check ("math: signed value exceeds i64") — after the liquidation's funding settlement
-// had been written: in the oracle's sweep the isolated-liquidation `panic!`, in `liquidate()` a
-// commit-only #23 write-then-revert. Now it answers `u64::MAX` for such a long, and ADL holds that
-// at `maxPrice` under `LoserOnly` (`risk::adl::isolated_adl_price`), the shortfall booked as bad
-// debt like any capped long's.
+// Not a `10^sum` window: the same at every decimals sum (the sum-6 market below is the control). A
+// long bought at `maxPrice` to the Q7 edge has `|vQuote| ≈ i64::MAX`; a funding DEBT then takes its
+// margin below zero, so `|vQuote + margin| > i64::MAX` while every valuation of the position (at
+// most its value at `maxPrice`) stays inside `i64`. Its bankruptcy price is therefore past every
+// price whose value `i64` holds, and `calc_bankruptcy_price` used to refuse it at its equity
+// re-check ("math: signed value exceeds i64") — after the liquidation's funding settlement had been
+// written: in the oracle's sweep the isolated-liquidation `panic!`, in `liquidate()` a
+// write-then-revert (then a commit-only leak). Now it answers `u64::MAX` for such a long, and ADL
+// holds that at `maxPrice` under `LoserOnly` (`risk::adl::isolated_adl_price`), the shortfall
+// booked as bad debt like any capped long's.
 
 /// Markets at the Q7 edge whose `(bd, pd)` need not sum to 18: `(6, 0)`, 9.223372 tokens at
 /// $10^12 (9,223,372·10^12 µUSDC, the largest amount whose value `i64` holds), then the three
@@ -799,7 +800,8 @@ fn an_isolated_long_whose_credit_is_past_i64_closes_through_the_book_in_the_swee
 }
 
 /// **A keeper's `liquidate()`** reverted after the funding settlement's and the cancels' perp
-/// writes (commit-only #23; in a debug build the call shell's tripwire panics). Same cases.
+/// writes (then a commit-only leak; in a test build the call shell's strict backstop check panics).
+/// Same cases.
 #[test]
 fn an_isolated_long_whose_credit_is_past_i64_closes_through_the_book_on_liquidate() {
     for m in CREDIT_PAST_I64 {
@@ -1006,7 +1008,7 @@ fn credit_past_i64_closes_outside_her_liquidation(m: AtTheBound, how: OrdinaryCl
 
 /// **Her own reduce-only close** (mark under and over the gate), **a taker on her resting
 /// reduce-only ask**, and **the liquidation of another position through that ask**, against an
-/// empty fund and one past `i64::MAX`. With the fund past `i64::MAX` each tripped commit-only #23
+/// empty fund and one past `i64::MAX`. With the fund past `i64::MAX` each was a write-then-revert
 /// (the close: 6 perp writes; the taker: 1) or the sweep's `panic!` before the absorption was
 /// published in pieces.
 #[test]

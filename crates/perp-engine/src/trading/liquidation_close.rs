@@ -87,8 +87,8 @@ pub(crate) fn execute_liquidation_market_order<H: PerpHost>(
         position_generation: 0,
         trail_bps: 0,
     };
-    // commit-only #23: the close order is persisted ONCE after matching (below); the
-    // OrderPlaced log keeps its original position (logs are EVM-journaled).
+    // validate-then-apply (#23): the close order is persisted ONCE after matching (below); the
+    // OrderPlaced log keeps its original position.
     context.log(Log {
         address: PERP_DEX_ADDRESS,
         data: IPerpDex::OrderPlaced {

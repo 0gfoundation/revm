@@ -62,8 +62,8 @@ pub fn run_update_index_price<H: PerpHost>(
     }
     // Q2: the raw stamp may lead the block by at most MAX_ORACLE_FUTURE_SKEW_SECS. Checked BEFORE
     // the staleness no-op below, so a far-future stamp is refused loudly even when its window is
-    // stale, and pre-write (commit-only). No lower bound: an old stamp is accepted, and ignored
-    // there when its window is not newer.
+    // stale, and pre-write (validate-then-apply). No lower bound: an old stamp is accepted, and
+    // ignored there when its window is not newer.
     if args.timestamp > context.timestamp().saturating_add(MAX_ORACLE_FUTURE_SKEW_SECS) {
         return Err(perp_err(ORACLE_FUTURE_TIMESTAMP_REJECT));
     }
@@ -163,7 +163,7 @@ pub fn run_update_index_price_from_book<H: PerpHost>(
     }
 
     // Everything below is pure arithmetic on values already loaded — no fallible step sits
-    // between here and the first write, which is what the commit-only model requires.
+    // between here and the first write, which is what validate-then-apply requires.
     let dt = effective_timestamp.saturating_sub(prev_index_state.timestamp);
     let alpha = crate::math::ewma_alpha(dt);
     let hot = storage::load_market_hot(context, args.marketId)?;
@@ -205,7 +205,7 @@ pub fn run_update_index_price_from_book<H: PerpHost>(
 /// probe for a value the caller already holds.
 ///
 /// Everything above the first `storage::save_*` is read-only, which is what lets a caller
-/// validate-then-apply under the commit-only write model (#23).
+/// validate-then-apply (#23).
 #[allow(clippy::too_many_arguments)]
 fn apply_index_price_update<H: PerpHost>(
     context: &mut H,
@@ -295,7 +295,7 @@ fn apply_index_price_update<H: PerpHost>(
     // ── 2. Premium index + funding epoch, COMPUTED before the first write ─────
     // Every fallible step of the funding update — the premium index, the slot fill, the epoch
     // average, the cumulative-index fold and both funding-clock advances — runs here, on values
-    // already loaded, so a refusal reverts with nothing written (commit-only #23). The writes
+    // already loaded, so a refusal reverts with nothing written (validate-then-apply). The writes
     // themselves follow in step 3, in the order they always ran.
     let mut computed_rate: Option<(i64, i64, u64)> = None; // (rate, avg_pi, sample_count)
     // What `MarkPriceUpdated` publishes: the rate THIS epoch would settle at if it ended now.

@@ -3,7 +3,7 @@
 //! (`trading::tests::fee_spec`, the `perp-core` fee-unit tests).
 //!
 //! Every call goes through the full shell (`run_perp_dex_call`), so the gas table, the dispatch,
-//! the commit-only #23 tripwire (a `debug_assert` on any write-then-revert), the debug event guards
+//! the undo backstop's strict test check (a panic on any write-then-revert), the debug event guards
 //! and the end-of-call `AccountBalanceChanged` drain are all in the loop.
 //!
 //! ## What every successful call is checked against ([`ok`])
@@ -1302,8 +1302,8 @@ fn a_fired_conditional_is_its_own_match_with_the_same_cap() {
     }
 }
 
-/// §2 commit-only: the walk writes nothing, so a taker rejected after it (here: it cannot fund the
-/// fills) leaves no rebate behind — no maker credited, nothing written, nothing logged.
+/// §2 validate-then-apply: the walk writes nothing, so a taker rejected after it (here: it cannot
+/// fund the fills) leaves no rebate behind — no maker credited, nothing written, nothing logged.
 #[test]
 fn a_rejected_taker_leaks_no_rebate() {
     for d in DIRS {

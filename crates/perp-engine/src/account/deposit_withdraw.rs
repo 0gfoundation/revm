@@ -35,10 +35,10 @@ pub fn run_deposit<H: PerpHost>(
         return Err(perp_err("deposit: amount must be > 0"));
     }
 
-    // ── VALIDATE + COMPUTE (commit-only #23: all fallible logic BEFORE any write) ──────────
+    // ── VALIDATE + COMPUTE (validate-then-apply, #23: all fallible logic BEFORE any write) ──
     // Load balances and run every reject up front, so a rejected deposit leaves ZERO writes
-    // (previously the two ERC-20 legs moved before the MAX check → a reject stranded custody:
-    // USDC-loss under commit-only).
+    // (previously the two ERC-20 legs moved before the MAX check → under commit-only, before the
+    // undo backstop, a reject stranded custody: USDC loss).
     let user_usdc = load_erc20_balance(context, USDC_ADDRESS, caller)?;
     if user_usdc < amount {
         return Err(perp_err("deposit: insufficient USDC balance"));
@@ -86,7 +86,7 @@ pub fn run_withdraw<H: PerpHost>(
         return Err(perp_err("withdraw: amount must be > 0"));
     }
 
-    // ── VALIDATE + COMPUTE (commit-only #23: all fallible logic + loads BEFORE any write) ──
+    // ── VALIDATE + COMPUTE (validate-then-apply: all fallible logic + loads BEFORE any write) ──
     let mut account = storage::load_account(context, caller)?;
     let prev: U256 = account.usdc_balance.clone().into();
     if prev < amount {

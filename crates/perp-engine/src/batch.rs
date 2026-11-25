@@ -220,7 +220,8 @@ pub fn batch_dynamic_gas(selector: [u8; 4], input: &[u8]) -> Option<u64> {
 }
 
 /// Pre-loop length gate on the **decoded** array: an empty or oversized batch reverts the whole
-/// call. Both faults are pre-write, so the commit-only write tripwire stays clean.
+/// call. Both faults are pre-write (validate-then-apply), so the call's undo backstop has nothing
+/// to roll back.
 pub fn check_batch_len(n: usize, max: usize, what: &str) -> Result<(), PerpError> {
     if n == 0 {
         return Err(perp_err(format!("{what}: empty batch")));
@@ -251,7 +252,8 @@ pub enum PerpBatchTag {
     /// produced by `batchCancelOrders`.
     Filled = 2,
     /// The item errored **after** writing perp state (invariant / arithmetic / post-write). Its
-    /// writes cannot be undone, so the loop stops here and the call still returns `Ok`. For a
+    /// writes are KEPT — the driver opens no per-item savepoint (abort-forward) — so the loop stops
+    /// here and the call still returns `Ok`. For a
     /// placement the `orderId` field is the id the abort BURNED (the nonce advances past it, so it
     /// is never re-derived) — the only way a caller can tell which id the aborted item consumed.
     Aborted = 3,

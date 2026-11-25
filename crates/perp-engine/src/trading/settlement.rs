@@ -249,7 +249,7 @@ impl TakerSettlement {
     ///
     /// **Re-verified path by path (2026-08-18), because "matches first" is the whole argument and a
     /// single pre-match affordability decision would break it.** The walk itself performs ZERO
-    /// storage writes (`trading::mod.rs`, the "commit-only #23 L2b" note after the match loop), so
+    /// storage writes (`trading::mod.rs`, the "#23 L2b" note after the match loop), so
     /// gating after it is free of the leak that would otherwise force an earlier gate:
     ///
     /// ```text
@@ -750,11 +750,11 @@ fn own_side_evicted(w: &UserWork, evicted_lists: Option<&EntryLists>, side: Side
     })
 }
 
-/// The taker settlement's APPLY half (commit-only #23 L2b): everything after the decision —
-/// the wallet-cover cancel loop (guaranteed to suffice by the compute simulation; its final
-/// check is now an unreachable invariant), the margin+fee debit, the fee credit, and the
-/// taker PositionChanged log. The taker's pos/account fill effects are written by the registry
-/// flush; the cancels/debit below re-load and update storage exactly as before.
+/// The taker settlement's APPLY half (validate-then-apply, #23 L2b): everything after the decision
+/// — the wallet-cover cancel loop (guaranteed to suffice by the compute simulation; its final check
+/// is now an unreachable invariant), the margin+fee debit, the fee credit, and the taker
+/// PositionChanged log. The taker's pos/account fill effects are written by the registry flush; the
+/// cancels/debit below re-load and update storage exactly as before.
 pub(super) struct TakerPlan {
     user: Address,
     market_id: u64,
@@ -900,7 +900,7 @@ pub(super) enum MakerFillOutcome {
     },
 }
 
-// ── Match working-copy registry (commit-only #23, tranche-4 L1) ─────────────────
+// ── Match working-copy registry (validate-then-apply, #23 tranche-4 L1) ──────────
 // Per-user working copies for one match: each touched user (every maker; the taker once it has
 // fills, or earlier when the walk cancels one of its own resting orders — STP, or K9 on a FOK
 // self-match) is loaded ONCE (with funding computed+applied at first touch, exactly where today's
@@ -979,9 +979,9 @@ impl UserWork {
     }
 }
 
-/// One deferred side effect of the match walk (commit-only #23, L2a). The walk pushes these in
-/// the EXACT sequence the old code performed them; [`MatchRegistry::flush`] replays them in order,
-/// so the log stream and the insurance-fund/trade-counter evolutions are byte-identical.
+/// One deferred side effect of the match walk (validate-then-apply, #23 L2a). The walk pushes these
+/// in the EXACT sequence the old code performed them; [`MatchRegistry::flush`] replays them in
+/// order, so the log stream and the insurance-fund/trade-counter evolutions are byte-identical.
 pub(super) enum MatchEvent {
     ApplyFunding(crate::risk::funding::PendingFunding),
     AbsorbBadDebt {
@@ -1776,7 +1776,7 @@ impl MatchRegistry {
     }
 }
 
-/// Registry-backed maker fill (commit-only #23 L1): identical decision + effects to
+/// Registry-backed maker fill (validate-then-apply, #23 L1): identical decision + effects to
 /// [`settle_maker_fill`] but pos/account/lists evolve in the registry (saved once at flush).
 /// IF writes (bad debt), fee credit, and the PositionChanged log stay immediate — the same
 /// stream positions as today.
@@ -1999,10 +1999,10 @@ pub(super) struct TakerFillCore {
     pub(super) cross_open: bool,
 }
 
-/// PURE core of [`TakerSettlement::finalize`] (commit-only #23, tranche-4): fill aggregation
-/// (conservation-exact close/open split), position fill, K9 open-into-insolvency guard, fee +
-/// total-required — over in-memory copies only, NO storage access. Any `Err` (K9 reject, checked
-/// arithmetic) fires before the caller has written anything.
+/// PURE core of [`TakerSettlement::finalize`] (validate-then-apply, #23 tranche-4): fill
+/// aggregation (conservation-exact close/open split), position fill, K9 open-into-insolvency guard,
+/// fee + total-required — over in-memory copies only, NO storage access. Any `Err` (K9 reject,
+/// checked arithmetic) fires before the caller has written anything.
 ///
 /// It no longer needs the taker's order lists: they were inputs to the flip-aware reservation
 /// recompute, which went with the escrow. The fills do not touch the taker's own resting orders
@@ -2250,7 +2250,7 @@ fn finalize_core(
     // a max-leverage-3 tier passes K9 yet must still be refused. Under today's single-tier
     // table this can never fire (the bound equals the `setLeverage` cap), which is exactly
     // the point: enabling multi-tier becomes a pure config change. Pre-write, like every
-    // other genuine reject on this path (commit-only #23).
+    // other genuine reject on this path (validate-then-apply).
     if opening_qty > 0 {
         let abs_notional = calc_value_i64(
             mark_price,
@@ -2309,7 +2309,7 @@ pub(super) enum MakerFillCore {
     RejectedInsolvent,
 }
 
-/// PURE core of [`settle_maker_fill`] (commit-only #23, tranche-4): the complete maker-fill
+/// PURE core of [`settle_maker_fill`] (validate-then-apply, #23 tranche-4): the complete maker-fill
 /// decision sequence — trial fill, K9 open-into-insolvency guard, entry reduce, flip-aware
 /// reserve recompute, net release — over in-memory working copies only. NO storage access, so the
 /// match compute phase can run it to full fidelity before any write. The caller has already
@@ -2682,7 +2682,7 @@ fn credit_fee_recipient<H: PerpHost>(
     if amount == 0 {
         return Ok(());
     }
-    // commit-only #23: validate (admin set) BEFORE any write. Previously
+    // validate-then-apply: validate (admin set) BEFORE any write. Previously
     // add_market_fee_total wrote before the admin==ZERO reject → a stranded fee-total bump.
     let admin = storage::load_admin(context)?;
     if admin == Address::ZERO {
@@ -2785,10 +2785,10 @@ fn split_position_fill(
 ///    `remove_entry_from_side_aggregates(pos, side, entry.amount, entry.margin_notional(..))`. It
 ///    raises pre-flush if the loop runs out of orders, so a survivor is covered by construction.
 ///
-/// ⚠️ The two legs above are load-bearing for the commit-only #23 discipline, not commentary: if
-/// either ever stops holding, this becomes a genuine second leak of the same shape as the val0 one
-/// (the fills are already flushed by the time it raises). Keep them true — or move the cover loop
-/// itself in front of the write barrier, which is the resolution `rest_in_book` now uses.
+/// ⚠️ The two legs above are load-bearing for the validate-then-apply discipline, not commentary:
+/// if either ever stops holding, this becomes a genuine second leak of the same shape as the val0
+/// one (the fills are already flushed by the time it raises). Keep them true — or move the cover
+/// loop itself in front of the write barrier, which is the resolution `rest_in_book` now uses.
 ///
 /// # What a cancel frees, now that nothing is escrowed
 ///

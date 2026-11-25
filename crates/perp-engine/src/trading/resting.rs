@@ -49,10 +49,10 @@ pub(super) fn debug_assert_totals(
 /// checked, on the same two integers.
 ///
 /// `perp_invariant_err` and not `perp_err`: this runs BEHIND the write barrier, so reaching it at
-/// all is the write-then-error shape commit-only #23 forbids. It is out of reach by construction —
-/// PHASE 1 performed the identical `checked_add` on the identical values (the `debug_assert_eq!`
-/// against the basis is what holds "identical" to account), so an overflow here means the basis
-/// diverged from the flushed state, which is a BUG and not a user's arithmetic.
+/// all is the write-then-error shape validate-then-apply forbids. It is out of reach by
+/// construction — PHASE 1 performed the identical `checked_add` on the identical values (the
+/// `debug_assert_eq!` against the basis is what holds "identical" to account), so an overflow here
+/// means the basis diverged from the flushed state, which is a BUG and not a user's arithmetic.
 #[inline]
 fn add_decided_aggregate(current: u64, addend: u64, field: &str) -> Result<u64, PerpError> {
     current.checked_add(addend).ok_or_else(|| {
@@ -389,10 +389,10 @@ pub(super) fn rest_in_book<H: PerpHost>(
 
     // ── Derived-ooIM admission gate (POST-STATE form, lazy delta) ──
     //
-    // commit-only #23 CLONE-FREE probe: the hypothetical "own-side list ⊕ new_entry" is never
-    // materialised — the derived requirement reads only the per-side AGGREGATES, so the whole probe
-    // is two `checked_add`s. Nothing is debited either: resting an order moves no money, it only
-    // raises the requirement. The OTHER side still matters, through the `max()` inside `ooIM`.
+    // CLONE-FREE probe (validate-then-apply, #23): the hypothetical "own-side list ⊕ new_entry" is
+    // never materialised — the derived requirement reads only the per-side AGGREGATES, so the whole
+    // probe is two `checked_add`s. Nothing is debited either: resting an order moves no money, it
+    // only raises the requirement. The OTHER side still matters, through the `max()` inside `ooIM`.
     //
     // ONE arm for both sides. The buy and sell paths used to be ~165 lines of verbatim duplication
     // apiece — same probe, same gate, same four-case table, same ⚠️ notes — differing only in WHICH

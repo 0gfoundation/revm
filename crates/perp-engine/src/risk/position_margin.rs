@@ -90,7 +90,7 @@ pub fn run_add_position_margin<H: PerpHost>(
         return Err(perp_err("addPositionMargin: no open position"));
     }
     let mut account = storage::load_account(context, caller)?;
-    // commit-only #23: compute funding IN MEMORY; its events are emitted only by
+    // validate-then-apply (#23): compute funding IN MEMORY; its events are emitted only by
     // `apply_funding_settlement` after the checks, so a reject below leaves no write and no event.
     // The credit/charge lands on the in-memory `pos.margin` of an ISOLATED position (it never
     // touches the account-global wallet), or on this `account` copy's wallet for a CROSSED one.
@@ -190,8 +190,9 @@ pub fn run_remove_position_margin<H: PerpHost>(
         return Err(perp_err("removePositionMargin: no open position"));
     }
     let mut account = storage::load_account(context, caller)?;
-    // commit-only #23: compute funding IN MEMORY first so the checks below see post-funding margin
-    // (possibly a debt — then G1 refuses), and a reject leaves no write and no funding event.
+    // validate-then-apply (#23): compute funding IN MEMORY first so the checks below see the
+    // post-funding margin (possibly a debt — then G1 refuses), and a reject leaves no write and no
+    // funding event.
     let pending_funding =
         compute_funding_settlement(context, caller, &market, &mut pos, Some(&mut account))?;
     // ── The withdrawable cap (roadmap 2b — Binance's isolated `REMOVE` rule) ──

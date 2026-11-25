@@ -6,8 +6,8 @@
 //! count. At the 65th live maker a submitted GTC / FOK is REJECTED write-clean; an IOC / market
 //! order fills up to the cap and expires the rest (`OrderExpired`, reason 0).
 //!
-//! Every call goes through the full shell (`run_perp_dex_call`), so the commit-only tripwire (a
-//! `debug_assert` on any write-then-revert) is in the loop; every reject is also asserted
+//! Every call goes through the full shell (`run_perp_dex_call`), so the undo backstop's strict test
+//! check (a panic on any write-then-revert) is in the loop; every reject is also asserted
 //! write-free, log-free and world-identical ([`rejected`]). Every walking test runs for BOTH taker
 //! sides ([`DIRS`]) and, where the spec says so, for one level of 65 makers and for 65 levels of one
 //! maker each ([`LAYOUTS`]). Makers are single-lot throughout.

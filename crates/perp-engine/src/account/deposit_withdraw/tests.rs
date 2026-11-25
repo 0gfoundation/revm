@@ -180,10 +180,11 @@ fn deposit_rejects_when_total_would_exceed_i64_max() {
     .unwrap_err();
     assert!(err.to_string().contains("exceed i64::MAX"), "{err}");
 
-    // commit-only #23 (validate-then-apply): the rejected deposit must leave ZERO writes. This
-    // unit test never invokes checkpoint_revert, so any pre-error write is VISIBLE here — under
-    // the old write-then-error ordering the caller/DEX USDC legs had already moved before the MAX
-    // reject (a USDC-loss under commit-only). This asserts the reject touches nothing.
+    // validate-then-apply: the rejected deposit must leave ZERO writes. This unit test drives the
+    // handler below the shell and never invokes checkpoint_revert, so any pre-error write is
+    // VISIBLE here — under the old write-then-error ordering the caller/DEX USDC legs had already
+    // moved before the MAX reject (a USDC loss under commit-only). This asserts the reject touches
+    // nothing.
     assert_eq!(
         storage::load_erc20_balance(&mut ctx, USDC_ADDRESS, ALICE).unwrap(),
         caller_usdc_before,

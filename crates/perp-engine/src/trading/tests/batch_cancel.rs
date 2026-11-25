@@ -308,8 +308,8 @@ fn every_genuine_cancel_reject_is_write_clean() {
 
 /// Real post-write error: an order whose price level is absent from the book. `decr_level_count`
 /// WRITES the (materialised, count-0) level, and only then does the sell-side stale-BBO guard in
-/// `remove_from_book_after_cancel` raise `[INVARIANT]` because the cached best_ask is 0. Under
-/// commit-only that write cannot be undone → abort-forward.
+/// `remove_from_book_after_cancel` raise `[INVARIANT]` because the cached best_ask is 0. A batch
+/// item opens no savepoint, so that write is kept → abort-forward.
 #[test]
 fn batch_cancel_aborts_forward_on_a_post_write_invariant() {
     let mut ctx = make_ctx();

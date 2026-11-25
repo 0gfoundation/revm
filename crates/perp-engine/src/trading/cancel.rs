@@ -298,7 +298,7 @@ pub(super) fn remove_entry_from_side_aggregates(
     Ok(())
 }
 
-/// PURE core of [`release_open_order_margin`] (commit-only #23, tranche-4): removes the
+/// PURE core of [`release_open_order_margin`] (validate-then-apply, #23 tranche-4): removes the
 /// entry from the working-copy list and shrinks the per-side aggregates — over in-memory copies
 /// only, NO storage access. The match compute phase runs this to simulate the taker's LIFO
 /// cover-cancels (and plan them) before any write.

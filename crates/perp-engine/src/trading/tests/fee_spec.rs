@@ -3,7 +3,7 @@
 //! ONE taker fee an order pays is attributed to its fills (`Trade.takerFee`), and the maker rebate —
 //! per fill, capped by that fill's taker-fee share, netted off the fee recipient's credit.
 //!
-//! Every call goes through `run_perp_dex_call`, so the gas charge, the commit-only #23 tripwire, the
+//! Every call goes through `run_perp_dex_call`, so the gas charge, the strict backstop check, the
 //! debug event guards in `crate::events` and the end-of-call `AccountBalanceChanged` drain are all in
 //! the loop — and so are the two production `debug_assert`s this suite leans on:
 //! `TakerSettlement::record_fill` (the share recorded is the share priced) and `finalize_core`

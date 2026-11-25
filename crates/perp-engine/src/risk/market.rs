@@ -258,8 +258,9 @@ pub fn run_update_market<H: PerpHost>(
 /// uint32[] maintMarginRatesPpm, uint64 notionalCap)`
 ///
 /// Replaces a market's margin-tier table wholesale. ALL validation runs before the single
-/// `save_market` (validate-then-apply: perp writes are commit-only, so no genuine reject
-/// may follow a write). Each invariant carries its own error string.
+/// `save_market` (validate-then-apply: no genuine reject may follow a write; the call's undo
+/// backstop is for the unexpected, not for business rejects). Each invariant carries its own error
+/// string.
 pub fn run_set_margin_tiers<H: PerpHost>(
     input_bytes: &[u8],
     caller: Address,

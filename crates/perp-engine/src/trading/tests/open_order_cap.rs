@@ -77,7 +77,7 @@ fn refused_at_cap(ctx: &mut TestCtx, caller: Address, input: &[u8], sel: &str) {
     assert_eq!(
         JournalTr::perp_write_count(ctx.journal_mut()),
         writes,
-        "a cap reject must be write-clean (commit-only #23)"
+        "a cap reject must be write-clean (validate-then-apply)"
     );
     assert_eq!(storage::load_user_nonce(ctx, caller).unwrap(), nonce, "no id consumed");
     assert_eq!(storage::book_order_count(ctx, caller, MARKET_ID).unwrap(), book);
@@ -273,8 +273,9 @@ fn a_batch_checks_each_item_against_the_items_before_it() {
 }
 
 /// The direct `placeAlgoOrder` used to persist its nonce bump BEFORE the capacity checks, so a
-/// refused conditional advanced the nonce under a reverted call (a commit-only #23 leak the
-/// call-shell tripwire catches). The sub-cap reject must be write-clean through the shell too.
+/// refused conditional advanced the nonce under a reverted call (a commit-only leak then; the
+/// shell's strict backstop check catches it now). The sub-cap reject must be write-clean through
+/// the shell too.
 #[test]
 fn a_refused_conditional_consumes_no_nonce() {
     let mut ctx = cap_ctx();

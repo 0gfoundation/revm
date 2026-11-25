@@ -1524,8 +1524,8 @@ fn initiator_self_cross_within_batch_is_prevented_like_two_txs() {
 /// the crossing item fills ALICE against BOB — writing ALICE's working-set position/account —
 /// and THEN the fee-recipient reject fires. It must be `Aborted`, the tail `NotAttempted`, the
 /// call still `Ok`, the committed prefix present, and — the working-set-specific angle — the
-/// aborted item's PARTIAL writes must be flushed and KEPT (commit-only has no undo: the ws is
-/// flushed on the abort path, never restored).
+/// aborted item's PARTIAL writes must be flushed and KEPT (abort-forward: an item opens no
+/// savepoint, so the ws is flushed on the abort path, never restored).
 #[test]
 fn batch_post_write_abort_still_caught() {
     let mut ctx = make_ctx();

@@ -93,8 +93,9 @@ pub(crate) fn emit_position_changed<H: PerpHost>(
 /// Both fields are checked `i128` arithmetic, and nearly every emit site runs after perp writes of
 /// its own path: the taker's row follows the wallet debit, the match flush interleaves the makers'
 /// rows with their order saves and deletes, the margin paths' and ADL's rows follow their position
-/// saves. An `Err` there would be a commit-only #23 write-then-revert leak in a user's call, and
-/// the liquidation sweep's mid-apply panic inside an oracle update. The `10^sum`-scaled numerators
+/// saves. An `Err` there would be a write-then-revert in a user's call (a validate-then-apply
+/// violation the undo backstop rolls back), and the liquidation sweep's mid-apply panic inside an
+/// oracle update. The `10^sum`-scaled numerators
 /// cannot be what fails: `addMarket` bounds the decimals sum at 18
 /// (`math::MAX_MARKET_DECIMALS_SUM`), where the entry-price numerator fits for every `i64`
 /// `vQuote` and the mark valuation's overflows only past `i64`, which the Q7 size bound keeps a

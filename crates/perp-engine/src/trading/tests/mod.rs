@@ -828,13 +828,15 @@ fn a_refused_crossing_gtc_remainder_rolls_back_its_own_fills() {
     );
 }
 
-// ── commit-only #23: a rejected placement must not leave perp writes behind ───────────────────
+// ── validate-then-apply (#23): a rejected placement must not leave perp writes behind ──────────
 //
-// The class, stated once: off-trie perp writes are COMMIT-ONLY (there is no `PerpUndo`), while
-// `context.log` is EVM-journaled and truncates on revert. So any `perp_err` raised AFTER the
-// registry flush produces the exact signature observed on val0 at block 1,098,719 — a failed
-// receipt, ZERO logs, and mutated positions/wallets. `match_order`'s APPLY comment asserts
-// "nothing a user can provoke rejects after this line"; these tests are what holds it to that.
+// The class, stated once: under commit-only (before the T3 undo backstop) off-trie perp writes had
+// no undo, while `context.log` is EVM-journaled and truncates on revert. So any `perp_err` raised
+// AFTER the registry flush produced the exact signature observed on val0 at block 1,098,719 — a
+// failed receipt, ZERO logs, and mutated positions/wallets. The call shell now rolls such a call
+// back, but the rule stands: a reject decides before the first write. `match_order`'s APPLY
+// comment asserts "nothing a user can provoke rejects after this line"; these tests — direct
+// handler calls below the shell, where nothing rolls back — are what hold it to that.
 
 /// The slice of off-trie perp state a placement can move, for the two counterparties plus the book.
 ///
@@ -1033,7 +1035,7 @@ fn a_rejected_placement_must_not_move_perp_state() {
     );
     assert_eq!(
         after, before,
-        "commit-only #23 VIOLATED: placeOrder returned Err({e:?}) but perp state MOVED. \
+        "validate-then-apply VIOLATED: placeOrder returned Err({e:?}) but perp state MOVED. \
          Logs are EVM-journaled and truncate on revert, so on-chain this is a failed receipt \
          with zero logs and a silently mutated position — exactly val0 block 1,098,719."
     );
@@ -1069,7 +1071,7 @@ fn no_wallet_value_lets_a_rejected_placement_move_perp_state() {
         if let Err(e) = &result {
             assert_eq!(
                 after, before,
-                "commit-only #23 VIOLATED at available={target}: Err({e:?}) with moved perp state"
+                "validate-then-apply VIOLATED at available={target}: Err({e:?}), perp state moved"
             );
         }
     }
@@ -4607,8 +4609,8 @@ fn the_order_type_tif_matrix_accepts_exactly_six_of_eight_pairs() {
 }
 
 /// An illegal pair dies at the FIRST validation, so the reject is write-clean AND log-clean and
-/// does not consume the order id it would have used (commit-only #23: same contract as every other
-/// genuine reject).
+/// does not consume the order id it would have used (validate-then-apply: same contract as every
+/// other genuine reject).
 #[test]
 fn an_illegal_pair_is_rejected_before_any_write_or_log() {
     for tif in [2u8 /* FOK */, 3 /* PostOnly */] {
@@ -4931,8 +4933,8 @@ fn rejected_rest_in_book_margin_emits_no_logs() {
 /// the walk with its live count intact because its only queued id is stale (lazy-queue sweep), so
 /// nothing fills. Those writes used to be committed by `registry.flush` and only afterwards did
 /// `rest_in_book` raise the perfectly ordinary margin reject: under commit-only they LEAKED (the
-/// frame revert does not roll perp state back) and inside a batch they faked an `Aborted`. The rest
-/// is now validated in `finalize_compute` before the flush, so the reject writes nothing.
+/// frame revert did not roll perp state back then) and inside a batch they faked an `Aborted`. The
+/// rest is now validated in `finalize_compute` before the flush, so the reject writes nothing.
 #[test]
 fn zero_fill_rest_margin_reject_is_write_clean() {
     let mut ctx = make_ctx();
@@ -5703,7 +5705,7 @@ fn fill_settles_funding_for_taker_and_maker() {
 // liquidation residual settle at mark price; getBookPrices / getBookLevel.
 pub(crate) mod golden;
 
-// ── commit-only #23 conservation repro (realisticMix-shaped, EVM-framed) ─────────
+// ── #23 conservation repro (realisticMix-shaped, EVM-framed; every revert now rolls back) ──
 #[cfg(test)]
 mod commit_only_conservation;
 
@@ -5885,8 +5887,8 @@ mod abi_message_layout;
 //
 // `algo::MAX_OPEN_ORDERS_PER_MARKET` (200): book buys + book sells + untriggered conditionals per
 // (user, market), checked pre-match for an order that can REST and for `placeAlgoOrder`. Every
-// refusal below goes through the full call shell, whose commit-only tripwire `debug_assert!`s on a
-// revert that left a perp write behind — so reaching the post-reject assertions at all already
+// refusal below goes through the full call shell, whose strict backstop check (cfg(test)) panics
+// on a revert that needed the undo backstop — so reaching the post-reject assertions at all already
 // says the reject was write-clean; the explicit write-count / nonce / book checks say it again.
 #[cfg(test)]
 mod open_order_cap;

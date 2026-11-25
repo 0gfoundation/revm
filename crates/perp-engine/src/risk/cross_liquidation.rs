@@ -71,14 +71,16 @@
 //!
 //! # TOTAL
 //!
-//! The sweep PANICS on any `Err` (a mid-apply failure under commit-only would leave a partial write
-//! set). Everything here uses the total health check (`margin::view::cross_health`, the TOTAL
-//! policy of `margin::view::cross_fold` on the account's stored cross legs — cross P4), skips what
-//! it cannot evaluate (a leg naming a market that does not exist, a leg whose arithmetic faulted, a
-//! mark of 0), clamps instead of failing (the bankruptcy price, the band, the fee), and carries
-//! the episode events' `crossMarginBalance` exactly (`int128`, like the `i128` wallet it is derived
-//! from) while saturating their `totalCrossMaintMargin` (a sum of at most 16 legs' maintenance
-//! margins, at the `uint64` bound). The only `Err` left is the storage layer's.
+//! The sweep PANICS on any `Err` (a mid-apply failure; written under commit-only, when it would
+//! have left a partial write set — the call's undo backstop now rolls a failed call back, and the
+//! sweep's panics are revisited separately). Everything here uses the total health check
+//! (`margin::view::cross_health`, the TOTAL policy of `margin::view::cross_fold` on the account's
+//! stored cross legs — cross P4), skips what it cannot evaluate (a leg naming a market that does
+//! not exist, a leg whose arithmetic faulted, a mark of 0), clamps instead of failing (the
+//! bankruptcy price, the band, the fee), and carries the episode events' `crossMarginBalance`
+//! exactly (`int128`, like the `i128` wallet it is derived from) while saturating their
+//! `totalCrossMaintMargin` (a sum of at most 16 legs' maintenance margins, at the `uint64` bound).
+//! The only `Err` left is the storage layer's.
 
 use alloy_primitives::IntoLogData;
 use primitives::{Address, Log};
