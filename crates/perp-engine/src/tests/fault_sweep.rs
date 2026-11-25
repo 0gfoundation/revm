@@ -21,13 +21,15 @@
 //!   is EXACTLY as before, burn included; the call then re-runs exactly like the reference.
 //! * **Absorbed** (`Ok`, not reverted, after an injected `Reject`) is accepted only where the
 //!   contract absorbs a reject by design, each listed in [`Absorbed`]: the signed calls'
-//!   best-effort seen-bucket GC, and a SYSTEM-LOOP ITEM's skip (T4 — a liquidation candidate whose
-//!   attempt faulted inside its own checkpoint is rolled back, skipped and quarantined; the tick
-//!   stands). A skip is verified EXACTLY ([`assert_skip_exact`]): the trial must equal a
-//!   FORCED-SKIP REFERENCE — the same call, on the same state, with the same item skipped at its
-//!   start (`fault::force_skip`) — in output, logs, state and cache, which proves the item's
-//!   partial writes and logs were rolled back exactly, its locals restored and charged, and every
-//!   later item ran the same; and the skip must have quarantined the candidate. A BATCH never
+//!   best-effort seen-bucket GC, and a SYSTEM-LOOP ITEM's skip (T4 — a liquidation candidate, a
+//!   trigger fire or an out-of-band expiry whose attempt faulted inside its own checkpoint is rolled
+//!   back and skipped; the tick stands). A skip is verified EXACTLY ([`assert_skip_exact`]): the
+//!   trial must equal a FORCED-SKIP REFERENCE — the same call, on the same state, with the same
+//!   item skipped at its start (`fault::force_skip`) — in output, logs, state and cache, which
+//!   proves the item's partial writes and logs were rolled back exactly, its locals restored and
+//!   charged, and every later item ran the same; and the skip must have done what its kind does —
+//!   a liquidation candidate quarantined, a fire's trigger spent with `AlgoOrderCancelled(12)`
+//!   right before the skip row, an expired order still resting. A BATCH never
 //!   absorbs one (T4): every hook fires right after a counted write, so a fault inside a batch item
 //!   is after that item's first write, and the whole call must revert (`reject_mid_batch`); an
 //!   absorbed one would mean the per-item write witness missed a write. Anything else fails the
@@ -759,6 +761,19 @@ fn assert_skip_exact<H: SweepHost>(
         }
         SkipKind::BandExpiry => {
             assert!(!rec.quarantined, "{what}: only a liquidation candidate is quarantined");
+            // The order STAYS resting: no `OrderCancelled` of it, and its record survives.
+            assert!(
+                trial_logs
+                    .iter()
+                    .filter_map(|l| IPerpDex::OrderCancelled::decode_log_data(&l.data).ok())
+                    .all(|c| c.orderId.0 != rec.item_id),
+                "{what}: the skipped expiry cancelled its order"
+            );
+            let mut h = reference.fork();
+            assert!(
+                crate::storage::load_order(&mut h, &rec.item_id).unwrap().is_some(),
+                "{what}: the skipped order no longer rests"
+            );
         }
     }
 }

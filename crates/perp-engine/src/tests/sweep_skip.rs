@@ -5,7 +5,9 @@
 //!   the tick fails and the handler discards it (T4 P0) — a skip there would fork the state;
 //! * a `Reject` there (a blob that does not decode) is a pre-checkpoint skip: no flag, no budget,
 //!   no deferral, `SweepItemSkipped(quarantined = false)`, re-reported every pass;
-//! * only a candidate that will write opens a checkpoint.
+//! * only a candidate that will write opens a checkpoint;
+//! * a stranded resting order whose own record does not decode is that order's out-of-band expiry
+//!   skip (amendment A5), not the tick's.
 //!
 //! The failpoint host is `undo_backstop`'s [`Faulty`], restricted to one key.
 
@@ -284,4 +286,64 @@ fn a_corrupt_adl_holder_does_not_quarantine_the_candidates_that_rank_it() {
     }
     let adl = evs::<crate::interface::IPerpDex::Adl>(&logs);
     assert!(!adl.is_empty() && adl.iter().all(|a| a.adlUser == whale), "against the whale only");
+}
+
+/// A5: a stranded order whose own record does not decode is THAT order's expiry skip — with `user`
+/// ZERO, the record being what names the owner — re-reported every pass; the tick stands, the
+/// order's level and the price index do not move, and no deferral is reported.
+#[test]
+fn an_undecodable_stranded_order_is_its_own_expiry_skip() {
+    use crate::interface::IPerpDex::{placeOrderCall, OrderCancelled};
+    let _lock = crate::trading::tests::lock_tripwire_counter();
+    let _allow = crate::sweep_skip::allow_sweep_skip();
+    let mut h = InMemoryHost::new(T0);
+    storage::save_admin(&mut h, ADMIN).unwrap();
+    // ±10%: the out-of-band expiry runs.
+    storage::save_market(&mut h, &Market { price_band_bps: 1_000, ..market() }).unwrap();
+    let a = UserAccount { perp_wallet_balance: 1_000_000_000_000, ..UserAccount::default() };
+    storage::save_account(&mut h, MAKER, a, AccountUpdateReason::Adjustment).unwrap();
+    h.commit_tx();
+    // An ask at $95, in band at the $100 mark.
+    let ask = placeOrderCall {
+        marketId: M,
+        side: 1,
+        price: 9_500,
+        quantity: 1,
+        orderType: 0,
+        tif: 0,
+        clientOrderId: Default::default(),
+        flags: 0,
+    }
+    .abi_encode();
+    let out = run_perp_dex_call(&ask, GAS, MAKER, U256::ZERO, false, &mut h).unwrap();
+    assert!(!out.reverted);
+    let id: [u8; 32] = out.bytes[..32].try_into().unwrap();
+    h.end_block();
+    h.committed.insert(perp_core::keys::order_key(&id), (vec![0xc1], None));
+    let (n0, _, _) = crate::sweep_skip::last_perp_sweep_skip();
+
+    for pass in 1u64..=2 {
+        // $150: the $95 ask is far below the band.
+        let ts = T0 + 15 * pass;
+        h.now = ts;
+        let n = h.logs.len();
+        let out = tick(&mut h, 15_000, ts).unwrap();
+        assert!(!out.reverted, "pass {pass}: the tick stands");
+        h.commit_tx();
+        let logs = h.logs[n..].to_vec();
+        let s = evs::<SweepItemSkipped>(&logs);
+        assert_eq!(s.len(), 1, "pass {pass}");
+        assert_eq!(
+            (s[0].user, s[0].marketId, s[0].itemId.0, s[0].kind, s[0].quarantined),
+            (Address::ZERO, M, id, crate::sweep_skip::SkipKind::BandExpiry as u8, false),
+            "pass {pass}: the owner is unknown"
+        );
+        assert_eq!(s[0].reason, "msgpack decode error");
+        assert!(evs::<OrderCancelled>(&logs).is_empty(), "pass {pass}");
+        assert_eq!(storage::load_ask_prices(&mut h, M).unwrap(), vec![9_500], "pass {pass}");
+        assert_eq!(storage::load_ask_count(&mut h, M, 9_500).unwrap(), 1, "pass {pass}");
+        assert_eq!(storage::load_market(&mut h, M).unwrap().unwrap().deferred_work, 0);
+        assert_eq!(crate::sweep_skip::last_perp_sweep_skip().0, n0 + pass);
+        h.end_block();
+    }
 }

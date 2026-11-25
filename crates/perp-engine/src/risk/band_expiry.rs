@@ -1,6 +1,7 @@
 //! Out-of-band resting-order expiry (band GC), one leg of the deferred sweeps.
 
 use super::*;
+use crate::sweep_skip::{record_sweep_skip, skip_log, Skip, SkipKind, SkipLocals};
 
 // ── Out-of-band resting-order expiry (band GC) ─────────────────────────────────
 
@@ -32,6 +33,18 @@ use super::*;
 /// the GC has not reached yet is unmatchable exactly as before, so lagging is safe by construction
 /// and never a correctness question — only a latency one.
 pub(super) const MAX_BAND_EXPIRIES_PER_UPDATE: u32 = crate::batch::MAX_BATCH_PLACE as u32;
+
+/// Max orders per SIDE per pass whose expiry FAULTED and was skipped (T4, amendment A5) before
+/// [`run_out_of_band_expiry_sweep`] stops walking that side for the pass.
+///
+/// A skip is an engine fault (a bug or an overflow, never a market condition): the order's
+/// cancellation was rolled back by its own checkpoint and the order STAYS resting
+/// (`SweepItemSkipped` kind 3). Skips do NOT consume [`MAX_BAND_EXPIRIES_PER_UPDATE`] — that budget
+/// is progress, and a skip makes none — so they are bounded on their own, per side: a side whose
+/// cap is spent stops, and the OTHER side still runs with the whole remaining budget, so faulting
+/// asks cannot starve the bids (or the reverse). The per-pass cost of a stuck side is therefore at
+/// most this many checkpoints and events, every pass, until a release fixes the fault.
+pub(super) const EXPIRY_SKIPS_PER_SIDE: u32 = 4;
 
 /// Expire the resting orders that a mark move has stranded OUT OF BAND **at the touch**, run
 /// synchronously at the tail of [`run_update_index_price`] once the new mark is persisted.
@@ -87,11 +100,40 @@ pub(super) const MAX_BAND_EXPIRIES_PER_UPDATE: u32 = crate::batch::MAX_BATCH_PLA
 /// scoping bug ever made it remove an interior level, the guard fires instead of silently corrupting
 /// the BBO cache.
 ///
+/// # One faulted order never fails the tick (T4)
+///
+/// Each order's expiry is one ITEM of this system loop, run under its OWN checkpoint (owner
+/// decisions 2026-11-25). Removal writes from the level detach on, so a `Reject` from inside it —
+/// an `[INVARIANT]` of the book or the aggregates, never a market refusal: expiry has none — is an
+/// engine fault. The checkpoint is REVERTED (the order, its level, the price index, the BBO cache,
+/// the aggregates and the log are exactly as before, so the live-cache precondition below still
+/// holds for the next order), the order STAYS resting, and `SweepItemSkipped` (kind 3, the
+/// `orderId`, `quarantined = false`, the reason) is emitted after the revert. There is no
+/// quarantine and no retry in the pass: it is retried on every pass, at one checkpoint and one event
+/// each. An order whose own record does not decode is that order's skip too (with `user` ZERO: the
+/// owner is unknown). A `Fatal` (a node-local storage fault) is never caught: the checkpoint is
+/// closed and it propagates.
+///
+/// A skip costs nothing of [`MAX_BAND_EXPIRIES_PER_UPDATE`]; it is bounded per side by
+/// [`EXPIRY_SKIPS_PER_SIDE`] instead, after which that side stops for the pass and the other side
+/// runs normally. A pass whose only shortfall is skips reports NO deferred work: a drain would only
+/// meet the same faults, and a set bit would spin a keeper's `while (drain())`. Every reported
+/// deferral therefore removed [`MAX_BAND_EXPIRIES_PER_UPDATE`] orders, so drains converge.
+///
+/// Accepted degradations, until a release fixes the fault: the faulting orders stay at the front
+/// of their side, so (1) the orders stranded BEHIND [`EXPIRY_SKIPS_PER_SIDE`] of them are never
+/// reached, and (2) a stranded BEST that keeps faulting keeps feeding the BBO readers listed above
+/// — the post-only crossing test, the mid-price sampler, and in from-book mode the book-derived
+/// index (`run_update_index_price_from_book` reads the BBO before this sweep), whose EWMA, and
+/// with it the mark, is dragged toward the stuck quote. The previous behaviour failed the whole
+/// tick instead, which froze the mark rather than moving it. A fallback retry is a possible T4.1.
+///
 /// # Cost shape
 ///
 /// Removal goes through the single door, `execute_order_cancellation`, so book removal + entry
 /// removal + aggregate update stay together, and the aggregates shrink by each entry's FROZEN
-/// `assuming_price` via `release_open_order_margin` — never by the limit price.
+/// `assuming_price` via `release_open_order_margin` — never by the limit price. Each expired order
+/// costs one checkpoint (T4) on top of its writes; a stale or terminal id costs none.
 ///
 /// Per-order cost is O(1) writes, NOT O(k) blob rewrites, so expiring k orders of one user is not
 /// O(k²): `storage::remove_order_entry` edits the resident `VecDeque` IN PLACE and
@@ -109,6 +151,8 @@ pub(super) fn run_out_of_band_expiry_sweep<H: PerpHost>(
     // `maxPrice` can never fill, so it is a stranded best like any bid above the band.
     let (mark_upper, mark_lower) = crate::math::market_band_bounds(market);
     let mut budget = MAX_BAND_EXPIRIES_PER_UPDATE;
+    // T4: faulted expiries skipped so far on the side being walked (`EXPIRY_SKIPS_PER_SIDE`).
+    let mut skips_left = EXPIRY_SKIPS_PER_SIDE;
 
     // Asks ASCEND, so the stranded prefix is the front: everything strictly below the lower edge.
     // Collect the doomed prices FIRST — the removals below mutate the price index in place, so the
@@ -128,18 +172,24 @@ pub(super) fn run_out_of_band_expiry_sweep<H: PerpHost>(
         // order and consumes >= 1 budget, so `budget` levels is a true upper bound on how many can
         // be useful. If that invariant were ever relaxed — a price left in the index with zero live
         // orders — this `take` would start leaving budget unspent on a stale-heavy prefix.
-        .take(budget as usize)
+        //
+        // T4: a level may instead end in a SKIP (its emptying order faulted, and stays), which
+        // costs a unit of the side's skip cap, not of the budget — so a collected level consumes
+        // >= 1 unit of EITHER, and `budget + skips_left` levels is the true bound.
+        .take((budget + skips_left) as usize)
         .collect();
     for price in doomed_asks {
-        if budget == 0 {
+        if budget == 0 || skips_left == 0 {
             break;
         }
-        expire_level(context, market_id, Side::Sell, price, market, &mut budget)?;
+        expire_level(context, market_id, Side::Sell, price, market, &mut budget, &mut skips_left)?;
     }
     // Remember whether the ASK side exhausted the budget: the bid collect below reads the budget
     // that is left, so a bid prefix that exists but was never collected would otherwise look like
     // "no bid work" at the end.
     let asks_exhausted_budget = budget == 0;
+    // Each side has its own skip cap: faulting asks cannot starve the bids.
+    skips_left = EXPIRY_SKIPS_PER_SIDE;
 
     // Bids DESCEND (the index is ascending, walked in reverse), so the stranded prefix is the top:
     // everything strictly above the upper edge.
@@ -151,13 +201,13 @@ pub(super) fn run_out_of_band_expiry_sweep<H: PerpHost>(
         // Same bound, and it reads the budget REMAINING after the ask side — so when the asks
         // consumed everything this collects nothing at all rather than materialising a bid prefix
         // the loop below would immediately `break` out of.
-        .take(budget as usize)
+        .take(if budget == 0 { 0 } else { (budget + skips_left) as usize })
         .collect();
     for price in doomed_bids {
-        if budget == 0 {
+        if budget == 0 || skips_left == 0 {
             break;
         }
-        expire_level(context, market_id, Side::Buy, price, market, &mut budget)?;
+        expire_level(context, market_id, Side::Buy, price, market, &mut budget, &mut skips_left)?;
     }
 
     // Budget gone ⇒ at least one side was cut short. Conservative in the same direction as the
@@ -169,10 +219,15 @@ pub(super) fn run_out_of_band_expiry_sweep<H: PerpHost>(
     // never entered. Both roads lead to `budget == 0` here, which is the point — but the variable
     // records that the bid side was never even LOOKED at, which is the starvation shape worth
     // keeping visible in the code rather than only in a comment.
+    //
+    // T4: skips never spend `budget`, so a side stopped by its skip cap reports nothing here —
+    // skip-only exhaustion is not deferred work (a drain would meet the same faults) — and every
+    // reported deferral removed `MAX_BAND_EXPIRIES_PER_UPDATE` orders.
     Ok(budget == 0 || asks_exhausted_budget)
 }
 
-/// Expire the live orders at ONE out-of-band price level, in FIFO order, until `budget` runs out.
+/// Expire the live orders at ONE out-of-band price level, in FIFO order, until `budget` or the side's
+/// `skips_left` runs out.
 ///
 /// Stale ids (lazy-queue leftovers whose order record is already deleted, or terminal) cost one
 /// order-map probe and **do not consume budget**. That is deliberate: charging them would let a
@@ -181,6 +236,11 @@ pub(super) fn run_out_of_band_expiry_sweep<H: PerpHost>(
 /// expiries makes every unit of budget permanent progress. The scan itself is the same sweep the
 /// match walk already performs over these queues, and it is paid at most once per level: draining
 /// the level takes its live count to 0, which deletes the blob and its stale ids with it.
+///
+/// Each live order is one ITEM (T4, see [`run_out_of_band_expiry_sweep`]): its record load and its
+/// cancellation are the item, the cancellation under its own checkpoint. A faulted item is rolled
+/// back, left resting, reported (`SweepItemSkipped` kind 3) and charged to `skips_left`, never to
+/// `budget`.
 fn expire_level<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -188,6 +248,7 @@ fn expire_level<H: PerpHost>(
     price: u64,
     market: &Market,
     budget: &mut u32,
+    skips_left: &mut u32,
 ) -> Result<(), PerpError> {
     // Snapshot the FIFO ids: each removal below mutates this level's blob.
     //
@@ -207,11 +268,20 @@ fn expire_level<H: PerpHost>(
     };
 
     for order_id in ids {
-        if *budget == 0 {
+        if *budget == 0 || *skips_left == 0 {
             return Ok(());
         }
-        let Some(order) = storage::load_order(context, &order_id)? else {
-            continue; // stale id, already gone
+        // The item starts with the order's own record (amendment A5): one that does not decode is
+        // THIS order's skip, not the tick's. The load is write-free, so nothing needs rolling back.
+        let order = match storage::load_order(context, &order_id) {
+            Ok(Some(order)) => order,
+            Ok(None) => continue, // stale id, already gone
+            Err(PerpError::Reject(reason)) => {
+                // The owner is unknown: the record is what names it.
+                skip_expiry(context, Address::ZERO, market_id, order_id, &reason, skips_left);
+                continue;
+            }
+            Err(e) => return Err(e),
         };
         if !matches!(
             order.status,
@@ -220,20 +290,72 @@ fn expire_level<H: PerpHost>(
             continue; // terminal but not yet swept
         }
         let user = Address::from(order.owner);
-        crate::trading::execute_order_cancellation(
-            context,
-            user,
-            market_id,
-            order_id,
-            order,
-            market,
-            // Nothing in this call has matched yet (this runs before the liquidation sweep), so the
-            // BBO cache is live — and its "no removal beyond the cached best" invariant doubles as
-            // an assertion that we only ever drain the front of a side. See the doc comment above.
-            crate::trading::remove_from_book_after_cancel,
-            CancelReason::PriceBandExpiry,
-        )?;
-        *budget -= 1;
+        // ── THE ITEM's writes, under its own checkpoint ──
+        let cp = context.checkpoint();
+        crate::fault::note_item(Some(SkipKind::BandExpiry));
+        // The fault sweeps' forced-skip reference (`crate::fault`): skip THIS order at its start.
+        // Always `None` in a node build.
+        let r = if crate::fault::take_forced_skip(SkipKind::BandExpiry, user, market_id, order_id)
+            .is_some()
+        {
+            Err(perp_err(crate::fault::FAULT_REASON))
+        } else {
+            crate::trading::execute_order_cancellation(
+                context,
+                user,
+                market_id,
+                order_id,
+                order,
+                market,
+                // Nothing in this call has matched yet (this runs before the liquidation sweep), so
+                // the BBO cache is live — and its "no removal beyond the cached best" invariant
+                // doubles as an assertion that we only ever drain the front of a side. See the doc
+                // comment above. (A skipped item's revert restores the cache with everything else.)
+                crate::trading::remove_from_book_after_cancel,
+                CancelReason::PriceBandExpiry,
+            )
+        };
+        crate::fault::note_item(None);
+        match r {
+            Ok(()) => {
+                context.checkpoint_commit();
+                *budget -= 1;
+            }
+            Err(PerpError::Reject(reason)) => {
+                // FIRST: every write and log of the attempt is gone; the order stays resting.
+                context.checkpoint_revert(cp);
+                skip_expiry(context, user, market_id, order_id, &reason, skips_left);
+            }
+            Err(e) => {
+                // `Fatal` (a node-local storage fault) and the shell-only variants: never caught.
+                context.checkpoint_revert(cp);
+                return Err(e);
+            }
+        }
     }
     Ok(())
+}
+
+/// Reports one skipped expiry (after its revert, if it had a checkpoint): the `SweepItemSkipped`
+/// row, the node-local record, and one unit of the side's skip cap.
+fn skip_expiry<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market_id: u64,
+    order_id: [u8; 32],
+    reason: &str,
+    skips_left: &mut u32,
+) {
+    *skips_left -= 1;
+    context.log(skip_log(SkipKind::BandExpiry, user, market_id, order_id, false, reason));
+    record_sweep_skip(&Skip {
+        kind: SkipKind::BandExpiry,
+        user,
+        market_id,
+        item_id: order_id,
+        spent: 0,
+        quarantined: false,
+        reason,
+        locals: SkipLocals::default(),
+    });
 }

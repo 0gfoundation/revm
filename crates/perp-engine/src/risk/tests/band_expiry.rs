@@ -673,3 +673,275 @@ fn the_fill_time_band_still_backstops_a_prefix_the_cap_has_not_reached() {
          is what stopped the fill"
     );
 }
+
+// ── T4: an expiry that FAULTS is skipped, never the tick ──────────────────────────────────────
+//
+// The deterministic fault vehicle (no `fault-inject`): the cached best ask is zeroed
+// (`storage::save_best_ask(.., 0)`) before the tick. An expiry that EMPTIES an ask level then
+// writes first — the level's live count, the price index — and only then meets the
+// "no removal beyond the cached best" invariant of `remove_from_book_after_cancel`
+// (`[INVARIANT] cancel: ask level … below cached best_ask 0`): a fault AFTER writes. An expiry that
+// leaves its level non-empty never reads the cache, so it still succeeds.
+//
+// Every test that provokes a skip holds `lock_tripwire_counter` + `allow_sweep_skip`.
+
+use crate::interface::IPerpDex::SweepItemSkipped;
+use crate::sweep_skip::{last_perp_sweep_skip, SkipKind};
+
+/// The vehicle's reason, up to the level price.
+const BBO_FAULT: &str = "[INVARIANT] cancel: ask level";
+
+/// Places a GTC limit for `user` and returns its order id.
+fn rest_id(ctx: &mut TestCtx, user: Address, side: u8, price: u64) -> [u8; 32] {
+    let out = try_place_order(ctx, user, side, price, 1).unwrap();
+    placeOrderCall::abi_decode_returns(&out).unwrap().0
+}
+
+/// The tick at `index`, stamped `ts`; returns its logs.
+fn tick_logs(ctx: &mut TestCtx, index: u64, ts: u64) -> Vec<primitives::Log> {
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    oracle_update(ctx, index, ts);
+    JournalTr::take_logs(ctx.journal_mut())
+}
+
+fn skip_rows(logs: &[primitives::Log]) -> Vec<(Address, [u8; 32], u8, bool, String)> {
+    decode_events::<SweepItemSkipped>(logs)
+        .into_iter()
+        .map(|e| {
+            assert_eq!(e.marketId, MARKET_ID);
+            (e.user, e.itemId.0, e.kind, e.quarantined, e.reason)
+        })
+        .collect()
+}
+
+fn expired(logs: &[primitives::Log]) -> Vec<[u8; 32]> {
+    decode_events::<OrderCancelled>(logs)
+        .into_iter()
+        .map(|c| {
+            assert_eq!(c.reason, CancelReason::PriceBandExpiry as u8);
+            c.orderId.0
+        })
+        .collect()
+}
+
+fn deferred_work(ctx: &mut TestCtx) -> u8 {
+    storage::load_market(ctx, MARKET_ID).unwrap().unwrap().deferred_work
+}
+
+/// What a skipped expiry must leave exactly as it was: the order, its level, the side's price
+/// index and the owner's aggregates.
+fn book_print(ctx: &mut TestCtx, owner: Address, id: [u8; 32], price: u64) -> Vec<Vec<u8>> {
+    fn enc<T: serde::Serialize>(v: &T) -> Vec<u8> {
+        perp_core::codec::encode(v).unwrap()
+    }
+    vec![
+        enc(&storage::load_order(ctx, &id).unwrap()),
+        enc(&storage::load_ask_count(ctx, MARKET_ID, price).unwrap()),
+        enc(&asks(ctx)),
+        enc(&storage::load_sell_orders(ctx, owner, MARKET_ID).unwrap()),
+        enc(&position(ctx, owner)),
+    ]
+}
+
+/// **H1.** A stranded ask whose expiry fails after writing: the tick stands, the expiry is rolled
+/// back and SKIPPED — one `SweepItemSkipped` (kind 3, the orderId, the owner), no
+/// `OrderCancelled(4)` — the order, its level and the price index are exactly as before, and the
+/// next tick skips it again (no quarantine, no retry within a pass).
+#[test]
+fn a_stranded_order_whose_expiry_fails_after_writing_is_skipped_and_left_resting() {
+    let _lock = crate::trading::tests::lock_tripwire_counter();
+    let _allow = crate::sweep_skip::allow_sweep_skip();
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    fund_big(&mut ctx, MAKER);
+    let id = rest_id(&mut ctx, MAKER, 1, 9_500);
+    storage::save_best_ask(&mut ctx, MARKET_ID, 0).unwrap();
+    let before = book_print(&mut ctx, MAKER, id, 9_500);
+    let (skips_before, _, _) = last_perp_sweep_skip();
+
+    for (pass, ts) in [(1u64, 31u64), (2, 61)] {
+        let logs = tick_logs(&mut ctx, 15_000, ts);
+        assert_eq!(
+            storage::load_mark_price(&mut ctx, MARKET_ID).unwrap(),
+            15_000,
+            "pass {pass}: the tick stands"
+        );
+        let rows = skip_rows(&logs);
+        assert_eq!(rows.len(), 1, "pass {pass}: one skip row");
+        let (user, item, kind, quarantined, reason) = &rows[0];
+        assert_eq!(
+            (*user, *item, *kind, *quarantined),
+            (MAKER, id, SkipKind::BandExpiry as u8, false),
+            "pass {pass}"
+        );
+        assert!(reason.starts_with(BBO_FAULT), "pass {pass}: {reason}");
+        assert!(expired(&logs).is_empty(), "pass {pass}: no OrderCancelled(4) of a skipped expiry");
+        assert_eq!(book_print(&mut ctx, MAKER, id, 9_500), before, "pass {pass}: left resting");
+        assert_eq!(deferred_work(&mut ctx), 0, "pass {pass}: a skip is no deferred work");
+        assert_eq!(last_perp_sweep_skip(), (skips_before + pass, SkipKind::BandExpiry as u8, MARKET_ID));
+    }
+}
+
+/// **H2 + A5.** Skips are bounded per side by `EXPIRY_SKIPS_PER_SIDE`, not by the expiry budget:
+/// with six faulting levels the ask walk stops after four skips (the other two are not even
+/// tried), and a pass that only skipped reports NO deferred work — a forced drain does the same
+/// four skips and returns `false`.
+#[test]
+fn expiries_that_only_skip_do_not_report_deferred_work() {
+    let _lock = crate::trading::tests::lock_tripwire_counter();
+    let _allow = crate::sweep_skip::allow_sweep_skip();
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    fund_big(&mut ctx, MAKER);
+    let ids: Vec<[u8; 32]> =
+        (0..6u64).map(|k| rest_id(&mut ctx, MAKER, 1, 9_500 + 10 * k)).collect();
+    storage::save_best_ask(&mut ctx, MARKET_ID, 0).unwrap();
+    assert_eq!(EXPIRY_SKIPS_PER_SIDE, 4);
+
+    let logs = tick_logs(&mut ctx, 15_000, 31);
+    let rows = skip_rows(&logs);
+    assert_eq!(
+        rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+        ids[..4].to_vec(),
+        "the first four levels skip, in price order; the side then stops"
+    );
+    assert!(expired(&logs).is_empty());
+    assert_eq!(asks(&mut ctx).len(), 6, "every level still rests");
+    assert_eq!(deferred_work(&mut ctx), 0, "skip-only exhaustion is not deferred work");
+
+    // A drain (forced: the bit is clear) meets the same faults and reports nothing left.
+    storage::save_deferred_work(&mut ctx, MARKET_ID, true).unwrap();
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    let out = crate::risk::funding::run_drain_deferred_work(
+        &drainDeferredWorkCall { marketId: MARKET_ID }.abi_encode(),
+        &mut ctx,
+    )
+    .unwrap();
+    assert!(!drainDeferredWorkCall::abi_decode_returns(&out).unwrap());
+    let logs = JournalTr::take_logs(ctx.journal_mut());
+    assert_eq!(skip_rows(&logs).len(), 4);
+    assert_eq!(deferred_work(&mut ctx), 0);
+}
+
+/// **A5.** A skip costs NOTHING of the 64-order expiry budget: one faulting level in front of a
+/// level of 65, and the pass still expires a full 64 (the 65th order is the one that would empty
+/// that level), so the budget — real progress — reports the deferral. The drain then skips the two
+/// emptying orders and reports nothing left.
+#[test]
+fn a_skipped_expiry_costs_no_expiry_budget() {
+    let _lock = crate::trading::tests::lock_tripwire_counter();
+    let _allow = crate::sweep_skip::allow_sweep_skip();
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    fund_big(&mut ctx, MAKER);
+    let front = rest_id(&mut ctx, MAKER, 1, 9_500);
+    let deep: Vec<[u8; 32]> = (0..=MAX_BAND_EXPIRIES_PER_UPDATE)
+        .map(|_| rest_id(&mut ctx, MAKER, 1, 9_600))
+        .collect();
+    storage::save_best_ask(&mut ctx, MARKET_ID, 0).unwrap();
+
+    let logs = tick_logs(&mut ctx, 15_000, 31);
+    assert_eq!(skip_rows(&logs).iter().map(|r| r.1).collect::<Vec<_>>(), vec![front]);
+    assert_eq!(
+        expired(&logs),
+        deep[..MAX_BAND_EXPIRIES_PER_UPDATE as usize].to_vec(),
+        "the whole budget went to real expiries"
+    );
+    assert_eq!(storage::load_ask_count(&mut ctx, MARKET_ID, 9_600).unwrap(), 1);
+    assert_eq!(deferred_work(&mut ctx), 1, "the budget, not a skip, stopped the pass");
+
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    let out = crate::risk::funding::run_drain_deferred_work(
+        &drainDeferredWorkCall { marketId: MARKET_ID }.abi_encode(),
+        &mut ctx,
+    )
+    .unwrap();
+    let logs = JournalTr::take_logs(ctx.journal_mut());
+    assert_eq!(
+        skip_rows(&logs).iter().map(|r| r.1).collect::<Vec<_>>(),
+        vec![front, deep[MAX_BAND_EXPIRIES_PER_UPDATE as usize]],
+        "each level's emptying order faults"
+    );
+    assert!(expired(&logs).is_empty());
+    assert!(!drainDeferredWorkCall::abi_decode_returns(&out).unwrap(), "skips only: nothing left");
+    assert_eq!(deferred_work(&mut ctx), 0);
+}
+
+/// **A5.** Faulting ASKS cannot starve the BIDS: each side has its own skip cap. Both sides are
+/// stranded at once — bids left above the band by a mark drop, then asks resting below them
+/// (the walk `continue`s past the out-of-band bids), then a mark in between strands both — and
+/// every ask expiry faults: the ask side stops after four skips, and the bid side still expires in
+/// full.
+#[test]
+fn ask_side_skips_do_not_starve_the_bids() {
+    let _lock = crate::trading::tests::lock_tripwire_counter();
+    let _allow = crate::sweep_skip::allow_sweep_skip();
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    fund_big(&mut ctx, MAKER);
+    fund_big(&mut ctx, ALICE);
+    // Bids in band at $120 ([$108, $132]).
+    drift_mark(&mut ctx, 12_000);
+    let bids_ids: Vec<[u8; 32]> =
+        [12_000u64, 11_900, 11_800].iter().map(|&p| rest_id(&mut ctx, MAKER, 0, p)).collect();
+    // Asks in band at $60 ([$54, $66]): the bids above are out of band, so nothing fills.
+    drift_mark(&mut ctx, 6_000);
+    let asks_ids: Vec<[u8; 32]> =
+        (0..6u64).map(|k| rest_id(&mut ctx, ALICE, 1, 6_000 + 10 * k)).collect();
+    assert_eq!(asks(&mut ctx).len(), 6, "precondition: the asks rested");
+    assert_eq!(position(&mut ctx, ALICE).amount, 0, "precondition: nothing filled");
+    // At $80 ([$72, $88]) both prefixes are stranded.
+    drift_mark(&mut ctx, 8_000);
+    assert_out_of_band_best(&mut ctx, Side::Buy, 12_000);
+    assert_out_of_band_best(&mut ctx, Side::Sell, 6_000);
+    storage::save_best_ask(&mut ctx, MARKET_ID, 0).unwrap();
+
+    let logs = tick_logs(&mut ctx, 8_000, 31);
+    assert_eq!(storage::load_mark_price(&mut ctx, MARKET_ID).unwrap(), 8_000);
+    assert_eq!(
+        skip_rows(&logs).iter().map(|r| (r.0, r.1)).collect::<Vec<_>>(),
+        asks_ids[..4].iter().map(|id| (ALICE, *id)).collect::<Vec<_>>(),
+        "four ask skips, then the ask side stops"
+    );
+    assert_eq!(expired(&logs), bids_ids, "the bid side still expires in full");
+    assert!(bids(&mut ctx).is_empty());
+    assert_eq!(asks(&mut ctx).len(), 6);
+    assert_eq!(deferred_work(&mut ctx), 0);
+}
+
+/// Fault sweep (the test-only `fault-inject` feature; `tests::fault_sweep`): an oracle tick that
+/// expires three ordinary stranded orders. A fault injected after any write of one order's expiry
+/// is rolled back by that order's checkpoint and absorbed as its exact skip (verified against a
+/// forced-skip reference: the order stays resting, every later order expires the same); a `Fatal`
+/// there closes the checkpoint and propagates; a fault after any other write of the tick reverts it
+/// whole.
+#[cfg(feature = "fault-inject")]
+#[test]
+fn fault_sweep_an_expiry_tick() {
+    use crate::tests::fault_sweep::{maybe_sweep, Sweeping};
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    fund_big(&mut ctx, MAKER);
+    // Two orders at one level (the first leaves it non-empty, the second empties it) and one more.
+    rest_id(&mut ctx, MAKER, 1, 9_500);
+    rest_id(&mut ctx, MAKER, 1, 9_500);
+    rest_id(&mut ctx, MAKER, 1, 9_600);
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    let tick =
+        updateIndexPriceCall { marketId: MARKET_ID, indexPrice: 15_000, timestamp: 31 }.abi_encode();
+
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    let sweeping = Sweeping::start(1);
+    maybe_sweep(&ctx, ADMIN, &tick, 30_000_000);
+    let s = sweeping.finish();
+    println!("fault sweep expiry tick: {s:?}");
+    assert!(
+        s.absorbed.expiry_skip > 0 && s.absorbed.expiry_skip == s.fatal_in_item.expiry,
+        "every in-expiry fault is that order's exact skip: {s:?}"
+    );
+    assert!(s.rejects > 0, "the tick's own writes still revert it whole: {s:?}");
+
+    // The real tick, un-armed: all three expire.
+    oracle_update(&mut ctx, 15_000, 31);
+    assert!(asks(&mut ctx).is_empty());
+}
