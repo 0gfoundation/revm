@@ -47,6 +47,15 @@ pub trait PerpHost {
     /// Byte-tier off-trie write into the in-block overlay. Empty bytes = delete.
     fn perp_store(&mut self, key: B256, value: Vec<u8>);
 
+    /// Byte-tier STICKY write: [`Self::perp_store`], except that the write survives every
+    /// rollback inside the current transaction and is lost only with the whole transaction — the
+    /// signed-call replay guard (`storage::mark_signature_seen` / `gc_seen_buckets`), so a
+    /// rejected signed call keeps its signature burned.
+    ///
+    /// REQUIRED, with no default: a silent non-sticky default on some host would make a rejected
+    /// signature replayable once failed calls are rolled back.
+    fn perp_store_sticky(&mut self, key: B256, value: Vec<u8>);
+
     /// Cross-block cold read of an already-decoded blob (skips deserialization when the
     /// committed store holds the decoded `Arc`). `None` → fall back to [`Self::perp_load`].
     ///
@@ -92,6 +101,10 @@ pub trait PerpHost {
     /// the commit-only write witness used by the batch driver.
     fn perp_write_count(&self) -> u64;
 
+    /// Monotonic count of the sticky writes ([`Self::perp_store_sticky`]) among
+    /// [`Self::perp_write_count`]'s. REQUIRED, like `perp_store_sticky`.
+    fn perp_sticky_write_count(&self) -> u64;
+
     /// Call-frame depth of the current execution. The entry shell rejects `> 1`
     /// (EOA-only, commit-only #23): no enclosing frame may revert after a perp write.
     fn call_depth(&self) -> usize;
@@ -127,6 +140,10 @@ impl<CTX: ContextTr> PerpHost for CTX {
 
     fn perp_store(&mut self, key: B256, value: Vec<u8>) {
         self.journal_mut().perp_store(key, value);
+    }
+
+    fn perp_store_sticky(&mut self, key: B256, value: Vec<u8>) {
+        self.journal_mut().perp_store_sticky(key, value);
     }
 
     fn perp_load_arc(&mut self, key: B256) -> Result<Option<Arc<PerpBlob>>, PerpError> {
@@ -190,6 +207,10 @@ impl<CTX: ContextTr> PerpHost for CTX {
         JournalTr::perp_write_count(self.journal_ref())
     }
 
+    fn perp_sticky_write_count(&self) -> u64 {
+        JournalTr::perp_sticky_write_count(self.journal_ref())
+    }
+
     fn call_depth(&self) -> usize {
         self.journal_ref().depth()
     }
@@ -219,6 +240,8 @@ pub struct InMemoryHost {
     pub chain_id: u64,
     /// Running perp-write witness (overlay writes; the typed store keeps its own count).
     overlay_writes: u64,
+    /// The sticky writes among `overlay_writes`.
+    sticky_writes: u64,
 }
 
 impl InMemoryHost {
@@ -288,6 +311,13 @@ impl PerpHost for InMemoryHost {
         self.overlay.insert(key, value);
     }
 
+    /// Nothing rolls this host's overlay back yet, so a sticky write is an overlay write that is
+    /// also counted as sticky.
+    fn perp_store_sticky(&mut self, key: B256, value: Vec<u8>) {
+        self.sticky_writes += 1;
+        self.perp_store(key, value);
+    }
+
     fn perp_load_arc(&mut self, key: B256) -> Result<Option<Arc<PerpBlob>>, PerpError> {
         // Overlay precedence (trait contract): an in-block write makes the committed
         // decoded Arc stale for this key — the byte path serves the overlay value.
@@ -337,6 +367,10 @@ impl PerpHost for InMemoryHost {
     fn perp_write_count(&self) -> u64 {
         use context_interface::journaled_state::PerpStore;
         self.overlay_writes + self.live.write_count()
+    }
+
+    fn perp_sticky_write_count(&self) -> u64 {
+        self.sticky_writes
     }
 
     fn call_depth(&self) -> usize {

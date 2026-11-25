@@ -216,3 +216,28 @@ fn seen_signature_guard_and_bucket_gc() {
         "GC reclaimed the expired marker"
     );
 }
+
+/// The replay guard's writes are STICKY on every host — the burn and its bucket index in
+/// `mark_signature_seen`, the marker and bucket deletes in `gc_seen_buckets` — and they are the
+/// only sticky writes: an ordinary `store_blob` is not. Every sticky write is also a write.
+#[test]
+fn replay_guard_writes_are_sticky_on_every_host() {
+    fn run<H: PerpHost>(h: &mut H) {
+        let counts = |h: &H| (h.perp_write_count(), h.perp_sticky_write_count());
+        let (w0, s0) = counts(h);
+        store_blob(h, insurance_fund_key(), &[1]).unwrap();
+        assert_eq!(counts(h), (w0 + 1, s0), "an ordinary write is not sticky");
+
+        let ts = 1_000u64;
+        mark_signature_seen(h, &[0x11; 32], ts).unwrap();
+        mark_signature_seen(h, &[0x22; 32], ts).unwrap();
+        assert_eq!(counts(h), (w0 + 5, s0 + 4), "marker + bucket, per signature");
+
+        let bucket = ts / SEEN_BUCKET_WIDTH_SECS;
+        gc_seen_buckets(h, (bucket + SEEN_RETENTION_BUCKETS) * SEEN_BUCKET_WIDTH_SECS).unwrap();
+        assert_eq!(counts(h), (w0 + 8, s0 + 7), "two marker deletes + the bucket delete");
+        assert!(!is_signature_seen(h, &[0x11; 32]).unwrap());
+    }
+    run(&mut new_test_ctx());
+    run(&mut crate::host::InMemoryHost::new(1));
+}

@@ -391,6 +391,10 @@ impl PerpHost for Counting<'_> {
         self.inner.perp_store(key, value)
     }
 
+    fn perp_store_sticky(&mut self, key: B256, value: Vec<u8>) {
+        self.inner.perp_store_sticky(key, value)
+    }
+
     fn perp_load_arc(&mut self, key: B256) -> Result<Option<Arc<PerpBlob>>, PerpError> {
         self.note(key, true);
         self.inner.perp_load_arc(key)
@@ -435,6 +439,10 @@ impl PerpHost for Counting<'_> {
 
     fn perp_write_count(&self) -> u64 {
         self.inner.perp_write_count()
+    }
+
+    fn perp_sticky_write_count(&self) -> u64 {
+        self.inner.perp_sticky_write_count()
     }
 
     fn call_depth(&self) -> usize {

@@ -194,6 +194,24 @@ pub(crate) fn store_blob_owned<H: PerpHost>(
     Ok(())
 }
 
+/// [`store_blob`] as a STICKY write ([`PerpHost::perp_store_sticky`]): it survives every rollback
+/// inside the current transaction — only a discarded transaction loses it.
+///
+/// Reserved for the signed-call replay guard ([`mark_signature_seen`], [`gc_seen_buckets`]), the
+/// only writers of the `seen` / `snbk` key families, so a sticky and a non-sticky write never share
+/// a key. The burn of a signature that is then rejected must stay: otherwise the same signed
+/// payload could be resubmitted.
+pub(crate) fn store_blob_sticky<H: PerpHost>(
+    context: &mut H,
+    key: B256,
+    buf: &[u8],
+) -> Result<(), PerpError> {
+    #[cfg(test)]
+    bench_counter::record_write(key, buf.len());
+    context.perp_store_sticky(key, buf.to_vec());
+    Ok(())
+}
+
 /// Block-end hook (catalog #16d): folds the block's net perp delta into the on-trie 0x1003 anchor
 /// ONCE, replacing the per-call [`flush_commitment`]. The block executor calls this after
 /// [`JournalTr::take_perp_delta`], while the journal is still alive. No-op on an empty delta.
@@ -3403,18 +3421,21 @@ pub fn is_signature_seen<H: PerpHost>(
 /// Records a signature as seen and indexes its seen-key in the GC bucket for the signature's OWN
 /// timestamp (`sig_ts`, already validated inside the recv window) — so the marker is reclaimed a
 /// fixed time after the signature was signed, independent of when it was submitted.
+///
+/// Both writes are STICKY ([`store_blob_sticky`]): the burn survives the rollback of a signed call
+/// rejected after it.
 pub fn mark_signature_seen<H: PerpHost>(
     context: &mut H,
     sig_hash: &[u8; 32],
     sig_ts: u64,
 ) -> Result<(), PerpError> {
     let key = seen_sig_key(sig_hash);
-    store_blob(context, key, &[1u8])?; // non-empty marker ('empty' == absent)
+    store_blob_sticky(context, key, &[1u8])?; // non-empty marker ('empty' == absent)
     let bucket = sig_ts / SEEN_BUCKET_WIDTH_SECS;
     let bkey = seen_bucket_key(bucket);
     let mut ids = unpack_order_ids(&load_blob(context, bkey)?)?;
     ids.push(key.0);
-    store_blob(context, bkey, &pack_order_ids(&ids))
+    store_blob_sticky(context, bkey, &pack_order_ids(&ids))
 }
 
 /// Lazy GC: drop the one bucket now `RETENTION` behind the block's current bucket, deleting every
@@ -3423,6 +3444,9 @@ pub fn mark_signature_seen<H: PerpHost>(
 /// expired. Under continuous signed traffic each bucket is visited exactly once; a gap longer than
 /// one bucket width can skip a bucket, leaving harmless stale markers until a wipe (acceptable
 /// pre-production — they never cause false rejects). Call after each accepted signed order.
+///
+/// Every write is STICKY ([`store_blob_sticky`]), like the burn it runs next to: a rejected signed
+/// call keeps its GC deletes too, exactly the write set it has always had.
 pub fn gc_seen_buckets<H: PerpHost>(
     context: &mut H,
     block_ts: u64,
@@ -3437,9 +3461,9 @@ pub fn gc_seen_buckets<H: PerpHost>(
         return Ok(());
     }
     for id in &ids {
-        store_blob(context, B256::new(*id), &[])?;
+        store_blob_sticky(context, B256::new(*id), &[])?;
     }
-    store_blob(context, bkey, &[])
+    store_blob_sticky(context, bkey, &[])
 }
 
 // ── Premium index accumulator ─────────────────────────────────────────────────
