@@ -26,6 +26,45 @@ pub fn decode<T: for<'de> Deserialize<'de>>(buf: &[u8]) -> Result<T, PerpError> 
     Deserialize::deserialize(&mut de).map_err(|_| perp_err("msgpack decode error"))
 }
 
+/// Encodes a BARE `u128` total, i.e. a blob that is the number itself rather than a struct field
+/// (the per-market fee total, the insurance fund), with [`crate::as_bin::compact_u128`]. The
+/// result is byte-identical to `encode(&u64)` for every value that fits a `u64`, and rmp's 16-byte
+/// `bin` past it. Read it back with `decode::<u128>`, which accepts both forms. One value has
+/// exactly one encoding, as the commitment requires.
+pub fn encode_compact_u128(v: u128) -> Result<Vec<u8>, PerpError> {
+    struct Compact(u128);
+    impl Serialize for Compact {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            crate::as_bin::compact_u128(&self.0, s)
+        }
+    }
+    encode(&Compact(v))
+}
+
+#[cfg(test)]
+mod compact_u128_tests {
+    use super::{decode, encode, encode_compact_u128};
+
+    /// A bare `u128` total encodes byte-identically to the former `u64` blob in range, is the
+    /// 18-byte `bin` past it, and decodes back exactly. That includes the switch point
+    /// `u64::MAX` / `u64::MAX + 1` and `u128::MAX`. A blob written by the old `u64` codec also
+    /// reads as the same `u128`.
+    #[test]
+    fn a_bare_u128_total_encodes_compactly_and_round_trips() {
+        for v in [0u64, 1, 127, 128, 255, 65_536, 1 << 40, u64::MAX >> 1, u64::MAX] {
+            let old = encode(&v).unwrap();
+            assert_eq!(encode_compact_u128(u128::from(v)).unwrap(), old, "{v}");
+            assert_eq!(decode::<u128>(&old).unwrap(), u128::from(v), "{v}");
+        }
+        for v in [u128::from(u64::MAX) + 1, 1 << 100, u128::MAX] {
+            let bytes = encode_compact_u128(v).unwrap();
+            // msgpack `bin8` header (2 bytes) + 16 big-endian bytes; a `u64` is at most 9.
+            assert_eq!(bytes.len(), 18, "{v}");
+            assert_eq!(decode::<u128>(&bytes).unwrap(), v, "{v}");
+        }
+    }
+}
+
 
 #[inline]
 pub fn unpack_order_ids(buf: &[u8]) -> Result<Vec<[u8; 32]>, PerpError> {

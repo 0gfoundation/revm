@@ -101,3 +101,19 @@ pub fn compact_i128<S: Serializer>(v: &i128, s: S) -> Result<S::Ok, S::Error> {
         Err(_) => s.serialize_i128(*v),
     }
 }
+
+/// The `u128` twin of [`compact_i128`], for a `u128` that holds a `u64`-sized value almost always.
+/// The value is written as a plain msgpack uint whenever it fits in a `u64` (exactly the bytes a
+/// `u64` writes). Beyond that it is written as rmp's 16-byte big-endian `bin`.
+///
+/// rmp-serde's `deserialize_u128` reads BOTH forms: every int marker, and a `bin` of length 16.
+/// It reads the `bin` through its `i128` reader and reinterprets the bits, which is exact for
+/// every `u128`. So the field (or the bare blob, via [`crate::codec::encode_compact_u128`]) keeps
+/// the derived `Deserialize`. It is canonical, and byte-identical to the former `u64` for every
+/// in-range value.
+pub fn compact_u128<S: Serializer>(v: &u128, s: S) -> Result<S::Ok, S::Error> {
+    match u64::try_from(*v) {
+        Ok(narrow) => s.serialize_u64(narrow),
+        Err(_) => s.serialize_u128(*v),
+    }
+}
