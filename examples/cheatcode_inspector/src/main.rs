@@ -190,6 +190,14 @@ impl JournalTr for Backend {
         self.journaled_state.checkpoint()
     }
 
+    // No perp (off-trie PerpDEX) state is wired through this backend: `perp_store` is the trait's
+    // no-op default, so its sticky twin is a no-op too and nothing is ever counted.
+    fn perp_store_sticky(&mut self, _key: B256, _value: Vec<u8>) {}
+
+    fn perp_sticky_write_count(&self) -> u64 {
+        0
+    }
+
     fn checkpoint_commit(&mut self) {
         self.journaled_state.checkpoint_commit()
     }

@@ -372,11 +372,13 @@ pub trait JournalTr {
     /// [`JournalTr::perp_store`] for a STICKY write: one that survives every checkpoint revert of
     /// the current transaction (a revert restores the earlier state, then re-applies the sticky
     /// writes it undid, in order) and is lost only with the whole transaction (`discard_tx`). Used
-    /// for the signed-call replay guard, so a rejected signed call keeps its signature burned. The
-    /// default implementation is a plain [`JournalTr::perp_store`].
-    fn perp_store_sticky(&mut self, key: B256, value: Vec<u8>) {
-        self.perp_store(key, value);
-    }
+    /// for the signed-call replay guard, so a rejected signed call keeps its signature burned.
+    ///
+    /// REQUIRED, with no default: a default falling back to a plain (revertible) store would
+    /// silently make a rejected signature replayable on any journal that overrides `perp_store`
+    /// and forgets this one. A journal with no perp state wired (whose `perp_store` is the no-op
+    /// default) implements it as a no-op too, and [`JournalTr::perp_sticky_write_count`] as 0.
+    fn perp_store_sticky(&mut self, key: B256, value: Vec<u8>);
 
     // (Stage C) The type-erased Struct-tier seam — perp_store_struct / perp_get_struct /
     // perp_get_struct_mut / perp_cache_get / perp_cache_get_arc / perp_cache_put — is REMOVED.
@@ -434,16 +436,18 @@ pub trait JournalTr {
 
     /// Total length of the current transaction's perp undo logs (byte overlay + typed live store):
     /// how many records a rollback to the start of the transaction would undo. For asserts and
-    /// perf stats only — a rollback to a checkpoint taken at this length is a no-op. Default: 0.
+    /// perf stats only — a rollback to a checkpoint taken at this length is a no-op. Default: 0,
+    /// right only for a journal with no perp state wired; one that stores perp state overrides it,
+    /// or the engine's undo asserts check nothing on it.
     fn perp_undo_len(&self) -> usize {
         0
     }
 
     /// Monotonic count of the sticky writes ([`JournalTr::perp_store_sticky`]) among
-    /// [`JournalTr::perp_write_count`]'s writes (re-applications not counted). Default: 0.
-    fn perp_sticky_write_count(&self) -> u64 {
-        0
-    }
+    /// [`JournalTr::perp_write_count`]'s writes (re-applications not counted). REQUIRED, like
+    /// `perp_store_sticky`: the precompile's call shell subtracts it from the write count to tell
+    /// a reverted call's kept replay burn from a write the undo backstop had to roll back.
+    fn perp_sticky_write_count(&self) -> u64;
 
     /// Installs the strongly-typed live store (live-struct swap, Stage A). Called once by the
     /// precompile on first touch; later calls in the same journal are a bug (the slot is already
