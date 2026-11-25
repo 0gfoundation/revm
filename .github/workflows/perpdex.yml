@@ -51,7 +51,7 @@ jobs:
           # the new build away on every run, until one of those inputs happens to change. Change
           # this value whenever the set of profiles or crates built below grows, so the next run
           # saves a cache that holds all of it (that one run starts cold).
-          key: debug-release
+          key: debug-release-fault-inject
 
       # --locked: fail instead of silently changing Cargo.lock.
       - name: Check perp-engine (incl. replay-bench bins)
@@ -62,8 +62,11 @@ jobs:
         run: cargo check --workspace --all-targets --locked
       - name: Test perp-core
         run: cargo test -p perp-core --locked
-      - name: Test perp-engine (unit tests, incl. golden commitment)
-        run: cargo test -p perp-engine --lib --locked
+      # `--features fault-inject`: the test-only failpoint after every perp write, which the undo
+      # backstop's fault sweeps (`fault_sweep`) arm. Never on in a node build; the perp-engine
+      # check above and every perf binary build without it.
+      - name: Test perp-engine (unit tests, incl. golden commitment and the fault sweeps)
+        run: cargo test -p perp-engine --lib --features fault-inject --locked
       - name: Test perp-engine standalone_host
         run: cargo test -p perp-engine --test standalone_host --locked
       # Upstream revm crates this fork modified (PerpState journal, perp_storage seam,
@@ -74,14 +77,19 @@ jobs:
           -p revm-context -p revm-context-interface
           -p revm-database -p revm-database-interface
           -p revm-precompile
+      # The perp undo end to end through the real revm handler (transact_one): faults after every
+      # write, the sticky signed burn, the handler's discard_tx.
+      - name: Test the perp undo end to end (revm handler)
+        run: cargo test -p revm-ee-tests --locked perp_undo
 
       # The SAME perp suites again in a RELEASE build, which is the profile production runs:
       # 0g-reth builds the node with its [profile.release], which (like umi's) leaves
       # debug-assertions and overflow-checks OFF. Every step above is a debug build, where the
-      # perp crates' ~150 debug_assert!s, their cfg(debug_assertions) guards, the commit-only
-      # write-then-revert tripwire's assertion and integer-overflow panics all bite. Production
-      # has none of those (the tripwire's counter still runs there, but nothing reads it), so a
-      # test can pass in debug while the shipped arithmetic wraps or takes a different branch.
+      # perp crates' ~150 debug_assert!s, their cfg(debug_assertions) guards and integer-overflow
+      # panics all bite. Production has none of those (the undo backstop's diagnostic counter still
+      # runs there, but nothing reads it), so a test can pass in debug while the shipped arithmetic
+      # wraps or takes a different branch. (The backstop's strict cfg(test) check — a reverted call
+      # that needed the backstop panics — runs in BOTH test profiles.)
       # These steps run the code as it ships. Deliberately NO
       # CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS / debug-assertions override: that would stop
       # being the production profile.
@@ -98,9 +106,18 @@ jobs:
       - name: Test perp-core (release, production profile)
         if: ${{ !cancelled() }}
         run: cargo test --release -p perp-core --locked
-      - name: Test perp-engine unit tests (release, production profile, incl. golden commitment)
+      - name: Test perp-engine unit tests (release, production profile, incl. golden commitment and the fault sweeps)
         if: ${{ !cancelled() }}
-        run: cargo test --release -p perp-engine --lib --locked
+        run: cargo test --release -p perp-engine --lib --features fault-inject --locked
+      # The fault sweeps' full mode: EVERY call of every fixture scenario (the default run above
+      # sweeps every 7th of the random and scene fixtures). #[ignore]d and env-gated, so only here.
+      - name: Fault sweep, full (release)
+        if: ${{ !cancelled() }}
+        env:
+          PERP_FAULT_SWEEP_FULL: "1"
+        run: >-
+          cargo test --release -p perp-engine --lib --features fault-inject --locked
+          fault_sweep::full -- --ignored
       - name: Test perp-engine standalone_host (release, production profile)
         if: ${{ !cancelled() }}
         run: cargo test --release -p perp-engine --test standalone_host --locked
@@ -114,3 +131,6 @@ jobs:
           -p revm-context -p revm-context-interface
           -p revm-database -p revm-database-interface
           -p revm-precompile
+      - name: Test the perp undo end to end (revm handler, release)
+        if: ${{ !cancelled() }}
+        run: cargo test --release -p revm-ee-tests --locked perp_undo
