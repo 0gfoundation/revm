@@ -163,6 +163,7 @@ impl<CTX: ContextTr> PerpHost for CTX {
     }
 
     fn perp_load(&mut self, key: B256) -> Result<Vec<u8>, PerpError> {
+        crate::fault::before_read()?;
         self.journal_mut().perp_load(key).map_err(db_err)
     }
 
@@ -175,6 +176,7 @@ impl<CTX: ContextTr> PerpHost for CTX {
     }
 
     fn perp_load_arc(&mut self, key: B256) -> Result<Option<Arc<PerpBlob>>, PerpError> {
+        crate::fault::before_read()?;
         self.journal_mut().perp_load_arc(key).map_err(db_err)
     }
 
@@ -192,6 +194,7 @@ impl<CTX: ContextTr> PerpHost for CTX {
     }
 
     fn external_balance(&mut self, token: Address, owner: Address) -> Result<U256, PerpError> {
+        crate::fault::before_read()?;
         let slot = erc20_balance_slot(owner);
         // Warm the token account first — sload panics on a journal-absent account.
         self.journal_mut().warm_account(token).map_err(db_err)?;
@@ -390,6 +393,7 @@ impl PerpHost for InMemoryHost {
     }
 
     fn perp_load(&mut self, key: B256) -> Result<Vec<u8>, PerpError> {
+        crate::fault::before_read()?;
         if let Some(v) = self.overlay.get(&key) {
             return Ok(v.to_vec());
         }
@@ -405,6 +409,7 @@ impl PerpHost for InMemoryHost {
     }
 
     fn perp_load_arc(&mut self, key: B256) -> Result<Option<Arc<PerpBlob>>, PerpError> {
+        crate::fault::before_read()?;
         // Overlay precedence (trait contract): an in-block write makes the committed
         // decoded Arc stale for this key — the byte path serves the overlay value.
         if self.overlay.contains(&key) {
@@ -427,6 +432,7 @@ impl PerpHost for InMemoryHost {
     }
 
     fn external_balance(&mut self, token: Address, owner: Address) -> Result<U256, PerpError> {
+        crate::fault::before_read()?;
         Ok(self.balances.get(&(token, owner)).copied().unwrap_or_default())
     }
 

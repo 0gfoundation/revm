@@ -32,6 +32,17 @@
 //! * `take_tripped` says whether the failpoint fired since the last `arm`; `hits` counts the
 //!   hooked writes seen while armed. (These exist only with the feature.)
 //!
+//! # The READ failpoint (T4 P0, amendment A10)
+//!
+//! A separate, independent failpoint sits at the host's read boundary: with `arm_read(k)` the
+//! `k`-th host read — `perp_load`, `perp_load_arc` or `external_balance`, on either host — fails
+//! with a storage error (`host::db_err`, the very path a real node-local read failure takes). A
+//! storage error is `Fatal`: whatever handler it passes through, the call must come back
+//! `Err(Fatal)` — never a revert, a skipped sweep item, a per-item batch `Rejected` or a
+//! `TriggerRejected`, each of which would fork the state between the node that could not read and
+//! the ones that could. The fault sweeps run it over the pinned scenarios
+//! (`tests::fault_sweep::reads`). [`before_read`] is an inlined `Ok(())` without the feature.
+//!
 //! # System-loop items (T4)
 //!
 //! A system loop (the liquidation sweep, a trigger fire, an out-of-band expiry) marks the region
@@ -50,8 +61,9 @@
 
 #[cfg(feature = "fault-inject")]
 pub use imp::{
-    arm, armed, disarm, force_skip, forced_skip_consumed, hits, take_skip_log, take_tripped,
-    tripped_in_batch, tripped_in_item, Armed, FaultKind, Forced, SkipRecord,
+    arm, arm_read, armed, disarm, force_skip, forced_skip_consumed, hits, read_hits, take_skip_log,
+    take_read_tripped, take_tripped, tripped_in_batch, tripped_in_item, Armed, ArmedRead, FaultKind,
+    Forced, SkipRecord,
 };
 
 use crate::{sweep_skip::SkipKind, PerpError};
@@ -59,6 +71,21 @@ use crate::{sweep_skip::SkipKind, PerpError};
 /// The revert reason of an injected `Reject` (and the message of an injected `Fatal`), and the
 /// reason a forced skip ([`take_forced_skip`]) fails its item with.
 pub const FAULT_REASON: &str = "perpdex: fault-inject";
+
+/// The storage error an armed READ failpoint injects (through `host::db_err`).
+pub const READ_FAULT: &str = "perpdex: fault-inject read";
+
+/// The READ failpoint, before every host read (`perp_load`, `perp_load_arc`,
+/// `external_balance`): `Err` — a storage error, `Fatal` — when the armed read failpoint fires
+/// here. A no-op `Ok(())` without the `fault-inject` feature.
+#[inline(always)]
+pub(crate) fn before_read() -> Result<(), PerpError> {
+    #[cfg(feature = "fault-inject")]
+    if imp::count_read() {
+        return Err(crate::host::db_err(READ_FAULT));
+    }
+    Ok(())
+}
 
 /// Marks the region of one system-loop item: `Some(kind)` as the item starts (right after its
 /// checkpoint opens), `None` once its result is in. A no-op without the `fault-inject` feature.
@@ -275,6 +302,12 @@ mod imp {
         static FORCED: RefCell<Option<SkipRecord>> = const { RefCell::new(None) };
         /// … and whether it was consumed.
         static FORCED_CONSUMED: Cell<bool> = const { Cell::new(false) };
+        /// The READ failpoint: `k` while armed.
+        static READ_ARMED: Cell<Option<u64>> = const { Cell::new(None) };
+        /// Host reads seen since [`arm_read`], while armed.
+        static READ_COUNT: Cell<u64> = const { Cell::new(0) };
+        /// The read failpoint fired since [`arm_read`].
+        static READ_TRIPPED: Cell<bool> = const { Cell::new(false) };
     }
 
     /// One recorded skip (`sweep_skip::record_sweep_skip`).
@@ -456,6 +489,54 @@ mod imp {
         COUNT.get()
     }
 
+    /// RAII guard of [`arm_read`]: dropping it (unwinding included) disarms the read failpoint.
+    #[must_use = "the read failpoint is disarmed when the guard drops"]
+    #[derive(Debug)]
+    pub struct ArmedRead(());
+
+    impl Drop for ArmedRead {
+        fn drop(&mut self) {
+            READ_ARMED.set(None);
+        }
+    }
+
+    /// Arms the READ failpoint on this thread: the `k`-th host read from now on (`k >= 1`) fails
+    /// with a storage error (module docs). Resets the read count and the tripped flag, and the skip
+    /// log (a read fault must leave it empty).
+    pub fn arm_read(k: u64) -> ArmedRead {
+        assert!(k >= 1, "fault::arm_read: k counts reads from 1");
+        READ_ARMED.set(Some(k));
+        READ_COUNT.set(0);
+        READ_TRIPPED.set(false);
+        SKIP_LOG.with(|l| l.borrow_mut().clear());
+        ArmedRead(())
+    }
+
+    /// Whether the read failpoint fired since the last [`arm_read`]; clears the flag.
+    pub fn take_read_tripped() -> bool {
+        READ_TRIPPED.replace(false)
+    }
+
+    /// Host reads seen since the last [`arm_read`] while it was armed (up to and including the one
+    /// it fired at).
+    pub fn read_hits() -> u64 {
+        READ_COUNT.get()
+    }
+
+    /// Counts one host read; `true` when this is the armed one (and disarms).
+    pub(super) fn count_read() -> bool {
+        let Some(k) = READ_ARMED.get() else { return false };
+        let n = READ_COUNT.get() + 1;
+        READ_COUNT.set(n);
+        if n == k {
+            READ_ARMED.set(None);
+            READ_TRIPPED.set(true);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Counts one write; `Some(kind)` when this is the armed one (and disarms).
     fn count() -> Option<FaultKind> {
         let (k, kind) = ARMED.get()?;
@@ -583,6 +664,33 @@ mod imp {
             let _g = arm(1, FaultKind::Reject);
             assert!(after_write().is_err());
             assert_eq!(tripped_in_item(), None);
+        }
+
+        #[test]
+        fn the_read_failpoint_fails_the_kth_read_once_with_a_fatal_storage_error() {
+            {
+                let _g = arm_read(3);
+                assert!(super::super::before_read().is_ok());
+                assert!(super::super::before_read().is_ok());
+                let e = super::super::before_read().unwrap_err();
+                assert!(matches!(e, PerpError::Fatal(_)), "a read error is Fatal: {e:?}");
+                assert!(e.to_string().starts_with("Storage Error: "), "{e}");
+                assert!(super::super::before_read().is_ok(), "and fires once");
+                assert_eq!(read_hits(), 3);
+                assert!(take_read_tripped());
+                assert!(!take_read_tripped());
+            }
+            // An un-reached arm is disarmed by its guard; the write failpoint is independent.
+            {
+                let _g = arm_read(5);
+                let _w = arm(1, FaultKind::Reject);
+                assert!(super::super::before_read().is_ok());
+                assert!(after_write().is_err());
+            }
+            for _ in 0..10 {
+                assert!(super::super::before_read().is_ok());
+            }
+            assert!(!take_read_tripped());
         }
 
         fn rec(kind: SkipKind, user: u8, spent: u32) -> SkipRecord {

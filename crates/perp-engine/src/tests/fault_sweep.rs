@@ -39,6 +39,11 @@
 //!   oracle for every inner checkpoint being closed.
 //! * **Panics**: never accepted (T4 deleted the liquidation sweep's `panic!`s).
 //!
+//! The READ sweeps ([`Sweeping::start_reads`], `mod reads`) use the other failpoint instead: the
+//! `k`-th host READ of a trial fails with a storage error (`fault::arm_read`), and every trial must
+//! come back `Err(Fatal)` with an empty skip log and discard exactly — a node-local storage error
+//! is never a revert, a skip, a `Rejected` batch tag or a `TriggerRejected` (T4 P0).
+//!
 //! Size: the two golden scenarios (and their fixture replays) sweep every call; the other fixture
 //! scenarios every `PERP_FAULT_SWEEP_STRIDE`-th (default 7). The `#[ignore]`d `full::*` tests
 //! sweep every call of those too, under `PERP_FAULT_SWEEP_FULL=1` (release CI).
@@ -270,6 +275,11 @@ pub(crate) struct Stats {
     pub deferred_restores: u64,
     /// Largest number of hooked writes one call made.
     pub max_writes: u64,
+    /// READ sweeps ([`Sweeping::start_reads`]): trials whose read failpoint fired, each of which
+    /// came back `Err(Fatal)` with no skip and was discarded exactly.
+    pub read_trips: u64,
+    /// Largest number of host reads one call made.
+    pub max_reads: u64,
 }
 
 /// Injected `Reject`s a call absorbed by contract. (A batch's abort-forward was one until T4; a
@@ -309,6 +319,8 @@ impl InItem {
 
 struct Mode {
     stride: u64,
+    /// The READ failpoint instead of the write failpoint ([`read_sweep_call`]).
+    reads: bool,
     stats: Stats,
 }
 
@@ -325,9 +337,19 @@ pub(crate) struct Sweeping(());
 impl Sweeping {
     /// Sweeps every `stride`-th call (`1` = every call).
     pub(crate) fn start(stride: u64) -> Sweeping {
+        Self::start_mode(stride, false)
+    }
+
+    /// Sweeps every `stride`-th call with the READ failpoint (`fault::arm_read`, amendment A10):
+    /// every host read of the call fails in turn ([`read_sweep_call`]).
+    pub(crate) fn start_reads(stride: u64) -> Sweeping {
+        Self::start_mode(stride, true)
+    }
+
+    fn start_mode(stride: u64, reads: bool) -> Sweeping {
         assert!(stride >= 1);
         MODE.with(|m| {
-            let prev = m.borrow_mut().replace(Mode { stride, stats: Stats::default() });
+            let prev = m.borrow_mut().replace(Mode { stride, reads, stats: Stats::default() });
             assert!(prev.is_none(), "nested sweep mode");
         });
         Sweeping(())
@@ -365,18 +387,24 @@ pub(crate) fn maybe_sweep<H: SweepHost>(h: &H, caller: Address, input: &[u8], ga
     if INSIDE.get() {
         return;
     }
-    let due = MODE.with(|m| {
+    let (due, reads) = MODE.with(|m| {
         let mut m = m.borrow_mut();
-        let Some(mode) = m.as_mut() else { return false };
+        let Some(mode) = m.as_mut() else { return (false, false) };
         mode.stats.calls += 1;
-        (mode.stats.calls - 1) % mode.stride == 0
+        ((mode.stats.calls - 1) % mode.stride == 0, mode.reads)
     });
     if !due {
         return;
     }
     INSIDE.set(true);
     let mut stats = Stats::default();
-    let r = catch_unwind(AssertUnwindSafe(|| sweep_call(h, caller, input, gas, &mut stats)));
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        if reads {
+            read_sweep_call(h, caller, input, gas, &mut stats)
+        } else {
+            sweep_call(h, caller, input, gas, &mut stats)
+        }
+    }));
     INSIDE.set(false);
     if let Err(p) = r {
         std::panic::resume_unwind(p);
@@ -402,6 +430,8 @@ pub(crate) fn maybe_sweep<H: SweepHost>(h: &H, caller: Address, input: &[u8], ga
         s.adl_restores += stats.adl_restores;
         s.deferred_restores += stats.deferred_restores;
         s.max_writes = s.max_writes.max(stats.max_writes);
+        s.read_trips += stats.read_trips;
+        s.max_reads = s.max_reads.max(stats.max_reads);
     });
 }
 
@@ -653,6 +683,80 @@ fn sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64, stat
         }
     }
     assert!(!fault::armed());
+    crate::call::PERP_WRITE_THEN_REVERT_COUNT.store(backstop_before.0, Relaxed);
+    crate::call::LAST_WRITE_THEN_REVERT_SELECTOR.store(backstop_before.1, Relaxed);
+    crate::sweep_skip::restore(&skips_before);
+}
+
+/// Sweeps one call with the READ failpoint (amendment A10, T4 P0): for `k = 1, 2, …` the `k`-th
+/// host read of a trial copy fails with a storage error (`fault::arm_read`), until `k` is past the
+/// call's last read. Whatever handler the error passes through — a batch item, a liquidation
+/// candidate, a trigger fire, an expiry, the signed GC, a view's cross-check — the call must come
+/// back `Err(Fatal)`: never a revert, never `Ok` (a swallowed read would be a per-item `Rejected`,
+/// a `TriggerRejected` or a skip on the one node that could not read, and the state would fork).
+/// The skip log stays empty, the shell's rollback leaves the state as before (a signed call may
+/// keep its sticky burn until the handler discards the transaction), `discard_tx` restores the
+/// transaction start exactly, and the call then re-runs exactly like the reference.
+fn read_sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64, stats: &mut Stats) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let sel = effective_selector(input);
+    let signed = is_signed(sel);
+
+    let base = h.fork();
+    let pre = base.print();
+    let mut reference = base.fork();
+    let (ref_out, ref_logs, ref_print) = tx(&mut reference, caller, input, gas);
+    drop(reference);
+
+    // A read fault is never a skip nor a backstop rollback the scenarios' pins should see.
+    let _allow = crate::call::allow_backstop();
+    let _allow_skip = crate::sweep_skip::allow_sweep_skip();
+    let backstop_before = crate::call::last_perp_write_then_revert();
+    let skips_before = crate::sweep_skip::snapshot();
+    let what_call = format!("{caller} {:#010x}", u32::from_be_bytes(sel));
+
+    for k in 1u64.. {
+        assert!(k < 100_000, "{what_call}: runaway read sweep");
+        let mut trial = base.fork();
+        let (res, tripped, hits, skips) = {
+            let _armed = fault::arm_read(k);
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                run_perp_dex_call(input, gas, caller, U256::ZERO, false, &mut trial)
+            }));
+            (res, fault::take_read_tripped(), fault::read_hits(), fault::take_skip_log())
+        };
+        if !tripped {
+            assert_eq!(hits, k - 1, "{what_call}: read count");
+            let out = res.unwrap_or_else(|p| {
+                panic!("{what_call}: an un-tripped read trial panicked: {}", panic_message(&*p))
+            });
+            assert_eq!(out, ref_out, "{what_call}: an un-tripped read trial is not the reference");
+            stats.max_reads = stats.max_reads.max(hits);
+            break;
+        }
+        stats.read_trips += 1;
+        let what = format!("{what_call}: storage error at host read {k}");
+        let out = res.unwrap_or_else(|p| panic!("{what}: panicked: {}", panic_message(&*p)));
+        assert!(
+            matches!(out, Err(PerpError::Fatal(_))),
+            "{what}: a storage read error must fail the transaction (Err(Fatal)), got {out:?}"
+        );
+        assert!(skips.is_empty(), "{what}: a storage read error became a skip: {skips:?}");
+        let post = trial.print();
+        assert!(!post.attached, "{what}: the working set is still attached");
+        assert!(
+            post == pre || (signed && post.eq_but_replay_guard(&pre)),
+            "{what}: the shell's revert left a trace: keys {:?}",
+            post.delta_diff(&pre)
+        );
+        trial.tx_discard();
+        let discarded = trial.print();
+        assert_eq!(discarded, pre, "{what}: discard_tx did not restore the tx start");
+        assert_same_cache(&what, "the discarded tx", &discarded, &pre);
+        continue_like_reference(
+            &mut trial, caller, input, gas, &what, &ref_out, &ref_logs, &ref_print,
+        );
+    }
     crate::call::PERP_WRITE_THEN_REVERT_COUNT.store(backstop_before.0, Relaxed);
     crate::call::LAST_WRITE_THEN_REVERT_SELECTOR.store(backstop_before.1, Relaxed);
     crate::sweep_skip::restore(&skips_before);
@@ -970,6 +1074,139 @@ mod full {
     #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
     fn cross_adl_window() {
         full("cross_adl_window", fx::fixture_export_cross_adl_window);
+    }
+}
+
+// ── The READ failpoint (amendment A10) ───────────────────────────────────────────────────────
+
+/// Every host read of the pinned scenarios' calls fails in turn (`fault::arm_read`): each must be
+/// `Err(Fatal)`, never a revert, a skip, a `Rejected` batch tag or a `TriggerRejected` (T4 P0:
+/// a node-local storage error must never become a deterministic-looking outcome on one node).
+/// The goldens every call, the fixture scenarios every `PERP_FAULT_SWEEP_STRIDE`-th; the real calls
+/// run un-armed, so each scenario still ends at its pins.
+mod reads {
+    use super::*;
+
+    fn assert_read_covered(name: &str, s: &Stats) {
+        assert!(s.swept > 0 && s.read_trips > 0, "{name}: no read was failed: {s:?}");
+        assert_eq!((s.trips, s.rejects, s.fatals), (0, 0, 0), "{name}: a write trial ran: {s:?}");
+    }
+
+    fn fixture_reads(name: &str, export: fn(), stride: u64) -> Stats {
+        use super::super::fixture_export::take_last_json;
+        export();
+        let plain = take_last_json().expect("the exporter emitted its fixture");
+        let sweeping = Sweeping::start_reads(stride);
+        export();
+        let s = sweeping.finish();
+        let swept = take_last_json().expect("the exporter emitted its fixture");
+        assert!(plain == swept, "{name}: the read-swept run built a different fixture");
+        report(&format!("reads {name} (stride {stride})"), &s);
+        assert_read_covered(name, &s);
+        s
+    }
+
+    #[test]
+    fn isolated_golden() {
+        let sweeping = Sweeping::start_reads(1);
+        crate::trading::tests::golden::run_and_assert_pins();
+        let s = sweeping.finish();
+        report("reads isolated golden", &s);
+        assert_read_covered("isolated golden", &s);
+        assert_eq!(s.swept, s.calls, "every call is swept");
+    }
+
+    #[test]
+    fn cross_golden() {
+        let sweeping = Sweeping::start_reads(1);
+        super::super::cross_golden::run_and_assert_pins();
+        let s = sweeping.finish();
+        report("reads cross golden", &s);
+        assert_read_covered("cross golden", &s);
+        assert_eq!(s.swept, s.calls, "every call is swept");
+    }
+
+    #[test]
+    fn fixtures_isolated_golden() {
+        fixture_reads("isolated_golden", fx::fixture_export_isolated_golden, 1);
+    }
+    #[test]
+    fn fixtures_cross_golden() {
+        fixture_reads("cross_golden", fx::fixture_export_cross_golden, 1);
+    }
+    #[test]
+    fn fixtures_mixed_random() {
+        fixture_reads("mixed_random", fx::fixture_export_mixed_random, fixture_stride());
+    }
+    #[test]
+    fn fixtures_isolated_random() {
+        fixture_reads("isolated_random", fx::fixture_export_isolated_random, fixture_stride());
+    }
+    #[test]
+    fn fixtures_isolated_random_m2() {
+        fixture_reads(
+            "isolated_random_m2",
+            fx::fixture_export_isolated_random_m2,
+            fixture_stride(),
+        );
+    }
+    #[test]
+    fn fixtures_cross_scenes() {
+        fixture_reads("cross_scenes", fx::fixture_export_cross_scenes, fixture_stride());
+    }
+    #[test]
+    fn fixtures_cross_episodes() {
+        fixture_reads("cross_episodes", fx::fixture_export_cross_episodes, fixture_stride());
+    }
+    #[test]
+    fn fixtures_cross_adl_window() {
+        fixture_reads("cross_adl_window", fx::fixture_export_cross_adl_window, fixture_stride());
+    }
+
+    /// The strided fixture scenarios with EVERY call read-swept (release CI, under
+    /// `PERP_FAULT_SWEEP_FULL=1`, like `full::*`).
+    mod full {
+        use super::*;
+
+        fn full(name: &str, export: fn()) {
+            if !full_mode() {
+                eprintln!("read sweep full {name}: skipped (set PERP_FAULT_SWEEP_FULL=1)");
+                return;
+            }
+            let s = fixture_reads(name, export, 1);
+            assert_eq!(s.swept, s.calls, "{name}: every call is swept");
+        }
+
+        #[test]
+        #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+        fn mixed_random() {
+            full("mixed_random", fx::fixture_export_mixed_random);
+        }
+        #[test]
+        #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+        fn isolated_random() {
+            full("isolated_random", fx::fixture_export_isolated_random);
+        }
+        #[test]
+        #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+        fn isolated_random_m2() {
+            full("isolated_random_m2", fx::fixture_export_isolated_random_m2);
+        }
+        #[test]
+        #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+        fn cross_scenes() {
+            full("cross_scenes", fx::fixture_export_cross_scenes);
+        }
+        #[test]
+        #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+        fn cross_episodes() {
+            full("cross_episodes", fx::fixture_export_cross_episodes);
+        }
+        #[test]
+        #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+        fn cross_adl_window() {
+            full("cross_adl_window", fx::fixture_export_cross_adl_window);
+        }
     }
 }
 

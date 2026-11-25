@@ -25,8 +25,9 @@ const ALLOWLIST: &[(&str, usize, &str)] = &[
     ("perp-engine/src/call.rs", 2, "shell Err arm + dispatch mismatch"),
     // The best-effort GC re-raises a Fatal (pattern + re-construction).
     ("perp-engine/src/account/signing.rs", 2, "match patterns"),
-    // The test-only failpoint (`fault-inject`) and its unit test.
-    ("perp-engine/src/fault.rs", 2, "the injected Fatal + its unit test"),
+    // The test-only failpoint (`fault-inject`): the injected Fatal, and the unit tests of the
+    // write and read failpoints (the read failpoint itself goes through `host::db_err`).
+    ("perp-engine/src/fault.rs", 3, "the injected Fatal + its unit tests"),
     // The debug-build cross-check re-raises a Fatal instead of swallowing it.
     ("perp-engine/src/margin/view.rs", 1, "the Fatal re-raise"),
 ];
