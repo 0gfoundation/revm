@@ -118,6 +118,11 @@ pub const MAX_SKIP_REASON_BYTES: usize = 256;
 /// once. With it the worst case is this many candidates per SWEEP CALL, and each call's work stays
 /// bounded too (a faulted attempt's ADL fills are restored to the shared budget).
 ///
+/// T2's maker-side hoists ship in the same release: a maker's arithmetic fault no longer reaches
+/// here at all — it cancels that maker (`MakerInsolvent`) and the book leg walks on — so the
+/// shared class this cap bounds is down to the fee recipient's `admin == ZERO` vehicle (decision
+/// K) and genuine bugs.
+///
 /// ⚠️ Per CALL, not per tick or per block: the count is a local of the sweep. An oracle tick is one
 /// call, and so is every `drainDeferredWork` — so while the market's `deferred_work` bit stays set
 /// by the sweep's OTHER work (a step-budget stop, an exhausted ADL budget, the maker cap, or the

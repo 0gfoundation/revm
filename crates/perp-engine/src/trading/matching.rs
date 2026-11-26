@@ -330,6 +330,17 @@ pub(super) fn match_order<H: PerpHost>(
                     // fill (`settlement::entry_fill_plan`). Pure arithmetic over the taker's running
                     // total — nothing is recorded until the maker accepts the fill (a K9-rejected
                     // maker consumes no share). See `TakerSettlement::fee_share_of_next_fill`.
+                    //
+                    // The `?` is unreachable (T2, W2 proof). A fill executes at the resting
+                    // maker's own limit price, for at most its remaining quantity, and both were
+                    // bounded when that order was placed: `price <= maxPrice` and
+                    // `quantity <= maxQuantity` of the market AS IT WAS THEN, with
+                    // `calc_value(maxPrice, maxQuantity) <= i64::MAX`
+                    // (`risk::market::validate_market_bounds`). `calc_value` is monotone in both
+                    // arguments, so this value is at most that one — whatever a later
+                    // `updateMarket` did to either bound (a lowered `maxQuantity` does not shrink
+                    // an older order), and for a liquidation's close as for any taker. It is the
+                    // maker's bound, not the taker's, that carries the proof.
                     let fill_notional = calc_value(
                         ask_price,
                         fill_qty,
@@ -638,7 +649,8 @@ pub(super) fn match_order<H: PerpHost>(
                         registry.defer_maker_level(true, bid_price, new_queue, count_new)?;
                         break 'outer;
                     }
-                    // Priced before the maker settles — see the Buy mirror.
+                    // Priced before the maker settles, and the `?` is unreachable — see the Buy
+                    // mirror (the maker's placement-time bound, T2 W2).
                     let fill_notional = calc_value(
                         bid_price,
                         fill_qty,

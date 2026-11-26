@@ -345,6 +345,12 @@ pub enum PerpBatchReason {
     /// matched by its prefix before any other text test, so a site name can never bleed into another
     /// code). The legacy structural texts (`… overflow` / `… underflow` / `exceeds i64…`) are kept
     /// for the remaining caps (`perp wallet: …`). Path-independent, hence the engine band.
+    ///
+    /// ⚠️ Intended change (T2, H11b): the texts that used to read `… exceeds u64` — `math: value`,
+    /// `math: trading fee`, `math: assuming price`, `math: position initial margin`, `math: initial
+    /// margin` (gone since E13), `math: entry price`, `math: bankruptcy price` and the getAccount*
+    /// narrowing — fell through to [`Self::Other`] (255) and report this code now. Every other
+    /// overflow text was already 253.
     ArithmeticGuard = 253,
     /// An `[INVARIANT] `-prefixed error (`perp_invariant_err`) raised BEFORE the item's first
     /// write, so it is a per-item [`PerpBatchTag::Rejected`]. One raised after a write reverts the

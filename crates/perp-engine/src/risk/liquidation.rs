@@ -840,8 +840,12 @@ const ADL_BUDGET_PER_UPDATE: u32 = 128;
 ///   call, not one per bug. Per CALL: an oracle tick is one, and so is each `drainDeferredWork`
 ///   while the market's deferred bit stays set for other work, so drains in the same block add up
 ///   to 4 each (`MAX_APPLY_FAULTS_PER_SWEEP`). The untried candidates are untouched and the stop
-///   reports no deferral of its own. (T2's maker-side validate-then-apply hoists, which remove the known maker-side post-write
-///   faults, ship in the same release, before any deploy.)
+///   reports no deferral of its own. T2's maker-side validate-then-apply hoists ship in the same
+///   release, before any deploy: a maker a book leg reaches decides every fallible step before its
+///   working copy adopts the fill, and a maker-side arithmetic fault cancels THAT maker
+///   (`MakerInsolvent`) instead of failing the leg (`trading::settlement::settle_maker_fill_core`;
+///   the S4 short of exactly `i64::MIN` used to panic there). What is left of the shared class is
+///   the K-class vehicle (the fee recipient unset, `admin == ZERO`) and genuine bugs.
 /// * BEFORE the checkpoint (the probe or the check: the candidate's own record, or a shared one its
 ///   check reads — a `FundingState`, a leg's `Market` — does not decode): the candidate is skipped
 ///   with no flag, no budget charge and no deferral — nothing was written or spent — and is

@@ -549,6 +549,33 @@ use primitives::{B256, U256};
 // None of it moves a value either golden or the 8 harness fixtures write — VERIFIED: both pins
 // (0x82701ef4…54e9, 0xa2f30bae…88eb), BusinessSnapshot, CrossSnapshot and the fixture export are
 // unchanged. No re-pin.
+// T2 — an arithmetic overflow fails only its own transaction, decided before its first write
+// (owner decisions 2026-11-24/25). Same VERSION: T1 + T3 + T4 + T2 ship as one release (T4 A7).
+//   * LAYOUT: `PremiumIndexAccumulator` "lp" (`last_pi`) is `i128`, encoded COMPACTLY
+//     (`as_bin::compact_i128`): byte-identical to the old `i64` field for every in-range value
+//     (pinned by `types::oracle::premium_fill_tests::last_pi_encodes_byte_identically_to_the_
+//     former_i64_field`), and a value past `i64` was refused before (the tick reverted), so no
+//     stored byte can differ. Nothing else T2 changes is serialized: the pending funding, the
+//     match registry's accumulators and `MarginInfo` are in-memory; `Market` and `PerpPosition`
+//     are untouched.
+//   * EXECUTION: overflow is a named `Reject` sub-kind, `arithmetic overflow (<site>)`
+//     (`perp_overflow`; batch reason 253); funding is `i128` end to end (rate exact, payment total,
+//     the premium index capped at 2^70 so the tick cannot refuse on it); a funding-bankrupt
+//     isolated position is liquidated — its silo floored at −(2^63 − 1), the excess to the
+//     insurance fund, or capped at `i64::MAX`, the excess to the wallet — never faulted, and a
+//     taker close to 0 settles the same way; a maker-side arithmetic fault cancels only that maker
+//     (`MakerInsolvent`); a rest's transient pre-eviction aggregate is checked in PHASE 1 (RS11);
+//     `|interestRate| <= 500`, `liquidationFeeRateBps <= 10_000` and the `transferFromPerp` spot
+//     cap are enforced; extreme rows (`IM` / `ooIM` past `u64`, an isolated equity past `i64`) are
+//     priced instead of refused; the cross MM-share bankruptcy price is exact. Four event topic0s
+//     move (`FundingSettled`, `FundingRateComputed`, `CrossLiquidationStarted` / `Ended`); logs are
+//     not committed. The reason-text changes (about a hundred `… overflow` / `… exceeds …` texts
+//     now read `arithmetic overflow (<site>)`, Q7) are listed in the T2 commit messages (E1, E2,
+//     E9, H11a, E11, E13) and summarized at the top of `perp-engine`'s `interface.rs`.
+// No value either golden writes is out of range, no golden market leaves the new bounds, no
+// golden call reverts with an overflow, and no golden liquidation floors or caps a silo — VERIFIED:
+// both pins (0x82701ef4…54e9, 0xa2f30bae…88eb), BusinessSnapshot and CrossSnapshot are unchanged,
+// and the 9-fixture export differs only by the four moved topic0s. No re-pin.
 pub const BLOCK_COMMITMENT_VERSION: u8 = 40;
 
 /// Computes the per-BLOCK off-trie commitment over the block's NET delta (catalog #16d).

@@ -17,6 +17,18 @@ sol! {
         // for such a position. A client that wants isolated margin calls
         // `setMarginType(marketId, 1)` in each market while it holds no position and no open order
         // there (`-4048` / `-4047` otherwise); the choice is kept across flat, like `leverage`.
+        //
+        // ⚠️ T2 (overflow → that tx fails, never halt): an arithmetic overflow fails only its own
+        // transaction, decided before its first write. Every such revert reason now reads
+        // `arithmetic overflow (<site>)` — about a hundred texts changed (the reason string is not
+        // ABI, but a backend matching an old text must update), and a batch item refused for one
+        // reports reason 253 (`ArithmeticGuard`). Four topic0s moved (`FundingSettled`,
+        // `FundingRateComputed`, `CrossLiquidationStarted`, `CrossLiquidationEnded`), and the
+        // widened return values (`getAveragePremiumIndex`, `AccountPosition`, `getPosition`) are
+        // wire-identical for every in-range value. Business changes: a funding-bankrupt isolated
+        // position is liquidated (its silo floored, the excess to the insurance fund — see
+        // `FundingSettled`); a maker-side arithmetic fault cancels only that maker (reason 2); the
+        // `interestRate`, `liquidationFeeRateBps` and `transferFromPerp` spot bounds (see each).
 
         // ── Admin ─────────────────────────────────────────────────────────────
         /// Initialise the admin address. Can only be called once (when no admin is set).
@@ -34,6 +46,14 @@ sol! {
         /// Move USDC from spot balance into the perp trading wallet.
         function transferToPerp(uint64 amount) external;
         /// Move USDC from the perp trading wallet back to spot balance.
+        ///
+        /// Gated on the withdrawable balance `getAccount.maxWithdrawAmount` (see
+        /// `transferFromPerpSigned`). The SPOT balance is held to `int64` max (2^63 − 1), like
+        /// every other spot credit (`deposit`, `internalTransfer`): a move that would pass it
+        /// reverts `transferFromPerp: spot balance would exceed i64::MAX`, nothing written. A perp wallet
+        /// past that bound (the fee recipient's, a large realised profit) leaves in steps —
+        /// `transferFromPerp` then `withdraw`, each keeping the spot balance within it.
+        /// ⚠️ BEHAVIOUR CHANGE (T2): the spot balance used to be credited past `int64` max.
         function transferFromPerp(uint64 amount) external;
         /// Move USDC from spot balance into `account`'s perp trading wallet, authenticated by
         /// ed25519 signature.
@@ -70,6 +90,10 @@ sol! {
         /// key holding this signature can pull collateral out from under nothing — resting orders
         /// keep their requirement — but it CAN move the free balance back to spot. Scope API keys
         /// accordingly.
+        ///
+        /// The spot cap is `transferFromPerp`'s (T2): a move that would take the spot balance past
+        /// `int64` max reverts `transferFromPerp: spot balance would exceed i64::MAX` — that exact
+        /// text, with no `transferFromPerpSigned:` prefix — and the signature is still spent.
         ///
         /// A signature is single-use and is spent by SUBMISSION, not by success: once this call has
         /// been included, resubmitting the same signature reverts with "duplicate signature" EVEN IF
@@ -733,9 +757,17 @@ sol! {
         /// size (at most `|amount| · 10^(6 − priceDecimals − baseDecimals) − 1` quote units where
         /// `priceDecimals + baseDecimals ≤ 6`: 99 for 0.01 at 3 / 2 decimals — for one ADL fill
         /// or a full close; a partial close over `n` fills can add up to `n` units of proration),
-        /// and the fee takes that dust, never more than the fee due. Not range-checked: 10,000 =
-        /// the whole notional.
+        /// and the fee takes that dust, never more than the fee due. At most 10,000 (the whole
+        /// notional): more reverts `addMarket: liquidationFeeRateBps must be <= 10000` (and
+        /// `updateMarket: …`), nothing written (T2 — it bounds the fee a close can be charged, so
+        /// the fee's own arithmetic cannot fail inside a liquidation).
         /// Same meaning on `updateMarket`, `getMarket`, `MarketAdded` and `MarketUpdated`.
+        ///
+        /// `interestRate` (FUNDING_RATE_ONE = 1e6 units, per funding interval) is at most 500 in
+        /// absolute value — 0.05%, 50× Binance's 0.01% — on `addMarket` and `updateMarket` alike:
+        /// more reverts `addMarket: |interestRate| must be <= 500` (`updateMarket: …`), nothing
+        /// written (T2). Within it the funding-rate formula cannot overflow and its clamp at
+        /// ±0.75% is exact (`math::calc_funding_rate`, `math::PI_CAP`).
         ///
         /// `priceUpdateInterval` (> 0) and `fundingInterval` (0 = funding off, else a multiple of
         /// `priceUpdateInterval`) are each at most one year, 31,536,000 s; `updateMarket` too.
@@ -1722,6 +1754,14 @@ sol! {
         /// orderId derivation is the SAME per-user nonce chain `placeOrder` uses —
         /// keccak256(account || nonce) — and the nonce advances by exactly the number of accepted
         /// items. A rejected item consumes nothing; a whole revert leaves the nonce untouched.
+        ///
+        /// An item refused for an arithmetic overflow (its reason text `arithmetic overflow (…)`,
+        /// T2) reports reason 253 (`ArithmeticGuard`). ⚠️ BEHAVIOUR CHANGE (T2): the former
+        /// `… exceeds u64` texts (math: value / trading fee / assuming price / position initial
+        /// margin / initial margin / entry price / bankruptcy price, and the getAccount*
+        /// narrowing) reported 255 (`Other`).
+        /// A rest that would overtake reduce-only orders whose transient pre-eviction aggregate
+        /// passes `u64` is one such per-item 253 (T2, RS11): it used to revert the whole batch.
         ///
         /// Gas: BASE_BATCH + N * placeOrder-cost, charged up front from the pre-decode array length.
         /// Reverts as a whole (zero writes) for: bad calldata, N == 0, N > 64, insufficient gas, and
@@ -3314,9 +3354,10 @@ sol! {
         // An absorption of more than 2^63 (the bad debt of an ISOLATED close whose credit is past
         // int64) is published as TWO rows, `delta = type(int64).min` and then the rest, each with
         // the balance after it — sum the deltas, never assume one row per absorption.
-        // T2: a LIQUIDATION's funding settle is a source too — the debt an ISOLATED silo cannot
-        // hold below −(2^63 − 1), absorbed between `FundingSettled` and its group header (see
-        // `FundingSettled`); past uint64 it comes in uint64 pieces, each with its own rows.
+        // T2: a LIQUIDATION's funding settle is a source too, and so is a TAKER's whose fills close
+        // the position to 0 — the debt an ISOLATED silo cannot hold below −(2^63 − 1), absorbed
+        // between `FundingSettled` and its group header (see `FundingSettled`); past uint64 it
+        // comes in uint64 pieces, each with its own rows.
         // ⚠️ ABI CHANGE (overflow → tx fails, never halt; T1): `newBalance` is `uint128` (was
         // `uint64`), so topic0 moved; `delta` stays `int64` (one row moves at most 2^63). The
         // stored fund is a `u128`, the same number `getInsuranceFund` returns. The data words are
