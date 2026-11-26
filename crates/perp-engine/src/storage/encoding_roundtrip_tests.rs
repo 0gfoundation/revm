@@ -168,8 +168,19 @@ fn funding_and_premium_signed_i128() {
             weighted_sum: i128::MIN,
             sample_count: u64::MAX,
             epoch_start_ts: 1,
-            last_pi: i64::MIN,
+            last_pi: i64::MIN.into(),
             last_sample_ts: u64::MAX,
+        },
+    );
+    // Past the former `i64` field (T2): rmp's 16-byte `bin`, read back exactly.
+    rt(
+        "PremiumIndexAccumulator",
+        PremiumIndexAccumulator {
+            weighted_sum: i128::MAX,
+            sample_count: 1,
+            epoch_start_ts: 1,
+            last_pi: i128::MIN,
+            last_sample_ts: 1,
         },
     );
 }

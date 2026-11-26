@@ -15,6 +15,27 @@ pub const MAX_FUNDING_RATE: i64 = 7_500; // +0.75%
 pub const MIN_FUNDING_RATE: i64 = -7_500; // -0.75%
 pub const CLAMP_UPPER_BOUND: i64 = 500; // +0.05%  (inner clamp for I−P)
 pub const CLAMP_LOWER_BOUND: i64 = -500; // -0.05%
+/// The largest premium-index SAMPLE the funding accumulator takes (T2): `2^70` [`FUNDING_RATE_ONE`]
+/// units. A larger sample is taken AT the cap (`perp_engine::risk::index_price`). It is
+/// RATE-PRESERVING — the funding rate is exactly what the uncapped samples would give:
+///
+/// - every accumulator slot is a distinct integer second inside one epoch, which spans at most one
+///   `fundingInterval ≤ MAX_MARKET_INTERVAL_SECS = 31_536_000` s (a const-assert beside that bound
+///   in `perp_engine::risk::market` pins it); so an epoch has at most `31_536_001` slots and the
+///   total weight `Σk ≤ W = 497_259_695_304_001`;
+/// - every sample is `> −10^6`, because the mark is `≥ 1` (`PI = (mark − index) · 10^6 / index`);
+/// - so ONE capped sample, even at weight 1, keeps the average at least
+///   `2^70 / W − 10^6 = 1_374_195 > 8_000`, where [`calc_funding_rate`] returns `+7_500` whatever
+///   the exact value is (`|interestRate| ≤ 500`, `perp_engine::risk::market`), as it would for
+///   the uncapped, larger average;
+/// - and the accumulator's sum stays far inside `i128`: `|Σ k · PI_k| ≤ 2^70 · W < 2^119`.
+///
+/// The published `avgPremiumIndex` (`FundingRateComputed`, `getAveragePremiumIndex`) is the average
+/// of the CAPPED samples. A sample above `2^70` needs a mark about `1.18 · 10^15` times the index,
+/// so on any real market the cap never binds; it exists so the oracle tick cannot refuse on the
+/// premium index (it used to revert past `i64`, "index price update: premium index").
+/// `types::oracle::premium_fill_tests::the_pi_cap_proof_at_its_extreme` pins the bound.
+pub const PI_CAP: i128 = 1 << 70;
 /// Trading-fee rate denominator: rates are in PARTS PER MILLION, 1 ppm = 1 / 1_000_000 = 0.0001%.
 ///
 /// ppm rather than basis points because a maker REBATE is sub-basis-point at every venue that

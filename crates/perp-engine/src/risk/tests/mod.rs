@@ -1443,7 +1443,7 @@ fn mark_price_event_carries_the_predicted_rate_not_the_settled_one() {
     let avg = getAveragePremiumIndexCall::abi_decode_returns(&avg).unwrap();
     assert_eq!(
         mid.fundingRate,
-        crate::math::calc_funding_rate(i128::from(avg.avgPremiumIndex), 100),
+        crate::math::calc_funding_rate(avg.avgPremiumIndex, 100),
         "the event's rate must be reproducible from the published average premium index"
     );
 
@@ -1660,6 +1660,100 @@ fn a_premium_over_one_funding_epoch_settles_the_hand_computed_rate() {
     assert_eq!(funding.last_funding_rate, 2_500);
     assert_eq!(funding.cumulative_funding_index, 25_075_000, "10_030 · 2_500");
     assert_eq!(funding.next_funding_ts, 135);
+}
+
+/// T2 (TP-pi): a premium index past `i64` is TAKEN at `math::PI_CAP` = `2^70`, and the oracle tick
+/// that computes it SUCCEEDS. It used to revert ("index price update: premium index exceeds
+/// i64::MAX") — every tick of the market, for as long as the mark stayed that far above the index.
+///
+/// The legacy window basis carries the mark: the book's mid sits at `10^18` (seeded), the index
+/// falls from `10^18` to 1, and once the whole 30 s window is at index 1 the basis is `10^18 − 1`,
+/// so `price2 = 10^18` and `mark = median(price1 ≈ 1, 10^18, last trade 10^18) = 10^18`: a premium
+/// index of `~10^24` µ, far past `i64` and the cap. The epoch then settles at the saturated `+7_500`
+/// (the cap is rate-preserving), and `FundingRateComputed` / `getAveragePremiumIndex` publish the
+/// capped average as an `int128` past `int64`.
+#[test]
+fn a_premium_index_past_i64_is_capped_and_the_tick_succeeds() {
+    const HIGH: u64 = 1_000_000_000_000_000_000;
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    let mut market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
+    market.funding_interval = 60; // four 15 s slots per epoch
+    market.interest_rate = 100;
+    market.max_price = 2 * HIGH;
+    storage::save_market(&mut ctx, &market).unwrap();
+    let mut window = crate::types::PriceBasisWindow::default();
+    assert!(window.record_observation(1, HIGH));
+    storage::save_price_basis_window(&mut ctx, MARKET_ID, &window).unwrap();
+    storage::save_last_traded_price(&mut ctx, MARKET_ID, HIGH).unwrap();
+
+    let push = |ctx: &mut TestCtx, ts: u64, index: u64| {
+        advance_block_to(ctx, ts);
+        let out = run_perp_dex_call(
+            &updateIndexPriceCall { marketId: MARKET_ID, indexPrice: index, timestamp: ts }
+                .abi_encode(),
+            10_000_000,
+            ADMIN,
+            U256::ZERO,
+            false,
+            ctx,
+        )
+        .unwrap();
+        assert!(!out.reverted, "ts {ts}: {}", String::from_utf8_lossy(out.bytes.as_ref()));
+        JournalTr::take_logs(ctx.journal_mut())
+    };
+    push(&mut ctx, 16, HIGH);
+    let mut past_i64 = 0;
+    for ts in [31u64, 46, 61] {
+        let e = mark_price_events(&push(&mut ctx, ts, 1)).pop().unwrap();
+        assert_eq!(e.indexPrice, 1);
+        // The premium index the old `i64` form refused.
+        if (i128::from(e.markPrice) - 1) * 1_000_000 > i128::from(i64::MAX) {
+            past_i64 += 1;
+        }
+        if ts == 61 {
+            assert_eq!(e.markPrice, HIGH, "the whole window at index 1: basis 10^18 − 1");
+        }
+    }
+    assert!(past_i64 >= 2, "the vehicle reaches the old refusal: {past_i64}");
+    let out = run_get_average_premium_index(
+        &getAveragePremiumIndexCall { marketId: MARKET_ID }.abi_encode(),
+        &mut ctx,
+    )
+    .unwrap();
+    let avg = getAveragePremiumIndexCall::abi_decode_returns(&out).unwrap();
+    assert!(
+        avg.avgPremiumIndex > i128::from(i64::MAX) && avg.avgPremiumIndex <= crate::math::PI_CAP,
+        "an int128 past int64, at most the cap: {}",
+        avg.avgPremiumIndex
+    );
+    assert_eq!(avg.sampleCount, 4);
+
+    // The boundary push settles the epoch at the saturated rate.
+    let logs = push(&mut ctx, 76, 1);
+    let computed: Vec<_> = logs
+        .iter()
+        .filter(|l| {
+            l.data.topics().first()
+                == Some(&crate::interface::IPerpDex::FundingRateComputed::SIGNATURE_HASH)
+        })
+        .map(|l| {
+            crate::interface::IPerpDex::FundingRateComputed::decode_raw_log(
+                l.data.topics(),
+                &l.data.data,
+            )
+            .unwrap()
+        })
+        .collect();
+    assert_eq!(computed.len(), 1);
+    assert_eq!(computed[0].fundingRate, crate::math::MAX_FUNDING_RATE);
+    assert_eq!(computed[0].avgPremiumIndex, avg.avgPremiumIndex, "the epoch's capped average");
+    assert_eq!(computed[0].sampleCount, 4);
+    let funding = storage::load_funding_state(&mut ctx, MARKET_ID).unwrap();
+    assert_eq!(funding.last_funding_rate, crate::math::MAX_FUNDING_RATE);
+    // Every sample is at most the cap; the accumulator now holds the fresh epoch's first one.
+    let acc = storage::load_premium_accumulator(&mut ctx, MARKET_ID).unwrap();
+    assert_eq!((acc.sample_count, acc.last_pi), (1, crate::math::PI_CAP));
 }
 
 fn set_funding_index(ctx: &mut TestCtx, index: i128) {

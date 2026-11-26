@@ -535,7 +535,6 @@ pub fn run_get_funding_state<H: PerpHost>(
     )))
 }
 
-/// `getAveragePremiumIndex(uint64 marketId) returns (int64 avgPremiumIndex, uint64 sampleCount)`
 /// `drainDeferredWork(uint64 marketId) returns (bool moreRemaining)`
 ///
 /// PERMISSIONLESS. See the ABI doc for why it exists and what it deliberately does not do.
@@ -572,6 +571,9 @@ pub fn run_drain_deferred_work<H: PerpHost>(
     Ok(Bytes::from(drainDeferredWorkCall::abi_encode_returns(&more)))
 }
 
+/// `getAveragePremiumIndex(uint64 marketId) returns (int128 avgPremiumIndex, uint64 sampleCount)`
+///
+/// The accumulator's `i128` average, not narrowed (T2: every sample is at most `math::PI_CAP`).
 pub fn run_get_average_premium_index<H: PerpHost>(
     input_bytes: &[u8],
     context: &mut H,

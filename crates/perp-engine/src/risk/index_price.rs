@@ -293,11 +293,13 @@ fn apply_index_price_update<H: PerpHost>(
     };
 
     // ── 2. Premium index + funding epoch, COMPUTED before the first write ─────
-    // Every fallible step of the funding update — the premium index, the slot fill, the epoch
-    // average, the cumulative-index fold and both funding-clock advances — runs here, on values
-    // already loaded, so a refusal reverts with nothing written (validate-then-apply). The writes
-    // themselves follow in step 3, in the order they always ran.
-    let mut computed_rate: Option<(i64, i64, u64)> = None; // (rate, avg_pi, sample_count)
+    // Every fallible step of the funding update — the slot fill, the epoch average, the
+    // cumulative-index fold and both funding-clock advances — runs here, on values already loaded,
+    // so a refusal reverts with nothing written (validate-then-apply). The writes themselves follow
+    // in step 3, in the order they always ran. The premium index and the accumulator are `i128`,
+    // each sample capped at `math::PI_CAP` (T2): neither can refuse any more on a reachable state,
+    // and `calc_funding_rate` is total.
+    let mut computed_rate: Option<(i64, i128, u64)> = None; // (rate, avg_pi, sample_count)
     // What `MarkPriceUpdated` publishes: the rate THIS epoch would settle at if it ended now.
     // Seeded with the last settled rate so a market with funding disabled (`funding_interval == 0`,
     // the block below never runs) still reports something meaningful rather than zero.
@@ -308,13 +310,16 @@ fn apply_index_price_update<H: PerpHost>(
         let mut acc = storage::load_premium_accumulator(context, market_id)?;
         let mut save_funding = false;
 
-        // PI = (mark_price − index_price) × FUNDING_RATE_ONE / index_price
-        let pi = ((mark_price as i128 - index_price as i128)
-            .checked_mul(FUNDING_RATE_ONE as i128)
+        // PI = (mark_price − index_price) × FUNDING_RATE_ONE / index_price, in `i128` and EXACT
+        // (`|mark − index| < 2^64`, so the product is below `2^84`: the checked form is total;
+        // `index_price > 0` is enforced above), then taken at most `math::PI_CAP` = `2^70` (T2).
+        // The cap is rate-preserving (the proof is on `PI_CAP`), so the premium index can no longer
+        // refuse the tick — it used to, past `i64`. A sample is above `−10^6` (the mark is ≥ 1).
+        let pi: i128 = (i128::from(mark_price) - i128::from(index_price))
+            .checked_mul(i128::from(FUNDING_RATE_ONE))
             .ok_or_else(|| perp_overflow("index price update: premium index"))?
-            / index_price as i128)
-            .try_into()
-            .map_err(|_| perp_overflow("index price update: premium index"))?;
+            / i128::from(index_price);
+        let pi = pi.min(crate::math::PI_CAP);
 
         // Initialize epoch on first oracle update. The first observed PI is the
         // first theoretical sample slot for this funding epoch.
@@ -334,7 +339,7 @@ fn apply_index_price_update<H: PerpHost>(
                 .saturating_sub(market.price_update_interval);
             acc.fill_slots_until(epoch_last_slot_ts, market.price_update_interval, None)?;
             let avg_pi = acc.average()?;
-            let rate = calc_funding_rate(i128::from(avg_pi), market.interest_rate);
+            let rate = calc_funding_rate(avg_pi, market.interest_rate);
             let sample_count = acc.sample_count;
 
             funding.last_funding_rate = rate;
@@ -374,7 +379,7 @@ fn apply_index_price_update<H: PerpHost>(
         // Recomputed on EVERY push, from the accumulator as it now stands — after this sample was
         // folded in (`fill_slots_until`), or after the boundary reset re-seeded it with this sample.
         // One i128 division; no new storage, and `market.interest_rate` is already loaded.
-        predicted_rate = calc_funding_rate(i128::from(acc.average()?), market.interest_rate);
+        predicted_rate = calc_funding_rate(acc.average()?, market.interest_rate);
 
         funding_writes = Some((save_funding, acc));
     }

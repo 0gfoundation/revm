@@ -1170,7 +1170,15 @@ sol! {
         ) external;
 
         /// Query the current average premium index for the active funding epoch.
-        function getAveragePremiumIndex(uint64 marketId) external view returns (int64 avgPremiumIndex, uint64 sampleCount);
+        ///
+        /// `avgPremiumIndex` — the linearly-weighted average of this epoch's premium-index samples,
+        /// in FUNDING_RATE_ONE (1e6) units, each sample taken at most `2^70` (T2, `math::PI_CAP`;
+        /// the cap never changes the funding rate — see `FundingRateComputed`).
+        /// ⚠️ ABI CHANGE (overflow → tx fails, never halt; T2): `int128` (was `int64`). The
+        /// selector is unchanged and the return word is identical for every in-range value (an
+        /// `int64` and an `int128` are both one sign-extended 32-byte word); the average past
+        /// `int64` used to revert the oracle tick, which can no longer happen.
+        function getAveragePremiumIndex(uint64 marketId) external view returns (int128 avgPremiumIndex, uint64 sampleCount);
 
         /// Replace a market's margin-tier table (admin or market manager). One tier is one
         /// Binance `GET /fapi/v1/leverageBracket` row.
@@ -3276,9 +3284,17 @@ sol! {
         //  of that one event now. Do not re-add a second price event.)
 
         // Feeds: /fundingRate — emitted at end of each epoch when a new rate is computed on-chain.
-        // avgPremiumIndex: linearly-weighted average PI in FUNDING_RATE_ONE (1e6) units.
+        // avgPremiumIndex: linearly-weighted average PI in FUNDING_RATE_ONE (1e6) units, each sample
+        //   taken at most 2^70 (T2, `math::PI_CAP`). The rate is EXACT: the cap is rate-preserving
+        //   (one capped sample keeps the epoch's average above 1_374_195, where the rate saturates at
+        //   +7_500 whatever the exact value — the proof is on `PI_CAP`), so only this published
+        //   average is the average of the CAPPED samples. A premium index past int64 used to revert
+        //   the oracle tick; it no longer can.
+        //   ⚠️ ABI CHANGE (overflow → tx fails, never halt; T2): `int128` (was `int64`), so the
+        //   TOPIC0 MOVED (0x6ea2c39d… → 0x2ee628ce…). The data word is identical for every in-range
+        //   value.
         // fundingRate: final rate after Binance formula + clamp.
         // sampleCount: number of updateIndexPrice calls that contributed to this rate.
-        event FundingRateComputed(uint64 indexed marketId, int64 fundingRate, int64 avgPremiumIndex, uint64 sampleCount, uint64 timestamp);
+        event FundingRateComputed(uint64 indexed marketId, int64 fundingRate, int128 avgPremiumIndex, uint64 sampleCount, uint64 timestamp);
     }
 }

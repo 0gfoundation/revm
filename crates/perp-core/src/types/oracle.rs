@@ -233,6 +233,11 @@ pub struct FundingState {
 ///
 /// Funding rate = weighted average of premium index over the epoch, where the k-th
 /// sample (1-indexed from epoch start) has weight k.  Older samples get lower weight.
+///
+/// The samples are `i128` (T2), each at most [`crate::math::PI_CAP`] = `2^70` (the engine caps it
+/// when it computes one) and above `−10^6`, so `|Σ k · PI_k| < 2^119` on every reachable
+/// accumulator: no arithmetic here can fail on one, and [`Self::average`] is not narrowed. The
+/// checked operations stay, for totality on a state the engine never writes.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 pub struct PremiumIndexAccumulator {
     /// Σ(k × PI_k) in FUNDING_RATE_ONE = 1_000_000 units.
@@ -242,8 +247,12 @@ pub struct PremiumIndexAccumulator {
     /// Unix-second timestamp of the first sample in this epoch (0 = not started).
     pub epoch_start_ts: u64,
     /// Last known premium index used for forward-filling missing sample slots.
-    #[serde(default)]
-    pub last_pi: i64,
+    ///
+    /// `i128` since T2, encoded with [`crate::as_bin::compact_i128`]: byte-identical to the former
+    /// `i64` field for every value in its range (a value past it used to revert the oracle tick, so
+    /// no stored byte differs), rmp's 16-byte `bin` beyond.
+    #[serde(default, serialize_with = "crate::as_bin::compact_i128")]
+    pub last_pi: i128,
     /// Timestamp of the latest filled sample slot.
     #[serde(default)]
     pub last_sample_ts: u64,
@@ -251,13 +260,13 @@ pub struct PremiumIndexAccumulator {
 
 impl PremiumIndexAccumulator {
     /// Push one premium-index slot. Weight = sample_count + 1 (1-indexed).
-    fn push_slot(&mut self, pi: i64) -> Result<(), PerpError> {
+    fn push_slot(&mut self, pi: i128) -> Result<(), PerpError> {
         let next_count = self
             .sample_count
             .checked_add(1)
             .ok_or_else(|| perp_overflow("premium accumulator: sample count"))?;
-        let weighted = (pi as i128)
-            .checked_mul(next_count as i128)
+        let weighted = pi
+            .checked_mul(i128::from(next_count))
             .ok_or_else(|| perp_overflow("premium accumulator: weighted sample"))?;
         self.weighted_sum = self
             .weighted_sum
@@ -273,7 +282,7 @@ impl PremiumIndexAccumulator {
         &mut self,
         epoch_start_ts: u64,
         timestamp: u64,
-        pi: i64,
+        pi: i128,
     ) -> Result<(), PerpError> {
         self.weighted_sum = 0;
         self.sample_count = 0;
@@ -296,19 +305,19 @@ impl PremiumIndexAccumulator {
     /// of many slots (`fundingInterval / priceUpdateInterval` has no protocol bound) costs nothing
     /// extra. Refuses everything the loop refused — a first slot past `u64::MAX`, a count or a
     /// weighted sum past its width — and, on a reachable accumulator, nothing more while the
-    /// epoch's average stays representable. It can refuse more beyond that: it adds `last_pi`
+    /// epoch's sums stay representable. It can refuse more beyond that: it adds `last_pi`
     /// over all `n` slots before swapping the endpoint in, so its intermediate sum can lie
     /// further from zero than any partial sum of the loop. But a reachable sum is `Σ k · PI_k`
-    /// with `|PI_k| ≤ 2^63`, and [`Self::average`] needs `count(count + 1)/2 ≤ i64::MAX`, so
-    /// whenever the average can be taken every intermediate here stays below `2^127`; both engine
-    /// call sites take the average right after the fill (`premium_fill_tests` pins the
-    /// difference and the edge).
+    /// over one epoch's slots with every `PI_k` in `(−10^6, 2^70]` ([`crate::math::PI_CAP`]), so
+    /// every intermediate here stays below `2^119` and neither form refuses on a reachable
+    /// accumulator (`premium_fill_tests` pins the difference on an unreachable one, and the cap's
+    /// extreme).
     #[inline]
     pub fn fill_slots_until(
         &mut self,
         end_ts: u64,
         sample_interval: u64,
-        endpoint_pi: Option<i64>,
+        endpoint_pi: Option<i128>,
     ) -> Result<(), PerpError> {
         if sample_interval == 0 || self.last_sample_ts == 0 || end_ts <= self.last_sample_ts {
             return Ok(());
@@ -331,7 +340,8 @@ impl PremiumIndexAccumulator {
             .and_then(|a| a.checked_add((n as u128) * (n as u128 + 1) / 2))
             .and_then(|v| i128::try_from(v).ok())
             .ok_or_else(|| perp_overflow("premium accumulator: weighted sample"))?;
-        let mut weighted_sum = (self.last_pi as i128)
+        let mut weighted_sum = self
+            .last_pi
             .checked_mul(weights)
             .and_then(|v| self.weighted_sum.checked_add(v))
             .ok_or_else(|| perp_overflow("premium accumulator: weighted sum"))?;
@@ -339,8 +349,9 @@ impl PremiumIndexAccumulator {
         let last_slot = self.last_sample_ts + n * sample_interval;
         let mut last_pi = self.last_pi;
         if let Some(pi) = endpoint_pi.filter(|_| last_slot == end_ts) {
-            weighted_sum = (pi as i128 - self.last_pi as i128)
-                .checked_mul(count as i128)
+            weighted_sum = pi
+                .checked_sub(self.last_pi)
+                .and_then(|d| d.checked_mul(i128::from(count)))
                 .and_then(|v| weighted_sum.checked_add(v))
                 .ok_or_else(|| perp_overflow("premium accumulator: weighted sum"))?;
             last_pi = pi;
@@ -352,20 +363,25 @@ impl PremiumIndexAccumulator {
         Ok(())
     }
 
-    /// Linearly-weighted average: Σ(k·PI_k) / Σk = weighted_sum / (n·(n+1)/2).
+    /// Linearly-weighted average: Σ(k·PI_k) / Σk = weighted_sum / (n·(n+1)/2), truncated toward
+    /// zero.
+    ///
+    /// `i128`, NOT narrowed (T2): it used to be refused past `i64` ("premium accumulator: average")
+    /// and with it the oracle tick. The total weight is `< 2^127` for any `u64` count, so its
+    /// conversion cannot fail, and it is `≥ 1` here, so the division cannot either. The checked
+    /// forms stay for totality.
     #[inline]
-    pub fn average(&self) -> Result<i64, PerpError> {
+    pub fn average(&self) -> Result<i128, PerpError> {
         if self.sample_count == 0 {
             return Ok(0);
         }
-        let total_weight = (self.sample_count as u128)
-            .checked_mul(self.sample_count.saturating_add(1) as u128)
+        let total_weight = u128::from(self.sample_count)
+            .checked_mul(u128::from(self.sample_count.saturating_add(1)))
             .ok_or_else(|| perp_overflow("premium accumulator: total weight"))?
             / 2;
-        let total_weight = i64::try_from(total_weight)
+        let total_weight = i128::try_from(total_weight)
             .map_err(|_| perp_overflow("premium accumulator: total weight"))?;
-        i64::try_from(self.weighted_sum / total_weight as i128)
-            .map_err(|_| perp_overflow("premium accumulator: average"))
+        Ok(self.weighted_sum / total_weight)
     }
 }
 
@@ -429,7 +445,7 @@ mod premium_fill_tests {
         acc: &mut PremiumIndexAccumulator,
         end_ts: u64,
         sample_interval: u64,
-        endpoint_pi: Option<i64>,
+        endpoint_pi: Option<i128>,
     ) -> Result<(), PerpError> {
         if sample_interval == 0 || acc.last_sample_ts == 0 || end_ts <= acc.last_sample_ts {
             return Ok(());
@@ -455,7 +471,7 @@ mod premium_fill_tests {
         Ok(())
     }
 
-    fn started(start: u64, pi: i64) -> PremiumIndexAccumulator {
+    fn started(start: u64, pi: i128) -> PremiumIndexAccumulator {
         let mut acc = PremiumIndexAccumulator::default();
         acc.start_epoch(start, start, pi).unwrap();
         acc
@@ -490,7 +506,7 @@ mod premium_fill_tests {
     const MAX: u64 = u64::MAX;
 
     /// `(start, interval, pre-filled slots at PI −13, end_ts, endpoint)`.
-    const CASES: [(u64, u64, u64, u64, Option<i64>); 10] = [
+    const CASES: [(u64, u64, u64, u64, Option<i128>); 10] = [
         (15, 15, 0, 60, Some(300)),
         // The endpoint is off the grid, so it does not apply.
         (15, 15, 0, 61, Some(300)),
@@ -501,7 +517,7 @@ mod premium_fill_tests {
         (15, 15, 5, 15, Some(9)),
         (100, 7, 3, 7_100, Some(-50)),
         (100, 7, 3, 7_106, Some(-50)),
-        (1, 1, 0, 2, Some(i64::MIN / 4)),
+        (1, 1, 0, 2, Some(i64::MIN as i128 / 4)),
         // The top of u64: the loop stops at the last representable slot.
         (MAX - 30, 10, 0, MAX, Some(5)),
         // The first slot itself is past u64::MAX: both refuse.
@@ -535,43 +551,119 @@ mod premium_fill_tests {
 
     /// Where the closed form refuses and the loop does not: `last_pi` is added over all `n` slots
     /// before the endpoint swaps in, so a weighted sum near the top of `i128` overflows in between
-    /// while the loop's endpoint push brings it back down. That sum is unreachable (at count 1 a
-    /// reachable sum is a single PI), and the loop's result has no representable average either,
-    /// so the refusal only moves from `average()` into the fill.
+    /// while the loop's endpoint push brings it back down. That sum is UNREACHABLE: every sample
+    /// is at most [`crate::math::PI_CAP`] and above `−10^6`, so a reachable `|Σ k · PI_k|` is below
+    /// `2^119` ([`crate::math::PI_CAP`]'s proof), and the refusal only ever binds on a state the
+    /// engine never writes. (The loop's state still has an average: since T2 it is `i128`.)
     #[test]
-    fn the_closed_form_refuses_more_only_where_the_average_is_unrepresentable() {
+    fn the_closed_form_refuses_more_only_on_an_unreachable_sum() {
         let mut acc = started(10, 100);
         acc.weighted_sum = i128::MAX - 10;
+        assert!(acc.weighted_sum > 1 << 119, "past every reachable sum");
         let mut reference = acc.clone();
         let err = acc.fill_slots_until(11, 1, Some(-1)).unwrap_err();
         assert!(err.is_overflow(), "{err}");
         assert_eq!(err.to_string(), "arithmetic overflow (premium accumulator: weighted sum)");
         fill_slots_until_reference(&mut reference, 11, 1, Some(-1)).unwrap();
         assert_eq!((reference.sample_count, reference.weighted_sum), (2, i128::MAX - 12));
-        assert!(reference.average().is_err(), "the loop's state has no average either");
+        assert_eq!(reference.average().unwrap(), (i128::MAX - 12) / 3);
     }
 
-    /// The edge where the average is still representable, on a reachable accumulator at the
-    /// extreme: `c` slots all at `i64::MAX`, then one more filled with the endpoint at `i64::MIN`,
-    /// landing on the largest count whose total weight fits `i64`. The closed form's
-    /// intermediate (`i64::MAX` over all `c + 1` weights, ~2^126) fits, and it equals the loop.
+    /// [`crate::math::PI_CAP`]'s proof at its extreme (T2): an epoch of the longest admissible
+    /// interval (`MAX_MARKET_INTERVAL_SECS` = 31_536_000 s) at one-second slots, ONE sample at the
+    /// cap at weight 1 and every other slot at the lowest a sample can be (`−10^6`, a mark of 0
+    /// against any index; the real floor is above it). The average is
+    /// `(2^70 − 10^6 · (W − 1)) / W = 1_374_195`, `W = 497_259_695_304_001` — far above the `8_000`
+    /// where the rate saturates — so the capped and the uncapped samples give the same rate, `+7_500`.
     #[test]
-    fn the_closed_form_equals_the_loop_at_the_largest_representable_average() {
-        let c: u64 = (1 << 32) - 2;
-        let count = c + 1;
-        assert!(count as u128 * (count as u128 + 1) / 2 <= i64::MAX as u128);
-        assert!((count + 1) as u128 * (count as u128 + 2) / 2 > i64::MAX as u128);
-        let mut acc = started(1, i64::MAX);
+    fn the_pi_cap_proof_at_its_extreme() {
+        use crate::math::{calc_funding_rate, MAX_FUNDING_RATE, PI_CAP};
+        let mut acc = PremiumIndexAccumulator::default();
+        acc.start_epoch(1, 1, PI_CAP).unwrap();
+        acc.last_pi = -1_000_000;
+        acc.fill_slots_until(31_536_001, 1, None).unwrap();
+        assert_eq!(acc.sample_count, 31_536_001);
+        assert_eq!(acc.weighted_sum, 683_331_925_413_411_303_424);
+        let w: i128 = 31_536_001 * 31_536_002 / 2;
+        assert_eq!(w, 497_259_695_304_001);
+        assert_eq!(acc.weighted_sum, PI_CAP - 1_000_000 * (w - 1));
+        assert_eq!(acc.average().unwrap(), 1_374_195);
+        for interest in [-500, 0, 500] {
+            assert_eq!(calc_funding_rate(1_374_195, interest), MAX_FUNDING_RATE);
+        }
+        // The reachable sum's bound: every slot at the cap stays below 2^119.
+        let mut top = started(1, PI_CAP);
+        top.fill_slots_until(31_536_001, 1, Some(PI_CAP)).unwrap();
+        assert_eq!(top.weighted_sum, PI_CAP * w);
+        assert!(top.weighted_sum < 1 << 119);
+        assert_eq!(top.average().unwrap(), PI_CAP);
+    }
+
+    /// The closed form equals the loop at the reachable extreme: an epoch's 31_536_000 slots at
+    /// [`crate::math::PI_CAP`], then the endpoint at the lowest sample. The closed form's
+    /// intermediate (the cap over every weight, ~`2^118.8`) fits, as the loop's does.
+    #[test]
+    fn the_closed_form_equals_the_loop_at_the_reachable_extreme() {
+        use crate::math::PI_CAP;
+        let c: u64 = 31_536_000;
+        let mut acc = started(1, PI_CAP);
         acc.sample_count = c;
-        acc.weighted_sum = i64::MAX as i128 * (c as i128 * (c as i128 + 1) / 2);
-        acc.last_sample_ts = 1 + (c - 1);
+        acc.weighted_sum = PI_CAP * (c as i128 * (c as i128 + 1) / 2);
+        acc.last_sample_ts = c;
         let end_ts = acc.last_sample_ts + 1;
         let mut reference = acc.clone();
-        acc.fill_slots_until(end_ts, 1, Some(i64::MIN)).unwrap();
-        fill_slots_until_reference(&mut reference, end_ts, 1, Some(i64::MIN)).unwrap();
+        acc.fill_slots_until(end_ts, 1, Some(-999_999)).unwrap();
+        fill_slots_until_reference(&mut reference, end_ts, 1, Some(-999_999)).unwrap();
         assert_eq!(acc, reference);
-        assert_eq!(acc.sample_count, count);
+        assert_eq!(acc.sample_count, c + 1);
         assert_eq!(acc.average().unwrap(), reference.average().unwrap());
+    }
+
+    /// `last_pi` widened to `i128` with [`crate::as_bin::compact_i128`] (T2): every value in the
+    /// former `i64` range encodes to EXACTLY the bytes the `i64` field wrote — pinned as hex,
+    /// captured from the parent commit's encoder (`8a204e15`), and against a mirror of the old
+    /// struct over a sweep — so no stored byte moves; a value past it (only the cap can be, and
+    /// never on a real market) is rmp's 16-byte `bin` and round-trips.
+    #[test]
+    fn last_pi_encodes_byte_identically_to_the_former_i64_field() {
+        use crate::codec::{decode, encode};
+        #[derive(Serialize)]
+        struct OldAccumulator {
+            weighted_sum: i128,
+            sample_count: u64,
+            epoch_start_ts: u64,
+            last_pi: i64,
+            last_sample_ts: u64,
+        }
+        let hex = |b: Vec<u8>| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let acc = |weighted_sum, sample_count, epoch_start_ts, last_pi, last_sample_ts| {
+            PremiumIndexAccumulator { weighted_sum, sample_count, epoch_start_ts, last_pi, last_sample_ts }
+        };
+        // Captured at the parent (the `i64` field).
+        assert_eq!(
+            hex(encode(&acc(i128::MIN, u64::MAX, 1, i64::MIN.into(), u64::MAX)).unwrap()),
+            "95c41080000000000000000000000000000000cfffffffffffffffff01d38000000000000000cfffffffffffffffff"
+        );
+        assert_eq!(
+            hex(encode(&acc(123_456_789_012, 28_000, 1_750_000_000, i64::MAX.into(), 1_750_000_123)).unwrap()),
+            "95c41000000000000000000000001cbe991a14cd6d60ce684ee180cf7fffffffffffffffce684ee1fb"
+        );
+        for pi in [0i64, 1, -1, 127, -32, -33, 128, -1_000_000, 1 << 40, i64::MIN, i64::MAX] {
+            let new = acc(-5, 3, 15, i128::from(pi), 45);
+            let old = OldAccumulator {
+                weighted_sum: -5,
+                sample_count: 3,
+                epoch_start_ts: 15,
+                last_pi: pi,
+                last_sample_ts: 45,
+            };
+            assert_eq!(encode(&new).unwrap(), encode(&old).unwrap(), "{pi}");
+            assert_eq!(decode::<PremiumIndexAccumulator>(&encode(&old).unwrap()).unwrap(), new);
+        }
+        for pi in [crate::math::PI_CAP, i128::from(i64::MAX) + 1, i128::from(i64::MIN) - 1] {
+            let v = acc(7, 1, 1, pi, 1);
+            assert_eq!(decode::<PremiumIndexAccumulator>(&encode(&v).unwrap()).unwrap(), v, "{pi}");
+        }
     }
 
     /// A seeded sweep against the loop: random starts, intervals, pre-fills, gaps and endpoints,
@@ -588,7 +680,7 @@ mod premium_fill_tests {
         for _ in 0..5_000 {
             let interval = 1 + rnd() % 900;
             let start = 1 + rnd() % 1_000_000;
-            let pi = (rnd() % 2_000_001) as i64 - 1_000_000;
+            let pi = (rnd() % 2_000_001) as i128 - 1_000_000;
             let mut acc = started(start, pi);
             for _ in 0..rnd() % 4 {
                 acc.push_slot(pi).unwrap();
@@ -596,7 +688,7 @@ mod premium_fill_tests {
             let end_ts = start + rnd() % (interval * 200);
             let endpoint = match rnd() % 3 {
                 0 => None,
-                _ => Some((rnd() % 2_000_001) as i64 - 1_000_000),
+                _ => Some((rnd() % 2_000_001) as i128 - 1_000_000),
             };
             let mut reference = acc.clone();
             acc.fill_slots_until(end_ts, interval, endpoint).unwrap();
