@@ -1128,6 +1128,40 @@ fn adl_conscripts_even_a_solvent_holder_and_the_fund_covers_the_haircut() {
     );
 }
 
+/// **T2 (H12): an ISOLATED winner whose equity is past `i64` is RANKED, not left to the fallback
+/// tier.** The fixture of [`adl_conscripts_even_a_solvent_holder_and_the_fund_covers_the_haircut`]
+/// — ALICE's 5x long bankrupt at the $60 mark (`p_b` = $80), KEEPER the short solvent at the mark
+/// but short at $80, so FALLBACK tier — plus WHALE: short 10 @ $100 on a silo of `i64::MAX − 1`.
+/// His equity at the mark (`i64::MAX − 1 + $400`) and at $80 is past `i64`: the healthiest holder
+/// there is. Summed in `i128` it ranks him a clean candidate, so the ADL closes ALICE against him
+/// and never reaches KEEPER — the fund pays nothing. Valued in `i64` (the old form) he could not
+/// be valued at all and fell to the BOTTOM of the fallback tier, below KEEPER, who would then be
+/// conscripted with the fund covering his $50 haircut.
+#[test]
+fn adl_ranks_a_winner_whose_equity_is_past_i64() {
+    use crate::interface::IPerpDex::Adl;
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    seed_position_account(&mut ctx, ALICE, QTY, -ENTRY_VALUE, MARGIN, 5, USER_WALLET as i64);
+    seed_position_account(&mut ctx, KEEPER, -QTY, 625_000_000, 125_000_000, 5, 0);
+    seed_position_account(&mut ctx, WHALE, -QTY, ENTRY_VALUE, i64::MAX - 1, 5, 0);
+    storage::save_insurance_fund(&mut ctx, 1_000_000_000).unwrap();
+    let if_before = storage::load_insurance_fund(&mut ctx).unwrap();
+    let keeper_before = position(&mut ctx, KEEPER);
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+
+    oracle_tick(&mut ctx, 6_000, 31);
+    let logs = JournalTr::take_logs(ctx.journal_mut());
+
+    let adls: Vec<(Address, Address, u64)> =
+        decode_events::<Adl>(&logs).iter().map(|a| (a.liquidatedUser, a.adlUser, a.qty)).collect();
+    assert_eq!(adls, [(ALICE, WHALE, QTY as u64)], "the clean winner takes the whole residual");
+    assert_eq!(position(&mut ctx, ALICE).amount, 0);
+    assert_eq!(position(&mut ctx, WHALE).amount, 0);
+    assert_eq!(position(&mut ctx, KEEPER), keeper_before, "the fallback tier is never reached");
+    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), if_before, "no haircut to cover");
+}
+
 fn oracle_tick(ctx: &mut TestCtx, index: u64, ts: u64) {
     advance_block_to(ctx, ts);
     run_update_index_price(
