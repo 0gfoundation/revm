@@ -87,14 +87,92 @@ fn an_initial_margin_past_u64_is_reported_exactly() {
     );
 }
 
-/// The widened return words are byte-identical to the old ones for every value in range.
+alloy_sol_types::sol! {
+    /// `AccountPosition` as it was before T2: `isolatedMargin` `int64`, `openOrderInitialMargin`
+    /// and `initialMargin` `uint64`. A MIRROR, field for field, to encode a real row the old way.
+    struct PreT2AccountPosition {
+        uint64 marketId;
+        uint64 markPrice;
+        int64  positionAmt;
+        int64  vQuoteBalance;
+        uint64 leverage;
+        uint64 bidNotional;
+        uint64 askNotional;
+        uint64 entryPrice;
+        uint64 notional;
+        int64  unrealizedProfit;
+        int64  isolatedMargin;
+        uint64 positionInitialMargin;
+        uint64 openOrderInitialMargin;
+        uint64 initialMargin;
+        uint64 maintMargin;
+        int64  isolatedWallet;
+        uint64 liquidationPrice;
+        int128 cumulativeRealizedPnl;
+        uint8  marginType;
+    }
+}
+
+/// **The widened rows are wire-identical in range** — on REAL rows, not on the integer types:
+/// `getPositionRisk` and `getPosition` for ALICE (isolated long 10 @ $100 on a silo in DEBT,
+/// `−$5`, at a $90 mark — `isolatedMargin = iw + uPnL = −$105` — with a resting buy of 2 @ $90 and
+/// one of 1 @ $95), and the same rows narrowed back into the pre-T2 return types (a field-for-field
+/// mirror) and encoded the old way, compare byte for byte. A negative `isolatedMargin` pins the
+/// sign extension; a field moved, dropped or retyped beyond the widening fails here.
 #[test]
 fn the_widened_rows_are_wire_identical_in_range() {
     use alloy_sol_types::SolValue;
-    for v in [0i64, 1, -1, i64::MAX, i64::MIN] {
-        assert_eq!(i128::from(v).abi_encode(), v.abi_encode(), "{v}");
-    }
-    for v in [0u64, 1, u64::MAX] {
-        assert_eq!(u128::from(v).abi_encode(), v.abi_encode(), "{v}");
-    }
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    seed_position_account(&mut ctx, ALICE, QTY, -ENTRY_VALUE, -5_000_000, 5, 1_000_000_000);
+    try_place_order(&mut ctx, ALICE, Side::Buy as u8, 9_000, 2).expect("rests");
+    try_place_order(&mut ctx, ALICE, Side::Buy as u8, 9_500, 1).expect("rests");
+    storage::save_mark_price(&mut ctx, MARKET_ID, 9_000).unwrap();
+
+    let risk = run_get_position_risk(
+        &getPositionRiskCall { user: ALICE, marketId: MARKET_ID }.abi_encode(),
+        &mut ctx,
+    )
+    .unwrap();
+    let r = getPositionRiskCall::abi_decode_returns(&risk).unwrap();
+    assert_eq!(r.isolatedMargin, -105_000_000, "fixture: a silo in debt, under water");
+    assert!(r.openOrderInitialMargin > 0 && r.initialMargin > r.openOrderInitialMargin);
+    let old = PreT2AccountPosition {
+        marketId: r.marketId,
+        markPrice: r.markPrice,
+        positionAmt: r.positionAmt,
+        vQuoteBalance: r.vQuoteBalance,
+        leverage: r.leverage,
+        bidNotional: r.bidNotional,
+        askNotional: r.askNotional,
+        entryPrice: r.entryPrice,
+        notional: r.notional,
+        unrealizedProfit: r.unrealizedProfit,
+        isolatedMargin: i64::try_from(r.isolatedMargin).unwrap(),
+        positionInitialMargin: r.positionInitialMargin,
+        openOrderInitialMargin: u64::try_from(r.openOrderInitialMargin).unwrap(),
+        initialMargin: u64::try_from(r.initialMargin).unwrap(),
+        maintMargin: r.maintMargin,
+        isolatedWallet: r.isolatedWallet,
+        liquidationPrice: r.liquidationPrice,
+        cumulativeRealizedPnl: r.cumulativeRealizedPnl,
+        marginType: r.marginType,
+    };
+    assert_eq!(risk.as_ref(), old.abi_encode().as_slice(), "getPositionRisk");
+
+    let pos = run_get_position(
+        &getPositionCall { user: ALICE, marketId: MARKET_ID }.abi_encode(),
+        &mut ctx,
+    )
+    .unwrap();
+    let g = getPositionCall::abi_decode_returns(&pos).unwrap();
+    assert!(g.openOrderMargin > 0);
+    let old = (
+        g.amount,
+        g.vQuoteBalance,
+        g.margin,
+        u64::try_from(g.openOrderMargin).unwrap(),
+        g.leverage,
+    );
+    assert_eq!(pos.as_ref(), old.abi_encode_params().as_slice(), "getPosition");
 }
