@@ -436,3 +436,44 @@ fn add_position_margin_works_when_the_final_silo_fits() {
     add(&mut ctx, 1_000_000).expect("an ordinary add");
     assert_eq!(position(&mut ctx, ALICE).margin, SILO_FLOOR + 1_000_000);
 }
+
+/// Fault sweep (`fault-inject`) of the H2 taker reduce in both modes — a user transaction, so every
+/// hooked write faulted must revert the WHOLE call exactly (`Reject`) or discard it (`Fatal`). The
+/// vehicles: ALICE's quarantined long of 10 past the floor reducing by 5 (the floor's
+/// `ApplyFundingFloored` replay at the flush: `FundingSettled`, the fund's rows, the group, then
+/// the close's bad debt), and her quarantined short owed past the cap closing all 10 (the spill on
+/// the working copy).
+#[cfg(feature = "fault-inject")]
+#[test]
+fn fault_sweep_a_taker_reduce_at_the_silo_floor_and_cap() {
+    use crate::tests::fault_sweep::{maybe_sweep, Sweeping};
+    let _lock = crate::trading::tests::lock_tripwire_counter();
+    for (amount, margin, index, maker_side, side, qty) in [
+        (QTY, MARGIN, 100_000_000_000_000_000_000i128, Side::Buy, Side::Sell, 5u64),
+        (-QTY, i64::MAX - 1, 20, Side::Sell, Side::Buy, QTY as u64),
+    ] {
+        let mut ctx = make_ctx();
+        setup_market(&mut ctx);
+        seed_alice(&mut ctx, amount, margin);
+        storage::quarantine_position(&mut ctx, ALICE, MARKET_ID).unwrap();
+        place_maker_order(&mut ctx, maker_side as u8, ENTRY_PRICE, QTY as u64);
+        set_funding_index(&mut ctx, index);
+        let _ = JournalTr::take_logs(ctx.journal_mut());
+        let input = placeOrderCall {
+            marketId: MARKET_ID,
+            side: side as u8,
+            price: ENTRY_PRICE,
+            quantity: qty,
+            orderType: 0,
+            tif: 1,
+            clientOrderId: FixedBytes::default(),
+            flags: 1,
+        }
+        .abi_encode();
+        let sweeping = Sweeping::start(1);
+        maybe_sweep(&ctx, ALICE, &input, 30_000_000);
+        let s = sweeping.finish();
+        println!("fault sweep H2 taker reduce, amount {amount}: {s:?}");
+        assert!(s.trips > 0 && s.rejects > 0 && s.fatals > 0, "amount {amount}: {s:?}");
+    }
+}

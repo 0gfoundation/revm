@@ -392,6 +392,116 @@ fn fault_sweep_an_adl_budget_bound_tick() {
 }
 
 
+/// The T2 floor / cap liquidation vehicles (`risk::liquidation`'s APPLY in
+/// `SiloOverflow::Liquidation` mode), each ready for a drain: ALICE's isolated long of 10 owing
+/// `1e19` at index `1e20` (FLOOR — `M` below `−(2^63 − 1)`) on an empty book, with a fund of 0 or
+/// of `1e18`, or into MAKER's bid at $100; and the CAP short of the D5-d test (`M = i64::MAX +
+/// 900`, mark `9_223_372_036_854`) closed into MAKER's ask with a 125 bps fee.
+#[cfg(feature = "fault-inject")]
+fn silo_floor_and_cap_worlds() -> Vec<(&'static str, TestCtx)> {
+    const INDEX: i128 = 100_000_000_000_000_000_000;
+    let mut worlds = vec![];
+    for (name, fund, maker_bid) in [
+        ("floor, fund 0", 0u128, false),
+        ("floor, fund 1e18", 1_000_000_000_000_000_000, false),
+        ("floor, into a bid", 0, true),
+    ] {
+        let mut ctx = make_ctx();
+        setup_market(&mut ctx);
+        save_position(&mut ctx, QTY, -ENTRY_VALUE);
+        if maker_bid {
+            place_maker_order(&mut ctx, Side::Buy as u8, ENTRY_PRICE, QTY as u64);
+        }
+        set_funding_index(&mut ctx, INDEX);
+        storage::save_insurance_fund(&mut ctx, fund).unwrap();
+        worlds.push((name, ctx));
+    }
+    const MARK: u64 = 9_223_372_036_854;
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    let mut market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
+    market.price_decimals = 0;
+    market.max_price = MARK;
+    market.max_quantity = 1;
+    market.liquidation_fee_rate_bps = 125;
+    storage::save_market(&mut ctx, &market).unwrap();
+    storage::save_mark_price(&mut ctx, MARKET_ID, MARK).unwrap();
+    storage::save_account(
+        &mut ctx,
+        MAKER,
+        UserAccount { perp_wallet_balance: i128::from(i64::MAX), ..UserAccount::default() },
+        AccountUpdateReason::Adjustment,
+    )
+    .unwrap();
+    try_place_order(&mut ctx, MAKER, Side::Sell as u8, MARK, 1).expect("MAKER's ask rests");
+    storage::save_position(
+        &mut ctx,
+        ALICE,
+        MARKET_ID,
+        &PerpPosition {
+            amount: -1,
+            v_quote_balance: 1_000_000,
+            margin: i64::MAX - 100,
+            leverage: 1,
+            last_funding_index: 0,
+            ..crate::margin::margin_type::never_set_position()
+        },
+        AccountUpdateReason::Adjustment,
+    )
+    .unwrap();
+    set_funding_index(&mut ctx, 1_000);
+    worlds.push(("cap, closed with a fee", ctx));
+    for (_, ctx) in &mut worlds {
+        storage::save_deferred_work(ctx, MARKET_ID, true).unwrap();
+        let _ = JournalTr::take_logs(ctx.journal_mut());
+    }
+    worlds
+}
+
+/// Fault sweep (`fault-inject`) of the T2 floor / cap liquidation APPLY through the drain's system
+/// loop ([`silo_floor_and_cap_worlds`]). Its new writes — the floor's insurance-fund absorption
+/// between `FundingSettled` and the group header (in `u64` pieces), and the cap's spill onto the
+/// owner's wallet after `save_position` — sit inside the candidate's checkpoint like every other
+/// write of its attempt: every hooked write faulted must be an EXACT skip (checked against the
+/// forced-skip reference). The premise, on an un-faulted drain: each vehicle really reaches the
+/// floor's fund rows or the cap's spill.
+#[cfg(feature = "fault-inject")]
+#[test]
+fn fault_sweep_the_silo_floor_and_cap_liquidations() {
+    use crate::interface::IPerpDex::{FundingSettled, InsuranceFundChanged, InsuranceFundDepleted};
+    use crate::tests::fault_sweep::{maybe_sweep, Sweeping};
+    let drain = drainDeferredWorkCall { marketId: MARKET_ID }.abi_encode();
+    for (name, mut ctx) in silo_floor_and_cap_worlds() {
+        let w0 = storage::load_account(&mut ctx, ALICE).unwrap().perp_wallet_balance;
+        let out = run_perp_dex_call(&drain, 30_000_000, KEEPER, U256::ZERO, false, &mut ctx)
+            .unwrap();
+        assert!(!out.reverted, "{name}");
+        let logs = JournalTr::take_logs(ctx.journal_mut());
+        assert_eq!(decode_events::<FundingSettled>(&logs).len(), 1, "{name}: settled");
+        assert!(decode_events::<Liquidation>(&logs).len() <= 1, "{name}");
+        assert!(skips(&logs).is_empty(), "{name}: the un-faulted drain skips nothing");
+        if name.starts_with("floor") {
+            let fund_rows = decode_events::<InsuranceFundChanged>(&logs).len()
+                + decode_events::<InsuranceFundDepleted>(&logs).len();
+            assert!(fund_rows > 0, "{name}: the floor's absorption");
+        } else {
+            let w = storage::load_account(&mut ctx, ALICE).unwrap().perp_wallet_balance;
+            assert_eq!(w, w0, "{name}: the spill and the close credit both went to the fee");
+            assert_eq!(position(&mut ctx, ALICE).amount, 0, "{name}: closed");
+        }
+    }
+
+    let _lock = crate::trading::tests::lock_tripwire_counter();
+    for (name, ctx) in silo_floor_and_cap_worlds() {
+        let sweeping = Sweeping::start(1);
+        maybe_sweep(&ctx, KEEPER, &drain, 30_000_000);
+        let s = sweeping.finish();
+        println!("fault sweep {name}: {s:?}");
+        assert!(s.absorbed.liquidation_skip > 0, "{name}: {s:?}");
+        assert_eq!(s.absorbed.liquidation_skip, s.fatal_in_item.liquidation, "{name}: {s:?}");
+    }
+}
+
 // ── ADL passes over quarantined holders (T4 E7) ──────────────────────────────────────────────────
 
 /// ALICE an isolated long of 10 underwater at $85 with an empty book (her rest goes to ADL), and
