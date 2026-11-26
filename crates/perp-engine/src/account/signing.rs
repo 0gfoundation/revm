@@ -56,7 +56,11 @@ pub(crate) fn check_recv_window<H: PerpHost>(
     let block_ts: u64 = context.timestamp();
     let window = recv_window.min(MAX_RECV_WINDOW);
 
-    if timestamp > block_ts + CLOCK_SKEW_ALLOWANCE {
+    // `saturating_add` (T2, RV): a comparison only, and verdict-preserving — a bound past
+    // `u64::MAX` admits every `u64` timestamp, which the saturated `u64::MAX` does too. The plain `+`
+    // panicked under overflow-checks and wrapped in release (refusing every timestamp then) for a
+    // block timestamp within `CLOCK_SKEW_ALLOWANCE` of `u64::MAX`.
+    if timestamp > block_ts.saturating_add(CLOCK_SKEW_ALLOWANCE) {
         return Err("timestamp is in the future");
     }
     if block_ts.saturating_sub(timestamp) > window {
@@ -130,4 +134,28 @@ pub(crate) fn verify_ed25519(
     pubkey
         .verify_strict(message, &signature)
         .map_err(|_| "signature verification failed")
+}
+
+#[cfg(test)]
+mod recv_window_tests {
+    use super::check_recv_window;
+    use crate::host::InMemoryHost;
+
+    /// T2 (RV): a block timestamp within the skew allowance of `u64::MAX` neither panics (a debug
+    /// build used to) nor refuses every timestamp (a release build used to: the bound wrapped to 2).
+    #[test]
+    fn the_future_skew_bound_saturates_at_the_top_of_the_clock() {
+        let mut h = InMemoryHost::new(u64::MAX - 2);
+        assert_eq!(check_recv_window(&mut h, u64::MAX, 5_000), Ok(()));
+        assert_eq!(check_recv_window(&mut h, u64::MAX - 2, 5_000), Ok(()));
+        assert_eq!(
+            check_recv_window(&mut h, u64::MAX - 63, 5_000),
+            Err("timestamp expired (outside recvWindow)"),
+            "the window is still clamped to 60 s"
+        );
+        // An ordinary clock: the bound is unchanged.
+        let mut h = InMemoryHost::new(1_000);
+        assert_eq!(check_recv_window(&mut h, 1_005, 60), Ok(()));
+        assert_eq!(check_recv_window(&mut h, 1_006, 60), Err("timestamp is in the future"));
+    }
 }
