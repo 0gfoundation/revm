@@ -583,11 +583,16 @@ fn charge_fee_and_check<H: PerpHost>(
 /// rounded in the ACCOUNT's favour (a long sells at no less, a short buys at no more). `0` where no
 /// positive price exists (a long may then sell at any price; a short can buy back at none).
 ///
-/// TOTAL: an `i128` product that would overflow falls back to dividing first; a target outside
-/// `i64` saturates to the price bound it points at — and so does a long's target inside it whose
-/// price is past every one its value can be computed at (`calc_bankruptcy_price`'s `u64::MAX`,
-/// review 2026-11-21; it was the mark); an arithmetic failure returns the mark (the band clamp
-/// follows). A leg missing from `legs` — faulted — returns the mark too.
+/// TOTAL, and `share_k` EXACT ([`mm_share`]): the product `E · MM_k` is formed in `U256`, as
+/// `AdlRank` forms its products, never divided first. (It used to fall back to `(E / Σ MM) · MM_k`
+/// when the `i128` product overflowed, which misprices `share_k` by up to `MM_k` — and this price is
+/// the ADL fill price of the episode's residual, so money moves on it: between the ADL winners and
+/// the insurance fund. T2 prices funding legs past `i64`, which takes `E` toward `2^70` and made the
+/// fallback reachable — H10.) A target outside `i64` saturates to the price bound it points at — and
+/// so does a long's target inside it whose price is past every one its value can be computed at
+/// (`calc_bankruptcy_price`'s `u64::MAX`, review 2026-11-21; it was the mark); an arithmetic failure
+/// returns the mark (the band clamp follows). A leg missing from `legs` — faulted — returns the
+/// mark too.
 fn mm_share_bankruptcy_price(
     market: &Market,
     pos: &PerpPosition,
@@ -599,17 +604,18 @@ fn mm_share_bankruptcy_price(
         return mark;
     };
     let share = if health.cross_mm > 0 {
-        match health.e.checked_mul(leg.mm) {
-            Some(p) => p / health.cross_mm,
-            None => (health.e / health.cross_mm).saturating_mul(leg.mm),
-        }
+        mm_share(health.e, leg.mm, health.cross_mm)
     } else {
         // `Σ MM == 0` with the account below it means `E < 0` and every leg priced at `MM = 0`:
         // the whole deficit is this market's to clear.
         health.e
     };
     // `N_k(mark)`: the leg's `uPnL` less the entry basis (`uPnL = N + vQuote`, mark ≠ 0 here).
-    let target = leg.upnl - pos.v_quote_balance as i128 - share;
+    // Saturating: `|share| <= |E|`, so it cannot bind on any reachable account.
+    let target = leg
+        .upnl
+        .saturating_sub(i128::from(pos.v_quote_balance))
+        .saturating_sub(share);
     // A long's price rises with the target, a short's falls (its notional is negative).
     let bound = if (target > 0) == (pos.amount > 0) { u64::MAX } else { 0 };
     let Some(neg_target) = i64::try_from(target).ok().and_then(i64::checked_neg) else {
@@ -623,6 +629,25 @@ fn mm_share_bankruptcy_price(
         market.price_decimals,
     )
     .unwrap_or(mark)
+}
+
+/// `share_k = E · MM_k / Σ MM`, EXACT, truncated toward zero — `i128` division's own rounding, so
+/// it is bit-identical to `E · MM_k / Σ MM` in `i128` wherever that product fits. The product is
+/// formed in `U256` (`|E| < 2^128`, `MM_k < 2^127`: below `2^255`), as `AdlRank` forms its exact
+/// products (H10). `Σ MM > 0` and `0 <= MM_k <= Σ MM` (a summand of it), so `|share_k| <= |E|` and
+/// the result fits; the clamps below are for a corrupt leg set only.
+fn mm_share(e: i128, mm_k: i128, cross_mm: i128) -> i128 {
+    use alloy_primitives::U256;
+    debug_assert!(cross_mm > 0 && (0..=cross_mm).contains(&mm_k), "{mm_k} of {cross_mm}");
+    let q = U256::from(e.unsigned_abs()) * U256::from(mm_k.unsigned_abs())
+        / U256::from(cross_mm.unsigned_abs().max(1));
+    let mag = u128::try_from(q).unwrap_or(u128::MAX);
+    if e < 0 {
+        // `-mag`, down to `i128::MIN` (`mag = 2^127` wraps onto it exactly).
+        0i128.wrapping_sub_unsigned(mag.min(1 << 127))
+    } else {
+        i128::try_from(mag).unwrap_or(i128::MAX)
+    }
 }
 
 /// Every cross position of `user` is priced at a mark the episode trusts: a leg the detection's
@@ -871,5 +896,46 @@ mod episode_event_tests {
             format!("{}", IPerpDex::CrossLiquidationEnded::SIGNATURE_HASH),
             "0x372e816c8223268f1189d03ef2b9538ee484dd769668671eb210e6f08febe9b6"
         );
+    }
+}
+
+#[cfg(test)]
+mod mm_share_tests {
+    use super::mm_share;
+
+    /// H10: `share_k` is exact where `E · MM_k` passes `i128` — the divide-first fallback it
+    /// replaces gave `(E / Σ MM) · MM_k`, off by up to `MM_k` (here `2^59`, an eighth of the share).
+    #[test]
+    fn the_share_is_exact_past_the_i128_product() {
+        let (e, mm_k, cross_mm) = (-((1i128 << 68) + (1 << 65)), 1i128 << 60, 1i128 << 66);
+        assert!(e.checked_mul(mm_k).is_none(), "the vehicle overflows the i128 product");
+        assert_eq!(mm_share(e, mm_k, cross_mm), -((1i128 << 62) + (1 << 59)));
+        assert_eq!((e / cross_mm).saturating_mul(mm_k), -(1i128 << 62), "the old fallback");
+        // The extremes: a share of all of `E`, either sign.
+        assert_eq!(mm_share(i128::MIN, 7, 7), i128::MIN);
+        assert_eq!(mm_share(i128::MAX, 7, 7), i128::MAX);
+        assert_eq!(mm_share(i128::MIN, 0, 7), 0);
+    }
+
+    /// Bit-identical to the `i128` expression wherever its product fits — truncation toward zero
+    /// included, on both signs.
+    #[test]
+    fn the_share_matches_the_i128_division_wherever_it_fits() {
+        let mut s: u64 = 0x5eed_0000_c0ff_ee11;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for _ in 0..20_000 {
+            let cross_mm = i128::from(next() >> (next() % 60)) + 1;
+            let mm_k = i128::from(next()) % (cross_mm + 1);
+            let e = i128::from(next() as i64) * i128::from(next() >> (next() % 64));
+            let want = e.checked_mul(mm_k).map(|p| p / cross_mm);
+            if let Some(want) = want {
+                assert_eq!(mm_share(e, mm_k, cross_mm), want, "{e} · {mm_k} / {cross_mm}");
+            }
+        }
     }
 }
