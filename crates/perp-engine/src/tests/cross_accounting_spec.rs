@@ -1107,7 +1107,7 @@ fn walk_scripted_three_markets_mixed_cross_and_isolated() {
     let settled: i128 = evs::<FundingSettled>(&c.logs)
         .iter()
         .filter(|f| f.user == ALICE)
-        .map(|f| f.amount as i128)
+        .map(|f| f.amount)
         .sum();
     assert!(settled != 0, "the touch settled ALICE's M1 funding");
     let realized = (pos(ctx, ALICE, M1).cumulative_realized_pnl - cr0) as i128;
@@ -1776,7 +1776,7 @@ fn fund_cross_funding_is_a_balance_only_push_into_w() {
 }
 
 fn funding_of(logs: &[Log], u: Address) -> i128 {
-    evs::<FundingSettled>(logs).iter().filter(|f| f.user == u).map(|f| f.amount as i128).sum()
+    evs::<FundingSettled>(logs).iter().filter(|f| f.user == u).map(|f| f.amount).sum()
 }
 
 /// A cross SHORT receives funding into W when the rate is positive, and a negative rate reverses

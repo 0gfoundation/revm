@@ -703,7 +703,7 @@ fn a_leg_whose_funding_passed_i64_is_priced_exactly() {
     crate::margin::view::cross_health(&mut ctx, ALICE, Some(&mut legs)).unwrap();
     let m2 = legs.iter().find(|l| l.market_id == M2).copied().unwrap();
     assert_eq!(m2.pending_funding, pf, "exactly the settlement's payment");
-    let w = i128::from(storage::load_account(&mut ctx, ALICE).unwrap().perp_wallet_balance);
+    let w = storage::load_account(&mut ctx, ALICE).unwrap().perp_wallet_balance;
     let (upnl, funding): (i128, i128) =
         legs.iter().fold((0, 0), |(u, f), l| (u + l.upnl, f + l.pending_funding));
     assert_eq!(funding, pf, "only M2 owes");

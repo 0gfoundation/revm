@@ -758,9 +758,9 @@ fn credit_past_i64_closes_through_the_book(
     assert_eq!(storage::load_mark_price(&mut h, PROBE).unwrap(), mark, "{what}");
     let settled = decode_events::<FundingSettled>(&logs);
     let alice_paid: Vec<i128> =
-        settled.iter().filter(|e| e.user == ALICE).map(|e| e.amount as i128).collect();
+        settled.iter().filter(|e| e.user == ALICE).map(|e| e.amount).collect();
     assert_eq!(alice_paid, vec![pay], "{what}");
-    let gets: i128 = settled.iter().filter(|e| e.user != ALICE).map(|e| e.amount as i128).sum();
+    let gets: i128 = settled.iter().filter(|e| e.user != ALICE).map(|e| e.amount).sum();
 
     let liq = decode_events::<Liquidation>(&logs);
     assert_eq!(liq.len(), 1, "{what}");
@@ -975,9 +975,9 @@ fn credit_past_i64_closes_outside_her_liquidation(m: AtTheBound, how: OrdinaryCl
     };
     let settled = decode_events::<FundingSettled>(&logs);
     let alice_paid: Vec<i128> =
-        settled.iter().filter(|e| e.user == ALICE).map(|e| e.amount as i128).collect();
+        settled.iter().filter(|e| e.user == ALICE).map(|e| e.amount).collect();
     assert_eq!(alice_paid, vec![pay], "{what}");
-    let gets: i128 = settled.iter().filter(|e| e.user != ALICE).map(|e| e.amount as i128).sum();
+    let gets: i128 = settled.iter().filter(|e| e.user != ALICE).map(|e| e.amount).sum();
     let trades: Vec<_> =
         decode_events::<Trade>(&logs).iter().map(|t| (t.maker, t.price, t.quantity)).collect();
     assert_eq!(trades, vec![(maker, price, m.a_max as u64)], "{what}");
@@ -1124,7 +1124,7 @@ fn an_adl_past_u64(m: AtTheBound, fund_if: u64) {
     assert_eq!(adls, vec![(EVE, ALICE, m.a_max as u64, 1)], "{what}");
     let paid = |u: Address| -> Vec<i128> {
         let settled = decode_events::<FundingSettled>(&logs);
-        settled.iter().filter(|e| e.user == u).map(|e| e.amount as i128).collect()
+        settled.iter().filter(|e| e.user == u).map(|e| e.amount).collect()
     };
     let (pay_a, pay_e) = (paid(ALICE), paid(EVE));
     assert_eq!(paid(CAROL), vec![], "{what}: CAROL is passed over");
