@@ -160,7 +160,7 @@ fn c1_a_profit_supported_long_paying_funding_is_swept_at_exactly_the_closed_form
         // One floor over the whole accrued delta is exactly k epochs' charge here.
         assert_eq!(
             calc_funding_payment(QTY, STEP * k as i128, 0, PRICE_DECIMALS).unwrap(),
-            -CHARGE * k
+            i128::from(-CHARGE * k)
         );
     }
     assert_eq!(M + u - CHARGE * (k_star - 1), MM_130, "k* − 1: equity EXACTLY MM");

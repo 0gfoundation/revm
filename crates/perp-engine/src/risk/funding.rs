@@ -192,7 +192,9 @@ pub(crate) fn pending_funding_of(
     let delta = index
         .checked_sub(last_funding_index)
         .ok_or_else(|| perp_overflow("funding: index delta"))?;
-    calc_funding_payment(amount, delta, market.base_decimals, market.price_decimals)
+    let payment = calc_funding_payment(amount, delta, market.base_decimals, market.price_decimals)?;
+    // `calc_funding_payment` is total in `i128` (T2); the settlement still carries an `i64`.
+    i64::try_from(payment).map_err(|_| perp_overflow("math: funding payment"))
 }
 
 /// Pure funding computation: reads funding state, settles the signed funding payment IN MEMORY,

@@ -1608,14 +1608,26 @@ pub fn calc_estimated_settle_price(mark_price: u64, funding_rate: i64) -> u64 {
 /// are both `10^6` (asserted at compile time below), so they cancel exactly, and the payment is
 /// computed without them (owner decision 2026-11-20). Bit-identical on every input the first form
 /// returned `Ok` for — `floor(−a·Δ·10^6 / (D·10^6)) == floor(−a·Δ / D)` — including the Q5 floor
-/// below; the cancellation only removes the overflow of a numerator six decimals wider than the
-/// payment it divides into (from a decimals sum of 14 that came BEFORE the payment passed `i64`:
-/// at 18 a ≈ $170M settlement, at 26 a ≈ $1.70 one). Now, on any market `addMarket` admits
-/// ([`MAX_MARKET_DECIMALS_SUM`] = 18), an `i128` overflow of `amount · index_delta` means
-/// `|payment| ≥ 2^127 / 10^18 ≈ 1.7·10^20`, past `i64` anyway: no settlement is refused that the
-/// `i64` check would not refuse.
-/// `funding_payment_tests::cancelling_the_10e6_pair_is_bit_identical_wherever_the_old_form_was_ok`
+/// below. `funding_payment_tests::cancelling_the_10e6_pair_is_bit_identical_wherever_the_old_form_was_ok`
 /// pins the identity against a copy of the first form.
+///
+/// # TOTAL in `i128` (T2, D5-a): no `i64` limit, no product overflow
+///
+/// The payment is an `i128` and is not narrowed: a payment past `i64` used to be refused ("math:
+/// funding payment exceeds i64"), and with it every settlement of the position — it is now settled
+/// (or, for an ISOLATED silo it cannot land in, the caller decides: `perp_engine::risk::funding`).
+/// When `amount · Δ` (or its negation) overflows `i128`, the payment is computed EXACTLY by
+/// splitting the index delta on the denominator: with `Δ = q·D + r`, `0 ≤ r < D`,
+///
+/// ```text
+/// floor(−a·Δ / D) = −a·q + floor(−a·r / D)          (−a·q is an integer)
+/// ```
+///
+/// and `|a·r| < 2^63 · 10^18 < 2^123` on a listable market ([`MAX_MARKET_DECIMALS_SUM`]). The fast
+/// path (the product fits) is the old computation verbatim, so it is bit-identical wherever the old
+/// form returned `Ok`. What is left to refuse: a decimal field past 38 or a denominator past `i128`
+/// (no listable market has either), and a payment within `2^63` of `i128`'s own range — about
+/// `10^21` epochs of the largest rate away.
 ///
 /// # Rounding: toward −∞, so funding can only BURN dust, never mint it
 ///
@@ -1639,10 +1651,7 @@ pub fn calc_funding_payment(
     index_delta: i128,
     base_decimals: u32,
     price_decimals: u32,
-) -> Result<i64, PerpError> {
-    let numerator = (amount as i128)
-        .checked_mul(index_delta)
-        .ok_or_else(|| perp_overflow("math: funding payment numerator"))?;
+) -> Result<i128, PerpError> {
     let denominator = pow10_i128(price_decimals)?
         .checked_mul(pow10_i128(base_decimals)?)
         .ok_or_else(|| perp_overflow("math: funding payment denominator"))?;
@@ -1650,17 +1659,30 @@ pub fn calc_funding_payment(
     // a negative one would round the other way without failing (`checked_div_euclid` refuses only
     // a zero divisor and `MIN / −1`) — so the sign is checked explicitly. The denominator is a
     // checked product of powers of ten, hence positive: the guard is unreachable, and with it in
-    // place the division cannot fail. The negation overflows only on `amount · Δ == i128::MIN`,
-    // refused as the numerator's overflow (its payment, `2^127 / 10^sum`, is past `i64` on any
-    // listable market).
+    // place no division below can fail.
     if denominator <= 0 {
         return Err(perp_invariant_err("math: funding payment denominator is not positive"));
     }
-    let payment = numerator
-        .checked_neg()
-        .ok_or_else(|| perp_overflow("math: funding payment numerator"))?
+    let a = i128::from(amount);
+    // The fast path — the product and its negation fit: the old computation, bit-identical.
+    if let Some(neg) = a.checked_mul(index_delta).and_then(i128::checked_neg) {
+        return Ok(neg.div_euclid(denominator));
+    }
+    // `a·Δ` past `i128` (or exactly `i128::MIN`): split `Δ = q·D + r`, `0 ≤ r < D`, so
+    // `floor(−a·Δ / D) = −a·q + floor(−a·r / D)` EXACTLY (`−a·q` is an integer). `|a·r| < 2^123`
+    // on a listable market. The result is within `|a| ≤ 2^63` of `−a·q`, so an `Err` here means a
+    // payment within `2^63` of `i128`'s range — never a settlement any market can accrue.
+    let (q, r) = (index_delta.div_euclid(denominator), index_delta.rem_euclid(denominator));
+    let head = a
+        .checked_mul(q)
+        .and_then(i128::checked_neg)
+        .ok_or_else(|| perp_overflow("math: funding payment"))?;
+    let tail = a
+        .checked_mul(r)
+        .and_then(i128::checked_neg)
+        .ok_or_else(|| perp_overflow("math: funding payment"))?
         .div_euclid(denominator);
-    i64::try_from(payment).map_err(|_| perp_overflow("math: funding payment"))
+    head.checked_add(tail).ok_or_else(|| perp_overflow("math: funding payment"))
 }
 
 // `calc_funding_payment` cancels `10^QUOTE_DECIMALS` (numerator) against `FUNDING_RATE_ONE`
@@ -2160,80 +2182,115 @@ mod funding_payment_tests {
         }
     }
 
-    /// The `i64` bound applies to the ROUNDED payment, with the existing error. On
-    /// `(base_decimals 0, price_decimals 1)` the payment is `floor(−amount · Δ / 10)`, so
-    /// `5 · Δ` at `Δ = 2^64` is exactly `∓2^63` and one more unit of `Δ` adds 0.5:
+    /// There is no `i64` bound any more (T2, D5-a): the payment is an `i128`, returned EXACTLY on
+    /// both sides of where `i64` used to refuse it. On `(base_decimals 0, price_decimals 1)` the
+    /// payment is `floor(−amount · Δ / 10)`, so `5 · Δ` at `Δ = 2^64` is exactly `∓2^63` and one more
+    /// unit of `Δ` adds 0.5:
     ///
-    /// * a payer owing exactly `2^63` pays `i64::MIN`; owing `2^63 + 0.5` it would pay
-    ///   `2^63 + 1` — past `i64`, refused (truncation used to round it back inside);
-    /// * a receiver owed `2^63 − 0.5` receives `i64::MAX`; owed `2^63 + 0.5`, refused.
+    /// * a payer owing exactly `2^63` pays `i64::MIN`; owing `2^63 + 0.5` it pays `2^63 + 1` (was
+    ///   "math: funding payment exceeds i64");
+    /// * a receiver owed `2^63 − 0.5` receives `i64::MAX`; owed `2^63 + 0.5`, `2^63` (was refused).
     #[test]
-    fn the_i64_edge_is_judged_on_the_rounded_payment() {
+    fn a_payment_past_i64_is_returned_exactly() {
         const TWO_64: i128 = 1 << 64;
-        assert_eq!(calc_funding_payment(5, TWO_64, 0, 1).unwrap(), i64::MIN);
-        const PAST_I64: &str = "arithmetic overflow (math: funding payment)";
-        let err = calc_funding_payment(5, TWO_64 + 1, 0, 1).unwrap_err();
-        assert!(err.is_overflow() && err.to_string() == PAST_I64, "{err}");
-        assert!(!err.to_string().contains("[INVARIANT]"), "a user-range fault, not a bug: {err}");
-        assert_eq!(calc_funding_payment(-5, TWO_64 - 1, 0, 1).unwrap(), i64::MAX);
-        let err = calc_funding_payment(-5, TWO_64 + 1, 0, 1).unwrap_err();
-        assert!(err.is_overflow() && err.to_string() == PAST_I64, "{err}");
+        assert_eq!(calc_funding_payment(5, TWO_64, 0, 1).unwrap(), i128::from(i64::MIN));
+        assert_eq!(calc_funding_payment(5, TWO_64 + 1, 0, 1).unwrap(), i128::from(i64::MIN) - 1);
+        assert_eq!(calc_funding_payment(-5, TWO_64 - 1, 0, 1).unwrap(), i128::from(i64::MAX));
+        assert_eq!(calc_funding_payment(-5, TWO_64 + 1, 0, 1).unwrap(), i128::from(i64::MAX) + 1);
+        // The spec's pins (T2 E6), including the split path (the product past `i128`).
+        let e20_7: i128 = 100_000_000_000_000_000_007;
+        assert_eq!(
+            calc_funding_payment(i64::MAX, e20_7, 9, 9).unwrap(),
+            -922_337_203_685_477_580_765
+        );
+        assert!((i128::from(i64::MAX)).checked_mul(e20_7).is_none(), "the split path");
+        assert_eq!(
+            calc_funding_payment(i64::MAX, -e20_7, 9, 9).unwrap(),
+            922_337_203_685_477_580_764
+        );
+        assert_eq!(
+            calc_funding_payment(i64::MIN, e20_7, 9, 9).unwrap(),
+            922_337_203_685_477_580_864
+        );
+        assert_eq!(calc_funding_payment(10, 100_000_000_000_000_000_000, 0, 2).unwrap(), -10i128.pow(19));
+        assert_eq!(
+            calc_funding_payment(2, -(1 << 126) + 1, 3, 2).unwrap(),
+            1_701_411_834_604_692_317_316_873_037_158_841
+        );
     }
 
-    /// The overflow refusals name their site (`perp_overflow`, T2) and stay clean rejects.
+    /// The overflow refusals left name their site (`perp_overflow`, T2) and stay clean rejects.
     #[test]
     fn overflow_is_still_a_perp_err() {
+        // A payment past `i128` itself: the split's own refusal.
         let err = calc_funding_payment(i64::MAX, i128::MAX, 0, 0).unwrap_err();
-        assert_eq!(err, perp_overflow("math: funding payment numerator"));
+        assert_eq!(err, perp_overflow("math: funding payment"));
         let err = calc_funding_payment(i64::MIN, i128::MAX, 0, 0).unwrap_err();
-        assert_eq!(err, perp_overflow("math: funding payment numerator"));
+        assert_eq!(err, perp_overflow("math: funding payment"));
         let err = calc_funding_payment(1, 1, 20, 20).unwrap_err();
         assert_eq!(err, perp_overflow("math: funding payment denominator"));
         for err in [
             calc_funding_payment(i64::MAX, i128::MAX, 0, 0).unwrap_err(),
             calc_funding_payment(1, 1, 20, 20).unwrap_err(),
-            calc_funding_payment(5, (1 << 64) + 1, 0, 1).unwrap_err(),
+            calc_funding_payment(1, 1, 0, 39).unwrap_err(),
         ] {
             assert!(err.is_overflow(), "{err}");
             assert!(!err.to_string().contains("[INVARIANT]"), "{err}");
         }
     }
 
-    /// Which refusal each overflow reports, in the function's order — pinned here because the
-    /// harness mirror (perpdex-perf `margin_math.calcFundingPayment`) copies it and its test claims
-    /// every string as perp-core's own (review 2026-11-21):
+    /// Which refusal each overflow reports, in the function's order (T2) — pinned here because the
+    /// harness mirror (perpdex-perf `margin_math.calcFundingPayment`) copies it:
     ///
-    /// * the product `amount · Δ` first: past `i128` on either side it is the numerator's, even
-    ///   with a field past 38 (`decimal exponent overflow` otherwise) or a denominator past `i128`;
-    /// * then the fields (38 is the last `10^n` that fits `i128`), then the denominator;
-    /// * then the negation, reachable only since the `10^6` pair was cancelled (a product of
-    ///   exactly `i128::MIN`, `2 · −2^126`, was never a multiple of `10^6`): the numerator's — and
-    ///   the denominator's when both apply, the denominator being checked first.
+    /// * the FIELDS first (38 is the last `10^n` that fits `i128`: `math: decimal exponent`), then
+    ///   the denominator — both before the product is even formed;
+    /// * the product `amount · Δ` is no refusal any more: past `i128` (or exactly `i128::MIN`, whose
+    ///   negation does not fit) the split computes the payment exactly;
+    /// * the only refusal of the split is a payment within `2^63` of `i128`'s range (`math: funding
+    ///   payment`).
+    ///
+    /// Before T2 the product came first (`numerator overflow` even with a field past 38), and
+    /// `(−2^62, 2^66)`, `(2, −2^126)` and `(−2, 2^126)` at `(3, 2)` were refused: they are `Ok` now.
     #[test]
     fn the_overflow_refusals_in_order() {
-        let says = |r: Result<i64, PerpError>, site: &str| {
+        let says = |r: Result<i128, PerpError>, site: &str| {
             let err = r.unwrap_err();
             assert!(err.is_overflow(), "{site}: {err}");
             assert_eq!(err, perp_overflow(site), "{site}");
         };
-        const NUM: &str = "math: funding payment numerator";
+        const EXP: &str = "math: decimal exponent";
         const DEN: &str = "math: funding payment denominator";
-        // The product, before the fields and the denominator.
-        says(calc_funding_payment(i64::MAX, i128::MAX, 0, 39), NUM);
-        says(calc_funding_payment(1 << 62, 1 << 66, 0, 39), NUM);
-        says(calc_funding_payment(1 << 62, 1 << 66, 20, 20), NUM);
-        // Its negative side: `−2^62 · 2^66 = −2^128`.
-        says(calc_funding_payment(-(1 << 62), 1 << 66, 3, 2), NUM);
-        // The fields: 38 fits, 39 does not.
+        // A field past 38, whatever the product: the field's refusal, first.
+        says(calc_funding_payment(i64::MAX, i128::MAX, 0, 39), EXP);
+        says(calc_funding_payment(1 << 62, 1 << 66, 0, 39), EXP);
+        says(calc_funding_payment(1, 1, 0, 39), EXP);
+        // 38 fits.
         assert_eq!(calc_funding_payment(1, 1, 0, 38).unwrap(), -1);
         assert_eq!(calc_funding_payment(1, 1, 38, 0).unwrap(), -1);
-        says(calc_funding_payment(1, 1, 0, 39), "math: decimal exponent");
-        // The negation of `i128::MIN`: after the denominator, as the numerator's.
+        // Then the denominator (`10^40`), still before the product.
+        says(calc_funding_payment(1 << 62, 1 << 66, 20, 20), DEN);
         says(calc_funding_payment(2, -(1 << 126), 20, 20), DEN);
-        says(calc_funding_payment(2, -(1 << 126), 3, 2), NUM);
-        says(calc_funding_payment(-2, 1 << 126, 3, 2), NUM);
-        // One unit inside it, the payment's own refusal: `2^127 − 2` over `10^5` is past `i64`.
-        says(calc_funding_payment(2, -(1 << 126) + 1, 3, 2), "math: funding payment");
+        // The product past `i128`: exact, through the split. `−(−2^62 · 2^66) = 2^128`.
+        assert_eq!(
+            calc_funding_payment(-(1 << 62), 1 << 66, 3, 2).unwrap(),
+            3_402_823_669_209_384_634_633_746_074_317_682
+        );
+        // A product of exactly `i128::MIN` (its negation does not fit): exact too.
+        for (a, d) in [(2, -(1i128 << 126)), (-2, 1 << 126)] {
+            assert_eq!(
+                calc_funding_payment(a, d, 3, 2).unwrap(),
+                1_701_411_834_604_692_317_316_873_037_158_841,
+                "({a}, {d})"
+            );
+        }
+        // One unit inside it, the fast path: `2^127 − 2` over `10^5`.
+        assert_eq!(
+            calc_funding_payment(2, -(1 << 126) + 1, 3, 2).unwrap(),
+            1_701_411_834_604_692_317_316_873_037_158_841
+        );
+        // A payment past `i128`: the split's refusal.
+        says(calc_funding_payment(i64::MAX, i128::MAX, 0, 0), "math: funding payment");
+        says(calc_funding_payment(i64::MIN, i128::MIN, 0, 0), "math: funding payment");
     }
 
     /// Deterministic xorshift (no rng dependency in this crate).
@@ -2257,14 +2314,14 @@ mod funding_payment_tests {
     /// * `payment(a) + payment(−a) ∈ {0, −1}` — `0` exactly when the payment is exact;
     /// * against the old rule (truncation toward 0): equal for a receiver or an exact payment,
     ///   one unit more for a non-exact payer — and never less;
-    /// * `Ok` exactly when the floor fits `i64`.
+    /// * always `Ok`, past `i64` included (T2: the payment is `i128`).
     ///
     /// Inequalities are checked multiplied through by `den > 0`, in `i128`; magnitudes are
     /// drawn on a log scale so small, sub-unit and `i64`-edge payments all occur.
     #[test]
     fn property_the_payment_is_the_floor_of_the_exact_value() {
         let mut s = 0x9E37_79B9_7F4A_7C15u64;
-        let (mut exact_seen, mut payer_rounded, mut receiver_rounded, mut refused) = (0, 0, 0, 0);
+        let (mut exact_seen, mut payer_rounded, mut receiver_rounded, mut past_i64) = (0, 0, 0, 0u32);
         for _ in 0..200_000 {
             let bd = (next(&mut s) % 9) as u32;
             let pd = (next(&mut s) % 9) as u32;
@@ -2282,47 +2339,36 @@ mod funding_payment_tests {
             let is_exact = neg_num % den == 0;
             let floor = if !is_exact && neg_num < 0 { trunc - 1 } else { trunc };
 
-            let got = calc_funding_payment(a, d, bd, pd);
-            match i64::try_from(floor) {
-                Ok(f) => {
-                    let p = got.unwrap_or_else(|e| panic!("({a}, {d}, {bd}, {pd}): {e}"));
-                    assert_eq!(p, f, "({a}, {d}, {bd}, {pd})");
-                    let p = p as i128;
-                    assert!(p * den <= neg_num, "payment above exact: ({a}, {d}, {bd}, {pd})");
-                    assert!(neg_num - p * den < den, "off by ≥ 1: ({a}, {d}, {bd}, {pd})");
-                    // Old rule: truncation toward 0.
-                    if is_exact {
-                        exact_seen += 1;
-                        assert_eq!(p, trunc);
-                    } else if neg_num < 0 {
-                        payer_rounded += 1;
-                        assert_eq!(p, trunc - 1, "a non-exact payer pays one unit more");
-                    } else {
-                        receiver_rounded += 1;
-                        assert_eq!(p, trunc, "a receiver is unchanged");
-                    }
-                    // The mirror can only be refused at `p == i64::MIN` exactly (its `2^63`
-                    // does not fit), so it is skipped there.
-                    if let Ok(m) = calc_funding_payment(-a, d, bd, pd) {
-                        assert_eq!(
-                            p + m as i128,
-                            if is_exact { 0 } else { -1 },
-                            "payment(a) + payment(−a): ({a}, {d}, {bd}, {pd})"
-                        );
-                    }
-                }
-                Err(_) => {
-                    refused += 1;
-                    let e = got.expect_err("a floor past i64 must be refused");
-                    assert_eq!(e, perp_overflow("math: funding payment"));
-                }
+            let p = calc_funding_payment(a, d, bd, pd)
+                .unwrap_or_else(|e| panic!("({a}, {d}, {bd}, {pd}): {e}"));
+            assert_eq!(p, floor, "({a}, {d}, {bd}, {pd})");
+            assert!(p * den <= neg_num, "payment above exact: ({a}, {d}, {bd}, {pd})");
+            assert!(neg_num - p * den < den, "off by ≥ 1: ({a}, {d}, {bd}, {pd})");
+            // Old rule: truncation toward 0.
+            if is_exact {
+                exact_seen += 1;
+                assert_eq!(p, trunc);
+            } else if neg_num < 0 {
+                payer_rounded += 1;
+                assert_eq!(p, trunc - 1, "a non-exact payer pays one unit more");
+            } else {
+                receiver_rounded += 1;
+                assert_eq!(p, trunc, "a receiver is unchanged");
             }
+            // Past `i64`: returned (T2), where the `i64` form refused.
+            past_i64 += i64::try_from(p).is_err() as u32;
+            let m = calc_funding_payment(-a, d, bd, pd).unwrap();
+            assert_eq!(
+                p + m,
+                if is_exact { 0 } else { -1 },
+                "payment(a) + payment(−a): ({a}, {d}, {bd}, {pd})"
+            );
         }
         // The sweep really exercised every branch.
         assert!(exact_seen > 1_000, "exact: {exact_seen}");
         assert!(payer_rounded > 10_000, "payer: {payer_rounded}");
         assert!(receiver_rounded > 10_000, "receiver: {receiver_rounded}");
-        assert!(refused > 100, "refused: {refused}");
+        assert!(past_i64 > 100, "past i64: {past_i64}");
     }
 
     /// The formula before the `10^6` pair was cancelled (owner decision 2026-11-20), verbatim: the
@@ -2351,28 +2397,36 @@ mod funding_payment_tests {
         i64::try_from(payment).map_err(|_| perp_err("math: funding payment exceeds i64"))
     }
 
-    /// `floor(−amount · Δ / 10^sum)` from the MAGNITUDE `|amount| · |Δ|` in `u128` (`None` past
-    /// it, or past `i128`): a third, independent derivation, for the inputs where the old form
-    /// overflowed.
+    /// `floor(−amount · Δ / 10^sum)` from the MAGNITUDE `|amount| · |Δ|` in `U256` (exact for every
+    /// input: `< 2^190`), `None` when the floor is past `i128`: a third, independent derivation.
     fn wide_floor(amount: i64, delta: i128, sum: u32) -> Option<i128> {
-        let m = (amount.unsigned_abs() as u128).checked_mul(delta.unsigned_abs())?;
-        let d = 10u128.pow(sum);
-        let negative = (amount < 0) != (delta < 0) && m != 0;
+        use primitives::U256;
+        let m = U256::from(amount.unsigned_abs()) * U256::from(delta.unsigned_abs());
+        let d = U256::from(10u8).pow(U256::from(sum));
+        let negative = (amount < 0) != (delta < 0) && !m.is_zero();
         // −amount·Δ is ≤ 0 when amount·Δ ≥ 0: floor(−m / d) = −ceil(m / d).
         if negative {
-            i128::try_from(m / d).ok()
+            i128::try_from(u128::try_from(m / d).ok()?).ok()
         } else {
-            i128::try_from(m.div_ceil(d)).ok()?.checked_neg()
+            let c = u128::try_from(m.div_ceil(d)).ok()?;
+            if c == 1u128 << 127 {
+                Some(i128::MIN)
+            } else {
+                i128::try_from(c).ok()?.checked_neg()
+            }
         }
     }
 
-    /// Cancelling the `10^6` pair changes no result the old form produced. Over every split of
-    /// every decimals sum `0..=32` (the listable `0..=18` and the old `19..=32`) and a grid of
-    /// amounts and index moves — both signs, every magnitude from 0 to the type's edge, fixed and
-    /// xorshift-drawn — wherever the old form returned `Ok` the new one returns the SAME value.
-    /// Where the old one overflowed its numerator and the new one does not, the new value is the
-    /// floor the wide `u128` reference derives. And at a listable sum, a refusal by the new form is
-    /// never its numerator's alone: the exact payment is past `i64`.
+    /// Cancelling the `10^6` pair changes no result the old form produced, and the `i128` form (T2)
+    /// returns the exact floor wherever the old one refused. Over every split of every decimals sum
+    /// `0..=32` (the listable `0..=18` and the old `19..=32`) and a grid of amounts and index moves —
+    /// both signs, every magnitude from 0 to the type's edge, fixed and xorshift-drawn:
+    ///
+    /// * wherever the old form returned `Ok` the new one returns the SAME value;
+    /// * wherever the old one refused — its numerator, or a payment past `i64` — and the new one
+    ///   does not, the new value is the floor the `U256` reference derives;
+    /// * at a listable sum the new form refuses ONLY a payment past `i128` or within `2^63` of it
+    ///   (the split's own bound), with "math: funding payment" — never a product overflow.
     #[test]
     fn cancelling_the_10e6_pair_is_bit_identical_wherever_the_old_form_was_ok() {
         let mut amounts: Vec<i64> = vec![0, i64::MIN, i64::MIN + 1, i64::MAX, i64::MAX - 1];
@@ -2397,8 +2451,10 @@ mod funding_payment_tests {
             let d = (((hi << 64) | lo) >> (127 - bits)) as i128;
             deltas.push(if next(&mut s) & 1 == 0 { d } else { -d });
         }
+        // The split's bound: a payment within `2^63` of `i128`'s range may be refused.
+        let near_edge = |w: Option<i128>| w.is_none_or(|w| w.unsigned_abs() > (i128::MAX as u128) - (1 << 63));
         let (mut same, mut same_past_18) = (0u64, 0u64);
-        let (mut window, mut refused_past_i64) = (0u64, 0u64);
+        let (mut window, mut past_i64, mut refused) = (0u64, 0u64, 0u64);
         for sum in 0..=32u32 {
             // The formula sees `10^pd · 10^bd` only: the full grid on one split, a sample on the
             // others.
@@ -2412,43 +2468,33 @@ mod funding_payment_tests {
                         let new = calc_funding_payment(a, d, bd, pd);
                         match old_calc_funding_payment(a, d, bd, pd) {
                             Ok(old) => {
-                                assert_eq!(new.as_ref().ok(), Some(&old), "({a}, {d}, {bd}, {pd})");
+                                assert_eq!(
+                                    new.as_ref().ok(),
+                                    Some(&i128::from(old)),
+                                    "({a}, {d}, {bd}, {pd})"
+                                );
                                 same += 1;
                                 same_past_18 += (sum > MAX_MARKET_DECIMALS_SUM) as u64;
                             }
                             Err(old) => {
-                                let old = old.to_string();
                                 if let Ok(p) = new {
-                                    // Only the old form's own overflows can have hidden a value.
-                                    let hidden = old.contains("numerator overflow")
-                                        || old.contains("denominator overflow");
-                                    assert!(hidden, "({a}, {d}, {bd}, {pd}): old {old}, new {p}");
-                                    if let Some(w) = wide_floor(a, d, sum) {
-                                        assert_eq!(p as i128, w, "({a}, {d}, {bd}, {pd})");
+                                    assert_eq!(Some(p), wide_floor(a, d, sum), "({a}, {d}, {bd}, {pd}): old {old}");
+                                    if sum <= MAX_MARKET_DECIMALS_SUM {
+                                        window += 1;
+                                        past_i64 += i64::try_from(p).is_err() as u64;
                                     }
-                                    window += (sum <= MAX_MARKET_DECIMALS_SUM) as u64;
                                 }
                             }
                         }
                         if sum <= MAX_MARKET_DECIMALS_SUM {
-                            if let Err(e) = calc_funding_payment(a, d, bd, pd) {
-                                // Past i64 either way: an i128 overflow of `a · Δ` (or of its
-                                // negation) is |a · Δ| ≥ 2^127, ≥ 1.7·10^20 µUSDC after `10^sum`
-                                // — or the payment itself, which the reference confirms when it
-                                // fits.
-                                let e = e.to_string();
-                                let product = (a as i128).checked_mul(d);
-                                let overflowed = product.and_then(i128::checked_neg).is_none();
-                                let past_i64 = wide_floor(a, d, sum)
-                                    .is_none_or(|w| i64::try_from(w).is_err());
-                                assert!(
-                                    (e == "arithmetic overflow (math: funding payment numerator)"
-                                        && overflowed)
-                                        || (e == "arithmetic overflow (math: funding payment)"
-                                            && past_i64),
-                                    "({a}, {d}, {bd}, {pd}): {e}"
-                                );
-                                refused_past_i64 += 1;
+                            let w = wide_floor(a, d, sum);
+                            match calc_funding_payment(a, d, bd, pd) {
+                                Ok(p) => assert_eq!(Some(p), w, "({a}, {d}, {bd}, {pd})"),
+                                Err(e) => {
+                                    assert_eq!(e, perp_overflow("math: funding payment"), "({a}, {d}, {bd}, {pd})");
+                                    assert!(near_edge(w), "({a}, {d}, {bd}, {pd}): refused {w:?}");
+                                    refused += 1;
+                                }
                             }
                         }
                     }
@@ -2456,10 +2502,12 @@ mod funding_payment_tests {
             }
         }
         // Non-vacuous: millions of equal results, half a million at sums only the old bound listed;
-        // the window the cancellation opens is real at a listable sum; refusals occur.
+        // the window the `i128` form opens is real at a listable sum, past `i64` included; refusals
+        // (payments past `i128`) still occur.
         assert!(same > 1_000_000 && same_past_18 > 500_000, "{same} / {same_past_18}");
         assert!(window > 10_000, "window: {window}");
-        assert!(refused_past_i64 > 10_000, "refused: {refused_past_i64}");
+        assert!(past_i64 > 10_000, "past i64: {past_i64}");
+        assert!(refused > 1_000, "refused: {refused}");
     }
 }
 
