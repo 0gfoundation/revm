@@ -193,3 +193,29 @@ fn a_maker_refused_at_its_last_fallible_step_leaves_position_and_wallet_unchange
     assert_eq!((p.total_buy_qty, p.total_buy_notional), (0, 0), "the cancel released the entry");
     assert_eq!(position(&mut ctx, ALICE).amount, 0, "ALICE's IOC found no other liquidity");
 }
+
+/// **H11a: the flush's side-aggregate resync fails as an `[INVARIANT]`, never as an arithmetic
+/// refusal.** It runs after earlier users' saves, and on consistent state it cannot overflow: each
+/// list is a subset of one whose sums fit `u64` when its orders rested. The vehicle is a corrupt
+/// one — a sell entry planted with a frozen basis of `u64::MAX` beside MAKER's real buy. The walk
+/// fills the buy without reading the sell list; the flush's resync of it then fails, and the
+/// error names the corruption for what it is (it used to read "arithmetic overflow (math:
+/// value)").
+#[test]
+fn the_flush_resync_of_a_corrupt_list_is_an_invariant() {
+    let mut ctx = make_ctx();
+    market(&mut ctx, 0, 1_000_000_000, S4_PRICE);
+    seed_position_account(&mut ctx, MAKER, 0, 0, 0, 3, 1_000_000_000_000_000);
+    seed_position_account(&mut ctx, ALICE, 0, 0, 0, 3, 1_000_000_000_000_000);
+    place(&mut ctx, MAKER, Side::Buy, S4_PRICE, 10, TimeInForce::Gtc).unwrap();
+    let mut planted = storage::load_buy_orders(&mut ctx, MAKER, MARKET_ID).unwrap()[0];
+    planted.order_id = [0xee; 32];
+    planted.assuming_price = u64::MAX;
+    planted.amount = 1_000_000_000;
+    storage::save_sell_orders(&mut ctx, MAKER, MARKET_ID, &[planted].into()).unwrap();
+
+    let err = place(&mut ctx, ALICE, Side::Sell, S4_PRICE, 10, TimeInForce::Ioc).unwrap_err();
+    let PerpError::Reject(msg) = &err else { panic!("{err:?}") };
+    assert!(msg.starts_with("[INVARIANT] match flush: side aggregate resync for "), "{msg}");
+    assert!(!err.is_overflow(), "{msg}");
+}

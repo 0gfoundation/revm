@@ -1687,8 +1687,17 @@ impl MatchRegistry {
             // The match may have filled/cancelled maker & taker orders — resync the per-side
             // aggregates from the authoritative working-copy lists (recompute, not incremental:
             // the match path is rare and already re-serialises the whole list here).
-            let (tbq, tbn) = crate::math::sum_side_totals(w.buy_entries.iter().copied(), bd, pd)?;
-            let (tsq, tsn) = crate::math::sum_side_totals(w.sell_entries.iter().copied(), bd, pd)?;
+            //
+            // Post-write (earlier users are already saved), so a failure is an `[INVARIANT]`, never
+            // an arithmetic refusal (T2, H11a): each list is a subset of one whose sums PHASE 1 /
+            // placement checked to fit `u64`, so the resync cannot overflow on consistent state.
+            let resync = |e: PerpError| {
+                perp_invariant_err(format!("match flush: side aggregate resync for {user}: {e}"))
+            };
+            let (tbq, tbn) = crate::math::sum_side_totals(w.buy_entries.iter().copied(), bd, pd)
+                .map_err(resync)?;
+            let (tsq, tsn) = crate::math::sum_side_totals(w.sell_entries.iter().copied(), bd, pd)
+                .map_err(resync)?;
             // ...and the walk maintains them INCREMENTALLY as it goes, because the gates it
             // evaluates mid-match (and `release_open_order_margin_core`, which subtracts from them) read
             // them. Belt-and-braces: the two must agree, or a gate was decided on a stale `Bid`.
