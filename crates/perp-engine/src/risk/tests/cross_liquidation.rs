@@ -430,7 +430,7 @@ fn a_partial_cross_liquidation_stops_once_the_account_is_back_at_maintenance() {
         (ended[0].user, ended[0].marketId, ended[0].crossMarginBalance),
         (ALICE, M1, i128::from(usd(100)))
     );
-    assert_eq!(ended[0].totalCrossMaintMargin, usd(80) as u64);
+    assert_eq!(ended[0].totalCrossMaintMargin, usd(80) as u128);
     assert!(!flagged(&mut ctx, ALICE));
     let f = fold(&mut ctx, ALICE);
     assert!(!f.below_cross_maintenance() && f.has_cross, "healthy, still holding the rest");
@@ -1332,7 +1332,7 @@ fn liquidate_refuses_an_account_exactly_at_cross_maintenance() {
     let started = evs::<CrossLiquidationStarted>(&logs);
     assert_eq!(
         (started.len(), started[0].crossMarginBalance, started[0].totalCrossMaintMargin),
-        (1, i128::from(mm - 1), u64::try_from(mm).unwrap())
+        (1, i128::from(mm - 1), u128::try_from(mm).unwrap())
     );
 }
 

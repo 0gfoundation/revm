@@ -81,9 +81,9 @@
 //! stored cross legs — cross P4), skips what it cannot evaluate (a leg naming a market that does
 //! not exist, a leg whose arithmetic faulted, a mark of 0), clamps instead of failing (the
 //! bankruptcy price, the band, the fee), and carries the episode events' `crossMarginBalance`
-//! exactly (`int128`, like the `i128` wallet it is derived from) while saturating their
-//! `totalCrossMaintMargin` (a sum of at most 16 legs' maintenance margins, at the `uint64` bound).
-//! The only `Err` left is the storage layer's.
+//! (`int128`, like the `i128` wallet it is derived from) and `totalCrossMaintMargin` (`uint128`,
+//! T2 — a sum of at most 16 legs' maintenance margins; it used to saturate at the `uint64` bound)
+//! exactly. The only `Err` left is the storage layer's.
 
 use alloy_primitives::IntoLogData;
 use primitives::{Address, Log};
@@ -239,7 +239,7 @@ pub(crate) fn liquidate_cross_account<H: PerpHost>(
                 user,
                 triggerMarketId: start_market,
                 crossMarginBalance: health.e,
-                totalCrossMaintMargin: saturate_u64(health.cross_mm),
+                totalCrossMaintMargin: total_cross_mm_word(health.cross_mm),
             }
             .to_log_data(),
         });
@@ -761,7 +761,7 @@ fn end_episode<H: PerpHost>(
             user,
             marketId: market_id,
             crossMarginBalance: e,
-            totalCrossMaintMargin: saturate_u64(cross_mm),
+            totalCrossMaintMargin: total_cross_mm_word(cross_mm),
         }
         .to_log_data(),
     });
@@ -831,6 +831,45 @@ fn is_crossed(pos: &PerpPosition) -> bool {
     crate::margin::margin_type::effective_margin_type(pos) == MarginType::Crossed
 }
 
-fn saturate_u64(v: i128) -> u64 {
-    v.clamp(0, u64::MAX as i128) as u64
+/// `Σ_C MM` as the episode events carry it: EXACT, `uint128` (T2). It is a sum of non-negative
+/// maintenance margins, so it is never negative and fits `u128`; it used to be SATURATED at the
+/// `uint64` bound (`saturate_u64`, deleted), a display clamp that published a number which still
+/// read as the account's requirement and silently was not.
+fn total_cross_mm_word(cross_mm: i128) -> u128 {
+    debug_assert!(cross_mm >= 0, "Σ_C MM is a sum of non-negative terms: {cross_mm}");
+    u128::try_from(cross_mm).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod episode_event_tests {
+    use super::*;
+    use crate::host::InMemoryHost;
+    use alloy_sol_types::SolEvent;
+
+    /// T2 E14: `CrossLiquidationEnded.totalCrossMaintMargin` carries `Σ_C MM` EXACTLY past `u64`
+    /// (it used to saturate at `u64::MAX`). Both episode events moved to `uint128`, so their topic0s
+    /// moved: pinned here, as the harness decodes them.
+    #[test]
+    fn the_episode_events_report_sum_mm_exactly_past_u64() {
+        let mut h = InMemoryHost::new(1);
+        let user = Address::repeat_byte(0x11);
+        let mm = i128::from(u64::MAX) + 5;
+        end_episode(&mut h, user, 7, -3, mm).unwrap();
+        let log = h.logs.last().expect("the event");
+        let ev = IPerpDex::CrossLiquidationEnded::decode_raw_log(log.data.topics(), &log.data.data)
+            .unwrap();
+        assert_eq!(
+            (ev.user, ev.marketId, ev.crossMarginBalance, ev.totalCrossMaintMargin),
+            (user, 7, -3, u128::from(u64::MAX) + 5)
+        );
+        assert_eq!(total_cross_mm_word(0), 0);
+        assert_eq!(
+            format!("{}", IPerpDex::CrossLiquidationStarted::SIGNATURE_HASH),
+            "0x7a6d6fc6043650e79e1cd8277572401323a7ccd963df32d84dd05aae09e45dee"
+        );
+        assert_eq!(
+            format!("{}", IPerpDex::CrossLiquidationEnded::SIGNATURE_HASH),
+            "0x372e816c8223268f1189d03ef2b9538ee484dd769668671eb210e6f08febe9b6"
+        );
+    }
 }

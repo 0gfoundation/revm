@@ -430,7 +430,7 @@ fn run_cross_golden_scenario_inner() -> (B256, CrossSnapshot) {
         (ended[0].user, ended[0].marketId, ended[0].crossMarginBalance),
         (ALICE, M1, 95_900_000)
     );
-    assert_eq!(ended[0].totalCrossMaintMargin, 70 * USD);
+    assert_eq!(ended[0].totalCrossMaintMargin, u128::from(70 * USD));
     assert!(!flagged(ctx, ALICE));
     assert_eq!(view(ctx, &getPositionCall { user: ALICE, marketId: M1 }).amount, 6);
 

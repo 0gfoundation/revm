@@ -3050,12 +3050,17 @@ sol! {
         // ended it. Between the two, every closed market emits its own `Liquidation` (marginType 0).
         // An episode may span several transactions (a per-tick step budget); a `Started` with no
         // `Ended` yet means the account is still flagged. `crossMarginBalance` is exact (`int128`:
-        // it is derived from the `i128` wallet); `totalCrossMaintMargin`, a sum of at most 16 legs'
-        // maintenance margins that never involves the wallet, saturates at the uint64 bound.
+        // it is derived from the `i128` wallet); so is `totalCrossMaintMargin` (`uint128`), a sum
+        // of at most 16 legs' maintenance margins.
         // ⚠️ ABI CHANGE (cross P3): both events are NEW (two new topic0s).
         // ⚠️ ABI CHANGE (overflow → tx fails, never halt; T1): `crossMarginBalance` is `int128`
         // (was `int64`, saturated at its bounds), so BOTH topic0s moved again. The data word is
         // the same 32 bytes for every value that fits `int64`.
+        // ⚠️ ABI CHANGE (T2): `totalCrossMaintMargin` is `uint128`, exact (was `uint64`,
+        // saturated at its bound), so BOTH topic0s moved again:
+        //   CrossLiquidationStarted 0x1bbb9c68… → 0x7a6d6fc6043650e79e1cd8277572401323a7ccd963df32d84dd05aae09e45dee
+        //   CrossLiquidationEnded   0x17ab699f… → 0x372e816c8223268f1189d03ef2b9538ee484dd769668671eb210e6f08febe9b6
+        // The data word is the same 32 bytes for every value that fits `uint64`.
         //
         // An episode's close of one market is an `OrderPlaced` of the liquidated user with
         // `orderType` 0 (LIMIT), `tif` 1 (IOC) and `price` = its MM-share bankruptcy price clamped
@@ -3063,8 +3068,8 @@ sol! {
         // by its `Trade`s, then any `Adl` rows for the rest; an ISOLATED liquidation's close stays
         // `orderType` 1 (MARKET) with `price` 0. Either way the order never rests and leaves no
         // record (`getOrder` does not find it).
-        event CrossLiquidationStarted(address indexed user, uint64 indexed triggerMarketId, int128 crossMarginBalance, uint64 totalCrossMaintMargin);
-        event CrossLiquidationEnded(address indexed user, uint64 indexed marketId, int128 crossMarginBalance, uint64 totalCrossMaintMargin);
+        event CrossLiquidationStarted(address indexed user, uint64 indexed triggerMarketId, int128 crossMarginBalance, uint128 totalCrossMaintMargin);
+        event CrossLiquidationEnded(address indexed user, uint64 indexed marketId, int128 crossMarginBalance, uint128 totalCrossMaintMargin);
 
         /// An engine fault (a bug or an arithmetic overflow, never a market refusal) made a SYSTEM
         /// loop skip one item; every write of that item was rolled back. Never emitted in normal
