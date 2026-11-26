@@ -3319,22 +3319,24 @@ sol! {
         //   cross row's `iw` is always 0. Do not apply `amount` to `P[].iw` for a cross position.
         // There is no insurance-fund leg in either case, EXCEPT for an ISOLATED position whose silo
         // the payment would take outside [−(2^63 − 1), 2^63 − 1] (T2), settled by a LIQUIDATION call
-        // (`liquidate()`, the liquidation sweep) or by a TAKER order whose fills take the position
-        // to 0 (a user close, `closePosition`, a reduce-only fill to zero, a fired stop that closes
-        // fully — the owner's way out, quarantined or not):
+        // (`liquidate()`, the liquidation sweep) or by a TAKER order whose fills reduce the
+        // position without flipping it (a user close, a `closePosition` tranche, a reduce-only
+        // order, a fired stop — the owner's way out, quarantined or not, in as many steps as
+        // `maxQuantity` and the book require):
         // * below −(2^63 − 1): the silo lands at −(2^63 − 1), and the excess is bad debt, absorbed
         //   in the `InsuranceFundChanged` (delta < 0) / `InsuranceFundDepleted` rows emitted
         //   BETWEEN this event and its `AccountBalanceChanged(FUNDING_FEE)` header (the position is
-        //   bankrupt at every price; its close books the rest of the shortfall as usual, and the two
-        //   sum to the unfloored silo's shortfall when it closes before further funding);
+        //   bankrupt at every price; its closes book the rest of the shortfall as usual, and the
+        //   two sum to the unfloored silo's shortfall when it closes before further funding);
         // * above 2^63 − 1: the silo lands at 2^63 − 1, and the excess is credited to the cross
         //   wallet that header shows (it becomes free collateral);
         // so `iw_after = clamp(iw_before + amount, −(2^63 − 1), 2^63 − 1)` there.
         // `removePositionMargin` needs only the silo it LEAVES to fit: its funding group then has
-        // no `PositionChanged` (see there). On every other path an ISOLATED settle that would leave
-        // that range reverts the call — or, settled in passing on another user's call, the holder
-        // is passed over (a maker cancelled `MakerInsolvent`, an ADL winner skipped); a CROSSED one
-        // always lands (the cross wallet is int128).
+        // no `PositionChanged` (see there). On every other path (an order whose fills open,
+        // increase or flip the position) an ISOLATED settle that would leave that range reverts
+        // the call — or, settled in passing on another user's call, the holder is
+        // passed over (a maker cancelled `MakerInsolvent`, even one whose fill would reduce it; an
+        // ADL winner skipped); a CROSSED one always lands (the cross wallet is int128).
         //
         // ⚠️ ABI CHANGE (overflow → tx fails, never halt; T2): `amount` is `int128` (was `int64`),
         // so the TOPIC0 MOVED (0x1df83c4e… → 0xddf9cb42…); the data word is identical for every
@@ -3354,8 +3356,8 @@ sol! {
         // An absorption of more than 2^63 (the bad debt of an ISOLATED close whose credit is past
         // int64) is published as TWO rows, `delta = type(int64).min` and then the rest, each with
         // the balance after it — sum the deltas, never assume one row per absorption.
-        // T2: a LIQUIDATION's funding settle is a source too, and so is a TAKER's whose fills close
-        // the position to 0 — the debt an ISOLATED silo cannot hold below −(2^63 − 1), absorbed
+        // T2: a LIQUIDATION's funding settle is a source too, and so is a TAKER's whose fills
+        // reduce the position — the debt an ISOLATED silo cannot hold below −(2^63 − 1), absorbed
         // between `FundingSettled` and its group header (see `FundingSettled`); past uint64 it
         // comes in uint64 pieces, each with its own rows.
         // ⚠️ ABI CHANGE (overflow → tx fails, never halt; T1): `newBalance` is `uint128` (was

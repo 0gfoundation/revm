@@ -563,7 +563,7 @@ use primitives::{B256, U256};
 //     the premium index capped at 2^70 so the tick cannot refuse on it); a funding-bankrupt
 //     isolated position is liquidated — its silo floored at −(2^63 − 1), the excess to the
 //     insurance fund, or capped at `i64::MAX`, the excess to the wallet — never faulted, and a
-//     taker close to 0 settles the same way; a maker-side arithmetic fault cancels only that maker
+//     taker reduce settles the same way; a maker-side arithmetic fault cancels only that maker
 //     (`MakerInsolvent`); a rest's transient pre-eviction aggregate is checked in PHASE 1 (RS11);
 //     `|interestRate| <= 500`, `liquidationFeeRateBps <= 10_000` and the `transferFromPerp` spot
 //     cap are enforced; extreme rows (`IM` / `ooIM` past `u64`, an isolated equity past `i64`) are

@@ -67,8 +67,10 @@
 //!   floors it there, the excess absorbed by the insurance fund as bad debt; a credit past
 //!   `i64::MAX` caps it there, the excess credited to the owner's perp wallet. A funding-bankrupt
 //!   position is therefore liquidated, never left unjudgeable (`risk::liquidation`);
-//! * a TAKER whose fills take the position to 0 settles in that same mode (amendment H2): its final
-//!   silo is 0, so the owner can always close out — the T4 quarantine's exit;
+//! * a TAKER whose fills REDUCE the position without flipping it settles in that same mode
+//!   (amendment H2): so the owner can always close out, in as many steps as `maxQuantity` and the
+//!   book require — the T4 quarantine's exit. A MAKER does not: one whose silo cannot land is
+//!   passed over (cancelled `MakerInsolvent`) whatever its fill would do;
 //! * `removePositionMargin` takes the landing exactly and needs only what it LEAVES to fit
 //!   ([`compute_funding_settlement_for_removal`]).
 //!
@@ -290,10 +292,10 @@ pub(crate) fn compute_liquidation_funding_settlement<H: PerpHost>(
 
 /// [`compute_funding_settlement`] in an explicit [`SiloOverflow`] `mode`, returning the excess
 /// beside the pending settlement (amendment H7). For the match registry's TAKER
-/// (`trading::settlement`'s `get_or_load`), which passes `Liquidation` when its fills take its
-/// position to 0 (H2) and `Refuse` otherwise. `account` is the working copy the registry persists:
-/// a CAP's `to_wallet` is already credited onto it; a FLOOR's `to_insurance_fund` is the caller's to
-/// hand to [`apply_funding_settlement`].
+/// (`trading::settlement`'s `get_or_load`), which passes `Liquidation` when its fills reduce its
+/// position without flipping it (H2) and `Refuse` otherwise. `account` is the working copy the
+/// registry persists: a CAP's `to_wallet` is already credited onto it; a FLOOR's
+/// `to_insurance_fund` is the caller's to hand to [`apply_funding_settlement`].
 pub(crate) fn compute_funding_settlement_in<H: PerpHost>(
     context: &mut H,
     user: Address,
@@ -440,14 +442,16 @@ pub(crate) const SILO_FLOOR: i64 = -i64::MAX;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SiloOverflow {
     /// Refused before any write: "arithmetic overflow (funding: position margin)". Every path that
-    /// leaves the silo OPEN — it cannot hold the landing (amendment Q2).
+    /// opens, increases or flips the position, or moves no quantity — it cannot hold the landing
+    /// (amendment Q2) — and a MAKER the walk reaches (passed over instead).
     Refuse,
     /// Floored at [`SILO_FLOOR`] / capped at `i64::MAX`, the excess carried out as a [`SiloExcess`]:
     /// the isolated liquidation's APPLY ([`compute_liquidation_funding_settlement`]), and a TAKER
-    /// whose fills take its position to 0 — a user close, `closePosition`, a reduce-only fill to
-    /// zero, a fired stop that closes fully (amendment H2, `trading::settlement`'s `get_or_load`):
-    /// its FINAL silo is 0, so the landing's range does not matter, and the close then settles the
-    /// floored / capped silo exactly as the liquidation's book leg would (the same exactness).
+    /// whose fills REDUCE its position without flipping it — a user close, a `closePosition`
+    /// tranche, a reduce-only order, a fired stop (amendment H2, `trading::settlement`'s
+    /// `taker_silo_mode`): the close then settles the floored / capped silo exactly as the
+    /// liquidation's book leg would (the same exactness, H4/H5), so the owner can close out in as
+    /// many steps as `maxQuantity` and the book require.
     Liquidation,
 }
 

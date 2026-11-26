@@ -623,3 +623,54 @@ fn q3_14_a_one_shot_close_above_max_quantity_is_refused_and_closes_per_max_quant
     }
     assert_eq!(placed, vec![40, 40, 20], "the last one truncated to |position|");
 }
+
+/// T2, amendment H2: the tranches are the QUARANTINE's exit too. ALICE's long of 100 is quarantined
+/// (T4: no sweep liquidates it, she trades reduce-only) and her pending funding debt, `1e20` at
+/// index `1e20`, takes her silo far below `−(2^63 − 1)`. Her closePosition at maxQuantity 40 fires
+/// three tranches, 40 / 40 / 20: each REDUCES the position, so each settles in the liquidation's
+/// floor/cap mode (`trading::settlement`'s `taker_silo_mode`). The first settles her funding at the
+/// floor — `FundingSettled`, the fund absorbing the excess right after it — and every tranche fills
+/// in full. Had only a close to 0 landed, the first tranche would be refused on the landing and the
+/// order end `TriggerFaulted`, the position stuck open and quarantined.
+#[test]
+fn h2_a_quarantined_position_past_the_silo_floor_closes_in_tranches() {
+    use crate::interface::IPerpDex::{FundingSettled, InsuranceFundDepleted};
+    const INDEX: i128 = 100_000_000_000_000_000_000;
+    let mut ctx = fixture(100);
+    set_max_qty(&mut ctx, 40);
+    let ids = bids(&mut ctx, 100, 200);
+    storage::quarantine_position(&mut ctx, ALICE, MARKET_ID).unwrap();
+    set_funding_index(&mut ctx, INDEX);
+    let pos = storage::load_position(&mut ctx, ALICE, MARKET_ID).unwrap();
+    let market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
+    let pf = crate::risk::funding::pending_funding_payment(INDEX, &pos, &market).unwrap();
+    assert!(
+        i128::from(pos.margin) + pf < i128::from(crate::risk::funding::SILO_FLOOR),
+        "fixture: the landing is past the floor"
+    );
+    let id = arm_cp(&mut ctx);
+
+    let logs = tick(&mut ctx, BID, 31);
+    assert_eq!(triggered(&logs), vec![(id, TRIGGER, BID)]);
+    assert_eq!(filled(&logs), ids[..40].to_vec());
+    let settled = evs::<FundingSettled>(&logs);
+    assert_eq!((settled.len(), settled[0].user, settled[0].amount), (1, ALICE, pf));
+    assert!(!evs::<InsuranceFundDepleted>(&logs).is_empty(), "the floor's excess, absorbed");
+    assert!(algo_cancels(&logs).is_empty(), "not TriggerFaulted");
+    assert_eq!(amount(&mut ctx), 60);
+
+    let (more, logs) = drain(&mut ctx);
+    assert!(more);
+    assert_eq!(filled(&logs), ids[40..80].to_vec());
+    assert!(evs::<FundingSettled>(&logs).is_empty(), "settled once");
+    let (more, logs) = drain(&mut ctx);
+    assert!(!more);
+    assert_eq!(filled(&logs), ids[80..100].to_vec());
+    assert!(algo_cancels(&logs).is_empty());
+
+    let after = storage::load_position(&mut ctx, ALICE, MARKET_ID).unwrap();
+    assert_eq!((after.amount, after.margin), (0, 0));
+    assert!(!after.liq_quarantined, "the quarantine ends with the position");
+    assert!(record(&mut ctx, id).is_none());
+    assert_eq!(flag(&mut ctx), 0);
+}

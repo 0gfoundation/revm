@@ -1,16 +1,17 @@
 //! T2, amendment H2: validate the FINAL silo, not the intermediate funding landing — so the owner of
 //! an ISOLATED position whose pending funding takes its silo past `i64` can always get out.
 //!
-//! * A close that takes the position to 0 — by any route: a user close, `closePosition`, a
-//!   reduce-only fill to zero, a fired stop that closes fully — settles its funding in the
-//!   liquidation's floor/cap mode (`trading::settlement`'s `taker_silo_mode`): its final silo is 0,
-//!   so the landing's range does not matter. This keeps T4's quarantine exit (amendment A1: a
-//!   quarantined position trades reduce-only, and closing it ends the quarantine), which a refused
-//!   landing would have locked.
+//! * A TAKER order whose fills REDUCE the position without flipping it — by any route: a user
+//!   close, a `closePosition` tranche, a reduce-only order, a fired stop — settles its funding in
+//!   the liquidation's floor/cap mode (`trading::settlement`'s `taker_silo_mode`). Not only a close
+//!   to 0: one order closes at most `maxQuantity` (and `closePosition` fires in `maxQuantity`
+//!   tranches), so a position larger than that closes in steps, and each step must land. This
+//!   keeps T4's quarantine exit (amendment A1: a quarantined position trades reduce-only, and
+//!   closing it ends the quarantine), which a refused landing would have locked.
 //! * `removePositionMargin` takes the post-funding silo `M` exactly (`i128`) and needs only
 //!   `M − amount` to fit.
-//! * Everything else that leaves the silo open keeps the pre-write refusal
-//!   "arithmetic overflow (funding: position margin)" (amendment Q2): a partial close here.
+//! * Everything else keeps the pre-write refusal "arithmetic overflow (funding: position margin)"
+//!   (amendment Q2): an order whose fills open, increase or flip the position here.
 //!
 //! Fixture: `setup_market` (`bd 0`, `pd 2`, mark $100), so a `QTY` = 10 position's funding is
 //! `∓ ⌊index_delta / 10⌋`.
@@ -43,23 +44,35 @@ fn seed_alice(ctx: &mut TestCtx, amount: i64, margin: i64) {
     .unwrap();
 }
 
-/// A reduce-only IOC order of ALICE's at $100.
-fn reduce_only(ctx: &mut TestCtx, side: Side, qty: u64) -> Result<Bytes, PerpError> {
+/// An IOC order of ALICE's at `price` with `flags` (1 = reduce-only).
+fn ioc(ctx: &mut TestCtx, side: Side, price: u64, qty: u64, flags: u8) -> Result<Bytes, PerpError> {
     run_place_order(
         &placeOrderCall {
             marketId: MARKET_ID,
             side: side as u8,
-            price: ENTRY_PRICE,
+            price,
             quantity: qty,
             orderType: 0,
             tif: 1,
             clientOrderId: FixedBytes::default(),
-            flags: 1,
+            flags,
         }
         .abi_encode(),
         ALICE,
         ctx,
     )
+}
+
+/// A reduce-only IOC order of ALICE's at $100.
+fn reduce_only(ctx: &mut TestCtx, side: Side, qty: u64) -> Result<Bytes, PerpError> {
+    ioc(ctx, side, ENTRY_PRICE, qty, 1)
+}
+
+/// Lowers the market's `maxQuantity` to `q`, so one order can carry at most `q` of a position.
+fn set_max_quantity(ctx: &mut TestCtx, q: u64) {
+    let mut m = storage::load_market(ctx, MARKET_ID).unwrap().unwrap();
+    m.max_quantity = q;
+    storage::save_market(ctx, &m).unwrap();
 }
 
 /// What a refused call must leave bit-identical, and that it logged nothing.
@@ -82,16 +95,18 @@ fn fund_absorption(logs: &[primitives::Log]) -> u128 {
         .sum()
 }
 
-/// **A QUARANTINED isolated long whose funding DEBT passed `i64` can still be fully closed by its
-/// owner.** Index `1e20` on ALICE's long of 10 (silo `2e8`): she owes `1e19`, so `M =
+/// **A QUARANTINED isolated long whose funding DEBT passed `i64` can still be closed by its owner —
+/// in steps.** Index `1e20` on ALICE's long of 10 (silo `2e8`): she owes `1e19`, so `M =
 /// −9_999_999_999_800_000_000`, below `SILO_FLOOR`. Her position is quarantined (T4), so no sweep
-/// liquidates it: her own reduce-only close is the only exit.
+/// liquidates it: her own reduce-only orders are the only exit. The market's `maxQuantity` is 5, so
+/// no single order can carry her 10.
 ///
-/// A PARTIAL close leaves the silo open and is refused before any write (Q2). The FULL close settles
-/// her funding in the floor mode: `FundingSettled(−1e19)`, the fund absorbing `SILO_FLOOR − M` right
-/// after it, the group at the floor; the close into MAKER's bid at $100 (`uPnL = 0`) books the
-/// floored silo's shortfall as bad debt. The fund absorbs `−(uPnL + M)` in total — exactly the
-/// unfloored silo's shortfall — she goes flat, and the quarantine ends with the position.
+/// The first close of 5 settles her funding in the floor mode: `FundingSettled(−1e19)`, the fund
+/// absorbing `SILO_FLOOR − M` right after it, the group at the floor; the close into MAKER's bid at
+/// $100 (`uPnL = 0`) books the closed slice's share of the floored silo as bad debt and leaves the
+/// rest of it (`trunc0(SILO_FLOOR / 2)`) on the 5 still open. The second close books that. The fund
+/// absorbs `−(uPnL + M)` in total — exactly the unfloored silo's shortfall — she goes flat, and the
+/// quarantine ends with the position.
 #[test]
 fn a_quarantined_position_whose_funding_debt_passed_i64_can_be_closed_by_its_owner() {
     const INDEX: i128 = 100_000_000_000_000_000_000;
@@ -100,7 +115,9 @@ fn a_quarantined_position_whose_funding_debt_passed_i64_can_be_closed_by_its_own
     setup_market(&mut ctx);
     seed_alice(&mut ctx, QTY, MARGIN);
     storage::quarantine_position(&mut ctx, ALICE, MARKET_ID).unwrap();
-    place_maker_order(&mut ctx, Side::Buy as u8, ENTRY_PRICE, QTY as u64);
+    place_maker_order(&mut ctx, Side::Buy as u8, ENTRY_PRICE, 5);
+    place_maker_order(&mut ctx, Side::Buy as u8, ENTRY_PRICE, 5);
+    set_max_quantity(&mut ctx, 5);
     set_funding_index(&mut ctx, INDEX);
     let market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
     let alice = position(&mut ctx, ALICE);
@@ -109,50 +126,67 @@ fn a_quarantined_position_whose_funding_debt_passed_i64_can_be_closed_by_its_own
     assert_eq!(i128::from(alice.margin) + pf, M);
     let _ = JournalTr::take_logs(ctx.journal_mut());
 
-    // Half of it leaves the silo open: the landing must fit, and does not.
+    // One order cannot carry the whole position.
     let before = untouched(&mut ctx);
-    let err = reduce_only(&mut ctx, Side::Sell, 5).unwrap_err();
-    assert!(err.is_overflow(), "{err}");
-    assert_eq!(err.to_string(), OVERFLOW);
-    assert_eq!(untouched(&mut ctx), before, "the refused partial close wrote");
-    assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty());
+    let err = reduce_only(&mut ctx, Side::Sell, QTY as u64).unwrap_err();
+    assert_eq!(err.to_string(), "placeOrder: quantity exceeds maximum");
+    assert_eq!(untouched(&mut ctx), before);
+    let _ = JournalTr::take_logs(ctx.journal_mut());
 
-    // All of it: the final silo is 0.
-    reduce_only(&mut ctx, Side::Sell, QTY as u64).expect("the owner closes out");
-    let logs = JournalTr::take_logs(ctx.journal_mut());
-    let settled = decode_events::<FundingSettled>(&logs);
+    // The first half: the funding settles at the floor, the slice books its share of it.
+    reduce_only(&mut ctx, Side::Sell, 5).expect("a reducing close lands at the floor");
+    let first = JournalTr::take_logs(ctx.journal_mut());
+    let settled = decode_events::<FundingSettled>(&first);
     assert_eq!((settled.len(), settled[0].user, settled[0].amount), (1, ALICE, pf));
     // The taker's funding group follows the maker's fill rows (the walk queues it at finalize).
-    let rows = super::funding_liquidation_rows(&logs);
+    let rows = super::funding_liquidation_rows(&first);
     let at = rows.iter().position(|r| *r == "FundingSettled").unwrap();
     assert_eq!(
         rows[at..at + 4],
         ["FundingSettled", "InsuranceFundDepleted", "AccountBalanceChanged", "PositionChanged"],
         "the payment, the floor's excess, then the group at the floor"
     );
-    let alice_row = decode_events::<PositionChanged>(&logs).into_iter().find(|p| p.user == ALICE);
+    let alice_row = decode_events::<PositionChanged>(&first).into_iter().find(|p| p.user == ALICE);
     assert_eq!(alice_row.unwrap().margin, SILO_FLOOR, "the funding row: the floor");
-    let trades: Vec<(Address, u64)> =
-        decode_events::<Trade>(&logs).iter().map(|t| (t.taker, t.quantity)).collect();
-    assert_eq!(trades, [(ALICE, QTY as u64)]);
-    assert_eq!(fund_absorption(&logs), M.unsigned_abs(), "exactly −(uPnL + M), uPnL = 0");
+    let half = position(&mut ctx, ALICE);
+    assert_eq!((half.amount, half.margin), (5, SILO_FLOOR / 2), "trunc0(SILO_FLOOR · 5 / 10)");
+    assert!(half.liq_quarantined, "still open, still quarantined");
+
+    // The second half: nothing pending, the rest of the floored silo booked.
+    reduce_only(&mut ctx, Side::Sell, 5).expect("the owner closes out");
+    let second = JournalTr::take_logs(ctx.journal_mut());
+    assert!(decode_events::<FundingSettled>(&second).is_empty(), "settled by the first close");
+    let trades: Vec<(Address, u64)> = decode_events::<Trade>(&first)
+        .iter()
+        .chain(decode_events::<Trade>(&second).iter())
+        .map(|t| (t.taker, t.quantity))
+        .collect();
+    assert_eq!(trades, [(ALICE, 5), (ALICE, 5)]);
+    assert_eq!(
+        fund_absorption(&first) + fund_absorption(&second),
+        M.unsigned_abs(),
+        "exactly −(uPnL + M), uPnL = 0"
+    );
     let after = position(&mut ctx, ALICE);
     assert_eq!((after.amount, after.margin), (0, 0));
     assert!(!after.liq_quarantined, "the quarantine ends with the position");
 }
 
 /// **…and one whose funding CREDIT passed `i64`.** ALICE short 10 @ $100 on a silo of
-/// `i64::MAX − 1`, owed `+2` at index 20: `M = i64::MAX + 1`. Quarantined. A partial close is
-/// refused (Q2); the FULL close caps the silo at `i64::MAX` and credits the `1` it cannot hold to
-/// her wallet (the funding header shows it), then the close at $100 (`uPnL = 0`) returns the capped
-/// silo: her wallet ends at `W0 + M` exactly, and the fund is untouched.
+/// `i64::MAX − 1`, owed `+2` at index 20: `M = i64::MAX + 1`. Quarantined; `maxQuantity` 5. The
+/// first close of 5 caps the silo at `i64::MAX` and credits the `1` it cannot hold to her wallet
+/// (the funding header shows it), then releases half the capped silo at $100 (`uPnL = 0`); the
+/// second returns the rest. Her wallet ends at `W0 + M` exactly, less the taker fees, and the fund
+/// is untouched.
 #[test]
 fn a_quarantined_position_whose_funding_credit_passed_i64_can_be_closed_by_its_owner() {
     let mut ctx = make_ctx();
     setup_market(&mut ctx);
     seed_alice(&mut ctx, -QTY, i64::MAX - 1);
     storage::quarantine_position(&mut ctx, ALICE, MARKET_ID).unwrap();
-    place_maker_order(&mut ctx, Side::Sell as u8, ENTRY_PRICE, QTY as u64);
+    place_maker_order(&mut ctx, Side::Sell as u8, ENTRY_PRICE, 5);
+    place_maker_order(&mut ctx, Side::Sell as u8, ENTRY_PRICE, 5);
+    set_max_quantity(&mut ctx, 5);
     set_funding_index(&mut ctx, 20);
     let market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
     let alice = position(&mut ctx, ALICE);
@@ -161,30 +195,121 @@ fn a_quarantined_position_whose_funding_credit_passed_i64_can_be_closed_by_its_o
     let if0 = storage::load_insurance_fund(&mut ctx).unwrap();
     let _ = JournalTr::take_logs(ctx.journal_mut());
 
-    let before = untouched(&mut ctx);
-    let err = reduce_only(&mut ctx, Side::Buy, 5).unwrap_err();
-    assert_eq!(err.to_string(), OVERFLOW);
-    assert_eq!(untouched(&mut ctx), before, "the refused partial close wrote");
-    assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty());
-
-    reduce_only(&mut ctx, Side::Buy, QTY as u64).expect("the owner closes out");
-    let logs = JournalTr::take_logs(ctx.journal_mut());
-    let rows = super::funding_liquidation_rows(&logs);
+    reduce_only(&mut ctx, Side::Buy, 5).expect("a reducing close lands at the cap");
+    let first = JournalTr::take_logs(ctx.journal_mut());
+    let rows = super::funding_liquidation_rows(&first);
     let at = rows.iter().position(|r| *r == "FundingSettled").unwrap();
     assert_eq!(rows[at..at + 3], ["FundingSettled", "AccountBalanceChanged", "PositionChanged"]);
-    assert_eq!(decode_events::<FundingSettled>(&logs)[0].amount, 2);
-    let header = decode_events::<AccountBalanceChanged>(&logs);
+    assert_eq!(decode_events::<FundingSettled>(&first)[0].amount, 2);
+    let header = decode_events::<AccountBalanceChanged>(&first);
     let alice_header = header.iter().find(|h| h.user == ALICE).unwrap();
     assert_eq!(alice_header.totalCrossWalletBalance, w0 + 1, "the spill");
-    let alice_row = decode_events::<PositionChanged>(&logs).into_iter().find(|p| p.user == ALICE);
+    let alice_row = decode_events::<PositionChanged>(&first).into_iter().find(|p| p.user == ALICE);
     assert_eq!(alice_row.unwrap().margin, i64::MAX, "the cap");
+    let half = position(&mut ctx, ALICE);
+    assert_eq!((half.amount, half.margin), (-5, i64::MAX / 2), "trunc0(i64::MAX · 5 / 10)");
+    assert!(half.liq_quarantined);
+
+    reduce_only(&mut ctx, Side::Buy, 5).expect("the owner closes out");
+    let second = JournalTr::take_logs(ctx.journal_mut());
+    assert!(decode_events::<FundingSettled>(&second).is_empty());
     let after = position(&mut ctx, ALICE);
     assert_eq!((after.amount, after.margin), (0, 0));
     assert!(!after.liq_quarantined);
     let w = storage::load_account(&mut ctx, ALICE).unwrap().perp_wallet_balance;
-    let fee = i128::from(decode_events::<Trade>(&logs)[0].takerFee);
-    assert_eq!(w, w0 + i128::from(i64::MAX) + 1 - fee, "W0 + M, less the taker fee");
+    let fees: i128 = decode_events::<Trade>(&first)
+        .iter()
+        .chain(decode_events::<Trade>(&second).iter())
+        .map(|t| i128::from(t.takerFee))
+        .sum();
+    assert_eq!(w, w0 + i128::from(i64::MAX) + 1 - fees, "W0 + M, less the taker fees");
     assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), if0);
+}
+
+/// **An order whose fills INCREASE or FLIP the position keeps the pre-write refusal (Q2).** ALICE,
+/// not quarantined, short 10 on a silo of `i64::MAX − 1`, owed `+2`: `M = i64::MAX + 1`.
+///
+/// * selling 5 more into KEEPER's bid at $100 (an increase) and buying 15 from MAKER's ask at $101
+///   (a flip through 0 to a long of 5) both leave a silo open that must hold the landing: refused
+///   before any write, nothing logged;
+/// * buying 5 (a reduce) settles at the cap and goes through.
+#[test]
+fn an_increase_or_a_flip_keeps_the_pre_write_refusal() {
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    seed_alice(&mut ctx, -QTY, i64::MAX - 1);
+    const ASK: u64 = ENTRY_PRICE + 100;
+    place_maker_order(&mut ctx, Side::Sell as u8, ASK, 15);
+    // Cash for the opening legs, so only the funding landing can refuse them; KEEPER takes the
+    // increase.
+    for who in [ALICE, KEEPER] {
+        let mut a = storage::load_account(&mut ctx, who).unwrap();
+        a.perp_wallet_balance = i128::from(MAKER_WALLET);
+        storage::save_account(&mut ctx, who, a, AccountUpdateReason::Adjustment).unwrap();
+    }
+    place_order(&mut ctx, KEEPER, Side::Buy as u8, ENTRY_PRICE, 5);
+    set_funding_index(&mut ctx, 20);
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+
+    for (side, price, qty, what) in [
+        (Side::Sell, ENTRY_PRICE, 5, "an increase"),
+        (Side::Buy, ASK, 15, "a flip"),
+    ] {
+        let before = untouched(&mut ctx);
+        let err = ioc(&mut ctx, side, price, qty, 0).unwrap_err();
+        assert!(err.is_overflow(), "{what}: {err}");
+        assert_eq!(err.to_string(), OVERFLOW, "{what}");
+        assert_eq!(untouched(&mut ctx), before, "{what}: the refused order wrote");
+        assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty(), "{what}");
+    }
+
+    ioc(&mut ctx, Side::Buy, ASK, 5, 0).expect("a reduce lands at the cap");
+    let after = position(&mut ctx, ALICE);
+    assert_eq!((after.amount, after.margin), (-5, i64::MAX / 2));
+}
+
+/// **The exit holds through self-trade prevention.** ALICE's close first crosses her OWN resting
+/// order, which STP (`EXPIRE_MAKER`) cancels: she joins the match as a MAKER whose silo cannot land
+/// — passed over, her funding UNSETTLED — and her taker settle then runs in `get_or_load`'s
+/// already-registered branch, which must pick the same floor/cap mode as a fresh join. Both the
+/// floor (a long owing `1e19`) and the cap (a short owed `+2` on `i64::MAX − 1`).
+#[test]
+fn the_exit_holds_through_her_own_resting_order() {
+    for (amount, margin, index, side) in [
+        (QTY, MARGIN, 100_000_000_000_000_000_000i128, Side::Sell),
+        (-QTY, i64::MAX - 1, 20, Side::Buy),
+    ] {
+        let mut ctx = make_ctx();
+        setup_market(&mut ctx);
+        seed_alice(&mut ctx, amount, margin);
+        let own_side = if side == Side::Buy { Side::Sell } else { Side::Buy };
+        // Hers first, so the walk reaches it before MAKER's at the same price.
+        super::try_place_order(&mut ctx, ALICE, own_side as u8, ENTRY_PRICE, 1).expect("rests");
+        place_maker_order(&mut ctx, own_side as u8, ENTRY_PRICE, QTY as u64);
+        storage::quarantine_position(&mut ctx, ALICE, MARKET_ID).unwrap();
+        set_funding_index(&mut ctx, index);
+        let market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
+        let alice = position(&mut ctx, ALICE);
+        let pf = crate::risk::funding::pending_funding_payment(index, &alice, &market).unwrap();
+        let _ = JournalTr::take_logs(ctx.journal_mut());
+
+        reduce_only(&mut ctx, side, QTY as u64).expect("the owner closes out");
+        let logs = JournalTr::take_logs(ctx.journal_mut());
+        let own: Vec<u8> = decode_events::<crate::interface::IPerpDex::OrderCancelled>(&logs)
+            .iter()
+            .filter(|c| c.user == ALICE)
+            .map(|c| c.reason)
+            .collect();
+        assert_eq!(own.len(), 1, "amount {amount}: her own order, cancelled by STP");
+        let settled = decode_events::<FundingSettled>(&logs);
+        assert_eq!((settled.len(), settled[0].amount), (1, pf), "amount {amount}");
+        let trades: Vec<(Address, u64)> =
+            decode_events::<Trade>(&logs).iter().map(|t| (t.taker, t.quantity)).collect();
+        assert_eq!(trades, [(ALICE, QTY as u64)], "amount {amount}");
+        let after = position(&mut ctx, ALICE);
+        assert_eq!((after.amount, after.margin), (0, 0), "amount {amount}");
+        assert!(!after.liq_quarantined, "amount {amount}");
+    }
 }
 
 /// **`removePositionMargin` validates the FINAL silo.** ALICE long 10 @ $100 (mark $100, so
