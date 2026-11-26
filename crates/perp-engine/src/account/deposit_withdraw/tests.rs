@@ -984,8 +984,9 @@ mod signed_transfers {
     /// **T2, decision 6: `transferFromPerp` enforces the spot cap**, like `deposit` and
     /// `internalTransfer`. ALICE: spot `i64::MAX − 5`, perp wallet `1e9`. A move of 10 would take the
     /// spot past `i64::MAX`: refused before anything is written, on the direct path and the signed
-    /// one (whose signature burn stays sticky, T3). A move of 5 lands the spot exactly on the cap.
-    /// It used to credit the spot past `i64::MAX` — a balance no `withdraw` could take whole.
+    /// one (whose signature burn stays sticky, T3). So is a move of 6, which would land it ONE past
+    /// the cap (`2^63`, the boundary). A move of 5 lands the spot exactly on the cap. It used to
+    /// credit the spot past `i64::MAX` — a balance no `withdraw` could take whole.
     #[test]
     fn transfer_from_perp_refuses_a_spot_balance_past_i64_max() {
         use crate::account::deposit_withdraw::TRANSFER_FROM_PERP_SPOT_CAP_REJECT;
@@ -1000,6 +1001,11 @@ mod signed_transfers {
         assert!(reverted);
         assert_eq!(reason, TRANSFER_FROM_PERP_SPOT_CAP_REJECT);
         assert_eq!(reason, "transferFromPerp: spot balance would exceed i64::MAX");
+        assert_eq!(custody(&mut ctx), before);
+        let (reverted, reason) =
+            super::shell(&mut ctx, ALICE, &transferFromPerpCall { amount: 6 }.abi_encode());
+        assert!(reverted, "a spot of exactly i64::MAX + 1 is past the cap");
+        assert_eq!(reason, TRANSFER_FROM_PERP_SPOT_CAP_REJECT);
         assert_eq!(custody(&mut ctx), before);
 
         let signed = from_input(&sk, 10, FROM, false);
