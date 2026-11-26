@@ -67,7 +67,7 @@ use primitives::{Address, Bytes};
 
 use crate::host::PerpHost;
 use crate::{
-    errors::{perp_err, perp_invariant_err},
+    errors::{perp_err, perp_invariant_err, perp_overflow},
     interface::IPerpDex::{getAccountMarginCall, getAccountMarginReturn, getPositionRiskCall},
     math::{calc_value_i64, checked_u64_to_i64, maintenance_margin, open_order_margin},
     storage, PerpError,
@@ -80,11 +80,30 @@ use crate::math::sum_side_totals;
 
 /// Prefix a `math::` error from the shared ooIM helper with the caller that hit it, so the two
 /// call sites (the `marginInfo` read path and the admission-path Σ walk) stay distinguishable in a revert
-/// string. Fatals propagate verbatim — only business rejects are reshaped.
+/// string. Fatals propagate verbatim — only business rejects are reshaped, and they keep their
+/// sub-kind ([`relabel_reject`]).
 fn relabel_derived(e: PerpError, who: &str) -> PerpError {
     match e {
-        PerpError::Reject(m) => perp_err(format!("{who}: {m}")),
+        PerpError::Reject(m) => relabel_reject(m, format_args!("{who}")),
         other => other,
+    }
+}
+
+/// Re-label a `Reject` text with `label`, keeping its sub-kind tag FIRST (T2, challenge H11c): an
+/// arithmetic overflow stays one — `arithmetic overflow (<label>: <site>)`, so `is_overflow()` and
+/// the batch's `ArithmeticGuard` still see it — and an invariant keeps its `[INVARIANT] ` prefix at
+/// the front, where every reader looks for it. Any other text becomes `<label>: <text>`.
+fn relabel_reject(m: String, label: core::fmt::Arguments<'_>) -> PerpError {
+    const INVARIANT: &str = "[INVARIANT] ";
+    if let Some(site) = m
+        .strip_prefix(perp_core::error::OVERFLOW_REJECT_PREFIX)
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return perp_overflow(format_args!("{label}: {site}"));
+    }
+    match m.strip_prefix(INVARIANT) {
+        Some(rest) => perp_invariant_err(format!("{label}: {rest}")),
+        None => perp_err(format!("{label}: {m}")),
     }
 }
 
@@ -2590,7 +2609,7 @@ pub fn index_account_view<H: PerpHost>(
 /// reshaped into one.
 fn relabel_market(e: PerpError, who: &str, market_id: u64) -> PerpError {
     match e {
-        PerpError::Reject(m) => perp_err(format!("{who}: market {market_id}: {m}")),
+        PerpError::Reject(m) => relabel_reject(m, format_args!("{who}: market {market_id}")),
         other => other,
     }
 }

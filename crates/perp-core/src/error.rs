@@ -15,13 +15,29 @@
 //! anything a node may see that another does not — a storage-layer read error (`host::db_err`) — or
 //! a state that must not be continued from; it is caught NOWHERE, so every handler that acts on an
 //! engine error acts on `Reject` alone.
+//!
+//! # The two `Reject` sub-kinds (T2)
+//!
+//! A `Reject` is one variant; two of its kinds are tagged by a PREFIX of the text, never by a new
+//! enum variant, so every handler that acts on a `Reject` treats them like any other refusal:
+//!
+//! - `[INVARIANT] ` ([`perp_invariant_err`]): a condition that is impossible under correct operation
+//!   — a bug;
+//! - `arithmetic overflow (` ([`perp_overflow`], [`OVERFLOW_REJECT_PREFIX`]): a checked result did
+//!   not fit its type (owner rule 2026-11-24: an overflow fails only its own transaction — a clean
+//!   revert, never a halt, never a wrap). The text names the site:
+//!   `arithmetic overflow (<module or selector>: <quantity>)`.
+//!
+//! Both are consensus data like every `Reject` text: either can land in a `SweepItemSkipped.reason`.
+//! Only a `Fatal` is node-local (T4 P0), and no overflow is ever `Fatal`.
 
 /// PerpDEX engine error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PerpError {
     /// Clean reject: invalid input, insufficient funds, business-rule violation — and every engine
-    /// fault that is a property of the STATE: an `[INVARIANT] `-prefixed bug, an arithmetic guard,
-    /// a blob that read fine but does not decode (`msgpack decode error`).
+    /// fault that is a property of the STATE: an `[INVARIANT] `-prefixed bug, an arithmetic
+    /// overflow (`arithmetic overflow (<site>)`, [`perp_overflow`]), a blob that read fine but does
+    /// not decode (`msgpack decode error`). See the module docs for the two prefix sub-kinds.
     /// Becomes a REVERT with an `Error(string)` payload at the precompile boundary.
     ///
     /// ⚠️ **The text is consensus data.** A system-tx sweep that skips a faulted item publishes the
@@ -58,6 +74,14 @@ impl core::fmt::Display for PerpError {
 
 impl std::error::Error for PerpError {}
 
+impl PerpError {
+    /// An arithmetic-overflow reject ([`perp_overflow`]): a `Reject` whose text starts with
+    /// [`OVERFLOW_REJECT_PREFIX`].
+    pub fn is_overflow(&self) -> bool {
+        matches!(self, PerpError::Reject(m) if m.starts_with(OVERFLOW_REJECT_PREFIX))
+    }
+}
+
 /// Convenience constructor for clean rejects (same call shape as the old `perp_err`).
 pub fn perp_err(msg: impl Into<String>) -> PerpError {
     PerpError::Reject(msg.into())
@@ -68,6 +92,59 @@ pub fn perp_err(msg: impl Into<String>) -> PerpError {
 /// reject at the boundary; tests treat the `[INVARIANT]` prefix as a hard failure.
 pub fn perp_invariant_err(msg: impl Into<String>) -> PerpError {
     PerpError::Reject(format!("[INVARIANT] {}", msg.into()))
+}
+
+/// Prefix of every arithmetic-overflow reject (owner rule 2026-11-24, T2 decision 1): the text is
+/// `arithmetic overflow (<site>)`. [`PerpError::is_overflow`] tests it; the batch layer maps it to
+/// `PerpBatchReason::ArithmeticGuard`.
+pub const OVERFLOW_REJECT_PREFIX: &str = "arithmetic overflow (";
+
+/// An arithmetic result did not fit its type, so THIS call fails with a clean revert that names
+/// `site` — `arithmetic overflow (<site>)`, where `site` is `<module or selector>: <quantity>`
+/// (`"settlement: realized PnL"`, `"placeOrder: total buy qty"`), with no trailing "overflow".
+///
+/// A [`PerpError::Reject`] SUB-KIND, tagged by [`OVERFLOW_REJECT_PREFIX`]:
+/// - never `[INVARIANT] `, never `Fatal`, never a new enum variant;
+/// - so every Reject-only catch treats it as the item's own refusal: the maker `trial!`, T4's
+///   sweep / trigger-fire / expiry arms, the batch per-item arm and the fire's write-clean arm.
+///
+/// Consensus data: it can land in `SweepItemSkipped.reason`. So `site` must be a literal, or built
+/// from deterministic values only. Never `{:?}` of a hash collection.
+#[cold]
+#[inline(never)]
+pub fn perp_overflow(site: impl core::fmt::Display) -> PerpError {
+    PerpError::Reject(format!("{OVERFLOW_REJECT_PREFIX}{site})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perp_overflow_is_a_named_reject_sub_kind() {
+        let e = perp_overflow("x: y");
+        assert_eq!(e, PerpError::Reject("arithmetic overflow (x: y)".into()));
+        assert!(e.is_overflow());
+        assert_eq!(e.to_string(), "arithmetic overflow (x: y)");
+        // Built from deterministic format arguments, the same text.
+        let label = "buy";
+        assert_eq!(
+            perp_overflow(format_args!("placeOrder: total {label} qty")),
+            PerpError::Reject("arithmetic overflow (placeOrder: total buy qty)".into())
+        );
+    }
+
+    #[test]
+    fn only_the_prefix_makes_an_overflow() {
+        // A legacy text that merely ENDS in "overflow" is not the sub-kind.
+        assert!(!perp_err("a overflow").is_overflow());
+        assert!(!perp_invariant_err("b").is_overflow());
+        // An invariant that mentions an overflow keeps the invariant kind.
+        assert!(!perp_invariant_err("arithmetic overflow (c)").is_overflow());
+        assert!(!PerpError::OutOfGas.is_overflow());
+        // (A `Fatal` is never an overflow either: pinned in perp-engine's relabel test, so this
+        // file's producer count stays at its `fatal_scan` allowance.)
+    }
 }
 
 /// Fatal invariant violation (accounting failure): discards the transaction instead of reverting.

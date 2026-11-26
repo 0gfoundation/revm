@@ -341,9 +341,10 @@ pub enum PerpBatchReason {
     /// ⚠️ ABI CHANGE (cross P2): a new reason value a status decoder must learn. Set by cross
     /// liquidation (P3), reachable since the cross flip.
     UserInLiquidation = 35,
-    /// A checked-arithmetic guard (`… overflow` / `… underflow` / `exceeds i64…`), matched
-    /// structurally because the engine has ~30 of them and they are all
-    /// unreachable-by-construction. Path-independent, hence the engine band.
+    /// An arithmetic overflow: `arithmetic overflow (<site>)` (`perp_core::error::perp_overflow`,
+    /// matched by its prefix before any other text test, so a site name can never bleed into another
+    /// code). The legacy structural texts (`… overflow` / `… underflow` / `exceeds i64…`) are kept
+    /// for the remaining caps (`perp wallet: …`). Path-independent, hence the engine band.
     ArithmeticGuard = 253,
     /// An `[INVARIANT] `-prefixed error (`perp_invariant_err`) raised BEFORE the item's first
     /// write, so it is a per-item [`PerpBatchTag::Rejected`]. One raised after a write reverts the
@@ -367,6 +368,12 @@ pub fn reason_code(err: &PerpError) -> PerpBatchReason {
     };
     if msg.starts_with("[INVARIANT] ") {
         return PerpBatchReason::Invariant;
+    }
+    // An arithmetic overflow (`perp_overflow`), by its prefix and BEFORE the `placeOrder: ` strip and
+    // the cancel-path `contains` tests: its site text ("placeOrder: total buy qty") must never be
+    // read as another code.
+    if msg.starts_with(perp_core::error::OVERFLOW_REJECT_PREFIX) {
+        return PerpBatchReason::ArithmeticGuard;
     }
     // Place path FIRST, and by prefix: every reject `place_order_core` raises is prefixed
     // `placeOrder: `, and some of its texts ("unknown market") also appear on the cancel path. The
@@ -440,10 +447,15 @@ fn place_reason(rest: &str) -> PerpBatchReason {
     }
 }
 
-/// A checked-arithmetic guard message, matched structurally rather than one-by-one: the place and
-/// settlement paths have ~30 of them, all unreachable-by-construction, so they share one code.
+/// A checked-arithmetic guard message: an `arithmetic overflow (<site>)` ([`reason_code`] already
+/// returns on that prefix; it is repeated here so the predicate is complete on its own), or one of
+/// the legacy structural texts the remaining caps still use (`perp wallet: balance overflow`,
+/// `… exceeds i64::MAX`). Reporting-only, like the whole table.
 fn is_arith_guard(msg: &str) -> bool {
-    msg.ends_with("overflow") || msg.ends_with("underflow") || msg.contains("exceeds i64")
+    msg.starts_with(perp_core::error::OVERFLOW_REJECT_PREFIX)
+        || msg.ends_with("overflow")
+        || msg.ends_with("underflow")
+        || msg.contains("exceeds i64")
 }
 
 /// Index-aligned status blob: `n` fixed-width [`BATCH_STATUS_RECORD_LEN`]-byte records in input

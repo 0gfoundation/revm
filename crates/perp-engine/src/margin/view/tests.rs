@@ -2523,3 +2523,43 @@ fn the_views_write_nothing() {
          reader, or the touched-set started going through `mark`."
     );
 }
+
+/// T2 E1 (and challenge H11c): the two `Reject` re-wrappers keep the error's SUB-KIND. An
+/// arithmetic overflow stays `arithmetic overflow (<label>: <site>)` — `is_overflow()` and the
+/// batch's `ArithmeticGuard` still see it — and an invariant keeps `[INVARIANT] ` FIRST. Any other
+/// reject is prefixed as before, and a `Fatal` passes through untouched.
+#[test]
+fn the_relabels_keep_the_reject_sub_kind() {
+    use crate::errors::perp_overflow;
+
+    let e = relabel_derived(perp_overflow("math: value"), "marginInfo");
+    assert_eq!(e, perp_overflow("marginInfo: math: value"));
+    assert!(e.is_overflow());
+    assert_eq!(e.to_string(), "arithmetic overflow (marginInfo: math: value)");
+
+    let e = relabel_market(perp_overflow("math: value"), "getAccountMargin", 7);
+    assert_eq!(e, perp_overflow("getAccountMargin: market 7: math: value"));
+    assert!(e.is_overflow());
+
+    assert_eq!(
+        relabel_derived(perp_invariant_err("ooIM went negative"), "marginInfo"),
+        perp_invariant_err("marginInfo: ooIM went negative")
+    );
+    assert_eq!(
+        relabel_market(perp_invariant_err("x"), "getAccountMargin", 7).to_string(),
+        "[INVARIANT] getAccountMargin: market 7: x"
+    );
+
+    assert_eq!(
+        relabel_derived(perp_err("marginInfo: unknown market"), "getAccount"),
+        perp_err("getAccount: marginInfo: unknown market")
+    );
+    assert_eq!(
+        relabel_market(perp_err("unknown market"), "getAccountMargin", 7),
+        perp_err("getAccountMargin: market 7: unknown market")
+    );
+    let fatal = PerpError::Fatal("arithmetic overflow (db)".into());
+    assert!(!fatal.is_overflow(), "only a Reject is the overflow sub-kind");
+    assert_eq!(relabel_derived(fatal.clone(), "marginInfo"), fatal);
+    assert_eq!(relabel_market(fatal.clone(), "getAccountMargin", 7), fatal);
+}

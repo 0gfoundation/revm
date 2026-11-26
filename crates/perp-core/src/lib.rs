@@ -28,5 +28,8 @@ pub mod typed_store;
 pub mod types;
 
 pub use commitment::{compute_block_commitment, BLOCK_COMMITMENT_VERSION};
-pub use error::{perp_err, perp_fatal_invariant_err, perp_invariant_err, PerpError};
+pub use error::{
+    perp_err, perp_fatal_invariant_err, perp_invariant_err, perp_overflow, PerpError,
+    OVERFLOW_REJECT_PREFIX,
+};
 pub use typed_store::TypedPerpStore;

@@ -49,7 +49,9 @@ pub use perp_core::{math, typed_store, types};
 
 /// Error constructors (historical `errors::perp_err` path).
 pub mod errors {
-    pub use perp_core::error::{perp_err, perp_fatal_invariant_err, perp_invariant_err};
+    pub use perp_core::error::{
+        perp_err, perp_fatal_invariant_err, perp_invariant_err, perp_overflow,
+    };
     pub use perp_core::PerpError;
 }
 

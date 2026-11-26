@@ -1005,7 +1005,27 @@ fn reason_code_table_is_pinned() {
     ] {
         assert_eq!(reason_code(&perp_err(msg)), want, "{msg}");
     }
-    // Non-`placeOrder:`-prefixed engine guards reachable from the place path.
+    // An arithmetic overflow (`perp_overflow`, T2) is matched by its prefix FIRST, whatever its
+    // site says: a `placeOrder: …` or cancel-path site text never bleeds into another code.
+    for site in [
+        "placeOrder: total buy qty",
+        "settlement: realized PnL",
+        "math: value",
+        "cancelOrder: order not found",
+        "placeOrder: unknown market",
+    ] {
+        assert_eq!(
+            reason_code(&crate::errors::perp_overflow(site)),
+            PerpBatchReason::ArithmeticGuard,
+            "{site}"
+        );
+    }
+    // An invariant stays an invariant even when its text mentions an overflow.
+    assert_eq!(
+        reason_code(&perp_invariant_err("arithmetic overflow (x: y)")),
+        PerpBatchReason::Invariant
+    );
+    // Non-`placeOrder:`-prefixed engine guards reachable from the place path (legacy texts).
     assert_eq!(
         reason_code(&perp_err("settlement: realized PnL overflow")),
         PerpBatchReason::ArithmeticGuard
