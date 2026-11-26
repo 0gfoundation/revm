@@ -138,10 +138,20 @@ pub(crate) fn check_cross_account<H: PerpHost>(
     context: &mut H,
     user: Address,
 ) -> Result<CrossCheck, PerpError> {
-    Ok(CrossCheck {
-        health: cross_health(context, user, None)?,
-        flagged: storage::load_account_ref(context, user)?.in_liquidation(),
-    })
+    let health = cross_health(context, user, None)?;
+    let flagged = storage::load_account_ref(context, user)?.in_liquidation();
+    Ok(CrossCheck { health, flagged })
+}
+
+/// [`check_cross_account`] for a caller that has just read `user`'s account with nothing written
+/// since (the sweep's probe): `flagged` is that read's `in_liquidation()`, so the account is not
+/// looked up a second time per healthy candidate. Writes nothing.
+pub(crate) fn check_cross_account_flagged<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    flagged: bool,
+) -> Result<CrossCheck, PerpError> {
+    Ok(CrossCheck { health: cross_health(context, user, None)?, flagged })
 }
 
 /// What [`liquidate_cross_account`] did.

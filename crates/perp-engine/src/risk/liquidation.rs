@@ -1025,6 +1025,9 @@ fn sweep_candidate<H: PerpHost>(
     let w0 = (context.perp_undo_len(), context.perp_write_count());
 
     // ── (1) PROBE: what the candidate is, and whether it is quarantined ──
+    // A cross candidate's in-liquidation flag, read with its quarantine bit: the check below
+    // reuses it (nothing is written in between) instead of looking the account up again.
+    let mut probe_flagged = false;
     let (k, quarantined) = {
         let pos = storage::load_position_ref(context, user, market_id)?;
         if pos.amount != 0
@@ -1034,7 +1037,9 @@ fn sweep_candidate<H: PerpHost>(
             // The account is the candidate. Resident for the health check anyway.
             debug_assert!(!pos.liq_quarantined, "a CROSSED position is never quarantined itself");
             *kind = Some(CandidateKind::Cross);
-            (CandidateKind::Cross, storage::load_account_ref(context, user)?.liq_quarantined())
+            let account = storage::load_account_ref(context, user)?;
+            probe_flagged = account.in_liquidation();
+            (CandidateKind::Cross, account.liq_quarantined())
         } else {
             *kind = Some(CandidateKind::Isolated);
             (CandidateKind::Isolated, pos.liq_quarantined)
@@ -1063,7 +1068,8 @@ fn sweep_candidate<H: PerpHost>(
             }
         }
         CandidateKind::Cross => {
-            let check = cross_liquidation::check_cross_account(context, user)?;
+            let check =
+                cross_liquidation::check_cross_account_flagged(context, user, probe_flagged)?;
             check.will_write().then_some(Attempt::Cross(check))
         }
     };
