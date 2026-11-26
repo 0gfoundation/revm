@@ -116,6 +116,12 @@ pub fn perp_overflow(site: impl core::fmt::Display) -> PerpError {
     PerpError::Reject(format!("{OVERFLOW_REJECT_PREFIX}{site})"))
 }
 
+/// Fatal invariant violation (accounting failure): discards the transaction instead of reverting.
+/// A new producer is a review point — `perp-engine`'s `fatal_scan` test allowlists every one.
+pub fn perp_fatal_invariant_err(msg: impl Into<String>) -> PerpError {
+    PerpError::Fatal(format!("[INVARIANT] {}", msg.into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,10 +151,4 @@ mod tests {
         // (A `Fatal` is never an overflow either: pinned in perp-engine's relabel test, so this
         // file's producer count stays at its `fatal_scan` allowance.)
     }
-}
-
-/// Fatal invariant violation (accounting failure): discards the transaction instead of reverting.
-/// A new producer is a review point — `perp-engine`'s `fatal_scan` test allowlists every one.
-pub fn perp_fatal_invariant_err(msg: impl Into<String>) -> PerpError {
-    PerpError::Fatal(format!("[INVARIANT] {}", msg.into()))
 }
