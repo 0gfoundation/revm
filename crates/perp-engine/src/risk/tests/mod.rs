@@ -6590,3 +6590,8 @@ mod total_headers;
 /// exact — the clearance fee is no longer waived near `u64::MAX`, and a deposit past it lands.
 #[cfg(test)]
 mod total_funds;
+
+/// T2 decision 3 at match level: a maker short of exactly `i64::MIN` fills (taker and liquidation
+/// book leg, S4), and a maker refused at its last fallible step adopts nothing (the ordering pin).
+#[cfg(test)]
+mod maker_side_faults;

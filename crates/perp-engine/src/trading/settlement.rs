@@ -7,7 +7,7 @@ use crate::{
         errors::{perp_err, perp_invariant_err, perp_overflow},
     interface::IPerpDex,
     math::{
-        calc_maker_fee_for_order_qty, calc_trading_fee,
+        calc_trading_fee,
         calc_value, calc_value_i64, checked_u64_to_i64, is_above_maintenance_margin,
         max_leverage_for_notional,
     },
@@ -363,9 +363,7 @@ impl TakerSettlement {
             "a match with a zero taker rate credited {} of maker rebate",
             reg.rebate_total
         );
-        let fee_recipient_credit = core.fee.checked_sub(reg.rebate_total).ok_or_else(|| {
-            perp_invariant_err("maker rebates exceed the taker fee that funds them")
-        })?;
+        let fee_recipient_credit = MatchRegistry::fee_net_of_rebates(core.fee, reg.rebate_total)?;
 
         // `finalize_core` has apportioned each fill's share of the taker's close PnL; stamp it onto
         // the `Trade` rows the walk queued with a `0` placeholder. Done HERE, at the first point
@@ -1142,9 +1140,11 @@ pub(super) struct MatchRegistry {
     users: Vec<(Address, UserWork)>,
     events: Vec<MatchEvent>,
     /// Fee recipient seen during the walk + credits not yet materialised into a working copy
-    /// (see [`Self::credit_admin`]).
+    /// (see [`Self::credit_admin`]). `i128`, in memory only (never serialized), so the add is
+    /// total: a match records at most 25_600 fee-charging fills of at most `u64::MAX` each, under
+    /// `2^79` (T2, S7).
     fee_admin: Option<Address>,
-    admin_credit_pending: u64,
+    admin_credit_pending: i128,
     /// `Σ` maker rebates credited during this match's walk — every one already sitting in its
     /// maker's working-copy wallet. They are paid out of THIS match's taker fee: `finalize_compute`
     /// nets them off it (`fee − rebate_total`, never negative because each rebate is capped by its
@@ -1153,7 +1153,10 @@ pub(super) struct MatchRegistry {
     ///
     /// One registry per `match_order` call, so the cap and the netting are per match: a batch item
     /// or a fired conditional has its own.
-    rebate_total: u64,
+    ///
+    /// `u128`, so recording a rebate cannot fail (T2, S8): the cap above is checked where it is
+    /// spent, in `finalize_compute`, where a total past the fee is an `[INVARIANT]`.
+    rebate_total: u128,
     /// Set when the walk stopped early because a LIQUIDATION close had already touched
     /// [`MAX_LIQUIDATION_MAKER_ACCOUNTS`](super::MAX_LIQUIDATION_MAKER_ACCOUNTS) distinct makers.
     /// That cap is per MATCH, not per sweep, so a later attempt gets a fresh allowance and can
@@ -1395,9 +1398,9 @@ impl MatchRegistry {
         // derives the `AccountBalanceChanged` header for its own group from this copy, and a
         // header taken before the fold would publish a wallet the flush is about to overwrite.
         if self.fee_admin == Some(user) && self.admin_credit_pending > 0 {
-            // The fee sink: uncapped and total (`credit_perp_total`), so the fee recipient's own
-            // balance can never refuse another user's trade.
-            account.credit_perp_total(self.admin_credit_pending);
+            // The fee sink: uncapped and total (`credit_perp_total_wide`), so the fee recipient's
+            // own balance can never refuse another user's trade.
+            account.credit_perp_total_wide(self.admin_credit_pending);
             self.admin_credit_pending = 0;
         }
         // `&mut account`: a CROSSED position's funding lands on this working copy's wallet (cross
@@ -1469,14 +1472,22 @@ impl MatchRegistry {
         });
     }
 
+    /// `fee − rebate_total`: what the fee recipient is credited of a match's taker fee once the
+    /// rebates it funds are netted off (`finalize_compute`). Each rebate is capped by its own fill's
+    /// share of `fee` and the shares sum to `fee` exactly, so a total past it is an `[INVARIANT]`.
+    fn fee_net_of_rebates(fee: u64, rebate_total: u128) -> Result<u64, PerpError> {
+        u64::try_from(rebate_total)
+            .ok()
+            .filter(|&r| r <= fee)
+            .map(|r| fee - r)
+            .ok_or_else(|| perp_invariant_err("maker rebates exceed the taker fee that funds them"))
+    }
+
     /// Accumulates one maker fill's rebate (already credited to that maker's working copy) into
-    /// [`Self::rebate_total`], which `finalize_compute` nets off the taker fee.
-    fn add_rebate(&mut self, amount: u64) -> Result<(), PerpError> {
-        self.rebate_total = self
-            .rebate_total
-            .checked_add(amount)
-            .ok_or_else(|| perp_overflow("placeOrder: maker rebate total"))?;
-        Ok(())
+    /// [`Self::rebate_total`], which `finalize_compute` nets off the taker fee. Total: the sum is
+    /// `u128` (T2, S8).
+    fn add_rebate(&mut self, amount: u64) {
+        self.rebate_total += u128::from(amount);
     }
 
     /// Fee-recipient wallet credit with registry read-through (zero storage writes during the
@@ -1486,20 +1497,15 @@ impl MatchRegistry {
     /// key, same net value as the old per-fill credits). `get_or_load` folds the pending amount in
     /// if the admin joins the registry later.
     ///
-    /// The wallet credit is the fee sink's — uncapped and total (`credit_perp_total`). The only
-    /// `Err` left is the pending total's `u64` add, which runs in the walk (no perp write yet on a
-    /// user order) and needs more than `u64::MAX` of fees in one match.
-    fn credit_admin(&mut self, admin: Address, amount: u64) -> Result<(), PerpError> {
+    /// The wallet credit is the fee sink's — uncapped and total (`credit_perp_total`), and so is
+    /// the pending total (`i128`, T2 S7): nothing here can fail.
+    fn credit_admin(&mut self, admin: Address, amount: u64) {
         self.fee_admin = Some(admin);
         if let Some((_, w)) = self.users.iter_mut().find(|(a, _)| *a == admin) {
             w.account.credit_perp_total(amount);
-            return Ok(());
+            return;
         }
-        self.admin_credit_pending = self
-            .admin_credit_pending
-            .checked_add(amount)
-            .ok_or_else(|| perp_overflow("placeOrder: admin fee credit"))?;
-        Ok(())
+        self.admin_credit_pending += i128::from(amount);
     }
 
     /// Applies the match: replays the deferred events in the EXACT order the walk recorded them
@@ -1661,10 +1667,10 @@ impl MatchRegistry {
             // thing that moved this account. (This is the mark that survives to the drain for a fee
             // recipient who is also a maker — both marks are `Order`, so the merge is a no-op and
             // that row keeps a truthful label.)
-            // Total (`credit_perp_total`): this runs after the match's writes have begun, and on a
-            // liquidation book leg inside the sweep.
+            // Total (`credit_perp_total_wide`): this runs after the match's writes have begun, and
+            // on a liquidation book leg inside the sweep.
             storage::mutate_account_balance(context, admin, AccountUpdateReason::Order, |a| {
-                a.credit_perp_total(self.admin_credit_pending)
+                a.credit_perp_total_wide(self.admin_credit_pending)
             })?;
         }
         // #A: base/price decimals for the reservation-aggregate recompute below — off the threaded
@@ -1938,7 +1944,7 @@ pub(super) fn settle_maker_fill_registry<H: PerpHost>(
         market,
     )?;
 
-    let (maker_fee, bad_debt, realized_pnl, closed_quantity) = match core {
+    let (maker_fee, maker_fee_signed, bad_debt, realized_pnl, closed_quantity) = match core {
         MakerFillCore::RejectedInsolvent => {
             return Ok(MakerFillOutcome::Rejected {
                 reason: crate::types::CancelReason::MakerInsolvent,
@@ -1946,10 +1952,11 @@ pub(super) fn settle_maker_fill_registry<H: PerpHost>(
         }
         MakerFillCore::Filled {
             maker_fee,
+            maker_fee_signed,
             bad_debt,
             realized_pnl,
             closed_quantity,
-        } => (maker_fee, bad_debt, realized_pnl, closed_quantity),
+        } => (maker_fee, maker_fee_signed, bad_debt, realized_pnl, closed_quantity),
     };
     match maker_side {
         Side::Buy => w.dirty_buy = true,
@@ -1974,21 +1981,21 @@ pub(super) fn settle_maker_fill_registry<H: PerpHost>(
                 market_id,
                 amount: fee,
             });
-            reg.credit_admin(admin, fee)?;
+            reg.credit_admin(admin, fee);
         }
         MakerFee::Charge(_) => {}
         // Already in the maker's working-copy wallet (`settle_maker_fill_core`); the registry only
         // records it, so `finalize_compute` can net it off the taker fee that pays for it. No
         // admin debit, no fee-total write here: the fee recipient's credit and the fee total both
         // move once, by the NET amount, in `finalize_apply`.
-        MakerFee::Rebate(rebate) => reg.add_rebate(rebate)?,
+        MakerFee::Rebate(rebate) => reg.add_rebate(rebate),
     }
 
     // NOTE: the `PositionChanged` for this fill is NOT pushed here — it is handed back to the walk
     // and pushed after the fill's `Trade` + the maker's `AccountSnapshot`, so header and row are
     // adjacent. See `MakerFillOutcome::Filled`.
     Ok(MakerFillOutcome::Filled {
-        maker_fee: maker_fee.signed()?,
+        maker_fee: maker_fee_signed,
         pos_snapshot,
         realized_pnl,
         closed_quantity,
@@ -2392,6 +2399,9 @@ fn finalize_core(
 pub(super) enum MakerFillCore {
     Filled {
         maker_fee: MakerFee,
+        /// `maker_fee` as `Trade.makerFee` reports it (`> 0` paid, `< 0` credited), signed inside
+        /// the core, BEFORE the fill was adopted (T2, S2).
+        maker_fee_signed: i64,
         bad_debt: u64,
         realized_pnl: i64,
         closed_quantity: u64,
@@ -2419,13 +2429,46 @@ pub(super) fn settle_maker_fill_core(
     taker_fee_share: u64,
     market: &crate::types::Market,
 ) -> Result<MakerFillCore, PerpError> {
+    // ── The trial is TOTAL: an arithmetic fault refuses the fill, it never fails the match ──────
+    //
+    // Everything from here to the accept block is pure arithmetic on the trial copies, and each step
+    // goes through `trial!`: a fault — a value this maker's position cannot hold (its `vQuote` or
+    // margin past `i64`; the wallet and the account header are `i128` and total) — refuses the fill
+    // exactly like K9 does (`RejectedInsolvent` → the order is cancelled `MakerInsolvent`, reason 2,
+    // and the walk goes on). It used to be a `?`, which failed the WHOLE match: every taker
+    // reaching the order reverted, and a liquidation's book leg reaching it halted the sweep on
+    // every tick (second-round review, bound-k9-1 / bound-vquote-2; under T4 it would skip and
+    // quarantine every candidate reaching it instead). The position bound keeps the
+    // NOTIONAL representable, but not the margin (added margin, a funding credit) nor the entry
+    // basis (a position opened at a `maxPrice` an `updateMarket` has since lowered). An
+    // `[INVARIANT]` (and any non-`Reject`) still propagates: it is a bug, not this maker's state.
+    //
+    // T2 (decision 3): defined FIRST, because it covers the whole decision — the entry plan, every
+    // trial step, the accept block's notional and the signed fee — and ALL of it runs BEFORE the
+    // working copy adopts the fill. After the adoption below only `[INVARIANT]`s can fail. That
+    // order is load-bearing: a `RejectedInsolvent` returned after `*pos = trial_pos` would let the
+    // cancel flush a phantom fill. The reachable maker faults are the `trial!` sites below plus
+    // `split_position_fill`'s (S4); the entry's own values (S1, S3) are `[INVARIANT]`s, because the
+    // `u64` side aggregate already holds them (`entry_value`).
+    macro_rules! trial {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(PerpError::Reject(msg)) if !msg.starts_with("[INVARIANT] ") => {
+                    return Ok(MakerFillCore::RejectedInsolvent)
+                }
+                Err(e) => return Err(e),
+            }
+        };
+    }
+
     // READ-ONLY: locate the maker's book entry and price this fill's share of the order's maker
     // fee. Done up front because the fee must be charged BEFORE the K9 check below, while the
     // entry itself may only be reduced once the fill is accepted (a K9 reject leaves the entry in
     // place for `cancel_maker_in_match` to release).
     // #B: fill_price == the resting maker's order price (a match executes at the maker's level), so
     // it is exactly the sort key `entry_fill_plan` binary-searches on.
-    let (entry_idx, entry_new_amount, maker_fee) = entry_fill_plan(
+    let (entry_idx, entry_new_amount, maker_fee) = trial!(entry_fill_plan(
         match maker_side {
             Side::Buy => &*buy_entries,
             Side::Sell => &*sell_entries,
@@ -2440,32 +2483,7 @@ pub(super) fn settle_maker_fill_core(
             Side::Buy => "buy",
             Side::Sell => "sell",
         },
-    )?;
-
-    // ── The trial is TOTAL: an arithmetic fault refuses the fill, it never fails the match ──────
-    //
-    // Everything from here to the accept block is pure arithmetic on the trial copies, and each step
-    // goes through `trial!`: a fault — a value this maker's position cannot hold (its `vQuote` or
-    // margin past `i64`; the wallet and the account header are `i128` and total) — refuses the fill
-    // exactly like K9 does (`RejectedInsolvent` → the order is cancelled `MakerInsolvent`, reason 2,
-    // and the walk goes on). It used to be a `?`, which failed the WHOLE match: every taker
-    // reaching the order reverted, and a liquidation's book leg reaching it halted the sweep on
-    // every tick (second-round review, bound-k9-1 / bound-vquote-2; under T4 it would skip and
-    // quarantine every candidate reaching it instead). The position bound keeps the
-    // NOTIONAL representable, but not the margin (added margin, a funding credit) nor the entry
-    // basis (a position opened at a `maxPrice` an `updateMarket` has since lowered). An
-    // `[INVARIANT]` (and any non-`Reject`) still propagates: it is a bug, not this maker's state.
-    macro_rules! trial {
-        ($e:expr) => {
-            match $e {
-                Ok(v) => v,
-                Err(PerpError::Reject(msg)) if !msg.starts_with("[INVARIANT] ") => {
-                    return Ok(MakerFillCore::RejectedInsolvent)
-                }
-                Err(e) => return Err(e),
-            }
-        };
-    }
+    ));
 
     // Compute the fill on a TRIAL clone first (single computation — adopted verbatim on accept).
     let fill = trial!(split_position_fill(pos.amount, maker_side, fill_price, fill_qty, market));
@@ -2705,6 +2723,36 @@ pub(super) fn settle_maker_fill_core(
     // used to be refused `MakerInsolvent` because the `i64` header could not hold it).
     let final_wallet = trial_wallet + i128::from(maker_fee.rebate());
 
+    // ── Every remaining fallible step, BEFORE the adoption (T2, decision 3) ──────────────────
+    //
+    // The entry reduce planned above shrinks `Bid`/`Ask` by exactly the term it removes. Two
+    // points:
+    //   * at the entry's FROZEN `assuming_price`, not its limit price — the order's margin basis
+    //     does not change because it partially filled, only its `amount` does. This is the site that
+    //     makes "freeze the PRICE, not the contribution" work;
+    //   * as the DIFFERENCE of the two per-order-floored `calc_value`s (not one call on `fill_qty`),
+    //     which is what keeps the aggregate byte-identical to a fresh fold over the reduced list —
+    //     the equality the registry flush asserts.
+    // Both terms are `[INVARIANT]`s (S3): the entry's `margin_notional` is one summand of the `u64`
+    // side aggregate, and the new term values fewer units at the same price. They are computed
+    // HERE, above the adoption, and so is the signed fee `Trade.makerFee` reports (S2, total by the
+    // fee bound: a fee is at most a tenth of a `u64` notional). This used to run after
+    // `*pos = trial_pos` (and the signed fee after the whole core, in
+    // `settle_maker_fill_registry`), where any refusal would have left a half-adopted fill behind.
+    let (bd, pd) = (market.base_decimals, market.price_decimals);
+    let e = match maker_side {
+        Side::Buy => buy_entries[entry_idx],
+        Side::Sell => sell_entries[entry_idx],
+    };
+    let old_term = entry_value(e.assuming_price, e.amount, bd, pd)?;
+    let new_term = entry_value(e.assuming_price, entry_new_amount, bd, pd)?;
+    let notional_delta = old_term
+        .checked_sub(new_term)
+        .ok_or_else(|| perp_invariant_err("settlement: maker entry notional delta underflow"))?;
+    let maker_fee_signed = trial!(maker_fee.signed());
+
+    // ── ADOPT ── only `[INVARIANT]`s below.
+    //
     // Accept: adopt the trial result verbatim — plus this fill's maker REBATE, if any.
     //
     // ── Where the rebate lands, and when ─────────────────────────────────────────────────────
@@ -2723,26 +2771,12 @@ pub(super) fn settle_maker_fill_core(
     account.perp_wallet_balance = final_wallet;
 
     // Apply the entry reduce planned above (the lists were untouched in between, so `entry_idx`
-    // is still valid), and shrink `Bid`/`Ask` by exactly the term the reduce removes. Two points:
-    //   * at the entry's FROZEN `assuming_price`, not its limit price — the order's margin basis
-    //     does not change because it partially filled, only its `amount` does. This is the site that
-    //     makes "freeze the PRICE, not the contribution" work;
-    //   * as the DIFFERENCE of the two per-order-floored `calc_value`s (not one call on `fill_qty`),
-    //     which is what keeps the aggregate byte-identical to a fresh fold over the reduced list —
-    //     the equality the registry flush asserts.
+    // is still valid).
     {
         let entries = match maker_side {
             Side::Buy => &mut *buy_entries,
             Side::Sell => &mut *sell_entries,
         };
-        let e = entries[entry_idx];
-        let (bd, pd) = (market.base_decimals, market.price_decimals);
-        let notional_delta = e
-            .margin_notional(bd, pd)?
-            .checked_sub(calc_value(e.assuming_price, entry_new_amount, bd, pd)?)
-            .ok_or_else(|| {
-                perp_invariant_err("settlement: maker entry notional delta underflow")
-            })?;
         if entry_new_amount == 0 {
             entries.remove(entry_idx);
         } else {
@@ -2756,6 +2790,7 @@ pub(super) fn settle_maker_fill_core(
 
     Ok(MakerFillCore::Filled {
         maker_fee,
+        maker_fee_signed,
         bad_debt: fill_outcome.bad_debt,
         realized_pnl: fill_outcome.realized_pnl,
         closed_quantity: fill.closing_qty,
@@ -2815,10 +2850,13 @@ fn split_position_fill(
     market: &crate::types::Market,
 ) -> Result<PositionFill, PerpError> {
     let is_buy = side == Side::Buy;
+    // `unsigned_abs`, the taker's own form (`record_fill`): a short of exactly `i64::MIN` is a
+    // reachable maker state (the position bound limits the VALUE, not `|amount|`), and `-amount`
+    // panics on it under overflow-checks — a panic no `trial!` can turn into a refusal (T2, S4).
     let closing_qty = if is_buy && position_amount < 0 {
-        fill_qty.min((-position_amount) as u64)
+        fill_qty.min(position_amount.unsigned_abs())
     } else if !is_buy && position_amount > 0 {
-        fill_qty.min(position_amount as u64)
+        fill_qty.min(position_amount.unsigned_abs())
     } else {
         0
     };
@@ -3509,6 +3547,20 @@ impl MakerFee {
     }
 }
 
+/// `calc_value(price, qty)` of a RESTING entry, at a price no higher than its `assuming_price` and
+/// a quantity no larger than its `amount` — so at most the entry's `margin_notional`, which is one
+/// summand of its side's `u64` aggregate (`total_buy/sell_notional`, checked to fit when the order
+/// rested). A failure is therefore a corrupt entry, not this maker's state: an `[INVARIANT]` that
+/// fails the match (T2, S1/S3 — the in-match cancel of the same entry would raise it anyway,
+/// `cancel::release_open_order_margin_core`).
+fn entry_value(price: u64, qty: u64, bd: u32, pd: u32) -> Result<u64, PerpError> {
+    calc_value(price, qty, bd, pd).map_err(|_| {
+        perp_invariant_err(
+            "settlement: a resting entry's value does not fit u64 (its side aggregate holds it)",
+        )
+    })
+}
+
 /// READ-ONLY plan for shrinking a maker's book entry by `fill_qty`. Returns
 /// `(index, post-fill amount, this fill's maker fee)` and touches nothing, so the caller can price
 /// and GATE the fill (K9 runs on a position the fee has already left) before committing to the
@@ -3567,17 +3619,19 @@ fn entry_fill_plan(
         )));
     }
     let new_amount = e_amount.saturating_sub(fill_qty);
+    // Every value below is the entry's LIMIT price times at most its amount: `[INVARIANT]`s
+    // (`entry_value`, S1), since the `u64` side aggregate holds the larger `assuming_price` term.
+    let (bd, pd) = (market.base_decimals, market.price_decimals);
     let fee = if e_fee_ppm >= 0 {
         let rate = e_fee_ppm as u64;
-        let old_order_fee = calc_maker_fee_for_order_qty(e_price, e_amount, rate, market)?;
-        let new_order_fee = calc_maker_fee_for_order_qty(e_price, new_amount, rate, market)?;
+        let old_order_fee = calc_trading_fee(entry_value(e_price, e_amount, bd, pd)?, rate)?;
+        let new_order_fee = calc_trading_fee(entry_value(e_price, new_amount, bd, pd)?, rate)?;
         MakerFee::Charge(old_order_fee.saturating_sub(new_order_fee))
     } else {
         // `e_price` is the fill price (a match executes at the maker's level — the key this
         // entry was just found by), so this is the walk's own `n_i`.
         debug_assert_eq!(e_price, price, "a maker fills at its own limit price");
-        let fill_notional =
-            calc_value(e_price, fill_qty, market.base_decimals, market.price_decimals)?;
+        let fill_notional = entry_value(e_price, fill_qty, bd, pd)?;
         let uncapped = calc_trading_fee(fill_notional, e_fee_ppm.unsigned_abs())?;
         MakerFee::Rebate(uncapped.min(taker_fee_share))
     };
@@ -4034,6 +4088,232 @@ mod split_floor_conservation_tests {
             // The derived opening leg never underflows (closing value ≤ whole-fill value).
             assert!(sell.closing_value <= fill_value);
             assert!(buy.closing_value <= fill_value);
+        }
+    }
+}
+
+/// T2, decision 3: a maker-side arithmetic fault cancels only that maker — and whatever
+/// `settle_maker_fill_core` refuses, it refuses BEFORE the working copy adopts anything.
+#[cfg(test)]
+mod maker_fault_tests {
+    use super::{
+        entry_fill_plan, split_position_fill, settle_maker_fill_core, MakerFee, MakerFillCore,
+        MatchRegistry,
+    };
+    use crate::types::{MarginTiers, MarginType, Market, OrderEntry, PerpPosition, UserAccount};
+    use crate::types::Side;
+    use crate::PerpError;
+    use primitives::Address;
+    use std::collections::VecDeque;
+
+    const ID: [u8; 32] = [7; 32];
+
+    fn market(base_decimals: u32, price_decimals: u32) -> Market {
+        Market {
+            market_id: 1,
+            base_decimals,
+            price_decimals,
+            tick_size: 1,
+            step_size: 1,
+            min_quantity: 1,
+            max_quantity: u64::MAX,
+            max_price: 1_000_000,
+            price_update_interval: 15,
+            active: true,
+            funding_interval: 0,
+            interest_rate: 0,
+            liquidation_fee_rate_bps: 0,
+            price_band_bps: 0,
+            mark_price: 1,
+            tiers: MarginTiers::default(),
+            basis_mode: 0,
+            deferred_work: 0,
+            cumulative_funding_index: 0,
+        }
+    }
+
+    fn entry(price: u64, amount: u64, maker_fee_ppm: i64, assuming_price: u64) -> OrderEntry {
+        OrderEntry {
+            order_id: ID,
+            price,
+            amount,
+            maker_fee_ppm,
+            assuming_price,
+            reduce_only: false,
+            stp: Default::default(),
+        }
+    }
+
+    fn isolated(amount: i64, v_quote_balance: i64, margin: i64) -> PerpPosition {
+        PerpPosition {
+            amount,
+            v_quote_balance,
+            margin,
+            leverage: 1,
+            margin_type: MarginType::Isolated.code(),
+            ..PerpPosition::default()
+        }
+    }
+
+    /// The maker state the core is handed, and a frozen copy of it.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Maker {
+        pos: PerpPosition,
+        account: UserAccount,
+        buys: VecDeque<OrderEntry>,
+        sells: VecDeque<OrderEntry>,
+    }
+
+    /// One maker BUY fill of `qty` at `price` (the resting entry's own price) against `m`.
+    fn fill(m: &mut Maker, mark: u64, price: u64, qty: u64, market: &Market) -> Result<MakerFillCore, PerpError> {
+        settle_maker_fill_core(
+            &mut m.pos,
+            &mut m.account,
+            &mut m.buys,
+            &mut m.sells,
+            mark,
+            Side::Buy,
+            &ID,
+            price,
+            qty,
+            0,
+            market,
+        )
+    }
+
+    fn is_invariant(r: &Result<MakerFillCore, PerpError>) -> bool {
+        matches!(r, Err(PerpError::Reject(msg)) if msg.starts_with("[INVARIANT] "))
+    }
+
+    /// S1: the entry's whole-order value at its LIMIT price (the charge's basis) does not fit `u64`.
+    /// That is a corrupt entry — the side aggregate holds the larger `assuming_price` term — so it is
+    /// an `[INVARIANT]` (H8), raised before anything is touched. It used to be the plain overflow
+    /// Reject "math: value", a `?` outside the trial.
+    #[test]
+    fn s1_an_entry_value_past_u64_is_an_invariant_raised_before_anything_moves() {
+        let market = market(0, 0);
+        let mut m = Maker {
+            pos: isolated(0, 0, 0),
+            account: UserAccount { perp_wallet_balance: 1_000_000_000_000, ..Default::default() },
+            buys: VecDeque::from([entry(1_000_000_000_000, 1_000_000_000, 1, 1_000_000_000_000)]),
+            sells: VecDeque::new(),
+        };
+        let before = m.clone();
+        let r = fill(&mut m, 1_000_000_000_000, 1_000_000_000_000, 1, &market);
+        assert!(is_invariant(&r), "{:?}", r.err());
+        assert_eq!(m, before, "nothing moved");
+    }
+
+    /// S3 — THE ORDERING PIN. The accept block's two notional terms used to be computed AFTER
+    /// `*pos = trial_pos`: a fault there left the fill half-adopted (the position grown, the entry
+    /// not reduced). They are `[INVARIANT]`s now (H8) and run above the adoption, so the copy the
+    /// caller holds is exactly what it handed in.
+    #[test]
+    fn s3_the_accept_notional_is_decided_before_the_fill_is_adopted() {
+        let market = market(0, 0);
+        let mut m = Maker {
+            pos: isolated(0, 0, 0),
+            account: UserAccount { perp_wallet_balance: 1_000_000_000_000, ..Default::default() },
+            // A planted (corrupt) frozen basis: `calc_value(u64::MAX, 1e9)` does not fit `u64`.
+            buys: VecDeque::from([entry(1, 1_000_000_000, 0, u64::MAX)]),
+            sells: VecDeque::new(),
+        };
+        let before = m.clone();
+        let r = fill(&mut m, 1, 1, 1, &market);
+        assert!(is_invariant(&r), "{:?}", r.err());
+        assert_eq!(m, before, "the trial position was NOT adopted");
+    }
+
+    /// S2: the signed maker fee `Trade.makerFee` reports is formed inside the core, BEFORE the
+    /// adoption, and a fee it cannot sign refuses the fill (`RejectedInsolvent` → cancelled
+    /// `MakerInsolvent`). It used to be signed in `settle_maker_fill_registry` after the core had
+    /// adopted the fill, failing the whole match. The vehicle is a planted rate of 1000% (past
+    /// `MAX_FEE_PPM`) on a pure close of `1e18` of notional: a charge of `1e19 > i64::MAX`.
+    #[test]
+    fn s2_a_fee_the_trade_row_cannot_sign_refuses_the_fill_before_adoption() {
+        let market = market(0, 0);
+        let mut m = Maker {
+            pos: PerpPosition {
+                total_buy_qty: 1_000_000,
+                total_buy_notional: 1_000_000_000_000_000_000,
+                ..isolated(-1_000_000, 1_000_000_000_000_000_000, 100_000_000_000_000_000)
+            },
+            account: UserAccount { perp_wallet_balance: 1_000_000_000_000, ..Default::default() },
+            buys: VecDeque::from([entry(1_000_000, 1_000_000, 10_000_000, 1_000_000)]),
+            sells: VecDeque::new(),
+        };
+        let before = m.clone();
+        let r = fill(&mut m, 1_000_000, 1_000_000, 1_000_000, &market);
+        assert!(matches!(r, Ok(MakerFillCore::RejectedInsolvent)), "{:?}", r.err());
+        assert_eq!(m, before, "a refused fill adopts nothing");
+
+        // The same close at a 10% rate fills, and reports the signed fee it adopted.
+        m.buys[0].maker_fee_ppm = 100_000;
+        match fill(&mut m, 1_000_000, 1_000_000, 1_000_000, &market).unwrap() {
+            MakerFillCore::Filled { maker_fee_signed, .. } => {
+                assert_eq!(maker_fee_signed, 100_000_000_000_000_000)
+            }
+            MakerFillCore::RejectedInsolvent => panic!("a 10% fee fills"),
+        }
+        assert_eq!(m.pos.amount, 0);
+        assert!(m.buys.is_empty());
+    }
+
+    /// S2's bound, pinned on the helper: `signed` refuses exactly past `i64`.
+    #[test]
+    fn s2_signed_refuses_exactly_past_i64() {
+        assert!(MakerFee::Charge(u64::MAX).signed().unwrap_err().is_overflow());
+        assert!(MakerFee::Rebate(1 << 63).signed().unwrap_err().is_overflow());
+        assert_eq!(MakerFee::Charge(i64::MAX as u64).signed(), Ok(i64::MAX));
+        assert_eq!(MakerFee::Rebate(i64::MAX as u64).signed(), Ok(-i64::MAX));
+    }
+
+    /// S4: a short of exactly `i64::MIN` splits a buy fill without negating the amount. It used to
+    /// be `(-position_amount) as u64`, which panics under overflow-checks — and `trial!` cannot turn
+    /// a panic into a refusal.
+    #[test]
+    fn s4_a_short_of_i64_min_splits_without_negating() {
+        let market = market(0, 0);
+        let f = split_position_fill(i64::MIN, Side::Buy, 1, 5, &market).unwrap();
+        assert_eq!((f.closing_qty, f.opening_qty), (5, 0));
+        let f = split_position_fill(i64::MIN, Side::Buy, 0, u64::MAX, &market).unwrap();
+        assert_eq!((f.closing_qty, f.opening_qty), (1 << 63, u64::MAX - (1 << 63)));
+        let f = split_position_fill(i64::MAX, Side::Sell, 0, u64::MAX, &market).unwrap();
+        assert_eq!((f.closing_qty, f.opening_qty), (i64::MAX as u64, u64::MAX - i64::MAX as u64));
+    }
+
+    /// S1's twin on the REBATE branch: the fill's own value at the limit price is an `[INVARIANT]`
+    /// too, and `entry_fill_plan` stays read-only.
+    #[test]
+    fn s1_the_rebate_value_is_an_invariant_too() {
+        let market = market(0, 0);
+        let entries = VecDeque::from([entry(u64::MAX, 2, -1, u64::MAX)]);
+        let r = entry_fill_plan(&entries, &ID, u64::MAX, true, 2, 0, &market, "buy");
+        assert!(matches!(r, Err(PerpError::Reject(ref m)) if m.starts_with("[INVARIANT] ")));
+    }
+
+    /// S7 / S8: the registry's fee-recipient credit and rebate total are wide and cannot fail; the
+    /// rebate cap is checked where it is spent, as an `[INVARIANT]`.
+    #[test]
+    fn s7_s8_the_pending_admin_credit_and_the_rebate_total_are_total() {
+        let admin = Address::repeat_byte(0xad);
+        let mut reg = MatchRegistry::new();
+        reg.credit_admin(admin, u64::MAX);
+        reg.credit_admin(admin, u64::MAX);
+        assert_eq!(reg.admin_credit_pending, 2 * i128::from(u64::MAX));
+        reg.add_rebate(u64::MAX);
+        reg.add_rebate(u64::MAX);
+        assert_eq!(reg.rebate_total, 2 * u128::from(u64::MAX));
+
+        assert_eq!(MatchRegistry::fee_net_of_rebates(100, 0), Ok(100));
+        assert_eq!(MatchRegistry::fee_net_of_rebates(100, 100), Ok(0));
+        for (fee, rebates) in [(100, 101), (u64::MAX, u128::from(u64::MAX) + 1)] {
+            let err = MatchRegistry::fee_net_of_rebates(fee, rebates).unwrap_err();
+            assert_eq!(
+                err,
+                crate::errors::perp_invariant_err("maker rebates exceed the taker fee that funds them"),
+                "({fee}, {rebates})"
+            );
         }
     }
 }

@@ -242,7 +242,10 @@ pub(super) fn release_open_order_margin<H: PerpHost>(
     // `assuming_price`, the same basis placement added, so the aggregate stays byte-identical to a
     // fresh fold over the remaining list (asserted below in debug). Using the limit price here would
     // leave a marked-up sell's uplift stranded in the aggregate forever.
-    let entry_notional = cancelled_entry.margin_notional(bd, pd)?;
+    // Post-write (the entry is already removed), so an `[INVARIANT]` like the in-match cancel's.
+    let entry_notional = cancelled_entry
+        .margin_notional(bd, pd)
+        .map_err(|_| entry_notional_invariant())?;
     remove_entry_from_side_aggregates(&mut pos, side, cancelled_entry.amount, entry_notional)?;
     #[cfg(debug_assertions)]
     {
@@ -325,8 +328,22 @@ pub(super) fn release_open_order_margin_core(
         Side::Buy => remove_order_entry_by_price(buy_entries, order_id, price, true, "buy")?,
         Side::Sell => remove_order_entry_by_price(sell_entries, order_id, price, false, "sell")?,
     };
-    let notional = removed.margin_notional(market.base_decimals, market.price_decimals)?;
+    // An `[INVARIANT]`, never an arithmetic refusal (T2, decision 3): the entry's term is one summand
+    // of the `u64` side aggregate it is about to leave, so it cannot fail on a consistent list. A
+    // fault here is a corrupt list and fails the match, the T5 class — and the in-match cancel of a
+    // maker the walk refused stays free of any refusal of its own.
+    let notional = removed
+        .margin_notional(market.base_decimals, market.price_decimals)
+        .map_err(|_| entry_notional_invariant())?;
     remove_entry_from_side_aggregates(pos, side, removed.amount, notional)
+}
+
+/// The `[INVARIANT]` a resting entry's `margin_notional` raises on a cancel path: the entry is one
+/// summand of its side's `u64` aggregate, so its own term always fits on a consistent list.
+fn entry_notional_invariant() -> PerpError {
+    perp_invariant_err(
+        "cancel: a resting entry's margin notional does not fit u64 (its side aggregate holds it)",
+    )
 }
 
 /// [`crate::trading::reduce_only::restore`] on `side`, replayed on in-memory copies: evicts from
