@@ -451,6 +451,11 @@ pub(crate) fn apply_isolated_liquidation<H: PerpHost>(
 ///
 /// The notional is `calc_value`, saturated to `u64::MAX` where it would not fit (the cap binds long
 /// before); the product is `u128`, saturating. No `Err` — this runs on the sweep path.
+///
+/// The saturation is dead on every liquidation (T2 CF): the closed quantity is at most the
+/// position's, and the liquidation's verdict has just valued the whole position at this same mark
+/// in `i64` (Q7 holds every position's value at its market's `maxPrice` within `i64`; one it cannot
+/// value is `Faulted` and never reaches a close). It stays for totality on a state that breaks Q7.
 pub(crate) fn clearance_fee_due(market: &Market, mark_price: u64, closed_quantity: u64) -> u128 {
     let notional =
         calc_value(mark_price, closed_quantity, market.base_decimals, market.price_decimals)
@@ -494,10 +499,18 @@ pub(crate) fn charge_clearance_fee<H: PerpHost>(
     // `min(due, cap, i64::MAX)`. The `i64::MAX` bound is the per-operation amount (`debit_perp`'s
     // guard, the `int64 delta` below), and the conversion IS that `min`: total, no `as`. No wallet
     // or fund bound: `W − fee` (`i128`) and `IF + fee` (`u128`) are exact.
-    let delta = i64::try_from(
-        clearance_fee_due(market, mark_price, closed_quantity).min(cap.unsigned_abs()),
-    )
-    .unwrap_or(i64::MAX);
+    //
+    // The `i64::MAX` bound can never bind (T2 CF): `liquidation_fee_rate_bps <= 10_000`
+    // (`MAX_LIQUIDATION_FEE_RATE_BPS`, enforced by `addMarket` / `updateMarket`) makes `due` at most
+    // the closed notional at `mark_price`, and that is at most the position's notional there, which
+    // the liquidation's verdict has just computed in `i64` (Q7; a position it cannot value is
+    // `Faulted` and never closed). The conversion stays total for a state that breaks either bound.
+    let due = clearance_fee_due(market, mark_price, closed_quantity);
+    debug_assert!(
+        due <= i64::MAX as u128,
+        "clearance fee due {due} past i64: liquidationFeeRateBps > 10_000 or a position past Q7"
+    );
+    let delta = i64::try_from(due.min(cap.unsigned_abs())).unwrap_or(i64::MAX);
     // `delta ≥ 0`, so this is the same value as a `u64`.
     let fee = delta.unsigned_abs();
     if fee == 0 {

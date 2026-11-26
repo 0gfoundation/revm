@@ -34,7 +34,13 @@ pub fn run_add_market<H: PerpHost>(
     if args.priceUpdateInterval == 0 {
         return Err(perp_err("addMarket: priceUpdateInterval must be > 0"));
     }
-    validate_funding_config("addMarket", args.priceUpdateInterval, args.fundingInterval)?;
+    validate_funding_config(
+        "addMarket",
+        args.priceUpdateInterval,
+        args.fundingInterval,
+        args.interestRate,
+    )?;
+    validate_liquidation_fee_rate("addMarket", args.liquidationFeeRateBps)?;
     if args.maxQuantity < args.minQuantity {
         return Err(perp_err("addMarket: maxQuantity must be >= minQuantity"));
     }
@@ -171,7 +177,9 @@ pub fn run_update_market<H: PerpHost>(
         "updateMarket",
         args.priceUpdateInterval,
         args.fundingInterval,
+        args.interestRate,
     )?;
+    validate_liquidation_fee_rate("updateMarket", args.liquidationFeeRateBps)?;
     if args.maxQuantity < args.minQuantity {
         return Err(perp_err("updateMarket: maxQuantity must be >= minQuantity"));
     }
@@ -520,11 +528,41 @@ fn validate_market_bounds(
 /// only freeze the market's index.
 pub const MAX_MARKET_INTERVAL_SECS: u64 = 365 * 24 * 3_600;
 
+/// The largest `|interestRate|` a market may be configured with (owner decision 4, T2): 500 =
+/// 0.05% per funding epoch, in `FUNDING_RATE_ONE` (ppm) units — the magnitude of the rate formula's
+/// own inner clamp (`math::CLAMP_UPPER_BOUND`). `addMarket` and `updateMarket` refuse a value past
+/// it before any write. It used to be stored unvalidated, and an extreme one wrapped the rate
+/// (`math::calc_funding_rate`, now total either way).
+pub const MAX_INTEREST_RATE_ABS: u64 = 500;
+
+/// The largest `liquidationFeeRateBps` a market may be configured with (T2): 100% of the closed
+/// notional. With it the clearance fee DUE is at most the closed notional at the mark, which the
+/// liquidation has just valued in `i64` (Q7), so `liquidation::charge_clearance_fee`'s `i64::MAX`
+/// bound can never bind. `addMarket` and `updateMarket` refuse a value past it before any write.
+pub const MAX_LIQUIDATION_FEE_RATE_BPS: u32 = 10_000;
+
+// `math::PI_CAP`'s rate-preservation proof (T2) counts the premium samples of ONE funding epoch,
+// and an epoch spans at most one `fundingInterval`: it holds only while that is at most a year.
+const _: () = assert!(
+    MAX_MARKET_INTERVAL_SECS <= 31_536_000,
+    "PI_CAP's rate-preservation proof assumes epochs of at most one year"
+);
+
+/// The funding configuration of `addMarket` / `updateMarket` (`prefix` names the selector):
+/// `|interestRate| <= MAX_INTEREST_RATE_ABS` FIRST — whether or not funding is on, since the rate is
+/// stored either way — then the interval bounds. Pure: every refusal is before the first write.
 fn validate_funding_config(
     prefix: &str,
     price_update_interval: u64,
     funding_interval: u64,
+    interest_rate: i64,
 ) -> Result<(), PerpError> {
+    // `unsigned_abs` is total at `i64::MIN`.
+    if interest_rate.unsigned_abs() > MAX_INTEREST_RATE_ABS {
+        return Err(perp_err(format!(
+            "{prefix}: |interestRate| must be <= {MAX_INTEREST_RATE_ABS}"
+        )));
+    }
     if price_update_interval > MAX_MARKET_INTERVAL_SECS {
         return Err(perp_err(format!(
             "{prefix}: priceUpdateInterval must be <= {MAX_MARKET_INTERVAL_SECS}"
@@ -546,6 +584,17 @@ fn validate_funding_config(
     if funding_interval % price_update_interval != 0 {
         return Err(perp_err(format!(
             "{prefix}: fundingInterval must be a multiple of priceUpdateInterval"
+        )));
+    }
+    Ok(())
+}
+
+/// `liquidationFeeRateBps <= MAX_LIQUIDATION_FEE_RATE_BPS` for `addMarket` / `updateMarket`
+/// (`prefix` names the selector). Pure: the refusal is before the first write.
+fn validate_liquidation_fee_rate(prefix: &str, bps: u32) -> Result<(), PerpError> {
+    if bps > MAX_LIQUIDATION_FEE_RATE_BPS {
+        return Err(perp_err(format!(
+            "{prefix}: liquidationFeeRateBps must be <= {MAX_LIQUIDATION_FEE_RATE_BPS}"
         )));
     }
     Ok(())

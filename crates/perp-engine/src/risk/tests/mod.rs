@@ -6255,6 +6255,11 @@ mod oracle_timestamp;
 #[cfg(test)]
 mod market_decimals;
 
+/// T2 E4: `addMarket` / `updateMarket` bound `|interestRate| <= 500` and
+/// `liquidationFeeRateBps <= 10_000`, write-clean.
+#[cfg(test)]
+mod market_config_bounds;
+
 /// T1 (overflow → that tx fails, never halt): the `i128` wallet and `Σ pos.margin` make every
 /// `W + Σ` header total — probe A's sweep halt, the drain leak, the `Σ` mint and the fee sink,
 /// each driven past `i64::MAX` and checked for conservation.
