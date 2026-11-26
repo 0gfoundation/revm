@@ -693,6 +693,26 @@ fn metadata_only_call_emits_no_balance_after_image() {
 // past `2^256` without a word (a DEX custody of `U256::MAX` became 0). Unreachable with an ERC-20
 // whose supply fits `U256`; each is now a checked add before the call's first write, refused
 // write-clean (the call shell's strict cfg(test) backstop would panic on a write-then-revert).
+//
+// The backstop counts PERP writes only, and the shell's EVM revert restores an ERC-20 leg, so the
+// shell alone cannot see an ERC-20 balance written before a refusal (a deposit's first two writes
+// are both ERC-20). Each test therefore also runs the call's core DIRECTLY, with no revert around
+// it ([`refused_before_any_write`]): whatever it wrote before refusing would still be there.
+
+/// `run` (a call's core, outside the shell) refuses with `reason` and leaves the custody — both
+/// ERC-20 balances, the spot balance and the perp wallet — exactly as it was: nothing written.
+fn refused_before_any_write(
+    ctx: &mut TestCtx,
+    run: impl FnOnce(&mut TestCtx) -> Result<Bytes, crate::PerpError>,
+    reason: &str,
+) {
+    let before = custody(ctx);
+    let w0 = JournalTr::perp_write_count(ctx.journal_mut());
+    let err = run(ctx).unwrap_err();
+    assert_eq!(err.to_string(), reason);
+    assert_eq!(custody(ctx), before, "{reason}: written before the refusal");
+    assert_eq!(JournalTr::perp_write_count(ctx.journal_mut()), w0, "{reason}");
+}
 
 fn shell(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> (bool, String) {
     let out = crate::run_perp_dex_call(input, 1_000_000, caller, U256::ZERO, false, ctx)
@@ -727,6 +747,8 @@ fn a_deposit_whose_custody_credit_would_wrap_is_refused_write_clean() {
     assert_eq!(reason, "arithmetic overflow (deposit: DEX custody)");
     assert_eq!(custody(&mut ctx), before, "the custody did not wrap to 0");
     assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty());
+    let input = depositCall { amount: U256::from(1) }.abi_encode();
+    refused_before_any_write(&mut ctx, |c| run_deposit(&input, ALICE, c), &reason);
 }
 
 #[test]
@@ -740,6 +762,8 @@ fn a_deposit_whose_spot_credit_would_wrap_is_refused_write_clean() {
     assert!(reverted);
     assert_eq!(reason, "arithmetic overflow (deposit: spot balance)");
     assert_eq!(custody(&mut ctx), before);
+    let input = depositCall { amount: U256::MAX - U256::from(5) }.abi_encode();
+    refused_before_any_write(&mut ctx, |c| run_deposit(&input, ALICE, c), &reason);
 }
 
 #[test]
@@ -753,6 +777,8 @@ fn a_withdraw_whose_caller_credit_would_wrap_is_refused_write_clean() {
     assert!(reverted);
     assert_eq!(reason, "arithmetic overflow (withdraw: user USDC balance)");
     assert_eq!(custody(&mut ctx), before, "nothing written, the spot debit included");
+    let input = withdrawCall { amount: U256::from(1) }.abi_encode();
+    refused_before_any_write(&mut ctx, |c| run_withdraw(&input, ALICE, c), &reason);
 }
 
 // ── Signed inter-wallet transfers ────────────────────────────────────────────────
