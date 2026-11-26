@@ -151,9 +151,10 @@ fn mask(src: &[char]) -> (Vec<char>, Vec<(usize, usize)>) {
             blank(&mut out, start, end);
             i = end + 1;
         } else if c == '\'' {
-            // A char literal (`'x'`, `'\n'`, `'\u{..}'`) is blanked; a lifetime (`'a`) is code.
+            // A char literal (`'x'`, `'"'`, `'\n'`, `'\''`, `'\u{..}'`) is blanked; a lifetime
+            // (`'a`) is code. An escape's closing quote is searched past the escaped char.
             if i + 1 < n && src[i + 1] == '\\' {
-                let end = (i + 2..n).find(|&k| src[k] == '\'').unwrap_or(n);
+                let end = (i + 3..n).find(|&k| src[k] == '\'').unwrap_or(n);
                 blank(&mut out, i + 1, end);
                 i = end + 1;
             } else if i + 2 < n && src[i + 2] == '\'' {
@@ -208,11 +209,10 @@ fn test_module_spans(masked: &[char]) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut k = 0;
     while k < masked.len() {
-        let attr = ["#[cfg(test)]", "#[cfg(all(test,"].iter().find(|a| starts_with_at(masked, k, a));
-        let Some(_) = attr else {
+        if !["#[cfg(test)]", "#[cfg(all(test,"].iter().any(|a| starts_with_at(masked, k, a)) {
             k += 1;
             continue;
-        };
+        }
         let start = k;
         // Past this attribute and any further ones.
         let mut j = matching(masked, k + 1) + 1;
@@ -276,7 +276,7 @@ fn scan(src: &str) -> Scanned {
     let mut production = chars.clone();
     let spans = test_module_spans(&masked);
     for &(from, to) in &spans {
-        for k in from..to {
+        for k in from..to.min(chars.len()) {
             if chars[k] != '\n' {
                 masked[k] = ' ';
                 production[k] = ' ';
@@ -392,7 +392,7 @@ fn the_overflow_scan_reads_past_an_inline_test_module() {
 fn a() -> E { perp_err("a: before the module overflow") }
 #[cfg(test)]
 pub(crate) mod bench_counter {
-    fn t() { perp_err("inside the test module overflow"); let _ = ('{', "}}{", r#"{"#); }
+    fn t() { perp_err("inside the test module overflow"); let _ = ('{', "}}{", r#"{"#, '\'', '"'); }
     #[cfg(test)]
     mod nested { fn u() { perp_err("nested overflow"); } }
 }
