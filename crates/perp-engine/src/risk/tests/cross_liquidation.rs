@@ -2175,6 +2175,52 @@ fn the_episode_settles_and_closes_a_funding_leg_past_i64() {
     assert_eq!(pos(&mut ctx, ALICE, M3), m3_before, "the zero-mark leg is still skipped");
 }
 
+/// **T2 (D5-b, item 9): a CROSSED maker whose pending funding is past `i64` is settled and FILLED,
+/// never passed over.** ALICE (cross) long 2 on M2, then M2's index set to `−10^21`: she is owed
+/// `PF = +2·10^19`, past `int64`. Her resting ask of 1 @ $100 is reached by BOB's buy. A cross
+/// settle lands on the `i128` wallet, so `funding_settlement_fits` is true for her whatever the
+/// payment's width: the walk settles her (the FULL payment in `FundingSettled.amount`) and fills
+/// her — no `OrderCancelled(MakerInsolvent)`. (Before T2 a payment past `i64` was not settleable,
+/// and the maker was cancelled.)
+#[test]
+fn a_cross_maker_whose_funding_passed_i64_is_settled_and_filled() {
+    use crate::interface::IPerpDex::{FundingSettled, OrderCancelled};
+    let mut ctx = make_ctx();
+    trade(&mut ctx, M2, ALICE, CAROL, BUY, px(100), 2);
+    let ask = rest(&mut ctx, ALICE, M2, SELL, px(100), 1);
+    const INDEX: i128 = -1_000_000_000_000_000_000_000;
+    let fs =
+        FundingState { last_funding_rate: 0, next_funding_ts: 0, cumulative_funding_index: INDEX };
+    storage::save_funding_state(&mut ctx, M2, &fs).unwrap();
+    let pf = crate::math::calc_funding_payment(2, INDEX, 0, 2).unwrap();
+    assert_eq!(pf, 20_000_000_000_000_000_000);
+    assert!(i64::try_from(pf).is_err(), "fixture: the payment is past int64");
+    let cross_wallet =
+        |ctx: &mut TestCtx| storage::load_account(ctx, ALICE).unwrap().perp_wallet_balance;
+    let w0 = cross_wallet(&mut ctx);
+
+    let logs = ok(&mut ctx, BOB, &order(M2, BUY, px(100), 1, IOC));
+    let fills: Vec<(Address, Address, [u8; 32], u64)> = evs::<Trade>(&logs)
+        .iter()
+        .map(|t| (t.taker, t.maker, t.makerOrderId.0, t.quantity))
+        .collect();
+    assert_eq!(fills, vec![(BOB, ALICE, ask, 1)], "the cross maker is filled");
+    let settled: Vec<(Address, u64, i128)> =
+        evs::<FundingSettled>(&logs).iter().map(|e| (e.user, e.marketId, e.amount)).collect();
+    assert_eq!(settled, vec![(ALICE, M2, pf)], "the full payment, past int64");
+    assert!(
+        evs::<OrderCancelled>(&logs).iter().all(|c| c.user != ALICE),
+        "not passed over as MakerInsolvent"
+    );
+    assert_eq!(pos(&mut ctx, ALICE, M2).amount, 1);
+    let t = &evs::<Trade>(&logs)[0];
+    assert_eq!(
+        cross_wallet(&mut ctx),
+        w0 + pf + i128::from(t.makerRealizedPnl) - i128::from(t.makerFee),
+        "the credit landed whole on her cross wallet"
+    );
+}
+
 /// ALICE: a ONE-contract CROSSED long on M1 (against BOB) next to a cross wallet of −$9,998,400,
 /// reached through the ABI — a 160,000-contract cross long on M2 closed reduce-only into a $0.01
 /// bid (a cross reduce is never margin-gated). BOB is ISOLATED short 1,000,000 on M1 (CAROL holds the
