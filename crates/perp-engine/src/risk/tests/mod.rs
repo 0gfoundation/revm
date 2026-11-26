@@ -6548,6 +6548,11 @@ mod withdrawal_cap;
 // on a `QTY` (= 10) position is `∓ ⌊index_delta / 10⌋`. Every number below is hand-derived.
 mod funding_debt;
 
+/// T2, amendment H2: the owner of an isolated position whose funding took its silo past `i64` can
+/// always get out — a close to 0 settles in the floor/cap mode, `removePositionMargin` validates the
+/// final silo; a call that leaves the silo open keeps the pre-write refusal.
+mod silo_exit;
+
 /// Cross margin P3a: cross liquidation — account-level detection, the episode, its budget and
 /// continuation, manual `liquidate()`, totality — under the custody identity.
 #[cfg(test)]

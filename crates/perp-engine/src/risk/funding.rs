@@ -60,12 +60,17 @@
 //! passed over instead (a maker cancelled `MakerInsolvent`, an ADL winner skipped —
 //! [`funding_settlement_fits`]).
 //!
-//! The one exception is the isolated LIQUIDATION's own settle
-//! ([`compute_liquidation_funding_settlement`], [`SiloOverflow::Liquidation`]): it is total. A debt
-//! that would take the silo below `SILO_FLOOR` floors it there, the excess absorbed by the
-//! insurance fund as bad debt; a credit past `i64::MAX` caps it there, the excess credited to the
-//! owner's perp wallet. A funding-bankrupt position is therefore liquidated, never left
-//! unjudgeable (`risk::liquidation`).
+//! Three exceptions validate the FINAL silo rather than the landing:
+//!
+//! * the isolated LIQUIDATION's own settle ([`compute_liquidation_funding_settlement`],
+//!   [`SiloOverflow::Liquidation`]) is total: a debt that would take the silo below `SILO_FLOOR`
+//!   floors it there, the excess absorbed by the insurance fund as bad debt; a credit past
+//!   `i64::MAX` caps it there, the excess credited to the owner's perp wallet. A funding-bankrupt
+//!   position is therefore liquidated, never left unjudgeable (`risk::liquidation`);
+//! * a TAKER whose fills take the position to 0 settles in that same mode (amendment H2): its final
+//!   silo is 0, so the owner can always close out — the T4 quarantine's exit;
+//! * `removePositionMargin` takes the landing exactly and needs only what it LEAVES to fit
+//!   ([`compute_funding_settlement_for_removal`]).
 //!
 //! # A position CROSSED in force (cross margin P2)
 //!
@@ -144,10 +149,14 @@ pub(crate) struct PendingFunding {
     /// can value `unrealizedProfit` without a second market load. Immutable per market.
     base_decimals: u32,
     price_decimals: u32,
-    /// The position is CROSSED in force: the payment landed on the caller's account wallet, not
-    /// on `pos.margin`, and [`apply_funding_settlement`] publishes the group WITHOUT a position row
-    /// (Binance's B-only funding push — see the module docs).
-    cross: bool,
+    /// Whether [`apply_funding_settlement`] publishes the position row. `false` — the group is the
+    /// header alone — when:
+    /// * the position is CROSSED in force: the payment landed on the caller's account wallet, not
+    ///   on `pos.margin` (Binance's B-only funding push — see the module docs);
+    /// * an ISOLATED silo landed past `int64` and only `removePositionMargin`'s FINAL silo fits it
+    ///   (T2, amendment H2 — [`compute_funding_settlement_for_removal`]): that row's margin cannot
+    ///   be published, and the call's own group right after carries the final row.
+    row: bool,
     /// The `AccountBalanceChanged` HEADER for the funding group, captured at compute time.
     ///
     /// # Why it has to be carried rather than read at apply time
@@ -279,6 +288,86 @@ pub(crate) fn compute_liquidation_funding_settlement<H: PerpHost>(
     settle_funding_in_memory(context, user, market, &funding, pos, None, SiloOverflow::Liquidation)
 }
 
+/// [`compute_funding_settlement`] in an explicit [`SiloOverflow`] `mode`, returning the excess
+/// beside the pending settlement (amendment H7). For the match registry's TAKER
+/// (`trading::settlement`'s `get_or_load`), which passes `Liquidation` when its fills take its
+/// position to 0 (H2) and `Refuse` otherwise. `account` is the working copy the registry persists:
+/// a CAP's `to_wallet` is already credited onto it; a FLOOR's `to_insurance_fund` is the caller's to
+/// hand to [`apply_funding_settlement`].
+pub(crate) fn compute_funding_settlement_in<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market: &Market,
+    pos: &mut PerpPosition,
+    account: &mut crate::types::UserAccount,
+    mode: SiloOverflow,
+) -> Result<(Option<PendingFunding>, SiloExcess), PerpError> {
+    let funding = storage::load_funding_state(context, market.market_id)?;
+    settle_funding_in_memory(context, user, market, &funding, pos, Some(account), mode)
+}
+
+/// `removePositionMargin`'s settle (T2, amendment H2): validate the FINAL silo, not the landing.
+/// Returns the pending settlement and the post-funding silo `M = margin + payment`, EXACT in `i128`;
+/// the caller requires only `M − amount` to fit.
+///
+/// * `M` inside `[SILO_FLOOR, i64::MAX]` — exactly [`compute_funding_settlement`] (`pos.margin` is
+///   `M`).
+/// * outside it (an ISOLATED position only; the call refuses a CROSSED one first) — `pos.margin` is
+///   left at its stored value for the caller to set to the final silo, the anchor is re-set, and the
+///   group is the `FundingSettled` row and its header (`wb` with `M` in its `Σ` leg, `i128`) WITHOUT
+///   the position row, whose `int64` margin cannot carry `M`; the call's own group, right after,
+///   carries the final row. A DEBT that far down can never pass the call's first gate (`M <
+///   amount`), so in practice this is the AM-3 receiver's CREDIT.
+///
+/// Nothing is written either way: the call refuses or commits after it.
+pub(crate) fn compute_funding_settlement_for_removal<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market: &Market,
+    pos: &mut PerpPosition,
+    account: &mut crate::types::UserAccount,
+) -> Result<(Option<PendingFunding>, i128), PerpError> {
+    let funding = storage::load_funding_state(context, market.market_id)?;
+    let index = funding.cumulative_funding_index;
+    let cross =
+        crate::margin::margin_type::effective_margin_type(pos) == crate::types::MarginType::Crossed;
+    let payment = pending_funding_payment(index, pos, market)?;
+    let silo = i128::from(pos.margin)
+        .checked_add(payment)
+        .ok_or_else(|| perp_overflow("funding: position margin"))?;
+    if cross || payment == 0 || isolated_landing(pos.margin, payment, SiloOverflow::Refuse).is_ok() {
+        let (pending, _) = settle_funding_in_memory(
+            context,
+            user,
+            market,
+            &funding,
+            pos,
+            Some(account),
+            SiloOverflow::Refuse,
+        )?;
+        return Ok((pending, i128::from(pos.margin)));
+    }
+    // The silo past its range: published without the row (see the doc), `Σ` carrying `M` exactly.
+    let snapshot = crate::margin::view::wallet_balances_from_parts(
+        account,
+        account.total_position_margin - i128::from(pos.margin) + silo,
+        0,
+    );
+    pos.last_funding_index = index;
+    let pending = PendingFunding {
+        payment,
+        funding_rate: funding.last_funding_rate,
+        user,
+        market_id: market.market_id,
+        snapshot,
+        pos: pos.clone(),
+        base_decimals: market.base_decimals,
+        price_decimals: market.price_decimals,
+        row: false,
+    };
+    Ok((Some(pending), silo))
+}
+
 /// [`compute_funding_settlement`] for a holder ANOTHER user's call settles in passing — a maker the
 /// match walk reaches — which must not fail that call on this holder's arithmetic: `Ok(None)`, with
 /// `pos` and `account` untouched, when the settle cannot be computed
@@ -354,7 +443,11 @@ pub(crate) enum SiloOverflow {
     /// leaves the silo OPEN — it cannot hold the landing (amendment Q2).
     Refuse,
     /// Floored at [`SILO_FLOOR`] / capped at `i64::MAX`, the excess carried out as a [`SiloExcess`]:
-    /// the isolated liquidation's APPLY ([`compute_liquidation_funding_settlement`]).
+    /// the isolated liquidation's APPLY ([`compute_liquidation_funding_settlement`]), and a TAKER
+    /// whose fills take its position to 0 — a user close, `closePosition`, a reduce-only fill to
+    /// zero, a fired stop that closes fully (amendment H2, `trading::settlement`'s `get_or_load`):
+    /// its FINAL silo is 0, so the landing's range does not matter, and the close then settles the
+    /// floored / capped silo exactly as the liquidation's book leg would (the same exactness).
     Liquidation,
 }
 
@@ -558,7 +651,7 @@ fn settle_funding_in_memory<H: PerpHost>(
             pos: pos.clone(),
             base_decimals: market.base_decimals,
             price_decimals: market.price_decimals,
-            cross,
+            row: !cross,
         });
     }
 
@@ -648,7 +741,7 @@ pub(crate) fn apply_funding_settlement<H: PerpHost>(
     // field of a cross position's row — `amount`, `vQuote`, `margin` (0), the entry and the PnL —
     // is exactly what it was, and only the wallet in the header moved. So the group is the header
     // alone, a 0-position group whose payload is new (the wallet moved by `payment != 0`).
-    if !p.cross {
+    if p.row {
         crate::events::emit_position_changed_at_mark(
             context,
             p.user,

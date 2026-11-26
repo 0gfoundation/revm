@@ -310,7 +310,19 @@ impl TakerSettlement {
         // The taker joins the registry: funding computed on the copy (event pushed after all
         // maker events — the same stream position finalize applied it at), and on a self-match
         // the fills' maker-side effects are already in these copies.
-        let i = reg.get_or_load(context, self.user, self.market_id, market, Joins::AsTaker)?;
+        // The fills' signed sum (they share the order's side): whether they take the position to
+        // 0 decides the silo mode of the taker's funding settle (H2).
+        let net_fill = self.fills.iter().fold(0i128, |n, f| match f.taker_side {
+            Side::Buy => n + i128::from(f.quantity),
+            Side::Sell => n - i128::from(f.quantity),
+        });
+        let i = reg.get_or_load(
+            context,
+            self.user,
+            self.market_id,
+            market,
+            Joins::AsTaker { net_fill },
+        )?;
         let mark = market.mark_price; // field of the threaded Market — no storage read
         let w = &mut reg.users[i].1;
         // ── A QUARANTINED isolated position trades reduce-only (T4, amendment A1) ──
@@ -997,6 +1009,12 @@ impl UserWork {
 /// order, so the log stream and the insurance-fund/trade-counter evolutions are byte-identical.
 pub(super) enum MatchEvent {
     ApplyFunding(crate::risk::funding::PendingFunding),
+    /// A TAKER's funding settled in the floor/cap mode because its fills close the position (T2,
+    /// amendment H2), whose silo debt past `−(2^63 − 1)` leaves an insurance-fund excess: replayed
+    /// as `apply_funding_settlement(p, excess)`. BOXED — a cold path — so `MatchEvent` does not grow
+    /// on the order path (the size pin below; amendment H7 keeps the excess out of
+    /// `PendingFunding`).
+    ApplyFundingFloored(Box<(crate::risk::funding::PendingFunding, u128)>),
     AbsorbBadDebt {
         market_id: u64,
         amount: u64,
@@ -1100,8 +1118,24 @@ const _: () = assert!(core::mem::size_of::<MatchEvent>() <= 240);
 /// passed over when its funding cannot be settled.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Joins {
-    AsTaker,
+    /// `net_fill`: the signed sum of the taker's fills (`+` bought). When it takes the stored
+    /// position to exactly 0, the taker's funding settles in the floor/cap mode (H2).
+    AsTaker { net_fill: i128 },
     AsMaker,
+}
+
+/// The silo mode of a TAKER's funding settle (T2, amendment H2): a fill set that takes the
+/// position of `amount` to exactly 0 — by ANY route: a user close, `closePosition`, a reduce-only
+/// fill to zero, a fired stop that closes fully — settles in the liquidation's floor/cap mode, so its
+/// final silo of 0 always fits and an owner can always close out (the T4 quarantine's exit, A1). Any
+/// other fill set leaves the silo open and keeps the pre-write refusal (Q2). Identical wherever the
+/// landing fits, so it changes nothing on an ordinary close.
+fn taker_silo_mode(amount: i64, net_fill: i128) -> crate::risk::funding::SiloOverflow {
+    if amount != 0 && i128::from(amount) + net_fill == 0 {
+        crate::risk::funding::SiloOverflow::Liquidation
+    } else {
+        crate::risk::funding::SiloOverflow::Refuse
+    }
 }
 
 pub(super) struct MatchRegistry {
@@ -1310,9 +1344,11 @@ impl MatchRegistry {
     /// fill like a K9 maker's. Nothing of its funding is written; the next path that can settle it
     /// does. The TAKER is not passed over — it is the caller, and its own fault reverts its own
     /// call — so a taker that joined earlier as an unsettled maker (its own order removed by
-    /// self-trade prevention) is settled here once it has fills to settle, which raises the fault.
-    /// With none it never gets here and rests like any order that crossed nothing, its funding
-    /// left unsettled as theirs is.
+    /// self-trade prevention) is settled here once it has fills to settle, which raises the fault —
+    /// unless those fills take its position to 0: then it settles in the floor/cap mode
+    /// ([`taker_silo_mode`], T2 amendment H2), whose final silo of 0 always fits. With none it
+    /// never gets here and rests like any order that crossed nothing, its funding left unsettled
+    /// as theirs is.
     fn get_or_load<H: PerpHost>(
         &mut self,
         context: &mut H,
@@ -1322,19 +1358,23 @@ impl MatchRegistry {
         joins: Joins,
     ) -> Result<usize, PerpError> {
         if let Some(i) = self.users.iter().position(|(a, _)| *a == user) {
-            if joins == Joins::AsTaker && self.users[i].1.funding_unsettled {
-                let w = &mut self.users[i].1;
-                let pending = crate::risk::funding::compute_funding_settlement(
-                    context,
-                    user,
-                    market,
-                    &mut w.pos,
-                    Some(&mut w.account),
-                )?;
-                w.funding_unsettled = false;
-                if let Some(p) = pending {
-                    w.last_published = Some(p.snapshot().clone());
-                    self.events.push(MatchEvent::ApplyFunding(p));
+            if let Joins::AsTaker { net_fill } = joins {
+                if self.users[i].1.funding_unsettled {
+                    let w = &mut self.users[i].1;
+                    let mode = taker_silo_mode(w.pos.amount, net_fill);
+                    let (pending, excess) = crate::risk::funding::compute_funding_settlement_in(
+                        context,
+                        user,
+                        market,
+                        &mut w.pos,
+                        &mut w.account,
+                        mode,
+                    )?;
+                    w.funding_unsettled = false;
+                    if let Some(p) = pending {
+                        w.last_published = Some(p.snapshot().clone());
+                        self.push_funding(p, excess.to_insurance_fund);
+                    }
                 }
             }
             return Ok(i);
@@ -1362,17 +1402,21 @@ impl MatchRegistry {
         }
         // `&mut account`: a CROSSED position's funding lands on this working copy's wallet (cross
         // margin P2), which the flush persists with everything else.
-        let (pending, funding_unsettled) = match joins {
-            Joins::AsTaker => (
-                crate::risk::funding::compute_funding_settlement(
+        // A TAKER closing to 0 settles in the floor/cap mode (H2): a CAP's credit lands on this
+        // working copy's wallet, a FLOOR's excess rides its funding event to the flush.
+        let (pending, if_excess, funding_unsettled) = match joins {
+            Joins::AsTaker { net_fill } => {
+                let mode = taker_silo_mode(pos.amount, net_fill);
+                let (pending, excess) = crate::risk::funding::compute_funding_settlement_in(
                     context,
                     user,
                     market,
                     &mut pos,
-                    Some(&mut account),
-                )?,
-                false,
-            ),
+                    &mut account,
+                    mode,
+                )?;
+                (pending, excess.to_insurance_fund, false)
+            }
             Joins::AsMaker => {
                 match crate::risk::funding::compute_funding_settlement_unless_faulted(
                     context,
@@ -1381,8 +1425,8 @@ impl MatchRegistry {
                     &mut pos,
                     &mut account,
                 )? {
-                    Some(pending) => (pending, false),
-                    None => (None, true),
+                    Some(pending) => (pending, 0, false),
+                    None => (None, 0, true),
                 }
             }
         };
@@ -1393,7 +1437,7 @@ impl MatchRegistry {
         let mut last_published = None;
         if let Some(p) = pending {
             last_published = Some(p.snapshot().clone());
-            self.events.push(MatchEvent::ApplyFunding(p));
+            self.push_funding(p, if_excess);
         }
         let buy_entries = storage::load_buy_orders(context, user, market_id)?;
         let sell_entries = storage::load_sell_orders(context, user, market_id)?;
@@ -1412,6 +1456,17 @@ impl MatchRegistry {
             },
         ));
         Ok(self.users.len() - 1)
+    }
+
+    /// Queues a funding settlement for the flush, at this stream position: a plain `ApplyFunding`,
+    /// or — only for a taker closing a silo past its floor (H2) — the boxed event that carries the
+    /// insurance-fund excess beside it.
+    fn push_funding(&mut self, p: crate::risk::funding::PendingFunding, if_excess: u128) {
+        self.events.push(if if_excess == 0 {
+            MatchEvent::ApplyFunding(p)
+        } else {
+            MatchEvent::ApplyFundingFloored(Box::new((p, if_excess)))
+        });
     }
 
     /// Accumulates one maker fill's rebate (already credited to that maker's working copy) into
@@ -1468,6 +1523,10 @@ impl MatchRegistry {
             match e {
                 MatchEvent::ApplyFunding(p) => {
                     crate::risk::funding::apply_funding_settlement(context, p, 0)?;
+                }
+                MatchEvent::ApplyFundingFloored(b) => {
+                    let (p, if_excess) = *b;
+                    crate::risk::funding::apply_funding_settlement(context, p, if_excess)?;
                 }
                 MatchEvent::AbsorbBadDebt { market_id, amount } => {
                     crate::risk::absorb_bad_debt_into_insurance_fund(context, market_id, amount)?;

@@ -191,10 +191,23 @@ pub fn run_remove_position_margin<H: PerpHost>(
     }
     let mut account = storage::load_account(context, caller)?;
     // validate-then-apply (#23): compute funding IN MEMORY first so the checks below see the
-    // post-funding margin (possibly a debt — then G1 refuses), and a reject leaves no write and no
-    // funding event.
-    let pending_funding =
-        compute_funding_settlement(context, caller, &market, &mut pos, Some(&mut account))?;
+    // post-funding margin `silo` (possibly a debt — then G1 refuses), and a reject leaves no write
+    // and no funding event.
+    //
+    // ── The FINAL silo must fit, not the landing (T2, amendment H2) ──
+    //
+    // `silo` is exact (`i128`): a funding CREDIT can take it past `i64::MAX` (the AM-3 receiver),
+    // and refusing that landing would lock the owner out of the very call that brings the silo
+    // back. So only `silo − amount` — what this call leaves — has to fit; past that, the
+    // pre-write overflow refusal stands (amendment Q2: a call that leaves the silo open cannot hold
+    // it). See `funding::compute_funding_settlement_for_removal` for how such a settle publishes.
+    let (pending_funding, silo) = crate::risk::funding::compute_funding_settlement_for_removal(
+        context,
+        caller,
+        &market,
+        &mut pos,
+        &mut account,
+    )?;
     // ── The withdrawable cap (roadmap 2b — Binance's isolated `REMOVE` rule) ──
     //
     //   maxRemovable = max(0, min( iw − MM,  iw + uPnL − PIM ))      amount > maxRemovable ⇒ reject
@@ -262,10 +275,17 @@ pub fn run_remove_position_margin<H: PerpHost>(
     // (cross report §3.3 item 8); the code arrived with the cross flip (R8). Through P2 these four
     // kept their uncoded strings, because the P2 ground rule kept every isolated outcome
     // byte-identical while cross margin was gated off.
-    if pos.margin < amount {
+    if silo < i128::from(amount) {
         return Err(perp_err(REMOVE_MARGIN_G1_REJECT));
     }
-    let new_margin = pos.margin - amount;
+    // `silo ≥ amount > 0`, so the final silo is non-negative; it must fit `i64` (H2).
+    let new_margin = i64::try_from(silo - i128::from(amount))
+        .map_err(|_| perp_overflow("funding: position margin"))?;
+    if i128::from(pos.margin) != silo {
+        // The post-funding silo is past `i64` (H2): only the final one is representable. The terms
+        // the gates read off the row — `uPnL`, `PIM`, `MM` — do not depend on the margin.
+        pos.margin = new_margin;
+    }
     let info = crate::margin::view::margin_info_of(&market, &pos)?;
     debug_assert_eq!(
         info.mark_price, mark_price,
