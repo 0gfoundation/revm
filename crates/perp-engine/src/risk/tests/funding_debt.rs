@@ -207,7 +207,7 @@ fn c1_a_profit_supported_long_paying_funding_is_swept_at_exactly_the_closed_form
     let alice_funding: Vec<i64> = decode_events::<FundingSettled>(&logs)
         .into_iter()
         .filter(|f| f.user == ALICE)
-        .map(|f| f.amount)
+        .map(|f| i64::try_from(f.amount).unwrap())
         .collect();
     assert_eq!(alice_funding, vec![-CHARGE * k_star], "30 epochs settled ONCE, one floor");
     let adl = decode_events::<Adl>(&logs);
@@ -693,7 +693,7 @@ fn c6_the_sweep_on_a_short_whose_debt_exceeds_its_entry_proceeds_fills_at_one_un
     assert!(decode_events::<InsuranceFundDepleted>(&logs).is_empty());
     let funding: Vec<(Address, i64)> = decode_events::<FundingSettled>(&logs)
         .into_iter()
-        .map(|f| (f.user, f.amount))
+        .map(|f| (f.user, i64::try_from(f.amount).unwrap()))
         .collect();
     assert_eq!(funding, vec![(ALICE, -1_300_000_000), (KEEPER, 1_300_000_000)]);
     assert_eq!(
@@ -784,7 +784,7 @@ fn c6_an_insolvent_debt_laden_long_adls_above_entry_and_the_receiver_is_clawed_b
     assert_eq!((adl[0].adlUser, adl[0].qty, adl[0].price), (KEEPER, QTY as u64, 10_500));
     let paid: Vec<(Address, i64)> = decode_events::<FundingSettled>(&logs)
         .into_iter()
-        .map(|f| (f.user, f.amount))
+        .map(|f| (f.user, i64::try_from(f.amount).unwrap()))
         .collect();
     assert_eq!(paid, vec![(ALICE, -250_000_000), (KEEPER, 250_000_000)]);
     let (alice, keeper) = (position(&mut ctx, ALICE), position(&mut ctx, KEEPER));
@@ -888,7 +888,7 @@ fn c7_an_adl_winners_pending_funding_is_settled_at_the_fill_in_both_directions()
         assert!(keeper_funding < adl_at, "index {index}: funding → ADL, in that order");
         let paid: Vec<(Address, i64)> = decode_events::<FundingSettled>(&logs)
             .into_iter()
-            .map(|f| (f.user, f.amount))
+            .map(|f| (f.user, i64::try_from(f.amount).unwrap()))
             .collect();
         assert_eq!(paid, vec![(ALICE, -keeper_payment), (KEEPER, keeper_payment)]);
         assert_eq!(
@@ -1043,7 +1043,7 @@ fn c7_a_partially_filled_clean_winner_in_funding_debt_keeps_its_share_and_is_re_
     assert_eq!((adl[0].adlUser, adl[0].qty, adl[0].price), (WHALE, QTY as u64, 8_000));
     let paid: Vec<(Address, i64)> = decode_events::<FundingSettled>(&logs)
         .into_iter()
-        .map(|f| (f.user, f.amount))
+        .map(|f| (f.user, i64::try_from(f.amount).unwrap()))
         .collect();
     assert_eq!(paid, vec![(WHALE, -300_000_000)], "the winner's whole pending debt, once");
     let whale = position(&mut ctx, WHALE);
@@ -1116,7 +1116,7 @@ fn c7_a_rejected_trial_publishes_no_winner_funding_and_the_retry_settles_it_once
     let keeper_funding: Vec<i64> = decode_events::<FundingSettled>(&logs)
         .into_iter()
         .filter(|f| f.user == KEEPER)
-        .map(|f| f.amount)
+        .map(|f| i64::try_from(f.amount).unwrap())
         .collect();
     assert_eq!(keeper_funding, vec![-3], "settled ONCE — the rejected trial published nothing");
     let keeper = position(&mut ctx, KEEPER);
@@ -1347,4 +1347,57 @@ fn c9_k9_cancels_a_maker_open_on_a_debt_laden_position() {
     assert_eq!((funding[0].user, funding[0].amount), (ALICE, -250_000_000));
     assert_eq!(storage::load_ask_prices(&mut ctx, MARKET_ID).unwrap(), vec![ENTRY_PRICE]);
     assert_eq!(position(&mut ctx, MAKER).amount, 0);
+}
+
+/// **T2 (H6): the silo's range is `[SILO_FLOOR, i64::MAX]`, `SILO_FLOOR = −(2^63 − 1)`.** A funding
+/// landing below it — exactly `i64::MIN` included, which fits an `i64` — is refused like one past
+/// `i64` (it used to be accepted, and a close of that silo could then owe a deficit of `2^64`); one
+/// exactly at the floor or at `i64::MAX` lands. A CROSSED settle has no silo: any payment the `i128`
+/// wallet holds lands. `funding_settlement_fits` is false exactly where the landing refuses, and an
+/// owner's own `addPositionMargin` on a silo whose funding would land at `i64::MIN` is refused before
+/// any write.
+#[test]
+fn the_silo_floor_bounds_every_funding_landing() {
+    use crate::risk::funding::{isolated_landing, SILO_FLOOR};
+    assert_eq!(SILO_FLOOR, -i64::MAX);
+    let refused = |r: Result<i64, PerpError>| {
+        let e = r.unwrap_err();
+        assert!(e.is_overflow(), "{e}");
+        assert_eq!(e.to_string(), "arithmetic overflow (funding: position margin)");
+    };
+    assert_eq!(isolated_landing(SILO_FLOOR + 5, -5).unwrap(), SILO_FLOOR);
+    refused(isolated_landing(SILO_FLOOR + 5, -6)); // exactly i64::MIN
+    refused(isolated_landing(0, i128::from(i64::MIN)));
+    assert_eq!(isolated_landing(i64::MAX - 2, 2).unwrap(), i64::MAX);
+    refused(isolated_landing(i64::MAX - 2, 3));
+    assert_eq!(isolated_landing(i64::MAX, i128::from(i64::MIN) + 1).unwrap(), 0);
+    refused(isolated_landing(0, i128::MAX));
+    refused(isolated_landing(-1, i128::MIN));
+
+    // A long of 10 on a silo of `SILO_FLOOR + 5` owing 6: lands at `i64::MIN`, refused.
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    seed_anchored(&mut ctx, ALICE, QTY, -ENTRY_VALUE, SILO_FLOOR + 5, USER_WALLET as i64, 0);
+    set_funding_index(&mut ctx, 60);
+    let market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
+    let pos = position(&mut ctx, ALICE);
+    assert_eq!(crate::risk::funding::pending_funding_payment(60, &pos, &market).unwrap(), -6);
+    let account = storage::load_account(&mut ctx, ALICE).unwrap();
+    assert!(!crate::risk::funding::funding_settlement_fits(60, &pos, &account, &market));
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    let w0 = ctx.perp_write_count();
+    let err = run_add_position_margin(
+        &addPositionMarginCall { marketId: MARKET_ID, amount: 1 }.abi_encode(),
+        ALICE,
+        &mut ctx,
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "arithmetic overflow (funding: position margin)");
+    assert_eq!(ctx.perp_write_count(), w0, "refused before any write");
+    assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty());
+    assert_eq!(position(&mut ctx, ALICE), pos);
+    // One unit less owed lands exactly on the floor and settles.
+    set_funding_index(&mut ctx, 50);
+    let pos = position(&mut ctx, ALICE);
+    assert!(crate::risk::funding::funding_settlement_fits(50, &pos, &account, &market));
 }

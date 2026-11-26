@@ -653,8 +653,10 @@ fn the_health_check_reports_the_walks_numbers() {
 }
 
 /// J4, the TOTAL policy: a leg priced at a mark of `0` counts `uPnL = MM = 0` and stays a leg; a
-/// leg whose pending funding leaves `i64` is left OUT of every sum and counted — exactly as the
-/// walk does, which leaves the same leg out.
+/// leg whose arithmetic leaves the representable range — a notional past `i64`, planted (no call
+/// can produce one) — is left OUT of every sum and counted, exactly as the walk does, which leaves
+/// the same leg out. (Its vehicle used to be a pending funding payment past `i64`; since T2 that is
+/// priced — [`a_leg_whose_funding_passed_i64_is_priced_exactly`].)
 #[test]
 fn a_zero_mark_and_an_unpriceable_leg_are_the_walks_too() {
     let mut ctx = make_ctx();
@@ -663,12 +665,9 @@ fn a_zero_mark_and_an_unpriceable_leg_are_the_walks_too() {
         ok(&mut ctx, ALICE, &order(m, BUY, px(100), 1, IOC));
     }
     storage::save_mark_price(&mut ctx, M3, 0).unwrap();
-    let fs = FundingState {
-        last_funding_rate: 0,
-        next_funding_ts: 0,
-        cumulative_funding_index: 1_000_000_000_000_000_000_000,
-    };
-    storage::save_funding_state(&mut ctx, M2, &fs).unwrap();
+    // `i64::MAX / 2` contracts at $100 (`· 10^8` quote units each): a notional past `i64`.
+    let huge = crate::types::PerpPosition { amount: i64::MAX / 2, ..pos(&mut ctx, ALICE, M2) };
+    storage::save_position(&mut ctx, ALICE, M2, &huge, AccountUpdateReason::Adjustment).unwrap();
     let h = assert_health_is_the_fold(&mut ctx, ALICE, "J4");
     assert_eq!(h.faulted_legs, 1, "M2's leg cannot be priced");
     let fold = crate::margin::view::cross_fold(&mut ctx, ALICE, None, None, None).unwrap();
@@ -679,6 +678,39 @@ fn a_zero_mark_and_an_unpriceable_leg_are_the_walks_too() {
     assert_eq!((m3.upnl, m3.mm), (0, 0), "no price: neither props the account up nor drags it");
     assert!(legs.iter().all(|l| l.market_id != M2));
     assert!(h.has_cross);
+}
+
+/// T2 (E7a): a cross leg whose pending funding is past `i64` — index `10^21` on a long of 1 at
+/// `(bd 0, pd 2)`: `−10^19` — is PRICED, exactly, where it used to be the J4 fixture's faulted
+/// leg. No leg faults, the leg's `PF` is `calc_funding_payment`'s `i128`, `E = W + Σ uPnL + Σ PF`
+/// to the unit, the CHECKED fold (the gates' and views') no longer refuses the account, and the
+/// health check is still the walk's.
+#[test]
+fn a_leg_whose_funding_passed_i64_is_priced_exactly() {
+    let mut ctx = make_ctx();
+    for m in MARKETS {
+        ok(&mut ctx, BOB, &order(m, SELL, px(100), 1, GTC));
+        ok(&mut ctx, ALICE, &order(m, BUY, px(100), 1, IOC));
+    }
+    const INDEX: i128 = 1_000_000_000_000_000_000_000;
+    let fs = FundingState { last_funding_rate: 0, next_funding_ts: 0, cumulative_funding_index: INDEX };
+    storage::save_funding_state(&mut ctx, M2, &fs).unwrap();
+    let pf = crate::math::calc_funding_payment(1, INDEX, 0, 2).unwrap();
+    assert_eq!(pf, -10_000_000_000_000_000_000, "past i64");
+    let h = assert_health_is_the_fold(&mut ctx, ALICE, "funding past i64");
+    assert_eq!(h.faulted_legs, 0, "no leg faults on its funding");
+    let mut legs = Vec::new();
+    crate::margin::view::cross_health(&mut ctx, ALICE, Some(&mut legs)).unwrap();
+    let m2 = legs.iter().find(|l| l.market_id == M2).copied().unwrap();
+    assert_eq!(m2.pending_funding, pf, "exactly the settlement's payment");
+    let w = i128::from(storage::load_account(&mut ctx, ALICE).unwrap().perp_wallet_balance);
+    let (upnl, funding): (i128, i128) =
+        legs.iter().fold((0, 0), |(u, f), l| (u + l.upnl, f + l.pending_funding));
+    assert_eq!(funding, pf, "only M2 owes");
+    assert_eq!(h.e, w + upnl + funding, "E = W + Σ uPnL + Σ PF");
+    let checked = crate::margin::view::cross_fold_checked(&mut ctx, ALICE, None, None, None)
+        .expect("the checked fold prices the leg");
+    assert_eq!((checked.e, checked.faulted_legs), (h.e, 0));
 }
 
 /// With the gate off (a test's override — the engine before the flip) no position is CROSSED in

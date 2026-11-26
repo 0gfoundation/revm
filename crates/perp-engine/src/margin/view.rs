@@ -810,11 +810,12 @@ pub fn cross_leg(
         leg.pim = derived.margin.position_initial_margin as i128;
         let abs_n = n.checked_abs().ok_or_else(|| perp_overflow("cross fold: notional abs"))?;
         leg.mm = maintenance_margin(&market.tiers, abs_n)? as i128;
+        // `i128` and total on every reachable state (T2): a leg no longer faults on its funding.
         leg.pending_funding = crate::risk::funding::pending_funding_payment(
             market.cumulative_funding_index,
             pos,
             market,
-        )? as i128;
+        )?;
     }
     Ok(leg)
 }
@@ -1051,7 +1052,7 @@ fn cross_health_leg(
         leg.amount,
         leg.last_funding_index,
         market,
-    )? as i128;
+    )?;
     Ok(CrossHealthLeg { market_id: leg.market_id, upnl, mm, pending_funding })
 }
 

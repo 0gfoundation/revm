@@ -614,7 +614,7 @@ fn cross_funding_settles_into_the_wallet_as_a_balance_only_push() {
     let rows = funding_rows(&logs, ALICE);
     assert_eq!(rows.len(), 1, "one settle");
     let (i, settled) = &rows[0];
-    assert_eq!(settled.amount, owed);
+    assert_eq!(settled.amount, i128::from(owed));
     let header = header_at(&logs, i + 1).expect("the funding group's header follows FundingSettled");
     assert_eq!(header.user, ALICE);
     assert_eq!(header.reason, AccountUpdateReason::FundingFee.code());
@@ -652,7 +652,7 @@ fn a_cross_maker_receives_funding_into_the_wallet_before_its_fill() {
     let rows = funding_rows(&logs, ALICE);
     assert_eq!(rows.len(), 1);
     let (i, settled) = &rows[0];
-    assert_eq!(settled.amount, owed);
+    assert_eq!(settled.amount, i128::from(owed));
     let header = header_at(&logs, i + 1).unwrap();
     assert_eq!((header.user, header.totalCrossWalletBalance), (ALICE, i128::from(w0 + owed)));
     assert!(!is_position_row(&logs, i + 2));
@@ -767,12 +767,14 @@ fn one_tick_liquidates_a_crossed_account_and_an_isolated_position() {
 }
 
 /// J4: an ISOLATED liquidation close walks no account fold, so a CROSSED leg it does not need
-/// cannot fail it. CAROL holds an isolated 3x long of 10 on M1 and a CROSSED long of 1 on M2 whose
-/// pending funding no `i64` holds — a leg the CHECKED fold (the gates' and views') refuses with
-/// `math: funding payment exceeds i64`. The tick to $70 still liquidates the isolated position into
-/// BOB's bid: the close's fee is waived and it moves no silo cash, so its fills gate passes at any
-/// balance and nothing reads the cross leg. Folded, the leg's `Err` would reach the sweep's
-/// `panic!` on every node. The cross leg is left as it was.
+/// cannot fail it. CAROL holds an isolated 3x long of 10 on M1 and a CROSSED long on M2 whose
+/// notional no `i64` holds (planted at `i64::MAX / 2` contracts — no call can produce it) — a leg
+/// the CHECKED fold (the gates' and views') refuses. The tick to $70 still liquidates the isolated
+/// position into BOB's bid: the close's fee is waived and it moves no silo cash, so its fills gate
+/// passes at any balance and nothing reads the cross leg. Folded, the leg's `Err` would skip and
+/// quarantine the candidate (T4; it used to reach the sweep's `panic!` on every node). The cross leg
+/// is left as it was. (Its vehicle used to be a pending funding payment past `i64`, which T2
+/// prices.)
 #[test]
 fn an_isolated_liquidation_close_never_folds_a_failing_cross_leg() {
     let mut ctx = make_ctx();
@@ -785,8 +787,9 @@ fn an_isolated_liquidation_close_never_folds_a_failing_cross_leg() {
     trade(&mut ctx, M1, CAROL, BOB, BUY, px(100), 10); // isolated 3x long 10 on M1
     ok(&mut ctx, BOB, &order(M1, BUY, px(69), 10, GTC)); // the bid the close lands on
 
-    // `−1 · 10^21 / 10^2` of funding on the one cross contract: past `i64`.
-    set_funding_index(&mut ctx, M2, 1_000_000_000_000_000_000_000);
+    // `i64::MAX / 2` contracts at $100 on the cross leg: a notional past `i64`.
+    let huge = crate::types::PerpPosition { amount: i64::MAX / 2, ..pos(&mut ctx, CAROL, M2) };
+    storage::save_position(&mut ctx, CAROL, M2, &huge, AccountUpdateReason::Adjustment).unwrap();
     let cross_leg = pos(&mut ctx, CAROL, M2);
     let m2 = storage::load_market(&mut ctx, M2).unwrap().unwrap();
     assert!(crate::margin::view::cross_leg(&m2, &cross_leg).is_err(), "the cross leg fails");

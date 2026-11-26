@@ -892,7 +892,7 @@ fn remove_and_pin_stream(ctx: &mut TestCtx, amount: u64, funding: i64) {
         vec![(ALICE, R::FundingFee), (ALICE, R::MarginTransfer)]
     );
     let settled = decode::<FundingSettled>(&logs);
-    assert_eq!(settled[0].amount, funding);
+    assert_eq!(settled[0].amount, i128::from(funding));
     let pos1 = position(ctx, ALICE);
     let adjusted = decode::<PositionMarginAdjusted>(&logs);
     assert_eq!((adjusted[0].delta, adjusted[0].margin), (-(amount as i64), pos1.margin));
@@ -1386,7 +1386,7 @@ fn alice_sells_at_110(ctx: &mut TestCtx, qty: u64) -> (u64, i64, i64, Vec<primit
     let funding = decode::<FundingSettled>(&logs)
         .into_iter()
         .filter(|f| f.user == ALICE)
-        .map(|f| f.amount)
+        .map(|f| i64::try_from(f.amount).unwrap())
         .sum();
     assert_margins_nonnegative_absent_funding_debt(&logs);
     (trades[0].takerFee, trades[0].takerRealizedPnl, funding, logs)

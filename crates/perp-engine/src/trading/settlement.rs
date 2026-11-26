@@ -408,8 +408,8 @@ impl TakerSettlement {
         // The second is EVERY liquidation close (the taker fee is waived and a close moves no silo
         // cash), and inside the liquidation sweep an `Err` after the candidate's writes skips and
         // QUARANTINES it (T4; it used to panic the node). This fold is the CHECKED one — a cross
-        // leg whose arithmetic leaves the representable range (a pending funding payment past
-        // `i64`, say) is an `Err` here — so walking it on a mixed account's isolated liquidation
+        // leg whose arithmetic leaves the representable range (a notional past `i64`, say; its
+        // pending funding is `i128` and total since T2) is an `Err` here — so walking it on a mixed account's isolated liquidation
         // close would hand a cross leg's arithmetic a way to make an isolated position
         // unliquidatable, for a number the close does not use. Skipped, the close reads no other
         // market.
@@ -1087,6 +1087,14 @@ pub(super) enum MatchEvent {
     },
 }
 
+// `MatchEvent` is pushed and moved for every fill, level, order and snapshot the walk records, so
+// its size is an order-path cost, and `ApplyFunding` is its largest variant (T2, amendment H7).
+// Pinned at the size measured at the T4 top (240 bytes, debug and release): widening
+// `PendingFunding::payment` to `i128` must not grow it — the struct's padding absorbs the eight
+// bytes — and the liquidation floor's insurance-fund excess travels BESIDE `PendingFunding`, never
+// in it.
+const _: () = assert!(core::mem::size_of::<MatchEvent>() <= 240);
+
 /// How a user joins the match registry ([`MatchRegistry::get_or_load`]): as the TAKER, whose
 /// funding must settle (a fault reverts its own call), or as a MAKER the walk reaches, which is
 /// passed over when its funding cannot be settled.
@@ -1296,8 +1304,8 @@ impl MatchRegistry {
     /// drain (today: skipped and quarantined every candidate that reached it, T4) (second-round
     /// review, q7-funding-1; the same holder was already passed over as an ADL
     /// winner). So a maker joins through `compute_funding_settlement_unless_faulted`: when the
-    /// settle's arithmetic faults (the payment, or an ISOLATED silo it cannot land in; the cross
-    /// wallet and the header are `i128` and total), it joins
+    /// settle's arithmetic faults (an ISOLATED silo it cannot land in — outside `[SILO_FLOOR,
+    /// i64::MAX]`; the payment, the cross wallet and the header are `i128` and total, T2), it joins
     /// UNSETTLED ([`UserWork::funding_unsettled`]) and [`settle_maker_fill_registry`] refuses its
     /// fill like a K9 maker's. Nothing of its funding is written; the next path that can settle it
     /// does. The TAKER is not passed over — it is the caller, and its own fault reverts its own

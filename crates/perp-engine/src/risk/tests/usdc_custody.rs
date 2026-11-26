@@ -772,7 +772,7 @@ fn assert_funding_events(ctx: &mut TestCtx, ledger: &mut FundingLedger, touched:
     let settled = decode_events::<crate::interface::IPerpDex::FundingSettled>(&logs);
     for &user in touched {
         let expected = ledger.settle(user, index);
-        let got: Vec<i64> = settled.iter().filter(|f| f.user == user).map(|f| f.amount).collect();
+        let got: Vec<i64> = settled.iter().filter(|f| f.user == user).map(|f| i64::try_from(f.amount).unwrap()).collect();
         let want = if expected == 0 { vec![] } else { vec![expected] };
         assert_eq!(got, want, "{user}'s FundingSettled at index {index}");
     }

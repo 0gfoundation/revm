@@ -2018,23 +2018,26 @@ fn an_isolated_position_the_sweep_cannot_value_is_skipped_not_a_halt() {
     }
 }
 
-/// **Q7: a funding payment past `i64` is `Faulted`, write-free.** Index `1e20` on a long of 10 owes
-/// `10 · 1e20 / 100 = 1e19` quote units — past `i64`, so `pending_funding_payment` faults. Before
-/// Q7 `liquidate_position` returned that `Err` from its check phase (a halt, in the sweep); now it
+/// **Q7: a funding debt whose silo cannot land is `Faulted`, write-free.** Index `1e20` on a long
+/// of 10 owes `10 · 1e20 / 100 = 1e19` quote units. The payment is exact since T2 (`i128`), but the
+/// silo it lands in, `2e8 − 1e19`, is below `SILO_FLOOR`, so the verdict cannot be taken: before Q7
+/// `liquidate_position` returned that `Err` from its check phase (a halt, in the sweep); now it
 /// answers `Faulted` with no write, and `liquidate()` refuses with the new reason.
 #[test]
-fn a_funding_payment_past_i64_is_faulted_write_free() {
+fn a_funding_debt_past_the_silo_floor_is_faulted_write_free() {
     let mut ctx = make_ctx();
     setup_market(&mut ctx);
     set_funding_index(&mut ctx, 100_000_000_000_000_000_000);
     save_position(&mut ctx, QTY, -ENTRY_VALUE);
     let market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
     let pos = position(&mut ctx, ALICE);
-    let err =
+    let payment =
         crate::risk::funding::pending_funding_payment(100_000_000_000_000_000_000, &pos, &market)
-            .unwrap_err();
+            .unwrap();
+    assert_eq!(payment, -10_000_000_000_000_000_000, "exact, past i64");
+    let err = crate::risk::funding::isolated_landing(pos.margin, payment).unwrap_err();
     assert!(err.is_overflow(), "{err}");
-    assert_eq!(err.to_string(), "arithmetic overflow (math: funding payment)");
+    assert_eq!(err.to_string(), "arithmetic overflow (funding: position margin)");
     let _ = JournalTr::take_logs(ctx.journal_mut());
 
     let before = alice_untouched_snapshot(&mut ctx);
@@ -2071,44 +2074,72 @@ fn alice_untouched_snapshot(ctx: &mut TestCtx) -> (PerpPosition, UserAccount, u1
     )
 }
 
-/// **Q7: an ADL winner whose pending funding cannot be settled is passed over, not a halt.** The
-/// state of [`a_funding_payment_past_i64_is_faulted_write_free`] — ALICE long 10 owing `1e19` at
-/// index `1e20` — plus KEEPER short 1 @ $100 on $20 of margin, anchored at the index, and a $130
-/// mark: KEEPER is past bankruptcy, the book is empty, and ALICE is the only opposite holder.
+/// The AM-3 RECEIVER (T2): ALICE long 10 @ $100 on a silo of `i64::MAX − 1`, anchored at index 0,
+/// at a market index of `−20` — she is owed `+2`, and her silo would land at `i64::MAX + 1`. The
+/// payment is exact (`i128`), but the silo is `i64`: an ordinary settle of hers is refused
+/// ("arithmetic overflow (funding: position margin)"), so another user's call passes her over. She
+/// is healthy (equity far above maintenance), so no sweep liquidates her. KEEPER (short 1 @ $100 on
+/// $20 of margin) is anchored at the index, so his own funding is settled and 0.
+const AM3_INDEX: i128 = -20;
+
+fn am3_receiver(ctx: &mut TestCtx) {
+    let seeded = PerpPosition {
+        amount: QTY,
+        v_quote_balance: -ENTRY_VALUE,
+        margin: i64::MAX - 1,
+        leverage: 5,
+        last_funding_index: 0,
+        ..position(ctx, ALICE)
+    };
+    storage::save_position(ctx, ALICE, MARKET_ID, &seeded, AccountUpdateReason::Adjustment).unwrap();
+    set_funding_index(ctx, AM3_INDEX);
+    storage::save_position(
+        ctx,
+        KEEPER,
+        MARKET_ID,
+        &PerpPosition {
+            amount: -1,
+            v_quote_balance: 100_000_000,
+            margin: 20_000_000,
+            leverage: 5,
+            last_funding_index: AM3_INDEX,
+            ..crate::margin::margin_type::never_set_position()
+        },
+        AccountUpdateReason::Adjustment,
+    )
+    .unwrap();
+    storage::save_mark_price(ctx, MARKET_ID, 13_000).unwrap();
+    let market = storage::load_market(ctx, MARKET_ID).unwrap().unwrap();
+    let alice = position(ctx, ALICE);
+    let pf = crate::risk::funding::pending_funding_payment(AM3_INDEX, &alice, &market).unwrap();
+    assert_eq!(pf, 2, "ALICE is owed 2");
+    let err = crate::risk::funding::isolated_landing(alice.margin, pf).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "arithmetic overflow (funding: position margin)",
+        "the silo would land at i64::MAX + 1"
+    );
+}
+
+/// **Q7: an ADL winner whose pending funding cannot be settled is passed over, not a halt** — on
+/// the AM-3 receiver ([`am3_receiver`]; T2 re-vehicled it: its old vehicle, a payment past `i64`,
+/// is settled now). KEEPER is short 1 at a $130 mark on $20 of margin: past bankruptcy, the book
+/// empty, ALICE the only opposite holder.
 ///
-/// The ADL ranking put ALICE in the fallback tier, but the fill loop then settled her funding with
-/// `?`: a drain PANICKED ("an isolated liquidation failed"), and a keeper's `liquidate(KEEPER)`
-/// returned the raw `math: funding payment exceeds i64`. Now she is passed over with nothing
-/// written, by both routes: KEEPER's liquidation runs and leaves the position open (no eligible
-/// counterparty — a residual the next tick re-sweeps), and ALICE is bit-identical.
+/// The ADL ranking puts ALICE in the fallback tier, and the fill loop used to settle her funding
+/// with `?`: a drain PANICKED ("an isolated liquidation failed"), and a keeper's `liquidate(KEEPER)`
+/// returned the raw overflow. Now she is passed over with nothing written, by both routes:
+/// KEEPER's liquidation runs and leaves the position open (no eligible counterparty — a residual
+/// the next tick re-sweeps), and ALICE is bit-identical. Her own call still refuses the settle,
+/// write-clean: `addPositionMargin(1)` leaves her silo open past `i64` (amendment Q2).
 #[test]
 fn an_adl_winner_whose_funding_cannot_be_settled_is_passed_over() {
     use crate::interface::IPerpDex::{Adl, Liquidation};
     for manual in [false, true] {
         let mut ctx = make_ctx();
         setup_market(&mut ctx);
-        let index: i128 = 100_000_000_000_000_000_000;
-        set_funding_index(&mut ctx, index);
         save_position(&mut ctx, QTY, -ENTRY_VALUE);
-        storage::save_position(
-            &mut ctx,
-            KEEPER,
-            MARKET_ID,
-            &PerpPosition {
-                amount: -1,
-                v_quote_balance: 100_000_000,
-                margin: 20_000_000,
-                leverage: 5,
-                last_funding_index: index,
-                ..crate::margin::margin_type::never_set_position()
-            },
-            AccountUpdateReason::Adjustment,
-        )
-        .unwrap();
-        storage::save_mark_price(&mut ctx, MARKET_ID, 13_000).unwrap();
-        let market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
-        assert!(crate::risk::funding::pending_funding_payment(index, &position(&mut ctx, ALICE), &market)
-            .is_err());
+        am3_receiver(&mut ctx);
         let _ = JournalTr::take_logs(ctx.journal_mut());
         let (alice, alice_account) =
             (position(&mut ctx, ALICE), storage::load_account(&mut ctx, ALICE).unwrap());
@@ -2132,21 +2163,34 @@ fn an_adl_winner_whose_funding_cannot_be_settled_is_passed_over() {
         assert_eq!(position(&mut ctx, KEEPER).amount, -1, "manual {manual}: no counterparty");
         assert_eq!(position(&mut ctx, ALICE), alice, "manual {manual}: ALICE written");
         assert_eq!(storage::load_account(&mut ctx, ALICE).unwrap(), alice_account);
+
+        // Her own margin call leaves the silo open past `i64`: refused before any write.
+        let before = alice_untouched_snapshot(&mut ctx);
+        let err = run_add_position_margin(
+            &addPositionMarginCall { marketId: MARKET_ID, amount: 1 }.abi_encode(),
+            ALICE,
+            &mut ctx,
+        )
+        .unwrap_err();
+        assert!(err.is_overflow(), "{err}");
+        assert_eq!(err.to_string(), "arithmetic overflow (funding: position margin)");
+        assert_eq!(alice_untouched_snapshot(&mut ctx), before, "manual {manual}: the refusal wrote");
+        assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty());
     }
 }
 
 /// **Second-round review (q7-funding-1): a MAKER whose pending funding cannot be settled is
-/// cancelled, not a halt.** The state of [`an_adl_winner_whose_funding_cannot_be_settled_is_passed_over`]
-/// with ALICE's position also on the book: before the index jumps to `1e20` she rests a reducing
-/// ask of 1 @ $130. KEEPER (short 1, past bankruptcy at $130) is liquidated through it.
+/// cancelled, not a halt** — on the AM-3 receiver ([`am3_receiver`]; re-vehicled by T2), with
+/// ALICE's position also on the book: before her silo is seeded she rests a reducing ask of 1 @
+/// $130. KEEPER (short 1, past bankruptcy at $130) is liquidated through it.
 ///
-/// The walk settles a maker's funding when it first touches it, with `?`: the liquidation's book
-/// leg failed after KEEPER's funding write and cancel-all, so the drain PANICKED and `liquidate()`
-/// returned the raw `math: funding payment exceeds i64`; an ordinary taker reaching the ask
-/// reverted with the same string. Now ALICE joins the match UNSETTLED and her fill is refused like
-/// a K9 maker's: the ask is cancelled `MakerInsolvent`, nothing trades, her funding is neither
-/// settled nor written (`margin`, `last_funding_index` bit-identical), and KEEPER's liquidation goes
-/// on to ADL — where ALICE is passed over too, so KEEPER stays open.
+/// The walk settles a maker's funding when it first touches it, and used to with `?`: the
+/// liquidation's book leg failed after KEEPER's funding write and cancel-all, so the drain PANICKED
+/// and `liquidate()` returned the raw overflow; an ordinary taker reaching the ask reverted with
+/// the same string. Now ALICE joins the match UNSETTLED and her fill is refused like a K9 maker's:
+/// the ask is cancelled `MakerInsolvent`, nothing trades, her funding is neither settled nor
+/// written (`margin`, `last_funding_index` bit-identical), and KEEPER's liquidation goes on to ADL
+/// — where ALICE is passed over too, so KEEPER stays open.
 #[test]
 fn a_maker_whose_funding_cannot_be_settled_is_cancelled_not_a_halt() {
     use crate::interface::IPerpDex::{Adl, Liquidation, OrderCancelled, Trade};
@@ -2155,24 +2199,7 @@ fn a_maker_whose_funding_cannot_be_settled_is_cancelled_not_a_halt() {
         setup_market(&mut ctx);
         save_position(&mut ctx, QTY, -ENTRY_VALUE);
         place_order(&mut ctx, ALICE, Side::Sell as u8, 13_000, 1);
-        let index: i128 = 100_000_000_000_000_000_000;
-        set_funding_index(&mut ctx, index);
-        storage::save_position(
-            &mut ctx,
-            KEEPER,
-            MARKET_ID,
-            &PerpPosition {
-                amount: -1,
-                v_quote_balance: 100_000_000,
-                margin: 20_000_000,
-                leverage: 5,
-                last_funding_index: index,
-                ..crate::margin::margin_type::never_set_position()
-            },
-            AccountUpdateReason::Adjustment,
-        )
-        .unwrap();
-        storage::save_mark_price(&mut ctx, MARKET_ID, 13_000).unwrap();
+        am3_receiver(&mut ctx);
         let alice = position(&mut ctx, ALICE);
         assert_eq!(alice.total_sell_qty, 1, "ALICE's ask rests");
         let _ = JournalTr::take_logs(ctx.journal_mut());
@@ -2822,12 +2849,12 @@ fn funding_charge_past_margin_is_a_position_debt_with_no_insurance_fund_event() 
         let settled = decode_events::<FundingSettled>(&logs);
         assert_eq!(
             (settled[0].user, settled[0].marketId, settled[0].amount),
-            (ALICE, MARKET_ID, -charge),
+            (ALICE, MARKET_ID, i128::from(-charge)),
             "charge {charge}: FundingSettled.amount is the payment applied"
         );
         assert_eq!(
             settled[0].amount,
-            pos.margin - MARGIN,
+            i128::from(pos.margin - MARGIN),
             "charge {charge}: …which is exactly Δiw"
         );
 

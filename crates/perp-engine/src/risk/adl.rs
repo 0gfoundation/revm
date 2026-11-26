@@ -487,16 +487,26 @@ fn run_adl_fills<H: PerpHost>(
         // Binance does not exclude them either — it selects them and CANCELS their open orders.
         // That is what the fill loop below does, and it sidesteps the re-pricing question entirely
         // rather than solving it: after the cancel there are no orders left to re-price.
+        //
+        // The EFFECTIVE silo is the one the winner's settle would land (`funding::isolated_landing`
+        // — the payment is `i128` since T2): a silo outside `[SILO_FLOOR, i64::MAX]` cannot be
+        // settled, so the fill loop passes the winner over (`funding_settlement_fits`); it is ranked
+        // in the fallback tier here, last, as before. The EQUITY is summed in `i128` (T2 H12): a
+        // winner whose equity is past `i64` — the healthiest kind — is ranked on its real equity
+        // instead of falling into the fallback tier.
         let Some(margin) = crate::risk::funding::pending_funding_payment(funding_index, &wp, market)
             .ok()
-            .and_then(|pf| wp.margin.checked_add(pf))
+            .and_then(|pf| crate::risk::funding::isolated_landing(wp.margin, pf).ok())
         else {
             fallback.push((user, i128::MIN, None));
             continue;
         };
-        let Ok(eq_mark) =
-            calc_position_equity(mark_price, wp.amount, wp.v_quote_balance, margin, bd, pd)
-        else {
+        let equity_at = |price: u64| {
+            calc_value_i64(price, wp.amount, bd, pd).map(|n| {
+                i128::from(n) + i128::from(wp.v_quote_balance) + i128::from(margin)
+            })
+        };
+        let Ok(eq_mark) = equity_at(mark_price) else {
             fallback.push((user, i128::MIN, None));
             continue;
         };
@@ -514,13 +524,11 @@ fn run_adl_fills<H: PerpHost>(
             // keep marking against a market with no solvent counterparty left. The `eq_fill < 0`
             // arm below is the one with a real cost; see its note.
             //
-            fallback.push((user, eq_mark as i128, None));
+            fallback.push((user, eq_mark, None));
             continue;
         }
         // Unrepresentable at the fill price counts as short there (J4, above).
-        let eq_fill =
-            calc_position_equity(fill_price, wp.amount, wp.v_quote_balance, margin, bd, pd)
-                .unwrap_or(-1);
+        let eq_fill = equity_at(fill_price).unwrap_or(-1);
         if eq_fill < 0 {
             // ⚠️ DELIBERATE, AND KNOWN TO BE THE WEAK PART — a temporary simplification, chosen
             // with the trade-off understood, to be revisited.
@@ -557,16 +565,16 @@ fn run_adl_fills<H: PerpHost>(
             // The real knob is the eligibility rule itself.
             //
             // `BadDebtPolicy` is the seam if the exclusion comes back.
-            fallback.push((user, eq_mark as i128, None));
+            fallback.push((user, eq_mark, None));
             continue;
         }
         let Ok(notional) = calc_value_i64(mark_price, wp.amount, bd, pd) else {
-            fallback.push((user, eq_mark as i128, None));
+            fallback.push((user, eq_mark, None));
             continue;
         };
         let notional = notional as i128;
         let upnl = notional + wp.v_quote_balance as i128;
-        cands.push((user, AdlRank::sign_split(upnl, eq_mark as i128, notional), None));
+        cands.push((user, AdlRank::sign_split(upnl, eq_mark, notional), None));
     }
     // Rank DESC, Address ASC tie-break. Every candidate's rank is Binance's sign split (R5): over
     // its ACCOUNT equity for a CROSSED one, its position equity for an ISOLATED one (> 0 on this
@@ -667,7 +675,8 @@ fn run_adl_fills<H: PerpHost>(
         // writes of every earlier fill of this ADL — inside the sweep, the candidate's skip and
         // quarantine (T4; before T4 a halt on every tick). So the
         // settle's own arithmetic runs first, pure (`funding::funding_settlement_fits`): the same
-        // `pending_funding_payment` and the same `checked_add` onto the silo (ISOLATED). The cross
+        // `pending_funding_payment` (`i128`, T2) and the same landing onto the silo (ISOLATED,
+        // `funding::isolated_landing` — false only for a silo outside `[SILO_FLOOR, i64::MAX]`). The cross
         // wallet landing and the group header (`cw + Σ pos.margin`) are `i128` and total, so a
         // holder whose total balance sits near `i64::MAX` is no longer passed over (it used to
         // fault there, and before that to halt the sweep: second-round review, adl-skip-3).

@@ -49,6 +49,17 @@
 //! the fund paid its funding every epoch, and the close paid the user the whole profit
 //! without recovering any of it.
 //!
+//! # Width (T2)
+//!
+//! The payment is an `i128` and is never narrowed: `calc_funding_payment` is total on every
+//! reachable state, and so are [`pending_funding_payment`] and every reader that prices it (the
+//! cross folds, the liquidation verdict, ADL). A CROSSED settle always lands (the cross wallet is
+//! `i128`). An ISOLATED one lands on `pos.margin`, an `i64` bounded below by [`SILO_FLOOR`]: a
+//! landing outside `[SILO_FLOOR, i64::MAX]` is refused ("arithmetic overflow (funding: position
+//! margin)") before any write, and where another user's call settles the holder in passing it is
+//! passed over instead (a maker cancelled `MakerInsolvent`, an ADL winner skipped —
+//! [`funding_settlement_fits`]).
+//!
 //! # A position CROSSED in force (cross margin P2)
 //!
 //! Everything above describes an ISOLATED position. A CROSSED one has no silo (`pos.margin == 0`,
@@ -112,7 +123,8 @@ use super::run_deferred_sweeps;
 /// and the commit with no event emitted, and places the funding group exactly where the caller
 /// wants it in the event stream.
 pub(crate) struct PendingFunding {
-    payment: i64,
+    /// The FULL signed payment (T2: `i128`, never narrowed) — `FundingSettled.amount`.
+    payment: i128,
     funding_rate: i64,
     user: Address,
     market_id: u64,
@@ -172,7 +184,7 @@ pub(crate) fn pending_funding_payment(
     index: i128,
     pos: &PerpPosition,
     market: &Market,
-) -> Result<i64, PerpError> {
+) -> Result<i128, PerpError> {
     pending_funding_of(index, pos.amount, pos.last_funding_index, market)
 }
 
@@ -180,21 +192,24 @@ pub(crate) fn pending_funding_payment(
 /// `last_funding_index` — the form a cross leg on the account carries them in
 /// (`types::CrossLegState`, priced by `margin::view::cross_health`, cross P4). The same
 /// expression, so the two can never disagree.
+///
+/// `i128` and TOTAL on every reachable state (T2): `calc_funding_payment` refuses only a payment
+/// within `2^63` of `i128`'s range (and an index delta past it), which no market accrues — so a
+/// cross leg's funding can no longer fault the account's health, and an isolated one is judged by
+/// the silo it lands in ([`funding_settlement_fits`]), not by its own width.
 pub(crate) fn pending_funding_of(
     index: i128,
     amount: i64,
     last_funding_index: i128,
     market: &Market,
-) -> Result<i64, PerpError> {
+) -> Result<i128, PerpError> {
     if amount == 0 || last_funding_index == index {
         return Ok(0);
     }
     let delta = index
         .checked_sub(last_funding_index)
         .ok_or_else(|| perp_overflow("funding: index delta"))?;
-    let payment = calc_funding_payment(amount, delta, market.base_decimals, market.price_decimals)?;
-    // `calc_funding_payment` is total in `i128` (T2); the settlement still carries an `i64`.
-    i64::try_from(payment).map_err(|_| perp_overflow("math: funding payment"))
+    calc_funding_payment(amount, delta, market.base_decimals, market.price_decimals)
 }
 
 /// Pure funding computation: reads funding state, settles the signed funding payment IN MEMORY,
@@ -254,9 +269,8 @@ pub(crate) fn compute_funding_settlement_unless_faulted<H: PerpHost>(
 }
 
 /// Whether [`compute_funding_settlement`] can settle `pos`'s pending funding at cumulative index
-/// `index` onto `account` — the holder's own, freshly loaded copy — without an arithmetic fault:
-/// the payment itself ([`pending_funding_payment`]) and, for an ISOLATED position, the silo it
-/// lands in (`pos.margin` is `i64`). Pure, no storage.
+/// `index` onto `account` — the holder's own, freshly loaded copy — without an arithmetic fault.
+/// Pure, no storage.
 ///
 /// The same expressions as the settle, through the same helper ([`funding_settle_arithmetic`]), so
 /// `true` means the settle's only remaining failure is the storage layer. Used where the settle
@@ -264,9 +278,11 @@ pub(crate) fn compute_funding_settlement_unless_faulted<H: PerpHost>(
 /// the match walk reaches (`trading::settlement::MatchRegistry::get_or_load`) — so such a holder is
 /// passed over instead (second-round review, adl-skip-3 / q7-funding-1).
 ///
-/// The cross WALLET landing and the group HEADER (`cw + Σ pos.margin`) are no part of it any more:
-/// both are `i128` and total, so a holder whose total balance sits near `i64::MAX` is settled like
-/// any other (it used to be passed over — and before that, to halt the sweep through the header
+/// `false` ONLY for an ISOLATED silo the payment would take outside `[SILO_FLOOR, i64::MAX]` (T2).
+/// The payment itself is `i128` and total on every reachable state ([`pending_funding_of`]), and the
+/// cross WALLET landing and the group HEADER (`cw + Σ pos.margin`) are `i128` and total too, so a
+/// CROSSED holder — or one whose total balance sits near `i64::MAX` — is always settled (it used to
+/// be passed over on a payment past `i64`, and before that to halt the sweep through the header
 /// alone; under T4 a fault there would skip and quarantine the candidate instead).
 pub(crate) fn funding_settlement_fits(
     index: i128,
@@ -288,27 +304,49 @@ pub(crate) fn funding_settlement_fits(
         .is_ok()
 }
 
+/// The lowest an ISOLATED silo lands at: `−(2^63 − 1)`, not `i64::MIN` (T2). A landing below it is
+/// refused ([`isolated_landing`]), so every silo funding writes satisfies `margin ≥ −(2^63 − 1)`.
+/// That bound is what keeps an isolated close's deficit `−(release + realized)` inside `u64` for any
+/// `realized ≥ i64::MIN` (`trading::settlement::apply_position_fill`), and `vQuote + margin` inside
+/// `calc_bankruptcy_price`'s `i128` domain. Only funding can move a margin that low, so with the
+/// floor in place the isolated close's "BD double corner" (`vQuote = margin = i64::MIN`) is closed.
+pub(crate) const SILO_FLOOR: i64 = -i64::MAX;
+
+/// Where a non-zero `payment` lands an ISOLATED silo of `margin`: the exact sum, when it lies in
+/// `[SILO_FLOOR, i64::MAX]` — otherwise "arithmetic overflow (funding: position margin)", refused
+/// before any write on every path that settles funding (the settle runs first). The sum is formed in
+/// `i128` and checked (it can leave `i128` only for a payment within `2^63` of its range).
+pub(crate) fn isolated_landing(margin: i64, payment: i128) -> Result<i64, PerpError> {
+    i128::from(margin)
+        .checked_add(payment)
+        .and_then(|m| i64::try_from(m).ok())
+        .filter(|&m| m >= SILO_FLOOR)
+        .ok_or_else(|| perp_overflow("funding: position margin"))
+}
+
 /// The arithmetic of settling a non-zero `payment`: `(margin, cross wallet)` after it lands — on the
 /// cross wallet for a `cross` position, on the silo otherwise. An `Err` here is the settle's only
-/// arithmetic failure, and it can only be the ISOLATED silo's (`pos.margin` is `i64`):
-/// [`settle_funding_in_memory`] runs it first and [`funding_settlement_fits`] alone.
+/// arithmetic failure, and on a reachable state it can only be the ISOLATED silo's
+/// ([`isolated_landing`]): [`settle_funding_in_memory`] runs it first and [`funding_settlement_fits`]
+/// alone.
 ///
-/// The cross wallet is `i128`, so its landing is exact (`|payment| ≤ 2^63`). The group header the
-/// settle publishes (`wb = cw' + Σ_other + margin'`, [`crate::margin::view::total_wallet_balance`])
-/// is `i128` and total, so it is not checked here any more.
+/// The cross wallet is `i128`, so its landing is exact (checked: it could leave `i128` only within
+/// a payment's own unreachable bound). The group header the settle publishes (`wb = cw' + Σ_other +
+/// margin'`, [`crate::margin::view::total_wallet_balance`]) is `i128` and total, so it is not checked
+/// here.
 fn funding_settle_arithmetic(
-    payment: i64,
+    payment: i128,
     cross: bool,
     margin: i64,
     cross_wallet: i128,
 ) -> Result<(i64, i128), PerpError> {
     if cross {
-        Ok((margin, cross_wallet + i128::from(payment)))
-    } else {
-        let margin_after = margin
+        let wallet = cross_wallet
             .checked_add(payment)
-            .ok_or_else(|| perp_overflow("funding: position margin"))?;
-        Ok((margin_after, cross_wallet))
+            .ok_or_else(|| perp_overflow("funding: cross wallet"))?;
+        Ok((margin, wallet))
+    } else {
+        Ok((isolated_landing(margin, payment)?, cross_wallet))
     }
 }
 

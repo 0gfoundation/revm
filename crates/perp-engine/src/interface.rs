@@ -3248,7 +3248,15 @@ sol! {
         //   cross row's `iw` is always 0. Do not apply `amount` to `P[].iw` for a cross position.
         // There is no insurance-fund leg in either case, so funding never emits
         // `InsuranceFundChanged` / `InsuranceFundDepleted`.
-        event FundingSettled(uint64 indexed marketId, address indexed user, int64 fundingRate, int64 amount, uint64 markPrice);
+        //
+        // ⚠️ ABI CHANGE (overflow → tx fails, never halt; T2): `amount` is `int128` (was `int64`),
+        // so the TOPIC0 MOVED (0x1df83c4e… → 0xddf9cb42…); the data word is identical for every
+        // in-range value. It is the FULL payment, never narrowed: a payment past int64 used to be
+        // refused, which left the position unsettleable. An ISOLATED settle whose silo would land
+        // outside [−(2^63 − 1), 2^63 − 1] reverts the call instead (or, settled in passing on
+        // another user's call, the holder is passed over: a maker cancelled MakerInsolvent, an ADL
+        // winner skipped); a CROSSED one always lands (the cross wallet is int128).
+        event FundingSettled(uint64 indexed marketId, address indexed user, int64 fundingRate, int128 amount, uint64 markPrice);
 
         // Feeds: insurance fund balance history
         // delta > 0 = deposit or liquidation surplus credited; delta < 0 = deficit absorbed (bad

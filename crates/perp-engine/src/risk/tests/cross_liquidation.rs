@@ -2107,9 +2107,12 @@ fn a_last_close_with_a_non_negative_wallet_clears_nothing() {
 // ── J4: total ───────────────────────────────────────────────────────────────────
 
 /// **J4 — the episode is TOTAL.** ALICE holds cross longs on all three markets; M3's mark is 0 (its
-/// leg counts `uPnL = MM = 0`, nothing to close at) and M2's pending funding is past `i64` (the fold
-/// leaves that leg out). M1's tick takes the account under maintenance: the sweep closes M1 and
-/// skips both — no `Err`, no panic — and the skipped legs are exactly as they were.
+/// leg counts `uPnL = MM = 0`, nothing to close at) and M2's notional is past `i64` (planted — no
+/// call can produce it; the fold leaves that leg out). M1's tick takes the account under
+/// maintenance: the sweep closes M1 and skips both — no `Err`, no panic — and the skipped legs are
+/// exactly as they were. (M2's vehicle used to be a pending funding payment past `i64`; since T2
+/// that leg is priced, settled and closed —
+/// [`the_episode_settles_and_closes_a_funding_leg_past_i64`].)
 #[test]
 fn the_episode_skips_a_zero_mark_and_an_unpriceable_leg_without_failing() {
     let mut ctx = make_ctx();
@@ -2118,12 +2121,9 @@ fn the_episode_skips_a_zero_mark_and_an_unpriceable_leg_without_failing() {
     trade(&mut ctx, M3, ALICE, CAROL, BUY, px(100), 1);
     set_wallet(&mut ctx, ALICE, usd(200));
     set_mark(&mut ctx, M3, 0);
-    let fs = FundingState {
-        last_funding_rate: 0,
-        next_funding_ts: 0,
-        cumulative_funding_index: 1_000_000_000_000_000_000_000,
-    };
-    storage::save_funding_state(&mut ctx, M2, &fs).unwrap();
+    // `i64::MAX / 2` contracts at $100: a notional past `i64`.
+    let huge = crate::types::PerpPosition { amount: i64::MAX / 2, ..pos(&mut ctx, ALICE, M2) };
+    storage::save_position(&mut ctx, ALICE, M2, &huge, AccountUpdateReason::Adjustment).unwrap();
     let (m2_before, m3_before) = (pos(&mut ctx, ALICE, M2), pos(&mut ctx, ALICE, M3));
     let f = fold(&mut ctx, ALICE);
     assert_eq!(f.faulted_legs, 1, "M2's leg cannot be priced");
@@ -2134,6 +2134,45 @@ fn the_episode_skips_a_zero_mark_and_an_unpriceable_leg_without_failing() {
     assert_eq!(pos(&mut ctx, ALICE, M1).amount, 0);
     assert_eq!(pos(&mut ctx, ALICE, M2), m2_before);
     assert_eq!(pos(&mut ctx, ALICE, M3), m3_before);
+}
+
+/// **T2 (E7b): a cross leg whose pending funding is past `i64` is priced, settled and closed.** The
+/// scene of [`the_episode_skips_a_zero_mark_and_an_unpriceable_leg_without_failing`] with M2's old
+/// vehicle — index `10^21` on its one contract, `PF = −10^19` — which used to fault the leg, so the
+/// episode skipped it. Now no leg faults: the account's health counts the debt, the episode closes
+/// M1 and then M2, settling M2's funding into the cross wallet first with the FULL `i128` payment
+/// (`FundingSettled.amount`). The zero-mark leg is still skipped.
+#[test]
+fn the_episode_settles_and_closes_a_funding_leg_past_i64() {
+    use crate::interface::IPerpDex::FundingSettled;
+    let mut ctx = make_ctx();
+    trade(&mut ctx, M1, ALICE, BOB, BUY, px(100), 10);
+    trade(&mut ctx, M2, ALICE, CAROL, BUY, px(100), 1);
+    trade(&mut ctx, M3, ALICE, CAROL, BUY, px(100), 1);
+    set_wallet(&mut ctx, ALICE, usd(200));
+    set_mark(&mut ctx, M3, 0);
+    const INDEX: i128 = 1_000_000_000_000_000_000_000;
+    let fs =
+        FundingState { last_funding_rate: 0, next_funding_ts: 0, cumulative_funding_index: INDEX };
+    storage::save_funding_state(&mut ctx, M2, &fs).unwrap();
+    // CAROL, the ISOLATED short on M2 (the ADL counterparty), anchored at the index: she is owed
+    // nothing, so the close can fill against her. (Owed the `+10^19` herself, her silo could not
+    // land it and she would be passed over — the AM-3 receiver.)
+    let carol = crate::types::PerpPosition { last_funding_index: INDEX, ..pos(&mut ctx, CAROL, M2) };
+    storage::save_position(&mut ctx, CAROL, M2, &carol, AccountUpdateReason::Adjustment).unwrap();
+    let pf = crate::math::calc_funding_payment(1, INDEX, 0, 2).unwrap();
+    assert_eq!(pf, -10_000_000_000_000_000_000);
+    let m3_before = pos(&mut ctx, ALICE, M3);
+    let f = fold(&mut ctx, ALICE);
+    assert_eq!((f.faulted_legs, f.pending_funding_cross), (0, pf), "M2's leg is priced");
+
+    let logs = tick(&mut ctx, M1, px(70));
+    let settled: Vec<(Address, u64, i128)> =
+        evs::<FundingSettled>(&logs).iter().map(|e| (e.user, e.marketId, e.amount)).collect();
+    assert_eq!(settled, vec![(ALICE, M2, pf)], "the full payment, past int64");
+    assert_eq!(pos(&mut ctx, ALICE, M1).amount, 0);
+    assert_eq!(pos(&mut ctx, ALICE, M2).amount, 0, "M2 is closed, no longer skipped");
+    assert_eq!(pos(&mut ctx, ALICE, M3), m3_before, "the zero-mark leg is still skipped");
 }
 
 /// ALICE: a ONE-contract CROSSED long on M1 (against BOB) next to a cross wallet of −$9,998,400,

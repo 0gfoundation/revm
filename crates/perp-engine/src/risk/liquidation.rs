@@ -29,8 +29,8 @@ pub(crate) enum LiquidationOutcome {
 /// `funding_index` folded into the silo — `Some(true)` at or above maintenance, `Some(false)`
 /// liquidatable, `None` when that valuation leaves the representable range (J4).
 ///
-/// Pure arithmetic, no storage: the same `pending_funding_payment`, the same `checked_add` onto
-/// `pos.margin` as `compute_funding_settlement`'s ISOLATED branch, and the same predicate on the
+/// Pure arithmetic, no storage: the same `pending_funding_payment`, the same landing onto
+/// `pos.margin` (`isolated_landing`) as `compute_funding_settlement`'s ISOLATED branch, and the same predicate on the
 /// result — so `Some(_)` is exactly the verdict the settled position gets. It runs FIRST so that an
 /// arithmetic fault in VALUING the position — a property of the price, not a bug — is a write-free
 /// `Faulted` refusal rather than an `Err`: inside the sweep an `Err` is a skipped candidate (T4),
@@ -50,7 +50,7 @@ fn isolated_maintenance_verdict(
     funding_index: i128,
 ) -> Option<bool> {
     let payment = crate::risk::funding::pending_funding_payment(funding_index, pos, market).ok()?;
-    let margin = pos.margin.checked_add(payment)?;
+    let margin = crate::risk::funding::isolated_landing(pos.margin, payment).ok()?;
     crate::math::calc_position_equity(
         mark_price,
         pos.amount,

@@ -2183,7 +2183,7 @@ fn t16_with_funding_owed_the_funding_group_is_the_only_account_row() {
         let fs = evs::<FundingSettled>(&logs);
         assert_eq!(fs.len(), 1, "{d:?}: {:?}", names(&logs));
         // −(amount × 1e8 × 1e6) / (1e2 × 1e0 × 1e6)
-        assert_eq!((fs[0].user, fs[0].amount), (ALICE, -d.sign() * 1_000_000));
+        assert_eq!((fs[0].user, fs[0].amount), (ALICE, i128::from(-d.sign() * 1_000_000)));
         let rows: Vec<_> = evs::<AccountBalanceChanged>(&logs)
             .iter()
             .map(|e| (e.user, e.reason))
