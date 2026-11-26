@@ -1352,27 +1352,50 @@ fn c9_k9_cancels_a_maker_open_on_a_debt_laden_position() {
 /// **T2 (H6): the silo's range is `[SILO_FLOOR, i64::MAX]`, `SILO_FLOOR = −(2^63 − 1)`.** A funding
 /// landing below it — exactly `i64::MIN` included, which fits an `i64` — is refused like one past
 /// `i64` (it used to be accepted, and a close of that silo could then owe a deficit of `2^64`); one
-/// exactly at the floor or at `i64::MAX` lands. A CROSSED settle has no silo: any payment the `i128`
-/// wallet holds lands. `funding_settlement_fits` is false exactly where the landing refuses, and an
-/// owner's own `addPositionMargin` on a silo whose funding would land at `i64::MIN` is refused before
-/// any write.
+/// exactly at the floor or at `i64::MAX` lands. In the liquidation's mode the same landings are
+/// FLOORED / CAPPED, the excess carried out exactly (to the fund, to the wallet), and identical to
+/// `Refuse` wherever that lands. A CROSSED settle has no silo. `funding_settlement_fits` is false
+/// exactly where the landing refuses, and an owner's own `addPositionMargin` on a silo whose funding
+/// would land at `i64::MIN` is refused before any write.
 #[test]
 fn the_silo_floor_bounds_every_funding_landing() {
-    use crate::risk::funding::{isolated_landing, SILO_FLOOR};
+    use crate::risk::funding::{isolated_landing, SiloExcess, SiloOverflow, SILO_FLOOR};
     assert_eq!(SILO_FLOOR, -i64::MAX);
+    let refuse = |m: i64, p: i128| isolated_landing(m, p, SiloOverflow::Refuse).map(|(v, _)| v);
+    let liq = |m: i64, p: i128| isolated_landing(m, p, SiloOverflow::Liquidation).unwrap();
     let refused = |r: Result<i64, PerpError>| {
         let e = r.unwrap_err();
         assert!(e.is_overflow(), "{e}");
         assert_eq!(e.to_string(), "arithmetic overflow (funding: position margin)");
     };
-    assert_eq!(isolated_landing(SILO_FLOOR + 5, -5).unwrap(), SILO_FLOOR);
-    refused(isolated_landing(SILO_FLOOR + 5, -6)); // exactly i64::MIN
-    refused(isolated_landing(0, i128::from(i64::MIN)));
-    assert_eq!(isolated_landing(i64::MAX - 2, 2).unwrap(), i64::MAX);
-    refused(isolated_landing(i64::MAX - 2, 3));
-    assert_eq!(isolated_landing(i64::MAX, i128::from(i64::MIN) + 1).unwrap(), 0);
-    refused(isolated_landing(0, i128::MAX));
-    refused(isolated_landing(-1, i128::MIN));
+    let none = SiloExcess::default();
+    let to_fund = |x: u128| SiloExcess { to_insurance_fund: x, to_wallet: 0 };
+    let to_wallet = |x: i128| SiloExcess { to_insurance_fund: 0, to_wallet: x };
+    assert_eq!(refuse(SILO_FLOOR + 5, -5).unwrap(), SILO_FLOOR);
+    assert_eq!(liq(SILO_FLOOR + 5, -5), (SILO_FLOOR, none));
+    refused(refuse(SILO_FLOOR + 5, -6)); // exactly i64::MIN
+    assert_eq!(liq(SILO_FLOOR + 5, -6), (SILO_FLOOR, to_fund(1)), "Q6: one unit to the fund");
+    refused(refuse(0, i128::from(i64::MIN)));
+    assert_eq!(refuse(i64::MAX - 2, 2).unwrap(), i64::MAX);
+    assert_eq!(liq(i64::MAX - 2, 2), (i64::MAX, none));
+    refused(refuse(i64::MAX - 2, 3));
+    assert_eq!(liq(i64::MAX - 2, 3), (i64::MAX, to_wallet(1)));
+    assert_eq!(refuse(i64::MAX, i128::from(i64::MIN) + 1).unwrap(), 0);
+    assert_eq!(liq(i64::MAX, i128::from(i64::MIN) + 1), (0, none));
+    // The extremes of `M = margin + payment` (H12): exact excesses, no overflow.
+    let m_min = i128::MIN + 1; // −1 + (i128::MIN + 2)
+    assert_eq!(
+        liq(-1, i128::MIN + 2),
+        (SILO_FLOOR, to_fund((i128::from(SILO_FLOOR) - m_min).unsigned_abs()))
+    );
+    assert_eq!(liq(i64::MIN, i128::MIN - i128::from(i64::MIN)).1.to_insurance_fund,
+        (i128::from(SILO_FLOOR) - i128::MIN).unsigned_abs(), "M = i128::MIN");
+    assert_eq!(liq(0, i128::MAX), (i64::MAX, to_wallet(i128::MAX - i128::from(i64::MAX))));
+    // `M` itself past `i128`: refused in either mode.
+    refused(refuse(1, i128::MAX));
+    assert!(isolated_landing(1, i128::MAX, SiloOverflow::Liquidation).is_err());
+    assert!(isolated_landing(-1, i128::MIN, SiloOverflow::Liquidation).is_err());
+    refused(refuse(-1, i128::MIN));
 
     // A long of 10 on a silo of `SILO_FLOOR + 5` owing 6: lands at `i64::MIN`, refused.
     let mut ctx = make_ctx();

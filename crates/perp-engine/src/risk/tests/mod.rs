@@ -2015,51 +2015,240 @@ fn an_isolated_position_the_sweep_cannot_value_is_skipped_not_a_halt() {
         assert_eq!(err.to_string(), super::LIQUIDATE_FAULTED_REJECT);
         assert_eq!(ctx.perp_write_count(), writes, "a refused liquidate() wrote");
         assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty(), "a refused liquidate() logged");
+        // `Faulted` is DEFENSIVE since T2 — a notional past `i64` is still its one vehicle (pending
+        // funding is judged in `i128` and never gets here) — and stays write-free.
+        let market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
+        let out = liquidate_position(
+            &mut ctx,
+            user,
+            MARKET_ID,
+            &market,
+            900_000_000,
+            KEEPER,
+            &mut 128,
+            &mut false,
+        );
+        assert_eq!(out, Ok(LiquidationOutcome::Faulted), "{user}");
+        assert_eq!(ctx.perp_write_count(), writes, "Faulted wrote");
+        assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty());
     }
 }
 
-/// **Q7: a funding debt whose silo cannot land is `Faulted`, write-free.** Index `1e20` on a long
-/// of 10 owes `10 · 1e20 / 100 = 1e19` quote units. The payment is exact since T2 (`i128`), but the
-/// silo it lands in, `2e8 − 1e19`, is below `SILO_FLOOR`, so the verdict cannot be taken: before Q7
-/// `liquidate_position` returned that `Err` from its check phase (a halt, in the sweep); now it
-/// answers `Faulted` with no write, and `liquidate()` refuses with the new reason.
+/// The event names of `logs` among the ones a funding settle and an isolated liquidation emit, in
+/// order (anything else — cancels, trades' other rows, the drain's own — is left out).
+fn funding_liquidation_rows(logs: &[primitives::Log]) -> Vec<&'static str> {
+    use crate::interface::IPerpDex::{
+        AccountBalanceChanged, FundingSettled, InsuranceFundChanged, InsuranceFundDepleted,
+        Liquidation, PositionChanged, SweepItemSkipped,
+    };
+    logs.iter()
+        .filter_map(|l| {
+            let t = *l.data.topics().first()?;
+            Some(match t {
+                t if t == FundingSettled::SIGNATURE_HASH => "FundingSettled",
+                t if t == InsuranceFundChanged::SIGNATURE_HASH => "InsuranceFundChanged",
+                t if t == InsuranceFundDepleted::SIGNATURE_HASH => "InsuranceFundDepleted",
+                t if t == AccountBalanceChanged::SIGNATURE_HASH => "AccountBalanceChanged",
+                t if t == PositionChanged::SIGNATURE_HASH => "PositionChanged",
+                t if t == Liquidation::SIGNATURE_HASH => "Liquidation",
+                t if t == SweepItemSkipped::SIGNATURE_HASH => "SweepItemSkipped",
+                _ => return None,
+            })
+        })
+        .collect()
+}
+
+/// **T2 (D5-c, D5-d): a funding-bankrupt ISOLATED position is LIQUIDATED, never `Faulted` — the
+/// FLOOR.** Index `1e20` on ALICE's long of 10 (`vQuote −1e9`, silo `2e8`): she owes `1e19`, so
+/// her silo would land at `M = −9_999_999_999_800_000_000`, past `i64`. That used to be `Faulted`
+/// (the payment past `i64`; under T4 the position would sit open, unliquidatable, its debt growing).
+///
+/// Now the verdict is taken in `i128` — liquidatable — and the APPLY settles the funding in the
+/// liquidation's floor mode: the silo lands at `SILO_FLOOR = −(2^63 − 1)` and the
+/// `776_627_962_945_224_193` it cannot hold is absorbed by the insurance fund BETWEEN
+/// `FundingSettled` and the group header. By both routes (the drain's sweep and `liquidate()`),
+/// with no skip and no quarantine. Variants:
+///
+/// * an empty fund: `InsuranceFundDepleted` for the whole excess; the book and ADL are empty, so
+///   the position stays open at the floor (re-anchored) — the next pass closes it;
+/// * a fund of `10^18`: `InsuranceFundChanged{−776_627_962_945_224_193, 223_372_037_054_775_807}`;
+/// * MAKER's bid of 10 @ $100 resting: the position CLOSES, and the fund's whole absorption over the
+///   call — the floor excess plus the close's shortfall — is `9_999_999_999_800_000_000 =
+///   −(uPnL + M)` (`uPnL = 0` at $100): EXACTLY the unfloored silo's shortfall (the exactness
+///   oracle).
 #[test]
-fn a_funding_debt_past_the_silo_floor_is_faulted_write_free() {
+fn a_funding_bankrupt_isolated_position_is_liquidated_at_the_silo_floor() {
+    use crate::interface::IPerpDex::{
+        FundingSettled, InsuranceFundChanged, InsuranceFundDepleted, Liquidation, PositionChanged,
+    };
+    use crate::risk::funding::SILO_FLOOR;
+    const INDEX: i128 = 100_000_000_000_000_000_000;
+    const M: i128 = -9_999_999_999_800_000_000;
+    const EXCESS: u64 = 776_627_962_945_224_193;
+    for (route, fund, maker_bid) in [
+        ("drain", 0u128, false),
+        ("liquidate", 0, false),
+        ("liquidate", 1_000_000_000_000_000_000, false),
+        ("drain", 0, true),
+        ("liquidate", 0, true),
+    ] {
+        let at = format!("{route}, fund {fund}, maker bid {maker_bid}");
+        let mut ctx = make_ctx();
+        setup_market(&mut ctx);
+        save_position(&mut ctx, QTY, -ENTRY_VALUE);
+        if maker_bid {
+            place_maker_order(&mut ctx, Side::Buy as u8, ENTRY_PRICE, QTY as u64);
+        }
+        set_funding_index(&mut ctx, INDEX);
+        storage::save_insurance_fund(&mut ctx, fund).unwrap();
+        let market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
+        let pos = position(&mut ctx, ALICE);
+        let payment = crate::risk::funding::pending_funding_payment(INDEX, &pos, &market).unwrap();
+        assert_eq!(payment, -10_000_000_000_000_000_000, "{at}: exact, past i64");
+        assert_eq!(i128::from(pos.margin) + payment, M);
+        assert_eq!((i128::from(SILO_FLOOR) - M) as u64, EXCESS);
+        assert!(
+            matches!(
+                check_isolated_liquidation(&mut ctx, ALICE, MARKET_ID, &market, ENTRY_PRICE),
+                Ok(IsolatedCheck::Liquidatable(_))
+            ),
+            "{at}: the i128 verdict"
+        );
+        let _ = JournalTr::take_logs(ctx.journal_mut());
+
+        if route == "drain" {
+            storage::save_deferred_work(&mut ctx, MARKET_ID, true).unwrap();
+            crate::risk::funding::run_drain_deferred_work(
+                &drainDeferredWorkCall { marketId: MARKET_ID }.abi_encode(),
+                &mut ctx,
+            )
+            .expect("the drain liquidates the funding-bankrupt position");
+        } else {
+            liquidate(&mut ctx, ALICE).expect("liquidate() liquidates it, never refuses");
+        }
+        let logs = JournalTr::take_logs(ctx.journal_mut());
+        let rows = funding_liquidation_rows(&logs);
+        assert!(!rows.contains(&"SweepItemSkipped"), "{at}: skipped");
+        let fund_row = if fund == 0 { "InsuranceFundDepleted" } else { "InsuranceFundChanged" };
+        assert_eq!(
+            rows[..4],
+            ["FundingSettled", fund_row, "AccountBalanceChanged", "PositionChanged"],
+            "{at}: the payment, the fund, then the group"
+        );
+        let settled = decode_events::<FundingSettled>(&logs);
+        assert_eq!((settled[0].user, settled[0].amount), (ALICE, payment), "{at}");
+        let changed = decode_events::<PositionChanged>(&logs);
+        assert_eq!((changed[0].user, changed[0].margin), (ALICE, SILO_FLOOR), "{at}: floored");
+        let liq = decode_events::<Liquidation>(&logs);
+        assert_eq!((liq.len(), liq[0].user, liq[0].amount), (1, ALICE, QTY), "{at}");
+        let after = position(&mut ctx, ALICE);
+        assert!(!after.liq_quarantined, "{at}: quarantined");
+
+        let absorbed: u128 = decode_events::<InsuranceFundChanged>(&logs)
+            .iter()
+            .map(|e| u128::from(e.delta.unsigned_abs()))
+            .chain(decode_events::<InsuranceFundDepleted>(&logs).iter().map(|e| u128::from(e.badDebt)))
+            .sum();
+        if maker_bid {
+            // Closed into the bid at $100 (`uPnL = 0`): the floor's excess now, the close's
+            // shortfall `−(0 + SILO_FLOOR)` after — together exactly `−(uPnL + M)`.
+            assert_eq!(after.amount, 0, "{at}: closed into the bid");
+            assert_eq!(absorbed, M.unsigned_abs(), "{at}: the exactness oracle");
+            assert_eq!(absorbed, 9_999_999_999_800_000_000);
+        } else {
+            assert_eq!(absorbed, u128::from(EXCESS), "{at}: the floor's excess, no close");
+            assert_eq!(
+                (after.amount, after.margin, after.last_funding_index),
+                (QTY, SILO_FLOOR, INDEX),
+                "{at}: open at the floor, re-anchored"
+            );
+            if fund == 0 {
+                let d = decode_events::<InsuranceFundDepleted>(&logs);
+                assert_eq!((d[0].marketId, d[0].badDebt), (MARKET_ID, EXCESS), "{at}");
+            } else {
+                let c = decode_events::<InsuranceFundChanged>(&logs);
+                assert_eq!(
+                    (c[0].delta, c[0].newBalance),
+                    (-(EXCESS as i64), 223_372_037_054_775_807),
+                    "{at}"
+                );
+            }
+        }
+    }
+}
+
+/// **T2 (D5-d): the CAP.** A liquidatable SHORT whose pending funding CREDIT takes its silo past
+/// `i64::MAX` — `|N| ≈ i64::MAX` entered cheap, a silo near `i64::MAX`, then a credit. Market
+/// `(bd 0, pd 0)`, `maxPrice = mark = 9_223_372_036_854`, `maxQuantity 1`; ALICE short 1 @ $1 (`vQuote
+/// 1_000_000`) on a silo of `i64::MAX − 100`, anchored at 0; index `1_000`, so she is owed `+1_000`
+/// and `M = i64::MAX + 900`. Her equity `1_776_707` is far below the maintenance margin
+/// `1_537_228_672_809_000_000`: liquidatable. It used to be `Faulted` (under T4: quarantined).
+///
+/// Now the settle caps the silo at `i64::MAX` and credits the `900` it cannot hold to her perp
+/// wallet: `FundingSettled.amount = 1_000`, the header's cross wallet `W0 + 900`, the position row
+/// at `i64::MAX`, no insurance-fund row. The book and ADL are empty, so the capped position stays
+/// open (solvent at every representable price).
+#[test]
+fn a_funding_credit_past_the_silo_cap_is_spilled_to_the_wallet() {
+    use crate::interface::IPerpDex::{AccountBalanceChanged, FundingSettled, PositionChanged};
+    const MARK: u64 = 9_223_372_036_854;
     let mut ctx = make_ctx();
     setup_market(&mut ctx);
-    set_funding_index(&mut ctx, 100_000_000_000_000_000_000);
-    save_position(&mut ctx, QTY, -ENTRY_VALUE);
-    let market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
-    let pos = position(&mut ctx, ALICE);
-    let payment =
-        crate::risk::funding::pending_funding_payment(100_000_000_000_000_000_000, &pos, &market)
-            .unwrap();
-    assert_eq!(payment, -10_000_000_000_000_000_000, "exact, past i64");
-    let err = crate::risk::funding::isolated_landing(pos.margin, payment).unwrap_err();
-    assert!(err.is_overflow(), "{err}");
-    assert_eq!(err.to_string(), "arithmetic overflow (funding: position margin)");
-    let _ = JournalTr::take_logs(ctx.journal_mut());
-
-    let before = alice_untouched_snapshot(&mut ctx);
-    let mut adl_budget = 128u32;
-    let out = liquidate_position(
+    let mut market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
+    market.price_decimals = 0;
+    market.max_price = MARK;
+    market.max_quantity = 1;
+    storage::save_market(&mut ctx, &market).unwrap();
+    storage::save_mark_price(&mut ctx, MARKET_ID, MARK).unwrap();
+    let w0 = storage::load_account(&mut ctx, ALICE).unwrap().perp_wallet_balance;
+    storage::save_position(
         &mut ctx,
         ALICE,
         MARKET_ID,
-        &market,
-        ENTRY_PRICE,
-        KEEPER,
-        &mut adl_budget,
-        &mut false,
-    );
-    assert_eq!(out, Ok(LiquidationOutcome::Faulted));
-    assert_eq!(alice_untouched_snapshot(&mut ctx), before, "Faulted wrote");
-    assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty());
+        &PerpPosition {
+            amount: -1,
+            v_quote_balance: 1_000_000,
+            margin: i64::MAX - 100,
+            leverage: 1,
+            last_funding_index: 0,
+            ..crate::margin::margin_type::never_set_position()
+        },
+        AccountUpdateReason::Adjustment,
+    )
+    .unwrap();
+    set_funding_index(&mut ctx, 1_000);
+    let market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
+    let pos = position(&mut ctx, ALICE);
+    assert_eq!(crate::risk::funding::pending_funding_payment(1_000, &pos, &market).unwrap(), 1_000);
+    let n = crate::math::calc_value_i64(MARK, -1, 0, 0).unwrap();
+    let equity = i128::from(n) + 1_000_000 + i128::from(i64::MAX) + 900;
+    assert_eq!(equity, 1_776_707);
+    assert_eq!(crate::math::maintenance_margin(&market.tiers, n.abs()).unwrap(), 1_537_228_672_809_000_000);
+    assert!(matches!(
+        check_isolated_liquidation(&mut ctx, ALICE, MARKET_ID, &market, MARK),
+        Ok(IsolatedCheck::Liquidatable(_))
+    ));
+    let if0 = storage::load_insurance_fund(&mut ctx).unwrap();
+    let _ = JournalTr::take_logs(ctx.journal_mut());
 
-    let err = liquidate(&mut ctx, ALICE).unwrap_err();
-    assert_eq!(err.to_string(), super::LIQUIDATE_FAULTED_REJECT);
-    assert_eq!(alice_untouched_snapshot(&mut ctx), before, "the refused liquidate() wrote");
-    assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty());
+    liquidate(&mut ctx, ALICE).expect("liquidate() liquidates it, never refuses");
+    let logs = JournalTr::take_logs(ctx.journal_mut());
+    let rows = funding_liquidation_rows(&logs);
+    assert_eq!(
+        rows[..3],
+        ["FundingSettled", "AccountBalanceChanged", "PositionChanged"],
+        "no insurance-fund row from funding"
+    );
+    assert!(!rows.contains(&"SweepItemSkipped"));
+    assert_eq!(decode_events::<FundingSettled>(&logs)[0].amount, 1_000);
+    let header = decode_events::<AccountBalanceChanged>(&logs);
+    assert_eq!((header[0].user, header[0].totalCrossWalletBalance), (ALICE, w0 + 900));
+    assert_eq!(decode_events::<PositionChanged>(&logs)[0].margin, i64::MAX);
+    let after = position(&mut ctx, ALICE);
+    assert_eq!((after.amount, after.margin, after.last_funding_index), (-1, i64::MAX, 1_000));
+    assert!(!after.liq_quarantined);
+    assert_eq!(storage::load_account(&mut ctx, ALICE).unwrap().perp_wallet_balance, w0 + 900);
+    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), if0, "the fund is untouched");
 }
 
 /// Everything a REFUSED call must leave bit-identical: ALICE's stored position (`margin` AND
@@ -2113,7 +2302,12 @@ fn am3_receiver(ctx: &mut TestCtx) {
     let alice = position(ctx, ALICE);
     let pf = crate::risk::funding::pending_funding_payment(AM3_INDEX, &alice, &market).unwrap();
     assert_eq!(pf, 2, "ALICE is owed 2");
-    let err = crate::risk::funding::isolated_landing(alice.margin, pf).unwrap_err();
+    let err = crate::risk::funding::isolated_landing(
+        alice.margin,
+        pf,
+        crate::risk::funding::SiloOverflow::Refuse,
+    )
+    .unwrap_err();
     assert_eq!(
         err.to_string(),
         "arithmetic overflow (funding: position margin)",

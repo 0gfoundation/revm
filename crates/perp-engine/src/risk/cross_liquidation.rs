@@ -679,7 +679,7 @@ fn settle_cross_funding<H: PerpHost>(
         // and write the position anyway.
         return Ok(());
     };
-    crate::risk::funding::apply_funding_settlement(context, pending)?;
+    crate::risk::funding::apply_funding_settlement(context, pending, 0)?;
     // Position BEFORE account (`run_add_position_margin`'s order). The group just published is
     // derived from exactly these two copies, so the end-of-call drain would only repeat it — the
     // same clear `liquidate_position` makes after its own funding write.

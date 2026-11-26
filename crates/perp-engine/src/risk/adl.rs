@@ -11,7 +11,7 @@ use crate::{
     events::emit_position_changed,
     interface::IPerpDex,
     math::{
-        calc_bankruptcy_price, calc_position_equity, calc_value, calc_value_i64,
+        calc_bankruptcy_price, calc_value, calc_value_i64,
     },
     storage,
     types::{AccountUpdateReason, Market},
@@ -214,14 +214,17 @@ fn isolated_adl_price(
     // At mark the fill is economically NEUTRAL for the winner: its position is closed at exactly
     // the price it is already marked at, so its equity does not move. It loses the exposure, not
     // money. That is the whole reason routing solvent residuals here is acceptable at all.
-    let residual_equity = calc_position_equity(
-        mark_price,
-        loser_pos.amount,
-        loser_pos.v_quote_balance,
-        loser_pos.margin,
-        bd,
-        pd,
-    )?;
+    //
+    // The residual's equity at the mark, summed in `i128` (T2, D5-e) — only its SIGN is read. The
+    // notional fits `i64` by the position bound (Q7); the sum need not: a silo the liquidation's
+    // funding settle FLOORED at `−(2^63 − 1)` (or CAPPED at `i64::MAX`) next to an entry basis of
+    // the same sign leaves `i64`, which used to refuse ("math: position equity") — after the
+    // candidate's writes, a skip and quarantine (T4). `calc_bankruptcy_price` is total for such a
+    // silo: a long whose credit is past `i64` gets `u64::MAX` (held at `maxPrice` below, the gap to
+    // the fund), a short with a negative credit 0 (price 1, `LoserOnly`).
+    let residual_equity = i128::from(calc_value_i64(mark_price, loser_pos.amount, bd, pd)?)
+        + i128::from(loser_pos.v_quote_balance)
+        + i128::from(loser_pos.margin);
     let mut loser_policy = BadDebtPolicy::Forbid;
     let fill_price = if residual_equity >= 0 {
         // `mark_price > 0` is a market invariant (`addMarket` rejects 0 and every mark component
@@ -496,7 +499,15 @@ fn run_adl_fills<H: PerpHost>(
         // instead of falling into the fallback tier.
         let Some(margin) = crate::risk::funding::pending_funding_payment(funding_index, &wp, market)
             .ok()
-            .and_then(|pf| crate::risk::funding::isolated_landing(wp.margin, pf).ok())
+            .and_then(|pf| {
+                crate::risk::funding::isolated_landing(
+                    wp.margin,
+                    pf,
+                    crate::risk::funding::SiloOverflow::Refuse,
+                )
+                .ok()
+            })
+            .map(|(m, _)| m)
         else {
             fallback.push((user, i128::MIN, None));
             continue;
@@ -757,7 +768,7 @@ fn run_adl_fills<H: PerpHost>(
         // events, so the stream reads funding → ADL like every other settled path. Its margin move
         // is already in `winner_pos` and lands with the `save_position` below.
         if let Some(p) = winner_funding {
-            crate::risk::funding::apply_funding_settlement(context, p)?;
+            crate::risk::funding::apply_funding_settlement(context, p, 0)?;
         }
         // ── Binance parity: an ADL'd account's open orders are cancelled ─────────────────────────
         //
@@ -1253,6 +1264,21 @@ mod isolated_adl_price_tests {
         let indebted = pos(-10, 100_000_000, -200_000_000);
         assert_eq!(price(&indebted, 10_000, 1), (1, "LoserOnly"));
         assert_eq!(price(&indebted, 10_000, 1_000_000), (1, "LoserOnly"));
+    }
+
+    /// T2 (D5-e): a residual whose silo the liquidation's funding settle FLOORED at `−(2^63 − 1)` is
+    /// priced, not refused: its equity at the mark is summed in `i128` (in `i64` it is past the range
+    /// — the old "math: position equity overflow", after the candidate's writes). The long's credit
+    /// `vQuote + margin` is past `i64`, so its bankruptcy price is past every price its value can be
+    /// computed at (`u64::MAX`): held at `maxPrice`, its gap the fund's (`LoserOnly`). A short whose
+    /// silo was CAPPED at `i64::MAX` is solvent at every representable price: filled at the mark.
+    #[test]
+    fn a_floored_or_capped_residual_is_priced_in_i128() {
+        let floored = pos(10, -1_000_000_000, -i64::MAX);
+        assert!(crate::math::calc_position_equity(9_000, 10, -1_000_000_000, -i64::MAX, 0, 2).is_err());
+        assert_eq!(price(&floored, 9_000, 1_000_000), (1_000_000, "LoserOnly"));
+        let capped = pos(-1, 1_000_000, i64::MAX);
+        assert_eq!(price(&capped, 9_000, 1_000_000), (9_000, "Forbid"));
     }
 }
 

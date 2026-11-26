@@ -848,7 +848,8 @@ enum OrdinaryClose {
     /// buy at a mark of 97%. Before: the maker trial's reason-2 cancel.
     Taker,
     /// The same ask taken by the liquidation of EVE's ISOLATED short (sold to CAROL at half the
-    /// gate), the oracle's sweep moving the mark to 97%. Before: reason 2, and EVE ADL'd.
+    /// gate), a keeper's `liquidate(EVE)` at a mark of 97% (the oracle's sweep until T2, which since
+    /// liquidates ALICE first). Before: reason 2, and EVE ADL'd.
     Liquidation,
 }
 
@@ -963,11 +964,13 @@ fn credit_past_i64_closes_outside_her_liquidation(m: AtTheBound, how: OrdinaryCl
             (ok_call(&mut h, DAVE, order(0, 1, false), "DAVE takes ALICE's ask"), ALICE)
         }
         OrdinaryClose::Liquidation => {
-            h.now = T0 + 30;
-            let mark = gate / 100 * 97;
-            let tick =
-                updateIndexPriceCall { marketId: PROBE, indexPrice: mark, timestamp: T0 + 30 };
-            (ok_call(&mut h, ADMIN, tick.abi_encode(), "the oracle's sweep"), ALICE)
+            // A keeper's `liquidate(EVE)` at a mark of 97%, not the oracle's sweep: since T2 the
+            // sweep would reach ALICE first — her verdict is taken in `i128` (D5-c), and at that
+            // mark she is past bankruptcy, so it liquidates her (it used to find her unvaluable and
+            // skip her). This route is about her ask as a MAKER in someone else's liquidation.
+            storage::save_mark_price(&mut h, PROBE, gate / 100 * 97).unwrap();
+            let liquidate = liquidateCall { user: EVE, marketId: PROBE }.abi_encode();
+            (ok_call(&mut h, DAVE, liquidate, "a keeper's liquidate(EVE)"), ALICE)
         }
     };
     let settled = decode_events::<FundingSettled>(&logs);
@@ -1040,8 +1043,11 @@ fn an_isolated_long_whose_credit_is_past_i64_closes_outside_her_liquidation() {
 /// review's credit-past-`i64` long. EVE owes `i64::MAX − silo + 10` in funding (her anchor is set
 /// above the index), so she has no bankruptcy price and is ADL'd at one price unit, `LoserOnly`;
 /// CAROL's funding would take her silo past `i64::MIN` (her anchor far below), so she is passed
-/// over; ALICE, unvaluable at the mark, is the fallback tier's winner under `BothSides`. The
-/// oracle's update at the same mark liquidates EVE against a fund of `fund_if`.
+/// over; ALICE, under water at the mark, is the fallback tier's winner under `BothSides`. A keeper's
+/// `liquidate(EVE)` at that mark liquidates EVE against a fund of `fund_if`. (It was the oracle's
+/// sweep until T2: since then ALICE and CAROL are liquidatable themselves — their verdicts are
+/// `i128`, D5-c, where ALICE used to be unvaluable and CAROL's funding unjudgeable — and the sweep
+/// would liquidate them first.)
 fn an_adl_past_u64(m: AtTheBound, fund_if: u64) {
     let what = format!("{m:?} fund {fund_if}");
     let mut h = InMemoryHost::new(T0);
@@ -1107,9 +1113,8 @@ fn an_adl_past_u64(m: AtTheBound, fund_if: u64) {
     };
     let before = sum(&mut h);
 
-    h.now = T0 + 30;
-    let tick = updateIndexPriceCall { marketId: PROBE, indexPrice: low, timestamp: T0 + 30 };
-    let logs = ok_call(&mut h, ADMIN, tick.abi_encode(), "the oracle's sweep");
+    let liquidate = liquidateCall { user: EVE, marketId: PROBE }.abi_encode();
+    let logs = ok_call(&mut h, BOB, liquidate, "a keeper's liquidate(EVE)");
     let liq: Vec<_> = decode_events::<Liquidation>(&logs).iter().map(|l| l.user).collect();
     assert_eq!(liq, vec![EVE], "{what}");
     let adls: Vec<_> = decode_events::<Adl>(&logs)

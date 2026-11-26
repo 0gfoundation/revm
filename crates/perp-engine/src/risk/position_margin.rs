@@ -123,7 +123,7 @@ pub fn run_add_position_margin<H: PerpHost>(
 
     // ── APPLY (all rejects passed) ──
     if let Some(p) = pending_funding {
-        apply_funding_settlement(context, p)?;
+        apply_funding_settlement(context, p, 0)?;
     }
     // Position BEFORE account: the account write emits the account-level `AccountBalanceChanged`
     // roll-up, whose `totalWalletBalance` is `cross + Σ isolatedWallet`. Written the other way round
@@ -309,7 +309,7 @@ pub fn run_remove_position_margin<H: PerpHost>(
 
     // ── APPLY (all rejects passed) ──
     if let Some(p) = pending_funding {
-        apply_funding_settlement(context, p)?;
+        apply_funding_settlement(context, p, 0)?;
     }
     // Position BEFORE account — see `run_add_position_margin` for why.
     // `MarginTransfer` — see `run_add_position_margin`; this is the same operation, other direction.

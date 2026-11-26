@@ -545,6 +545,18 @@ impl UserAccount {
         self.perp_wallet_balance += i128::from(amount);
     }
 
+    /// [`Self::credit_perp_total`] for an `i128` credit (`≥ 0`), with NO cap — a settlement credit
+    /// that need not fit a `u64` (T2: an isolated liquidation's funding credit past the silo's
+    /// `i64::MAX`, spilled to the wallet — `perp_engine::risk::funding::SiloExcess::to_wallet`).
+    /// Total on every reachable state: the wallet is `i128` and a sum past its range needs both terms
+    /// beyond `2^126`; the funding path forms this same sum checked before it publishes the header
+    /// that shows it.
+    #[inline]
+    pub fn credit_perp_total_wide(&mut self, amount: i128) {
+        debug_assert!(amount >= 0, "credit_perp_total_wide: a negative credit {amount}");
+        self.perp_wallet_balance += amount;
+    }
+
     /// Debits perp wallet balance, allowing the internal value to go negative — a normal state for
     /// a cross account (see [`Self::perp_wallet_balance`]). No affordability rule lives here: the
     /// caller's gate (`A` for orders, `X` for money out) decides whether the debit may happen.

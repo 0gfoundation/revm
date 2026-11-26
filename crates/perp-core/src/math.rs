@@ -434,9 +434,12 @@ pub fn position_value_fits_i64(
 /// verdict sums it in `i128`, [`is_above_maintenance_margin`]); its ENTRY BASIS after a lowering —
 /// a position opened at the old ceiling keeps its `vQuote`, and a later opening fill can push that
 /// past `i64` (refused like a K9 maker, or the taker's revert); and funding — a payment past `i64`
-/// needs more than 100% of the notional accrued unsettled (on a listable market the `i128`
-/// numerator of [`calc_funding_payment`] cannot overflow first: [`MAX_MARKET_DECIMALS_SUM`]) —
-/// passed over, never settled, wherever another user's call reaches it.
+/// needs more than 100% of the notional accrued unsettled. Since T2 that payment is exact
+/// ([`calc_funding_payment`] is `i128`): a DEBT that takes the silo below `−(2^63 − 1)` makes the
+/// position bankrupt at every price, and the liquidation settles it with the silo floored there,
+/// the excess to the insurance fund; a CREDIT past `i64::MAX` caps the silo, the excess to the
+/// owner's wallet (`perp_engine::risk::funding::SiloOverflow`). Where another user's call reaches
+/// such a holder in passing it is passed over (a maker cancelled, an ADL winner skipped).
 #[inline]
 pub fn position_fits_market(market: &Market, mark_price: u64, amount: i64) -> bool {
     position_value_fits_i64(
@@ -1053,8 +1056,13 @@ pub fn is_above_maintenance_margin(
 /// bounds, which cannot change the verdict: a sum that saturates is more than `2^126` away from any
 /// threshold (`< 2^63`), on the same side as the exact sum. For an `i64` margin nothing saturates
 /// and the sum is the plain `i128` sum it always was.
+///
+/// Public since T2 (D5-c): the ISOLATED liquidation verdict (`perp_engine::risk::liquidation`)
+/// judges the silo WITH its pending funding folded in, `margin + payment`, which a funding debt or
+/// credit can take past `i64` either way — exactly, here, so a funding-bankrupt position is
+/// liquidatable rather than unjudgeable.
 #[inline]
-fn is_above_maintenance_margin_i128(
+pub fn is_above_maintenance_margin_i128(
     tiers: &MarginTiers,
     mark_price: u64,
     amount: i64,

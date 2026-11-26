@@ -16,9 +16,11 @@ pub(crate) enum LiquidationOutcome {
     NoPosition,
     /// Position is at or above the maintenance-margin threshold — not liquidatable.
     AboveMaintenance,
-    /// Valuation at the mark left the representable range — the pending funding, the margin it
-    /// settles into, the notional or the maintenance requirement overflowed — so the position
-    /// cannot be judged: nothing written (J4, the cross episode's rule for a leg it cannot price).
+    /// DEFENSIVE (T2): valuation at the mark left the representable range — the notional or the
+    /// maintenance requirement overflowed, which the market's position bound (Q7) rules out — so
+    /// the position cannot be judged: nothing written (J4, the cross episode's rule for a leg it
+    /// cannot price). Pending funding no longer gets here: it is judged exactly, and a
+    /// funding-bankrupt position is `Liquidated`.
     Faulted,
     /// The position is QUARANTINED (T4: the sweep's attempt on it faulted and was rolled back):
     /// nothing written; no sweep or `liquidate()` touches it until its life ends.
@@ -27,40 +29,36 @@ pub(crate) enum LiquidationOutcome {
 
 /// The ISOLATED maintenance verdict on `pos` at `mark_price`, with its pending funding at
 /// `funding_index` folded into the silo — `Some(true)` at or above maintenance, `Some(false)`
-/// liquidatable, `None` when that valuation leaves the representable range (J4).
+/// liquidatable, `None` (DEFENSIVE) when the notional or the requirement leaves the representable
+/// range (J4), which the market's position bound (Q7) rules out.
 ///
-/// Pure arithmetic, no storage: the same `pending_funding_payment`, the same landing onto
-/// `pos.margin` (`isolated_landing`) as `compute_funding_settlement`'s ISOLATED branch, and the same predicate on the
-/// result — so `Some(_)` is exactly the verdict the settled position gets. It runs FIRST so that an
-/// arithmetic fault in VALUING the position — a property of the price, not a bug — is a write-free
-/// `Faulted` refusal rather than an `Err`: inside the sweep an `Err` is a skipped candidate (T4),
-/// and one after the candidate's checkpoint opened quarantines it, which a price move must not do.
+/// Pure arithmetic, no storage: the same `pending_funding_payment` as the settlement, the silo
+/// `M = pos.margin + payment` in `i128` (T2, D5-c — NOT narrowed: a funding debt or credit can take
+/// it past `i64` either way), and the one maintenance predicate
+/// (`math::is_above_maintenance_margin_i128`), which sums the value in `i128`. It runs FIRST so that
+/// an arithmetic fault in VALUING the position — a property of the price, not a bug — is a
+/// write-free `Faulted` refusal rather than an `Err`: inside the sweep an `Err` is a skipped
+/// candidate (T4), and one after the candidate's checkpoint opened quarantines it, which a price
+/// move must not do.
 ///
-/// The equity itself must be representable too. `is_above_maintenance_margin` sums it in `i128`
-/// (so a MAKER's K9 check cannot fault on it), but the close that follows a `Some(false)` values
-/// a liquidated position in `i64` — the ADL price's residual equity at the mark
-/// (`risk::adl::isolated_adl_price`) — so a position whose equity leaves `i64` either way stays
-/// `Faulted` here, exactly as before that change. (The book leg's close credit no longer needs
-/// it: an ISOLATED insolvent close sums it in `i128`, `trading::settlement::apply_position_fill`,
-/// review 2026-11-21 round 2. Removing this gate needs that residual equity in `i128` as well.)
+/// A FUNDING-BANKRUPT position is `Some(false)`, never `None` (T2): with `M < i64::MIN` its value
+/// `notional + vQuote + M` is below 0 — `|notional| ≤ i64::MAX` (Q7), and `vQuote ≤ 0` for a long,
+/// `≤ i64::MAX` for a short, so `uPnL ≤ i64::MAX` and the value `≤ i64::MAX + M < 0 ≤ MM`. The
+/// APPLY then settles that silo in the liquidation's floor/cap mode
+/// (`funding::compute_liquidation_funding_settlement`), so the settled position always gets the
+/// verdict given here or the floor/cap moved the excess. This used to be `Faulted` — the payment
+/// or the silo past `i64`, then the equity's own `i64` gate — and under T4 a funding-bankrupt
+/// position nobody could judge would sit open, unliquidatable, while its debt grew.
 fn isolated_maintenance_verdict(
     market: &Market,
     mark_price: u64,
     pos: &crate::types::PerpPosition,
     funding_index: i128,
 ) -> Option<bool> {
+    // `Err` only within `2^63` of `i128`'s range (`calc_funding_payment`).
     let payment = crate::risk::funding::pending_funding_payment(funding_index, pos, market).ok()?;
-    let margin = crate::risk::funding::isolated_landing(pos.margin, payment).ok()?;
-    crate::math::calc_position_equity(
-        mark_price,
-        pos.amount,
-        pos.v_quote_balance,
-        margin,
-        market.base_decimals,
-        market.price_decimals,
-    )
-    .ok()?;
-    is_above_maintenance_margin(
+    let margin = i128::from(pos.margin).checked_add(payment)?;
+    crate::math::is_above_maintenance_margin_i128(
         &market.tiers,
         mark_price,
         pos.amount,
@@ -81,9 +79,10 @@ pub(crate) enum IsolatedCheck {
     /// checkpoint opened and was rolled back. No sweep, `liquidate()` or ADL ranking touches it
     /// until its life ends (a full close or a flip, by any route), which ends the quarantine.
     Quarantined,
-    /// Valuation at the mark left the representable range — the pending funding, the margin it
-    /// settles into, the notional or the maintenance requirement overflowed — so the position
-    /// cannot be judged (J4, the cross episode's rule for a leg it cannot price).
+    /// DEFENSIVE (T2): valuation at the mark left the representable range — the notional or the
+    /// maintenance requirement overflowed, which the market's position bound (Q7) rules out — so the
+    /// position cannot be judged (J4, the cross episode's rule for a leg it cannot price). Pending
+    /// funding is judged exactly ([`isolated_maintenance_verdict`]) and never gets here.
     Faulted,
     /// At or above the maintenance-margin threshold — not liquidatable.
     AboveMaintenance,
@@ -103,9 +102,10 @@ pub(crate) enum IsolatedCheck {
 /// (inside the sweep an `Err` is a skipped candidate, T4).
 ///
 /// TOTAL in its valuation (J4): the position is judged with its pending funding folded in
-/// ([`isolated_maintenance_verdict`], pure arithmetic — so the charge counts toward insolvency, a
-/// funding DEBT included), and a valuation that leaves the representable range is `Faulted`, never
-/// an `Err`. What can still `Err` is the storage layer (a node fault: `Fatal`) and a blob that does
+/// ([`isolated_maintenance_verdict`], pure arithmetic, in `i128` — so the charge counts toward
+/// insolvency, a funding DEBT past `i64` included, which makes the position liquidatable), and a
+/// valuation that leaves the representable range (defensive: a notional past `i64`) is `Faulted`,
+/// never an `Err`. What can still `Err` is the storage layer (a node fault: `Fatal`) and a blob that does
 /// not decode (a `Reject` — inside the sweep, a pre-checkpoint skip with no quarantine). A healthy
 /// candidate costs its position (`_ref`, no clone) and the market's funding state — never the
 /// account: the funding header is built only for a position found liquidatable.
@@ -214,23 +214,53 @@ pub(crate) fn apply_isolated_liquidation<H: PerpHost>(
     // `AccountBalanceChanged` for a balance that did not move). The liquidation's real wallet
     // movements happen inside the close legs, which write the account themselves.
     //
-    // `None` (in `compute_funding_settlement`): this path deliberately does NOT load the account,
-    // and the header the funding group needs is only built when funding actually moved money.
-    let pending_funding = compute_funding_settlement(context, user, market, &mut pos, None)?;
+    // ── The settle is TOTAL here: the liquidation's floor/cap mode (T2, D5-d) ─────────────────────
+    //
+    // `compute_liquidation_funding_settlement` settles ANY pending payment (`i128`), so this APPLY
+    // has no reachable `Err` of its own — a funding-bankrupt position is liquidated, never skipped
+    // and quarantined (T4). A silo the payment would take out of `[−(2^63 − 1), i64::MAX]`:
+    //
+    // * FLOOR — `M < −(2^63 − 1)`: the silo lands at `−(2^63 − 1)` and `F − M` is bad debt the
+    //   insurance fund absorbs now (`apply_funding_settlement`, between `FundingSettled` and the
+    //   group header). The position is bankrupt at every price (`uPnL ≤ i64::MAX`), so its close
+    //   always leaves a shortfall `−(uPnL_p + F)` at its close price `p` — bad debt too — and the
+    //   two sum to `−(uPnL_p + M)`, EXACTLY the shortfall of the unfloored silo. ASSUMPTION (H5):
+    //   the prepayment is exact if the floored position closes before any further funding. A rest
+    //   left open (an ADL budget or maker-cap deferral) that later RECEIVES funding can recover
+    //   above zero — the fund has then overpaid by at most the credits accrued after the floor; one
+    //   that keeps PAYING just deepens the same bankrupt silo.
+    // * CAP — `M > i64::MAX` (only a SHORT can get here liquidatable: `|N| ≈ i64::MAX` entered cheap,
+    //   a silo near `i64::MAX`, then a funding credit): the silo lands at `i64::MAX` and `X =
+    //   M − i64::MAX` is credited to the owner's perp wallet below. `uPnL ≥ −i64::MAX`, so the capped
+    //   equity `uPnL + i64::MAX ≥ 0` at every representable price: the capped position is solvent
+    //   everywhere and its close returns `uPnL_p + i64::MAX`, so `W_final = W + X + uPnL_p + i64::MAX
+    //   = W + uPnL_p + M` — the exact model's wallet once the position is FULLY closed. The spill is
+    //   real money movement, though (H4): `X` leaves the silo now, becomes FREE collateral in the
+    //   cross wallet (withdrawable, `X`-gated like any wallet cash), and stops backing a rest this
+    //   pass leaves open; if later funding then bankrupts that rest, the insurance fund pays a
+    //   shortfall `X` would have covered. The clearance fee's J5 base is read BEFORE the spill, so a
+    //   full close's fee cap is the exact model's close credit `M + uPnL_p`.
+    //
+    // `None` (in the settle): this path deliberately does NOT load the account up front, and the
+    // header the funding group needs is only built when funding actually moved money.
+    let (pending_funding, silo_excess) =
+        crate::risk::funding::compute_liquidation_funding_settlement(context, user, market, &mut pos)?;
     debug_assert!(
-        matches!(
-            is_above_maintenance_margin(
-                &market.tiers,
-                mark_price,
-                pos.amount,
-                pos.v_quote_balance,
-                pos.margin,
-                market.base_decimals,
-                market.price_decimals,
+        silo_excess != crate::risk::funding::SiloExcess::default()
+            || matches!(
+                is_above_maintenance_margin(
+                    &market.tiers,
+                    mark_price,
+                    pos.amount,
+                    pos.v_quote_balance,
+                    pos.margin,
+                    market.base_decimals,
+                    market.price_decimals,
+                ),
+                Ok(false)
             ),
-            Ok(false)
-        ),
-        "the settled position must get the verdict `isolated_maintenance_verdict` gave it"
+        "the settled position must get the verdict `isolated_maintenance_verdict` gave it \
+         (or the floor/cap moved the excess)"
     );
 
     let liq_amount = pos.amount;
@@ -244,20 +274,30 @@ pub(crate) fn apply_isolated_liquidation<H: PerpHost>(
     // ── APPLY (liquidatable — commit the funding settle, then close) ──
     let funding_published = pending_funding.is_some();
     if let Some(p) = pending_funding {
-        apply_funding_settlement(context, p)?;
+        apply_funding_settlement(context, p, silo_excess.to_insurance_fund)?;
     }
-    // `FundingFee`: the ONLY thing this write persists is what `compute_funding_settlement` did in
+    // `FundingFee`: the ONLY thing this write persists is what the funding settle did in
     // memory — the funding credit/charge on `pos.margin` plus the `last_funding_index` re-anchor.
     // The close's own legs mark with their own reasons below. Normally superseded: the close
     // publishes for this user and clears the mark. It survives to the drain only when the close
     // publishes nothing at all (empty book AND an insolvent residual AND no eligible ADL holder),
     // where it then meets the clearance fee's `InsuranceClear` and merges to `Multiple`.
     storage::save_position(context, user, market_id, &pos, AccountUpdateReason::FundingFee)?;
-    // That write MARKS the user, but it persists EXACTLY the `pos` the group `apply_funding_settlement`
-    // just published was derived from — nothing touches it in between — so the end-of-call drain
-    // would repeat that payload as a 0-position group with no news in it. Clear it, on the same
-    // structural-equality argument as `run_adl`'s loser clear, and only when something really was
-    // published.
+    // The CAP's spill (D5-d): the credit the silo's `i64::MAX` could not hold, to the owner's perp
+    // wallet — `FundingFee`, the header just published already shows it. J5's base (H4) is the
+    // wallet BEFORE it, read here; otherwise it is read after the cancel-all below, as always.
+    let mut pre_spill_wallet = None;
+    if silo_excess.to_wallet > 0 {
+        pre_spill_wallet = Some(storage::load_account_ref(context, user)?.perp_wallet_balance);
+        storage::mutate_account_balance(context, user, AccountUpdateReason::FundingFee, |a| {
+            a.credit_perp_total_wide(silo_excess.to_wallet)
+        })?;
+    }
+    // Those writes MARK the user, but they persist EXACTLY the `pos` (and the spilled wallet) the
+    // group `apply_funding_settlement` just published was derived from — nothing touches them in
+    // between — so the end-of-call drain would repeat that payload as a 0-position group with no
+    // news in it. Clear it, on the same structural-equality argument as `run_adl`'s loser clear,
+    // and only when something really was published.
     //
     // ⚠️ This used to be invisible because the clearance fee ALWAYS wrote the account a few lines
     // down and so always gave the drained row something to say. Now that the fee is levied on
@@ -273,8 +313,13 @@ pub(crate) fn apply_isolated_liquidation<H: PerpHost>(
 
     // The wallet BEFORE the close legs — the base of the clearance fee's J5 cap (the close credit
     // this close returns to it). After the funding settle, which moves no wallet for an isolated
-    // position (it settles against `pos.margin`), and after the cancel-all, which moves no money.
-    let pre_close_wallet = storage::load_account_ref(context, user)?.perp_wallet_balance;
+    // position (it settles against `pos.margin`), and after the cancel-all, which moves no money —
+    // but BEFORE the CAP's spill when there was one (H4: read above), so the cap sees the exact
+    // model's close credit.
+    let pre_close_wallet = match pre_spill_wallet {
+        Some(w) => w,
+        None => storage::load_account_ref(context, user)?.perp_wallet_balance,
+    };
 
     // Try to close through the orderbook; ADL any residual.
     let close = execute_liquidation_market_order(
@@ -543,8 +588,12 @@ pub(crate) fn charge_clearance_fee<H: PerpHost>(
 /// An ISOLATED position is closed in one pass, which can leave a rest open: the book leg stopped
 /// on the distinct-maker cap (never ADL'd — see [`apply_isolated_liquidation`]), or the ADL budget
 /// ran out. Either sets the market's `deferred_work`, the sweep's rule, so `drainDeferredWork`
-/// finishes it without waiting for the next tick. One that cannot be valued at the mark (J4) is
-/// refused write-free with [`LIQUIDATE_FAULTED_REJECT`], as the sweep skips it. A QUARANTINED one
+/// finishes it without waiting for the next tick. A position whose pending funding takes its silo
+/// past `int64` is liquidated like any other (T2): the settle floors a debt at `−(2^63 − 1)`, the
+/// excess to the insurance fund, and caps a credit at `2^63 − 1`, the excess to the owner's perp
+/// wallet — never refused. One that cannot be valued at the mark (J4; defensive — a notional past
+/// `i64`, which the position bound rules out) is refused write-free with
+/// [`LIQUIDATE_FAULTED_REJECT`], as the sweep skips it. A QUARANTINED one
 /// (T4 — the sweep's attempt on it faulted, `SweepItemSkipped`) is refused write-free with
 /// [`LIQUIDATE_POSITION_QUARANTINED_REJECT`]; a CROSSED position whose ACCOUNT is quarantined
 /// with [`LIQUIDATE_ACCOUNT_QUARANTINED_REJECT`]. A quarantine lasts until the position (CROSSED:
@@ -652,8 +701,10 @@ pub fn run_liquidate<H: PerpHost>(
 }
 
 /// `liquidate()`'s refusal for an ISOLATED position whose valuation at the mark leaves the
-/// representable range (J4 — its notional, its pending funding or its maintenance requirement
-/// overflows): nothing written. The sweep skips such a position the same way.
+/// representable range (J4 — its notional or its maintenance requirement overflows): nothing
+/// written. The sweep skips such a position the same way. DEFENSIVE since T2: the market's position
+/// bound (Q7) keeps every notional valuable, and pending funding — which used to get here past
+/// `i64` — is judged exactly, so a funding-bankrupt position is liquidated instead.
 pub(crate) const LIQUIDATE_FAULTED_REJECT: &str =
     "liquidate: position cannot be valued at the mark price";
 

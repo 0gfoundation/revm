@@ -1467,7 +1467,7 @@ impl MatchRegistry {
         for e in events {
             match e {
                 MatchEvent::ApplyFunding(p) => {
-                    crate::risk::funding::apply_funding_settlement(context, p)?;
+                    crate::risk::funding::apply_funding_settlement(context, p, 0)?;
                 }
                 MatchEvent::AbsorbBadDebt { market_id, amount } => {
                     crate::risk::absorb_bad_debt_into_insurance_fund(context, market_id, amount)?;

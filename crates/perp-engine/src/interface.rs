@@ -2069,13 +2069,17 @@ sol! {
         /// `Liquidation`.
         ///
         /// An ISOLATED position is refused, with no write, when it is at or above its own
-        /// maintenance (`liquidate: position is above maintenance margin`) and when it cannot be
-        /// valued at the mark — its pending funding (or the margin it settles into) past `int64`
-        /// quote units (`liquidate: position cannot be valued at the mark price`; the liquidation
-        /// sweep skips such a position the same way rather than halting, and ADL passes over such
-        /// a holder). Its notional cannot fault: every position is held to a value of at most
-        /// `int64` max at `max(maxPrice, mark)` (`placeOrder`'s `-2027`, `updateMarket`). Either
-        /// way a FLAGGED account's episode runs instead (see below).
+        /// maintenance (`liquidate: position is above maintenance margin`). Its pending funding is
+        /// judged EXACTLY (T2: `int128`), so a position whose funding takes its silo past `int64` is
+        /// LIQUIDATED, never refused: the settle floors a debt at `−(2^63 − 1)`, the excess to the
+        /// insurance fund (rows between its `FundingSettled` and the group header), and caps a credit
+        /// at `2^63 − 1`, the excess to the owner's perp wallet (see `FundingSettled`). The refusal
+        /// `liquidate: position cannot be valued at the mark price` is DEFENSIVE only: it answers a
+        /// notional the market cannot value, and every position is held to a value of at most
+        /// `int64` max at `max(maxPrice, mark)` (`placeOrder`'s `-2027`, `updateMarket`); the
+        /// liquidation sweep would skip such a position the same way rather than halting. ⚠️
+        /// BEHAVIOUR CHANGE (T2): a funding-bankrupt position used to get that refusal. Either way
+        /// a FLAGGED account's episode runs instead (see below).
         ///
         /// A position CROSSED in force is judged on its ACCOUNT (cross P3): at or above cross
         /// maintenance (`crossMarginBalance >= totalCrossMaintMargin`) it is refused with
@@ -3246,16 +3250,26 @@ sol! {
         //   `AccountBalanceChanged(FUNDING_FEE)` with ZERO position rows — Binance's B-only
         //   `FUNDING_FEE` push for a cross position (F32): nothing on the position changed, and a
         //   cross row's `iw` is always 0. Do not apply `amount` to `P[].iw` for a cross position.
-        // There is no insurance-fund leg in either case, so funding never emits
-        // `InsuranceFundChanged` / `InsuranceFundDepleted`.
+        // There is no insurance-fund leg in either case, EXCEPT for an ISOLATED position in a
+        // LIQUIDATION call (`liquidate()`, the liquidation sweep) whose silo the payment would take
+        // outside [−(2^63 − 1), 2^63 − 1] (T2):
+        // * below −(2^63 − 1): the silo lands at −(2^63 − 1), and the excess is bad debt, absorbed
+        //   in the `InsuranceFundChanged` (delta < 0) / `InsuranceFundDepleted` rows emitted
+        //   BETWEEN this event and its `AccountBalanceChanged(FUNDING_FEE)` header (the position is
+        //   bankrupt at every price; its close books the rest of the shortfall as usual, and the two
+        //   sum to the unfloored silo's shortfall when it closes before further funding);
+        // * above 2^63 − 1: the silo lands at 2^63 − 1, and the excess is credited to the cross
+        //   wallet that header shows (it becomes free collateral);
+        // so `iw_after = clamp(iw_before + amount, −(2^63 − 1), 2^63 − 1)` there. On every other
+        // path an ISOLATED settle that would leave that range reverts the call — or, settled in
+        // passing on another user's call, the holder is passed over (a maker cancelled
+        // `MakerInsolvent`, an ADL winner skipped); a CROSSED one always lands (the cross wallet is
+        // int128).
         //
         // ⚠️ ABI CHANGE (overflow → tx fails, never halt; T2): `amount` is `int128` (was `int64`),
         // so the TOPIC0 MOVED (0x1df83c4e… → 0xddf9cb42…); the data word is identical for every
         // in-range value. It is the FULL payment, never narrowed: a payment past int64 used to be
-        // refused, which left the position unsettleable. An ISOLATED settle whose silo would land
-        // outside [−(2^63 − 1), 2^63 − 1] reverts the call instead (or, settled in passing on
-        // another user's call, the holder is passed over: a maker cancelled MakerInsolvent, an ADL
-        // winner skipped); a CROSSED one always lands (the cross wallet is int128).
+        // refused, which left the position unsettleable (and an isolated one unliquidatable).
         event FundingSettled(uint64 indexed marketId, address indexed user, int64 fundingRate, int128 amount, uint64 markPrice);
 
         // Feeds: insurance fund balance history
@@ -3270,6 +3284,9 @@ sol! {
         // An absorption of more than 2^63 (the bad debt of an ISOLATED close whose credit is past
         // int64) is published as TWO rows, `delta = type(int64).min` and then the rest, each with
         // the balance after it — sum the deltas, never assume one row per absorption.
+        // T2: a LIQUIDATION's funding settle is a source too — the debt an ISOLATED silo cannot
+        // hold below −(2^63 − 1), absorbed between `FundingSettled` and its group header (see
+        // `FundingSettled`); past uint64 it comes in uint64 pieces, each with its own rows.
         // ⚠️ ABI CHANGE (overflow → tx fails, never halt; T1): `newBalance` is `uint128` (was
         // `uint64`), so topic0 moved; `delta` stays `int64` (one row moves at most 2^63). The
         // stored fund is a `u128`, the same number `getInsuranceFund` returns. The data words are
@@ -3280,7 +3297,8 @@ sol! {
         // `marketId` is the market whose close left the account flat. ⚠️ ABI CHANGE (cross P3): see
         // `InsuranceFundChanged` — it can appear on an ordinary call. An ADL whose shortfalls
         // together pass uint64 absorbs them in pieces of at most uint64 max, each with its own
-        // `InsuranceFundChanged` / `InsuranceFundDepleted` rows.
+        // `InsuranceFundChanged` / `InsuranceFundDepleted` rows; so does a liquidation's funding
+        // floor (T2, see `FundingSettled`), right after the `FundingSettled` it belongs to.
         event InsuranceFundDepleted(uint64 indexed marketId, uint64 badDebt);
 
         // Feeds: role address changes
