@@ -174,7 +174,8 @@ fn position(ctx: &mut TestCtx, user: Address) -> PerpPosition {
 fn oo_im(ctx: &mut TestCtx, user: Address) -> u64 {
     let market = storage::load_market(ctx, MARKET_ID).unwrap().unwrap();
     let pos = storage::load_position(ctx, user, MARKET_ID).unwrap();
-    crate::margin::view::position_open_order_margin(&market, &pos).unwrap()
+    // `u128` since T2; every fixture here is far inside `u64`.
+    u64::try_from(crate::margin::view::position_open_order_margin(&market, &pos).unwrap()).unwrap()
 }
 
 // ── Actors ───────────────────────────────────────────────────────────────────────────────

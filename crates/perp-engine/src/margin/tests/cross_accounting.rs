@@ -971,7 +971,10 @@ fn get_account_reports_the_cross_quantities() {
         } else {
             // The isolated row is the isolated row: its own silo and its own price.
             assert_eq!(row.isolatedWallet, 200 * USD);
-            assert_eq!(row.isolatedMargin, row.isolatedWallet + row.unrealizedProfit);
+            assert_eq!(
+                row.isolatedMargin,
+                i128::from(row.isolatedWallet) + i128::from(row.unrealizedProfit)
+            );
             let m = storage::load_market_ref(&mut ctx, row.marketId).unwrap().unwrap();
             let iso_lp = crate::math::calc_liquidation_price(
                 &m.tiers,

@@ -78,7 +78,8 @@ fn seed_position(ctx: &mut TestCtx, who: Address, lots: i64, leverage: u64) {
 fn oo_im_alice(ctx: &mut TestCtx) -> u64 {
     let m = storage::load_market(ctx, MARKET_ID).unwrap().unwrap();
     let p = storage::load_position(ctx, ALICE, MARKET_ID).unwrap();
-    position_open_order_margin(&m, &p).unwrap()
+    // `u128` since T2; every fixture here is far inside `u64`.
+    u64::try_from(position_open_order_margin(&m, &p).unwrap()).unwrap()
 }
 
 // ── 1. Cross-side orders are charged the MAX of the two terminal exposures ───────────────

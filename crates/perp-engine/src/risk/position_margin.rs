@@ -5,7 +5,7 @@ use super::*;
 
 // ── Positions ─────────────────────────────────────────────────────────────────
 
-/// `getPosition(address user, uint64 marketId) returns (int64 amount, int64 vQuoteBalance, int64 margin, uint64 openOrderMargin, uint64 leverage)`
+/// `getPosition(address user, uint64 marketId) returns (int64 amount, int64 vQuoteBalance, int64 margin, uint128 openOrderMargin, uint64 leverage)`
 ///
 /// `openOrderMargin` is DERIVED (`AccountPosition`'s `openOrderInitialMargin`), not stored: the
 /// escrow field that used to occupy this slot is gone. It needs the market's mark price and

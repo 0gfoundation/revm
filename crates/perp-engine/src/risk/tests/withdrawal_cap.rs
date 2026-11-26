@@ -416,7 +416,7 @@ fn t1_long_in_profit_withdraws_down_to_equity_equal_to_pim() {
         );
         assert_eq!(
             after.isolatedMargin,
-            after.positionInitialMargin as i64,
+            i128::from(after.positionInitialMargin),
             "L = {lev}: equity lands exactly ON PIM"
         );
         if lev == 3 {
@@ -615,8 +615,8 @@ fn t5_a_1x_long_cap_is_e_minus_the_opening_fee_at_every_mark() {
         let row = risk_row(&mut ctx);
         assert_regime(&row, Regime::Equity);
         assert_eq!(
-            row.isolatedMargin - row.positionInitialMargin as i64,
-            -(fee as i64),
+            row.isolatedMargin - i128::from(row.positionInitialMargin),
+            -i128::from(fee),
             "@ {mark}: the ×1 long's equity term is iw + vQuote = −fee"
         );
         assert_eq!(probe(&mut ctx, G3), 0, "@ {mark}");
@@ -637,7 +637,7 @@ fn t5_a_1x_long_cap_is_e_minus_the_opening_fee_at_every_mark() {
         set_mark(&mut ctx, mark);
         let row = risk_row(&mut ctx);
         assert_regime(&row, Regime::Equity);
-        assert_eq!(row.isolatedMargin, row.positionInitialMargin as i64, "@ {mark}");
+        assert_eq!(row.isolatedMargin, i128::from(row.positionInitialMargin), "@ {mark}");
         assert_eq!(probe(&mut ctx, G3), 0, "@ {mark}");
     }
 }
@@ -660,8 +660,8 @@ fn t14_a_fresh_open_unlocks_only_once_the_move_outruns_the_fee() {
         assert_eq!(fee, OPEN_FEE);
         let row = risk_row(&mut ctx);
         assert_eq!(
-            row.isolatedMargin - row.positionInitialMargin as i64,
-            -(fee as i64),
+            row.isolatedMargin - i128::from(row.positionInitialMargin),
+            -i128::from(fee),
             "{long}/{lev}: at the open, equity is one fee below PIM"
         );
         assert_eq!(probe(&mut ctx, G3), 0);
@@ -1278,7 +1278,7 @@ fn t15_g4_binds_after_set_margin_tiers_lowers_leverage_under_a_live_position() {
     assert_eq!(row.unrealizedProfit, -50_000_000);
     assert_eq!(probe(&mut ctx, G4), 83_333_334);
     let after = risk_row(&mut ctx);
-    assert_eq!(after.isolatedMargin, after.maintMargin as i64, "equity == MM exactly");
+    assert_eq!(after.isolatedMargin, i128::from(after.maintMargin), "equity == MM exactly");
     assert_not_liquidatable(&mut ctx);
 }
 

@@ -894,12 +894,15 @@ pub fn round_up_div(numerator: u128, divisor: u64) -> u128 {
 /// leverage they were evaluated at. Output of [`open_order_margin`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OpenOrderMargin {
-    /// `ROUND_UP(|N| / L)` — what the POSITION alone requires.
+    /// `ROUND_UP(|N| / L)` — what the POSITION alone requires. `u64`: `PIM <= |N| <= 2^63`.
     pub position_initial_margin: u64,
-    /// `ROUND_UP(max(|N + Bid|, |N − Ask|) / L)` — position and resting orders JOINTLY.
-    pub initial_margin: u64,
+    /// `ROUND_UP(max(|N + Bid|, |N − Ask|) / L)` — position and resting orders JOINTLY. `u128`
+    /// (T2): at leverage 1 a branch reaches `2^63 + 2^64 − 1`, past `u64`.
+    pub initial_margin: u128,
     /// `IM − PIM` — the marginal requirement the resting orders add. Zero when there are none.
-    pub open_order_initial_margin: u64,
+    /// `u128` with `IM` (T2): it reaches `u64::MAX` exactly on a position at the bound with a full
+    /// side resting, and a sum of them across markets passes it.
+    pub open_order_initial_margin: u128,
     /// The leverage actually used (input floored at 1, and tier-capped by
     /// [`open_order_margin`]).
     pub effective_leverage: u64,
@@ -975,8 +978,12 @@ pub struct OpenOrderMargin {
 /// # Overflow
 ///
 /// `N ± Bid|Ask` is evaluated in `i128` and the branches in `u128`, so no intermediate can wrap
-/// (`|N| < 2^63`, `Bid, Ask < 2^64` ⟹ each branch `< 2^65`). Only the final narrowing to `u64`
-/// can fail, and it does so as a clean error rather than silently.
+/// (`|N| <= 2^63`, `Bid, Ask < 2^64` ⟹ each branch `< 2^65`). Nothing narrows (T2): `IM` and
+/// `ooIM` are `u128`, exact for every input, and `PIM <= |N|` fits `u64`. The function used to
+/// narrow `IM` to `u64` and refuse ("initial margin exceeds u64") a leverage-1 account whose
+/// resting notional passed it, which failed every gate and fold that priced the row — a withdraw,
+/// a transfer, a margin removal, every order. The two branch errors below are unreachable
+/// (`i64 ± u64` fits `i128`).
 ///
 /// # Why `IM >= PIM` (so the subtraction cannot wrap)
 ///
@@ -1004,13 +1011,13 @@ pub fn open_order_margin(
     let position_initial_margin =
         u64::try_from(round_up_div(signed_notional.unsigned_abs() as u128, lev))
             .map_err(|_| perp_overflow("math: position initial margin"))?;
-    let initial_margin = u64::try_from(round_up_div(bid_branch.max(ask_branch), lev))
-        .map_err(|_| perp_overflow("math: initial margin"))?;
+    let initial_margin = round_up_div(bid_branch.max(ask_branch), lev);
 
     Ok(OpenOrderMargin {
         position_initial_margin,
         initial_margin,
-        open_order_initial_margin: initial_margin.saturating_sub(position_initial_margin),
+        open_order_initial_margin: initial_margin
+            .saturating_sub(u128::from(position_initial_margin)),
         effective_leverage: lev,
     })
 }
@@ -4278,7 +4285,7 @@ mod open_order_margin_tests {
     use super::*;
 
     /// `(PIM, IM, ooIM)` at an explicit leverage.
-    fn at(n: i64, bid: u64, ask: u64, lev: u64) -> (u64, u64, u64) {
+    fn at(n: i64, bid: u64, ask: u64, lev: u64) -> (u64, u128, u128) {
         let m = open_order_margin(n, bid, ask, lev).unwrap();
         (
             m.position_initial_margin,
@@ -4307,7 +4314,8 @@ mod open_order_margin_tests {
                 let m = open_order_margin(n, 0, 0, lev).unwrap();
                 assert_eq!(m.open_order_initial_margin, 0, "n={n} lev={lev}");
                 assert_eq!(
-                    m.initial_margin, m.position_initial_margin,
+                    m.initial_margin,
+                    u128::from(m.position_initial_margin),
                     "n={n} lev={lev}"
                 );
             }
@@ -4370,7 +4378,7 @@ mod open_order_margin_tests {
     #[test]
     fn the_max_switches_branch_at_the_crossing_point() {
         let (n, bid) = (1_000_000i64, 200_000u64);
-        let bid_branch = 1_200_000u64;
+        let bid_branch = 1_200_000u128;
         for (ask, want) in [
             (2_199_998u64, bid_branch),
             (2_199_999, bid_branch),
@@ -4381,7 +4389,7 @@ mod open_order_margin_tests {
             let m = open_order_margin(n, bid, ask, 1).unwrap();
             assert_eq!(m.initial_margin, want, "ask={ask}");
             // ...and the max is genuinely a max, never a sum and never "one side always wins".
-            let ask_branch = (n as i128 - ask as i128).unsigned_abs() as u64;
+            let ask_branch = (n as i128 - ask as i128).unsigned_abs();
             assert_eq!(m.initial_margin, bid_branch.max(ask_branch), "ask={ask}");
             assert_ne!(
                 m.initial_margin,
@@ -4403,7 +4411,7 @@ mod open_order_margin_tests {
         assert_eq!((m.position_initial_margin, m.initial_margin), (3, 8));
         assert_eq!(m.open_order_initial_margin, 5);
         // The convenience form would say 6 — 1 unit too strict.
-        assert_ne!(m.open_order_initial_margin, (31u64 - 9).div_ceil(4));
+        assert_ne!(m.open_order_initial_margin, (31u128 - 9).div_ceil(4));
     }
 
     /// **The tier table is NOT an input to ooIM.** There is exactly one ooIM definition and it
@@ -4438,7 +4446,7 @@ mod open_order_margin_tests {
         // numbers, proving the difference above is the leverage and nothing else.
         let at_two = open_order_margin(999_999, 1, 0, 2).unwrap();
         assert_eq!(
-            (at_two.initial_margin, at_two.position_initial_margin),
+            (at_two.initial_margin, u128::from(at_two.position_initial_margin)),
             (500_000, 500_000)
         );
     }
@@ -4452,15 +4460,24 @@ mod open_order_margin_tests {
         assert_eq!((m.effective_leverage, m.initial_margin), (1, 1_000));
     }
 
-    /// Extremes must produce a clean error, never a wrap. `|N| ~ 2^63` plus `Bid ~ 2^64` exceeds
-    /// `u64` after a leverage-1 divide, so the narrowing must reject.
+    /// Extremes are EXACT, never a wrap and never a refusal (T2). `|N| ~ 2^63` plus `Bid ~ 2^64` is
+    /// past `u64` after a leverage-1 divide; it used to be refused ("initial margin exceeds u64").
+    /// `IM` and `ooIM` are `u128` now, and nothing narrows.
     #[test]
-    fn saturating_inputs_error_rather_than_wrap() {
-        assert!(open_order_margin(i64::MAX, u64::MAX, 0, 1).is_err());
-        assert!(open_order_margin(i64::MIN, 0, u64::MAX, 1).is_err());
-        // ...but the same inputs at a big enough leverage fit, and stay ordered.
+    fn extreme_inputs_are_exact_in_u128() {
+        let m = open_order_margin(i64::MAX, u64::MAX, 0, 1).unwrap();
+        assert_eq!(
+            (m.position_initial_margin, m.initial_margin, m.open_order_initial_margin),
+            (9_223_372_036_854_775_807, 27_670_116_110_564_327_422, 18_446_744_073_709_551_615)
+        );
+        let m = open_order_margin(i64::MIN, 0, u64::MAX, 1).unwrap();
+        assert_eq!(
+            (m.position_initial_margin, m.initial_margin, m.open_order_initial_margin),
+            (9_223_372_036_854_775_808, 27_670_116_110_564_327_423, 18_446_744_073_709_551_615)
+        );
+        // ...and at a bigger leverage, still ordered.
         let m = open_order_margin(i64::MAX, u64::MAX, 0, 4).unwrap();
-        assert!(m.initial_margin >= m.position_initial_margin);
+        assert!(m.initial_margin >= u128::from(m.position_initial_margin));
     }
 
     /// `IM >= PIM` for every sign/magnitude combination — the invariant that makes
@@ -4482,7 +4499,7 @@ mod open_order_margin_tests {
             let lev = next(&mut s) % 100 + 1;
             let m = open_order_margin(n, bid, ask, lev).unwrap();
             assert!(
-                m.initial_margin >= m.position_initial_margin,
+                m.initial_margin >= u128::from(m.position_initial_margin),
                 "n={n} bid={bid} ask={ask} lev={lev}: IM {} < PIM {}",
                 m.initial_margin,
                 m.position_initial_margin
@@ -4490,7 +4507,7 @@ mod open_order_margin_tests {
             // ooIM == 0 exactly when the position branch already dominates.
             assert_eq!(
                 m.open_order_initial_margin == 0,
-                m.initial_margin == m.position_initial_margin
+                m.initial_margin == u128::from(m.position_initial_margin)
             );
         }
     }
@@ -4641,7 +4658,7 @@ mod open_order_margin_tests {
     #[test]
     fn the_max_switches_branch_at_the_crossing_point_on_a_short() {
         let (n, ask) = (-1_000_000i64, 200_000u64);
-        let ask_branch = 1_200_000u64;
+        let ask_branch = 1_200_000u128;
         for (bid, want) in [
             (2_199_998u64, ask_branch),
             (2_199_999, ask_branch),
@@ -4651,7 +4668,7 @@ mod open_order_margin_tests {
         ] {
             let m = open_order_margin(n, bid, ask, 1).unwrap();
             assert_eq!(m.initial_margin, want, "bid={bid}");
-            let bid_branch = (n as i128 + bid as i128).unsigned_abs() as u64;
+            let bid_branch = (n as i128 + bid as i128).unsigned_abs();
             assert_eq!(m.initial_margin, ask_branch.max(bid_branch), "bid={bid}");
             assert_ne!(
                 m.initial_margin,

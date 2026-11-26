@@ -172,6 +172,11 @@ sol! {
         ///                         a cross position has no equity of its own — its equity is the
         ///                         account's `crossMarginBalance` (`getAccount`) — exactly as
         ///                         Binance's V3 cross rows report it.
+        ///                         ⚠️ ABI CHANGE (T2): `int128` (was `int64`), the exact sum of two
+        ///                         `int64`s — a silo near `2^63` in profit is reported, where the
+        ///                         row (and `removePositionMargin`, which prices it) used to revert.
+        ///                         The return word is the same 32 bytes for every value that fits
+        ///                         `int64`.
         ///   positionInitialMargin `ROUND_UP(notional / leverage)` — ROUND_UP, not truncate.
         ///   initialMargin         `ROUND_UP( max(|N + Bid|, |N − Ask|) / leverage )` — the
         ///                         JOINT requirement over position AND resting orders, a genuine
@@ -181,11 +186,17 @@ sol! {
         ///                         NOTE this deliberately mixes bases — `N` at mark, `Bid` at
         ///                         limit price, `Ask` at the Assuming Price. That is Binance's
         ///                         formula, and this row reports Binance's numbers.
+        ///                         ⚠️ ABI CHANGE (T2): `uint128` (was `uint64`) — at leverage 1 a
+        ///                         full side resting beside a position at the bound passes `2^64`;
+        ///                         the row, and every gate that priced it, used to revert there.
+        ///                         Wire-identical for every value that fits `uint64`.
         ///   openOrderInitialMargin  `initialMargin − positionInitialMargin`. Computed as that
         ///                         DIFFERENCE OF TWO ROUND_UPs, never as a single round-up of a
         ///                         difference — the convenience form
         ///                         `ROUND_UP(max(0, Bid, Ask − 2N) / L)` is not equivalent at
         ///                         1 ulp, because `ceil(a) − ceil(b) != ceil(a − b)`.
+        ///                         ⚠️ ABI CHANGE (T2): `uint128` (was `uint64`), with
+        ///                         `initialMargin`; wire-identical in range.
         ///   maintMargin           maintenance margin at `notional` under this market's tier
         ///                         table (`getMarginTiers`). The tier table affects THIS field
         ///                         and `liquidationPrice` only — it is NOT an input to
@@ -314,10 +325,10 @@ sol! {
             uint64 entryPrice;       // `-vQuoteBalance / positionAmt`; 0 when flat
             uint64 notional;
             int64  unrealizedProfit;
-            int64  isolatedMargin;
+            int128 isolatedMargin;          // T2: was int64 (wire-identical in range)
             uint64 positionInitialMargin;
-            uint64 openOrderInitialMargin;
-            uint64 initialMargin;
+            uint128 openOrderInitialMargin; // T2: was uint64 (wire-identical in range)
+            uint128 initialMargin;          // T2: was uint64 (wire-identical in range)
             uint64 maintMargin;
             int64  isolatedWallet;
             // ── derived, ours ──
@@ -1769,11 +1780,15 @@ sol! {
         /// `marginReserved` escrow field had, and answers the same question, but nothing is
         /// escrowed: it is recomputed from `(N, Bid, Ask, L)` on every read and moves when the
         /// mark moves. `0` when the market does not exist.
+        ///
+        /// ⚠️ ABI CHANGE (T2): `openOrderMargin` is `uint128` (was `uint64`), like
+        /// `AccountPosition.openOrderInitialMargin`; the return word is the same 32 bytes for every
+        /// value that fits `uint64`.
         function getPosition(address user, uint64 marketId) external view returns (
             int64  amount,
             int64  vQuoteBalance,
             int64  margin,
-            uint64 openOrderMargin,
+            uint128 openOrderMargin,
             uint64 leverage
         );
 

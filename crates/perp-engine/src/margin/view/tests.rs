@@ -476,13 +476,14 @@ fn long_without_orders_has_im_equal_pim_and_no_open_order_margin() {
     assert_eq!(i.unrealizedProfit, 20 * USD as i64, "2 * ($110 - $100)");
     assert_eq!(
         i.isolatedMargin,
-        i.isolatedWallet + i.unrealizedProfit,
+        i128::from(i.isolatedWallet) + i128::from(i.unrealizedProfit),
         "isolatedMargin = isolatedWallet + uPnL"
     );
-    assert_eq!(i.isolatedMargin, 220 * USD as i64);
+    assert_eq!(i.isolatedMargin, i128::from(220 * USD));
     assert_eq!(i.positionInitialMargin, 220 * USD);
     assert_eq!(
-        i.initialMargin, i.positionInitialMargin,
+        i.initialMargin,
+        u128::from(i.positionInitialMargin),
         "no orders => IM == PIM"
     );
     assert_eq!(i.openOrderInitialMargin, 0);
@@ -516,9 +517,9 @@ fn joint_max_switches_branches_between_bid_and_ask() {
     set_orders(&mut ctx, ALICE, MARKET_A, &[], &sells);
     let ask_only = position_risk(&mut ctx, ALICE, MARKET_A);
     assert_eq!((ask_only.bidNotional, ask_only.askNotional), (0, 500 * USD));
-    assert_eq!(ask_only.initialMargin, 300 * USD);
+    assert_eq!(ask_only.initialMargin, u128::from(300 * USD));
     assert_eq!(ask_only.positionInitialMargin, 200 * USD);
-    assert_eq!(ask_only.openOrderInitialMargin, 100 * USD);
+    assert_eq!(ask_only.openOrderInitialMargin, u128::from(100 * USD));
 
     // (b) add a REAL $60 buy — the ask branch still wins, so the buy contributes EXACTLY zero.
     // This is the doc's sharpest step (run2 P3): it refutes "the two sides add independently",
@@ -533,7 +534,7 @@ fn joint_max_switches_branches_between_bid_and_ask() {
         ask_wins.openOrderInitialMargin, ask_only.openOrderInitialMargin,
         "a live $60 buy under a winning ask branch must cost exactly 0"
     );
-    assert_eq!(ask_wins.initialMargin, 300 * USD);
+    assert_eq!(ask_wins.initialMargin, u128::from(300 * USD));
 
     // (c) grow only the buy side to $400 — now |N + Bid| = 600 > 300 and the branch FLIPS.
     set_orders(&mut ctx, ALICE, MARKET_A, &[entry(2, P100, 4)], &sells);
@@ -542,9 +543,9 @@ fn joint_max_switches_branches_between_bid_and_ask() {
         (bid_wins.bidNotional, bid_wins.askNotional),
         (400 * USD, 500 * USD)
     );
-    assert_eq!(bid_wins.initialMargin, 600 * USD);
+    assert_eq!(bid_wins.initialMargin, u128::from(600 * USD));
     assert_eq!(bid_wins.positionInitialMargin, 200 * USD, "PIM never moved");
-    assert_eq!(bid_wins.openOrderInitialMargin, 400 * USD);
+    assert_eq!(bid_wins.openOrderInitialMargin, u128::from(400 * USD));
     assert_ne!(
         bid_wins.openOrderInitialMargin, ask_wins.openOrderInitialMargin,
         "the max() must have switched branches"
@@ -575,8 +576,8 @@ fn joint_max_uses_the_signed_notional_so_a_short_charges_on_the_ask_side() {
     let i = position_risk(&mut ctx, ALICE, MARKET_A);
     assert_eq!(i.notional, 200 * USD, "notional itself is unsigned");
     assert_eq!(i.positionInitialMargin, 200 * USD);
-    assert_eq!(i.initialMargin, 500 * USD);
-    assert_eq!(i.openOrderInitialMargin, 300 * USD);
+    assert_eq!(i.initialMargin, u128::from(500 * USD));
+    assert_eq!(i.openOrderInitialMargin, u128::from(300 * USD));
 }
 
 /// ⚠️ **CHARACTERISATION OF AN EXTRAPOLATION — not a Binance measurement.**
@@ -628,7 +629,7 @@ fn the_short_side_of_the_joint_max_is_an_extrapolation_pinned_shape_by_shape() {
         200 * USD,
         "the BUY side carries no markup even resting BELOW T — §3.8"
     );
-    assert_eq!(close.initialMargin, 200 * USD, "|−200 + 200| = 0 < |N|");
+    assert_eq!(close.initialMargin, u128::from(200 * USD), "|−200 + 200| = 0 < |N|");
     assert_eq!(close.openOrderInitialMargin, 0);
 
     // ── (b) the far endpoint of the free band: Bid == 2|N| exactly (a TIE, still free) ──
@@ -637,7 +638,7 @@ fn the_short_side_of_the_joint_max_is_an_extrapolation_pinned_shape_by_shape() {
     assert_eq!(band_end.bidNotional, 400 * USD);
     assert_eq!(
         band_end.initialMargin,
-        200 * USD,
+        u128::from(200 * USD),
         "|−200 + 400| == |N|: the branches tie and ooIM is still 0"
     );
     assert_eq!(band_end.openOrderInitialMargin, 0);
@@ -652,7 +653,7 @@ fn the_short_side_of_the_joint_max_is_an_extrapolation_pinned_shape_by_shape() {
     );
     let past_band = position_risk(&mut ctx, ALICE, MARKET_A);
     assert_eq!(past_band.bidNotional, 400 * USD + 10_000);
-    assert_eq!(past_band.initialMargin, 200 * USD + 10_000);
+    assert_eq!(past_band.initialMargin, u128::from(200 * USD + 10_000));
     assert_eq!(
         past_band.openOrderInitialMargin, 10_000,
         "$0.01 past 2|N| costs exactly $0.01 — the band has a hard edge"
@@ -662,13 +663,13 @@ fn the_short_side_of_the_joint_max_is_an_extrapolation_pinned_shape_by_shape() {
     set_orders(&mut ctx, ALICE, MARKET_A, &[entry(1, P100, 6)], &[]);
     let flip = position_risk(&mut ctx, ALICE, MARKET_A);
     assert_eq!(flip.bidNotional, 600 * USD);
-    assert_eq!(flip.initialMargin, 400 * USD, "|−200 + 600| = 400");
+    assert_eq!(flip.initialMargin, u128::from(400 * USD), "|−200 + 600| = 400");
     assert_eq!(
         flip.openOrderInitialMargin,
-        200 * USD,
+        u128::from(200 * USD),
         "the residual after the flip, NOT the whole $600 buy leg (which would be $600 of ooIM)"
     );
-    assert_ne!(flip.openOrderInitialMargin, 600 * USD);
+    assert_ne!(flip.openOrderInitialMargin, u128::from(600 * USD));
 }
 
 /// The mirror BREAKS at the engine level, by exactly the Assuming-Price uplift — and that break is
@@ -731,8 +732,8 @@ fn mirroring_a_short_onto_a_long_costs_exactly_the_sell_side_uplift_more() {
     assert_eq!(long.askNotional, 600 * USD + 900_000, "sells: 6 × $0.15");
 
     // ...and the ooIM differs by exactly the uplift, nothing else.
-    assert_eq!(short.openOrderInitialMargin, 200 * USD);
-    assert_eq!(long.openOrderInitialMargin, 200 * USD + 900_000);
+    assert_eq!(short.openOrderInitialMargin, u128::from(200 * USD));
+    assert_eq!(long.openOrderInitialMargin, u128::from(200 * USD + 900_000));
     assert_eq!(
         long.openOrderInitialMargin - short.openOrderInitialMargin,
         900_000,
@@ -848,7 +849,7 @@ fn available_balance_is_reported_negative_not_clamped() {
 
     let i = position_risk(&mut ctx, ALICE, MARKET_A);
     assert_eq!(i.bidNotional, 400 * USD);
-    assert_eq!(i.openOrderInitialMargin, 400 * USD);
+    assert_eq!(i.openOrderInitialMargin, u128::from(400 * USD));
 
     let a = account_margin(&mut ctx, ALICE, &[MARKET_A]);
     assert_eq!(
@@ -1078,14 +1079,14 @@ fn outputs_are_recomputable_from_the_reported_inputs() {
         let (notional, upnl, im, pim, oo_im, maint) = recompute(info, bd, pd);
         assert_eq!(info.notional, notional);
         assert_eq!(info.unrealizedProfit, upnl);
-        assert_eq!(info.isolatedMargin, info.isolatedWallet + upnl);
+        assert_eq!(info.isolatedMargin, i128::from(info.isolatedWallet + upnl));
         assert_eq!(info.initialMargin as i64, im);
         assert_eq!(info.positionInitialMargin, pim);
-        assert_eq!(info.openOrderInitialMargin, oo_im);
+        assert_eq!(info.openOrderInitialMargin, u128::from(oo_im));
         assert_eq!(info.maintMargin, maint);
         assert_eq!(
             info.initialMargin,
-            info.positionInitialMargin + info.openOrderInitialMargin,
+            u128::from(info.positionInitialMargin) + info.openOrderInitialMargin,
             "IM == PIM + ooIM, the identity Binance's account level relies on"
         );
     }
@@ -1093,7 +1094,7 @@ fn outputs_are_recomputable_from_the_reported_inputs() {
     // Account totals are exactly the per-market sums, in the order given.
     let acc = account_margin(&mut ctx, ALICE, &[MARKET_A, MARKET_B]);
     assert_eq!(
-        acc.totalInitialMargin,
+        u128::from(acc.totalInitialMargin),
         a_info.initialMargin + b_info.initialMargin
     );
     assert_eq!(
@@ -1101,7 +1102,7 @@ fn outputs_are_recomputable_from_the_reported_inputs() {
         a_info.positionInitialMargin + b_info.positionInitialMargin
     );
     assert_eq!(
-        acc.totalOpenOrderInitialMargin,
+        u128::from(acc.totalOpenOrderInitialMargin),
         a_info.openOrderInitialMargin + b_info.openOrderInitialMargin
     );
     assert_eq!(
@@ -1423,13 +1424,13 @@ fn get_account_totals_equal_the_sum_of_per_market_position_risk() {
     );
 
     // ── recompute every total from the per-market view alone ──
-    let mut sum_initial = 0u64;
+    let mut sum_initial = 0u128;
     let mut sum_position_initial = 0u64;
-    let mut sum_open_order_initial = 0u64;
+    let mut sum_open_order_initial = 0u128;
     let mut sum_maint = 0u64;
     let mut sum_upnl = 0i64;
     let mut sum_silo = 0i64;
-    let mut sum_isolated_margin = 0i64;
+    let mut sum_isolated_margin = 0i128;
     for &m in &market_ids(&a) {
         let i = position_risk(&mut ctx, ALICE, m);
         sum_initial += i.initialMargin;
@@ -1445,9 +1446,9 @@ fn get_account_totals_equal_the_sum_of_per_market_position_risk() {
         "the fixture must exercise every term, or this proves nothing"
     );
 
-    assert_eq!(a.totalInitialMargin, sum_initial);
+    assert_eq!(u128::from(a.totalInitialMargin), sum_initial);
     assert_eq!(a.totalPositionInitialMargin, sum_position_initial);
-    assert_eq!(a.totalOpenOrderInitialMargin, sum_open_order_initial);
+    assert_eq!(u128::from(a.totalOpenOrderInitialMargin), sum_open_order_initial);
     assert_eq!(a.totalMaintMargin, sum_maint);
     assert_eq!(a.totalUnrealizedProfit, sum_upnl);
     assert_eq!(
@@ -1469,7 +1470,7 @@ fn get_account_totals_equal_the_sum_of_per_market_position_risk() {
     );
     assert_eq!(
         a.totalMarginBalance,
-        a.totalCrossWalletBalance + i128::from(sum_isolated_margin),
+        a.totalCrossWalletBalance + sum_isolated_margin,
         "…which is also cross + Σ isolatedMargin, reached from the other direction"
     );
     assert_eq!(
@@ -1490,7 +1491,7 @@ fn get_account_totals_equal_the_sum_of_per_market_position_risk() {
     // alone — which is what makes the totals self-checkable at one state instead of `N + 1`.
     assert_eq!(
         (
-            a.positions.iter().map(|p| p.initialMargin).sum::<u64>(),
+            a.positions.iter().map(|p| p.initialMargin).sum::<u128>(),
             a.positions
                 .iter()
                 .map(|p| p.positionInitialMargin)
@@ -1498,7 +1499,7 @@ fn get_account_totals_equal_the_sum_of_per_market_position_risk() {
             a.positions
                 .iter()
                 .map(|p| p.openOrderInitialMargin)
-                .sum::<u64>(),
+                .sum::<u128>(),
             a.positions.iter().map(|p| p.maintMargin).sum::<u64>(),
             a.positions.iter().map(|p| p.unrealizedProfit).sum::<i64>(),
             a.positions.iter().map(|p| p.isolatedWallet).sum::<i64>(),
@@ -2030,7 +2031,7 @@ fn the_wallet_balance_identity_closes_inside_one_get_account_response() {
 
     let a = get_account(&mut ctx, ALICE);
     let sigma_silo: i64 = a.positions.iter().map(|p| p.isolatedWallet).sum();
-    let sigma_isolated_margin: i64 = a.positions.iter().map(|p| p.isolatedMargin).sum();
+    let sigma_isolated_margin: i128 = a.positions.iter().map(|p| p.isolatedMargin).sum();
 
     assert_eq!(
         a.totalWalletBalance,
@@ -2039,7 +2040,7 @@ fn the_wallet_balance_identity_closes_inside_one_get_account_response() {
     );
     assert_eq!(
         a.totalMarginBalance,
-        a.totalCrossWalletBalance + i128::from(sigma_isolated_margin),
+        a.totalCrossWalletBalance + sigma_isolated_margin,
         "…and equity reached the other way: cross + Σ row.isolatedMargin (silo + row uPnL)"
     );
     assert_eq!(
@@ -2050,12 +2051,10 @@ fn the_wallet_balance_identity_closes_inside_one_get_account_response() {
     assert_eq!(
         a.availableBalance,
         a.totalCrossWalletBalance
-            - i128::from(
-                a.positions
-                    .iter()
-                    .map(|p| p.openOrderInitialMargin)
-                    .sum::<u64>()
-            ),
+            - a.positions
+                .iter()
+                .map(|p| p.openOrderInitialMargin)
+                .sum::<u128>() as i128,
         "availableBalance == cross − Σ row.openOrderInitialMargin, unclamped"
     );
 

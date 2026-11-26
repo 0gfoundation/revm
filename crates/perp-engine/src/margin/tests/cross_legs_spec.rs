@@ -1268,25 +1268,74 @@ fn route_a_faulted_leg_keeps_the_deficit_off_the_adl_price() {
 }
 
 /// **D4 — the debug cross-check compares the health's NUMBERS with the walk's, not only the list.**
-/// A position whose resting-bid aggregate is past anything a gate admits (planted, at leverage 1:
-/// no call can produce it) keeps its leg exactly as stored — amount, vQuote and anchor unchanged,
-/// so the list check passes — but the walk cannot price its open-order margin and leaves the leg
-/// out, while the legs-based health prices it: the one divergence the two are documented to have.
-/// Every debug `cross_health` must catch it.
+/// Every term of a health that disagrees with the walk by one unit — with the stored legs exactly
+/// as the positions say, so the list check passes — must panic the check.
+///
+/// Re-vehicled in T2. It used to plant a resting-bid aggregate whose leverage-1 `IM` passed `u64`:
+/// the walk faulted that leg and the legs-based health priced it, the one divergence the two had.
+/// `IM` is `u128` now and the two price every leg alike, so no reachable or plantable state makes
+/// them differ any more; the check is driven directly, on the real health of a real account, with
+/// each number in turn knocked off by one.
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "disagrees with the cross_fold walk")]
 fn debug_cross_check_compares_the_health_with_the_walk() {
+    use crate::margin::view::{cross_health, debug_assert_cross_health, CrossHealth};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     let mut w = std_world();
     w.fill(ALICE, M1, 2, 1_000);
     w.checked = false;
-    // At leverage 1 the bid branch `N + Bid` is past `u64`: the walk's initial margin overflows.
+    // The real health passes the check (it runs inside `cross_health` itself).
+    let real = cross_health(&mut w.h, ALICE, None).unwrap();
+    assert!(real.has_cross);
+    let tampered: [(&str, fn(&mut CrossHealth)); 5] = [
+        ("w", |h| h.w += 1),
+        ("e", |h| h.e -= 1),
+        ("cross_mm", |h| h.cross_mm += 1),
+        ("has_cross", |h| h.has_cross = false),
+        ("faulted_legs", |h| h.faulted_legs += 1),
+    ];
+    for (field, tamper) in tampered {
+        let mut h = real;
+        tamper(&mut h);
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            debug_assert_cross_health(&mut w.h, ALICE, &h, None)
+        }));
+        let payload = r.expect_err(field);
+        let msg = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(msg.contains("disagrees with the cross_fold walk"), "{field}: {msg}");
+    }
+    // …and the untampered health still passes.
+    debug_assert_cross_health(&mut w.h, ALICE, &real, None).unwrap();
+}
+
+/// **E13 (T2): a leverage-1 resting-bid aggregate whose `IM` passes `u64` is PRICED, by the walk
+/// and by the health alike** — the vehicle the cross-check test above used to need. The planted
+/// aggregate (no call can produce it) gives an exact `u128` `ooIM` on the row, and every account
+/// view and the health answer instead of faulting the leg.
+#[test]
+fn an_initial_margin_past_u64_is_priced_not_faulted() {
+    let mut w = std_world();
+    w.fill(ALICE, M1, 2, 1_000);
+    w.checked = false;
     let mut p = w.pos(ALICE, M1);
     p.leverage = 1;
     p.total_buy_qty = u64::MAX / 2;
     p.total_buy_notional = u64::MAX;
-    w.h.live.set_position(ALICE, M1, p);
-    let _ = crate::margin::view::cross_health(&mut w.h, ALICE, None);
+    w.h.live.set_position(ALICE, M1, p.clone());
+    let market = storage::load_market(&mut w.h, M1).unwrap().unwrap();
+    let oo_im = crate::margin::view::position_open_order_margin(&market, &p).unwrap();
+    assert!(oo_im > u128::from(u64::MAX) / 2, "{oo_im}");
+    let h = crate::margin::view::cross_health(&mut w.h, ALICE, None).unwrap();
+    assert_eq!(h.faulted_legs, 0);
+    let mut legs = Vec::new();
+    let fold =
+        crate::margin::view::cross_fold(&mut w.h, ALICE, None, None, Some(&mut legs)).unwrap();
+    assert_eq!(fold.faulted_legs, 0, "the walk prices the leg");
+    assert_eq!(fold.oo_im_all, oo_im as i128);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════════════════════

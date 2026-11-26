@@ -150,14 +150,16 @@ pub struct MarginInfo {
     pub notional: u64,
     /// `positionAmt × (markPrice − entryPrice)`, truncated toward zero.
     pub unrealized_profit: i64,
-    /// `isolatedWallet + unrealizedProfit` — position EQUITY at mark, not a balance.
-    pub isolated_margin: i64,
+    /// `isolatedWallet + unrealizedProfit` — position EQUITY at mark, not a balance. `i128` (T2):
+    /// the sum of two `i64`s, exact — a silo near `i64::MAX` in profit is reported, not refused.
+    pub isolated_margin: i128,
     /// `ROUND_UP(N / L)`.
     pub position_initial_margin: u64,
-    /// `initialMargin − positionInitialMargin`.
-    pub open_order_initial_margin: u64,
-    /// `ROUND_UP(max(|N + Bid|, |N − Ask|) / L)` — the joint requirement.
-    pub initial_margin: u64,
+    /// `initialMargin − positionInitialMargin`. `u128` (T2, [`crate::math::OpenOrderMargin`]).
+    pub open_order_initial_margin: u128,
+    /// `ROUND_UP(max(|N + Bid|, |N − Ask|) / L)` — the joint requirement. `u128` (T2): past `u64`
+    /// at leverage 1 with a full side resting.
+    pub initial_margin: u128,
     /// Maintenance margin at `N` under this market's tier table.
     pub maint_margin: u64,
     /// The position's own allocated margin — our `isolatedWallet`.
@@ -276,12 +278,13 @@ pub fn position_derived_margin(
 }
 
 /// `ooIM` for one `(market, position)` — the requirement the position's RESTING ORDERS add, on
-/// top of what the position alone already needs. The quantity every gate sums.
+/// top of what the position alone already needs. The quantity every gate sums. `u128`, exact
+/// (T2): `< 2^65`, so the `as i128` every gate applies to it is exact too.
 #[inline]
 pub fn position_open_order_margin(
     market: &crate::types::Market,
     pos: &crate::types::PerpPosition,
-) -> Result<u64, PerpError> {
+) -> Result<u128, PerpError> {
     Ok(position_derived_margin(market, pos)?
         .margin
         .open_order_initial_margin)
@@ -470,10 +473,9 @@ pub fn margin_info_of(
     // ── isolatedMargin ──────────────────────────────────────────────────────────────────
     // `isolatedWallet + unrealizedProfit`, where `isolatedWallet` is `pos.margin`.
     // Market-valued EQUITY, not a balance: it can sit below `pos.margin`, and can go negative.
-    let isolated_margin = pos
-        .margin
-        .checked_add(unrealized_profit)
-        .ok_or_else(|| perp_overflow("marginInfo: isolated margin"))?;
+    // `i128`, total (T2): two `i64`s. It used to be an `i64` sum refused past it ("marginInfo:
+    // isolated margin"), which made `removePositionMargin` refuse a silo near `i64::MAX` in profit.
+    let isolated_margin = i128::from(pos.margin) + i128::from(unrealized_profit);
 
     // ── positionInitialMargin / initialMargin / openOrderInitialMargin ──────────────────
     // The formula itself lives in `math::open_order_margin` — ONE implementation, shared
@@ -1033,11 +1035,11 @@ impl CrossHealth {
 /// prices them with — `N` by [`calc_value_i64`] (as [`position_derived_margin`] does), `MM` by
 /// [`maintenance_margin`], `PF` by `funding::pending_funding_of` (the expression of
 /// `funding::pending_funding_payment`) — in the same order, so each errs exactly where
-/// [`cross_leg`] errs on the same leg, with one exception: [`cross_leg`] also prices the leg's
-/// `PIM` / `ooIM` (from `pos.leverage` and the `Bid` / `Ask` aggregates, which the leg does not
-/// carry), and a leg whose `IM` alone overflows `u64` is faulted there and priced here. No engine
-/// path reaches that (the placement gates bound `Bid` / `Ask` by the account's available balance),
-/// and the `debug_assertions` cross-check in [`cross_health`] would flag it.
+/// [`cross_leg`] errs on the same leg. [`cross_leg`] also prices the leg's `PIM` / `ooIM` (from
+/// `pos.leverage` and the `Bid` / `Ask` aggregates, which the leg does not carry), but those are
+/// total since T2 (`IM` and `ooIM` are `u128`, `PIM` fits `u64`): a leg whose `IM` passes `u64` used
+/// to be faulted there and priced here, the one divergence the two had. The `debug_assertions`
+/// cross-check in [`cross_health`] flags any other.
 fn cross_health_leg(
     market: &crate::types::Market,
     leg: &crate::types::CrossLegState,
@@ -1280,7 +1282,7 @@ pub(crate) mod memo_stats {
 /// faulted count is held to the cross positions the fold could not evaluate: the cross legs
 /// stored, less the cross legs the fold priced. Panics on any difference.
 #[cfg(debug_assertions)]
-fn debug_assert_cross_health<H: PerpHost>(
+pub(crate) fn debug_assert_cross_health<H: PerpHost>(
     context: &mut H,
     user: Address,
     health: &CrossHealth,
@@ -1751,9 +1753,9 @@ impl AccountMarginTotals {
     /// [`fold_account_margin`] cannot accumulate different sets of fields.
     #[inline]
     fn add(&mut self, info: &MarginInfo, leg: &CrossLeg) {
-        self.total_initial_margin += info.initial_margin as u128;
+        self.total_initial_margin += info.initial_margin;
         self.total_position_initial_margin += info.position_initial_margin as u128;
-        self.total_open_order_initial_margin += info.open_order_initial_margin as u128;
+        self.total_open_order_initial_margin += info.open_order_initial_margin;
         self.total_maint_margin += info.maint_margin as u128;
         self.total_unrealized_profit += info.unrealized_profit as i128;
         self.total_position_margin += info.position_margin as i128;

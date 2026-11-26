@@ -218,7 +218,8 @@ fn assert_event_matches_get_account(ctx: &mut TestCtx, event: &AccountBalanceCha
 fn oo_im(ctx: &mut TestCtx, user: Address) -> u64 {
     let market = storage::load_market(ctx, MARKET_ID).unwrap().unwrap();
     let p = storage::load_position(ctx, user, MARKET_ID).unwrap();
-    crate::margin::view::position_open_order_margin(&market, &p).unwrap()
+    // `u128` since T2; every fixture here is far inside `u64`.
+    u64::try_from(crate::margin::view::position_open_order_margin(&market, &p).unwrap()).unwrap()
 }
 
 /// `perp_wallet_balance − Σ ooIM` — the account's spendable headroom, i.e. the quantity every
@@ -2558,7 +2559,7 @@ fn a_short_silo_lowers_the_maintenance_buffer_it_is_measured_against() {
         "equity carries the shortfall: 700_000 margin + 400_000 unrealised loss offset"
     );
     assert!(
-        i.isolated_margin < i.maint_margin as i64,
+        i.isolated_margin < i128::from(i.maint_margin),
         "the short-silo position is BELOW maintenance at $160"
     );
 
@@ -2993,7 +2994,7 @@ fn a_position_naturally_below_its_own_initial_margin_survives_normally() {
         "short by exactly one opening commission — run1's 6.34041 vs 6.30870795"
     );
     // Equity is below the joint requirement too, which is the same statement at account level.
-    assert!(i.isolated_margin < i.initial_margin as i64);
+    assert!(i.isolated_margin < i.initial_margin as i128);
 
     // ── and it survives: MM is the only continuous check ──
     assert!(

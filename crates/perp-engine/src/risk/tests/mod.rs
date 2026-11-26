@@ -2954,7 +2954,7 @@ fn funding_on_one_market_leaves_another_markets_headroom_intact() {
     let pos2 = storage::load_position(&mut ctx, ALICE, OTHER_MARKET).unwrap();
     assert_eq!(
         crate::margin::view::position_open_order_margin(&market2, &pos2).unwrap(),
-        USER_WALLET,
+        u128::from(USER_WALLET),
         "the whole wallet is committable on market 2"
     );
     assert_eq!(
@@ -3489,7 +3489,8 @@ fn position(ctx: &mut TestCtx, user: Address) -> PerpPosition {
 fn oo_im(ctx: &mut TestCtx, user: Address) -> u64 {
     let market = storage::load_market(ctx, MARKET_ID).unwrap().unwrap();
     let pos = storage::load_position(ctx, user, MARKET_ID).unwrap();
-    crate::margin::view::position_open_order_margin(&market, &pos).unwrap()
+    // `u128` since T2; every fixture here is far inside `u64`.
+    u64::try_from(crate::margin::view::position_open_order_margin(&market, &pos).unwrap()).unwrap()
 }
 
 fn save_position(ctx: &mut TestCtx, amount: i64, v_quote_balance: i64) {
@@ -6595,3 +6596,8 @@ mod total_funds;
 /// book leg, S4), and a maker refused at its last fallible step adopts nothing (the ordering pin).
 #[cfg(test)]
 mod maker_side_faults;
+
+/// T2 E13: extreme rows no longer refuse gates or views — an `i128` isolated equity, `u128`
+/// `IM` / `ooIM`, and the widened `getPosition` / `getPositionRisk` (wire-identical in range).
+#[cfg(test)]
+mod extreme_rows;
