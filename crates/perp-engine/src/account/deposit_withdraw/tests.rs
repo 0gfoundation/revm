@@ -687,6 +687,74 @@ fn metadata_only_call_emits_no_balance_after_image() {
         .all(|log| log.data.topics().first() != Some(&AccountBalanceChanged::SIGNATURE_HASH)));
 }
 
+// ── T2: the custody adds are checked in VALIDATE ─────────────────────────────────
+//
+// ruint's `+` wraps, so the deposit's two credits and the withdraw's caller credit used to wrap
+// past `2^256` without a word (a DEX custody of `U256::MAX` became 0). Unreachable with an ERC-20
+// whose supply fits `U256`; each is now a checked add before the call's first write, refused
+// write-clean (the call shell's strict cfg(test) backstop would panic on a write-then-revert).
+
+fn shell(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> (bool, String) {
+    let out = crate::run_perp_dex_call(input, 1_000_000, caller, U256::ZERO, false, ctx)
+        .expect("call must not hard-fail");
+    (out.reverted, crate::tests::tx_frame::reason(&out))
+}
+
+/// `(ALICE's ERC-20, the DEX's ERC-20, ALICE's spot, ALICE's perp wallet)`.
+fn custody(ctx: &mut TestCtx) -> (U256, U256, U256, i128) {
+    let a = storage::load_erc20_balance(ctx, USDC_ADDRESS, ALICE).unwrap();
+    let d = storage::load_erc20_balance(ctx, USDC_ADDRESS, PERP_DEX_ADDRESS).unwrap();
+    let acc = storage::load_account(ctx, ALICE).unwrap();
+    (a, d, acc.usdc_balance.into(), acc.perp_wallet_balance)
+}
+
+fn set_spot(ctx: &mut TestCtx, spot: U256, wallet: i128) {
+    let mut acc = storage::load_account(ctx, ALICE).unwrap();
+    acc.usdc_balance = spot.into();
+    acc.perp_wallet_balance = wallet;
+    storage::save_account(ctx, ALICE, acc, AccountUpdateReason::Adjustment).unwrap();
+}
+
+#[test]
+fn a_deposit_whose_custody_credit_would_wrap_is_refused_write_clean() {
+    let mut ctx = make_ctx(U256::from(1));
+    storage::save_erc20_balance(&mut ctx, USDC_ADDRESS, PERP_DEX_ADDRESS, U256::MAX).unwrap();
+    let before = custody(&mut ctx);
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    let (reverted, reason) =
+        shell(&mut ctx, ALICE, &depositCall { amount: U256::from(1) }.abi_encode());
+    assert!(reverted);
+    assert_eq!(reason, "arithmetic overflow (deposit: DEX custody)");
+    assert_eq!(custody(&mut ctx), before, "the custody did not wrap to 0");
+    assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty());
+}
+
+#[test]
+fn a_deposit_whose_spot_credit_would_wrap_is_refused_write_clean() {
+    let mut ctx = make_ctx(U256::MAX);
+    set_spot(&mut ctx, U256::from(10), 0);
+    let before = custody(&mut ctx);
+    // `10 + (U256::MAX − 5)` wraps to 4 — under the spot cap, so the cap check alone let it in.
+    let (reverted, reason) =
+        shell(&mut ctx, ALICE, &depositCall { amount: U256::MAX - U256::from(5) }.abi_encode());
+    assert!(reverted);
+    assert_eq!(reason, "arithmetic overflow (deposit: spot balance)");
+    assert_eq!(custody(&mut ctx), before);
+}
+
+#[test]
+fn a_withdraw_whose_caller_credit_would_wrap_is_refused_write_clean() {
+    let mut ctx = make_ctx(U256::MAX);
+    storage::save_erc20_balance(&mut ctx, USDC_ADDRESS, PERP_DEX_ADDRESS, U256::from(1)).unwrap();
+    set_spot(&mut ctx, U256::from(1), 0);
+    let before = custody(&mut ctx);
+    let (reverted, reason) =
+        shell(&mut ctx, ALICE, &withdrawCall { amount: U256::from(1) }.abi_encode());
+    assert!(reverted);
+    assert_eq!(reason, "arithmetic overflow (withdraw: user USDC balance)");
+    assert_eq!(custody(&mut ctx), before, "nothing written, the spot debit included");
+}
+
 // ── Signed inter-wallet transfers ────────────────────────────────────────────────
 //
 // `transferToPerpSigned` / `transferFromPerpSigned` let an API key fund and defund its own perp
@@ -885,6 +953,43 @@ mod signed_transfers {
             writes_before,
             "signature failure is pre-write — no marker may be burned"
         );
+    }
+
+    /// **T2, decision 6: `transferFromPerp` enforces the spot cap**, like `deposit` and
+    /// `internalTransfer`. ALICE: spot `i64::MAX − 5`, perp wallet `1e9`. A move of 10 would take the
+    /// spot past `i64::MAX`: refused before anything is written, on the direct path and the signed
+    /// one (whose signature burn stays sticky, T3). A move of 5 lands the spot exactly on the cap.
+    /// It used to credit the spot past `i64::MAX` — a balance no `withdraw` could take whole.
+    #[test]
+    fn transfer_from_perp_refuses_a_spot_balance_past_i64_max() {
+        use crate::account::deposit_withdraw::TRANSFER_FROM_PERP_SPOT_CAP_REJECT;
+        let (mut ctx, sk) = fixture(1);
+        let cap = U256::from(i64::MAX.unsigned_abs());
+        set_spot(&mut ctx, cap - U256::from(5), 1_000_000_000);
+        let before = custody(&mut ctx);
+        let _ = JournalTr::take_logs(ctx.journal_mut());
+
+        let direct = transferFromPerpCall { amount: 10 }.abi_encode();
+        let (reverted, reason) = super::shell(&mut ctx, ALICE, &direct);
+        assert!(reverted);
+        assert_eq!(reason, TRANSFER_FROM_PERP_SPOT_CAP_REJECT);
+        assert_eq!(reason, "transferFromPerp: spot balance would exceed i64::MAX");
+        assert_eq!(custody(&mut ctx), before);
+
+        let signed = from_input(&sk, 10, FROM, false);
+        let (reverted, reason) = super::shell(&mut ctx, RELAYER, &signed);
+        assert!(reverted);
+        assert_eq!(reason, TRANSFER_FROM_PERP_SPOT_CAP_REJECT, "the core's reason, raw");
+        assert_eq!(custody(&mut ctx), before);
+        let (reverted, reason) = call(&mut ctx, &signed);
+        assert!(reverted && reason.contains("duplicate signature"), "the burn stuck: {reason}");
+        assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty());
+
+        let (reverted, reason) =
+            super::shell(&mut ctx, ALICE, &transferFromPerpCall { amount: 5 }.abi_encode());
+        assert!(!reverted, "{reason}");
+        assert_eq!(custody(&mut ctx).2, cap, "the spot lands exactly on the cap");
+        assert_eq!(custody(&mut ctx).3, 1_000_000_000 - 5);
     }
 
     /// The signed path must reject for the same reasons and with the same words as the direct one —
