@@ -75,7 +75,7 @@ fn cap_of(row: &AccountPosition) -> u64 {
     let iw = row.isolatedWallet as i128;
     let mm = row.maintMargin as i128;
     let pim = row.positionInitialMargin as i128;
-    let equity = row.isolatedMargin as i128;
+    let equity = row.isolatedMargin;
     u64::try_from((iw - mm).min(equity - pim.max(mm)).max(0)).unwrap()
 }
 
@@ -437,7 +437,7 @@ fn assert_g3_named_before_g4(ctx: &mut TestCtx, row: &AccountPosition, old: u64)
         "old + 1 = {over} leaves the margin ≥ MM: G2 passes"
     );
     assert_eq!(
-        row.isolatedMargin as i128 - over,
+        row.isolatedMargin - over,
         row.maintMargin as i128 - 1,
         "old + 1 = {over} leaves equity at MM − 1: G3 and G4 both fail"
     );

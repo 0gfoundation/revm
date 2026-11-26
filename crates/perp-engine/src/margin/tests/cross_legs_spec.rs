@@ -1287,7 +1287,8 @@ fn debug_cross_check_compares_the_health_with_the_walk() {
     // The real health passes the check (it runs inside `cross_health` itself).
     let real = cross_health(&mut w.h, ALICE, None).unwrap();
     assert!(real.has_cross);
-    let tampered: [(&str, fn(&mut CrossHealth)); 5] = [
+    type Tamper = (&'static str, fn(&mut CrossHealth));
+    let tampered: [Tamper; 5] = [
         ("w", |h| h.w += 1),
         ("e", |h| h.e -= 1),
         ("cross_mm", |h| h.cross_mm += 1),

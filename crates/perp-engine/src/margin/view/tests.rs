@@ -345,7 +345,7 @@ fn row_fields(p: &AccountPosition) -> [i128; 19] {
         p.entryPrice as i128,
         p.notional as i128,
         p.unrealizedProfit as i128,
-        p.isolatedMargin as i128,
+        p.isolatedMargin,
         p.positionInitialMargin as i128,
         p.openOrderInitialMargin as i128,
         p.initialMargin as i128,
@@ -1367,7 +1367,7 @@ fn get_account_reflects_a_short_under_funded_silo_at_its_actual_value() {
     assert_eq!(a.totalMarginBalance, 680 * i128::from(USD));
     assert_eq!(
         a.totalMarginBalance,
-        a.totalCrossWalletBalance + i128::from(i.isolatedMargin),
+        a.totalCrossWalletBalance + i.isolatedMargin,
         "equity == cross wallet + Σ isolatedMargin (silo + uPnL), the per-market cross-check"
     );
 }
@@ -1632,7 +1632,7 @@ fn get_account_positions_agree_with_get_position_risk_field_for_field() {
             && nonzero(|p| p.entryPrice as i128)
             && nonzero(|p| p.notional as i128)
             && nonzero(|p| p.unrealizedProfit as i128)
-            && nonzero(|p| p.isolatedMargin as i128)
+            && nonzero(|p| p.isolatedMargin)
             && nonzero(|p| p.positionInitialMargin as i128)
             && nonzero(|p| p.openOrderInitialMargin as i128)
             && nonzero(|p| p.initialMargin as i128)

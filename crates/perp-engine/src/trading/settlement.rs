@@ -2862,9 +2862,7 @@ fn split_position_fill(
     // `unsigned_abs`, the taker's own form (`record_fill`): a short of exactly `i64::MIN` is a
     // reachable maker state (the position bound limits the VALUE, not `|amount|`), and `-amount`
     // panics on it under overflow-checks — a panic no `trial!` can turn into a refusal (T2, S4).
-    let closing_qty = if is_buy && position_amount < 0 {
-        fill_qty.min(position_amount.unsigned_abs())
-    } else if !is_buy && position_amount > 0 {
+    let closing_qty = if (is_buy && position_amount < 0) || (!is_buy && position_amount > 0) {
         fill_qty.min(position_amount.unsigned_abs())
     } else {
         0

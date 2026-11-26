@@ -640,7 +640,7 @@ fn check_row(r: &AccountPosition, l: &Leg, lp: u64, t: &str) {
     assert_eq!(r.unrealizedProfit as i128, upnl, "{t} unrealizedProfit");
     let (iso_margin, iso_wallet) =
         if l.cross { (0, 0) } else { (l.margin as i128 + upnl, l.margin as i128) };
-    assert_eq!(r.isolatedMargin as i128, iso_margin, "{t} isolatedMargin");
+    assert_eq!(r.isolatedMargin, iso_margin, "{t} isolatedMargin");
     assert_eq!(r.isolatedWallet as i128, iso_wallet, "{t} isolatedWallet");
     assert_eq!(r.positionInitialMargin as i128, l.pim, "{t} positionInitialMargin");
     assert_eq!(r.initialMargin as i128, l.im, "{t} initialMargin");
