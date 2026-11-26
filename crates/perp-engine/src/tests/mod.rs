@@ -35,6 +35,11 @@ mod undo_backstop;
 #[cfg(test)]
 mod fatal_scan;
 
+/// Every arithmetic-overflow reject names its site through `perp_overflow` (T2 E2): a scan of the
+/// non-test sources, reading past inline test modules.
+#[cfg(test)]
+mod overflow_scan;
+
 /// T4 on the standalone host: a liquidation candidate's pre-checkpoint failure — a storage error
 /// is `Fatal` (never a skip), a decode error a skip without a flag — and only a candidate that will
 /// write opens a checkpoint.

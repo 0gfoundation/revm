@@ -28,7 +28,7 @@ use alloy_primitives::IntoLogData;
 use primitives::{Address, Log};
 
 use crate::{
-    errors::perp_err,
+    errors::perp_overflow,
     host::PerpHost,
     interface::IPerpDex,
     math::{calc_entry_price, calc_value_i64},
@@ -123,7 +123,7 @@ pub(crate) fn emit_position_changed_at_mark<H: PerpHost>(
     )?;
     let unrealized_profit = calc_value_i64(mark_price, pos.amount, base_decimals, price_decimals)?
         .checked_add(pos.v_quote_balance)
-        .ok_or_else(|| perp_err("PositionChanged: unrealized profit overflow"))?;
+        .ok_or_else(|| perp_overflow("PositionChanged: unrealized profit"))?;
 
     context.log(Log {
         address: PERP_DEX_ADDRESS,

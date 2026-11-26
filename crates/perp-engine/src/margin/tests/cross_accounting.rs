@@ -803,7 +803,8 @@ fn an_overflowing_leg_is_refused_checked_and_left_out_total() {
     plant(&mut ctx, ALICE, M2, PerpPosition { amount: i64::MAX / 2, ..PerpPosition::default() });
     let err =
         crate::margin::view::cross_fold_checked(&mut ctx, ALICE, None, None, None).unwrap_err();
-    assert_eq!(err.to_string(), "math: signed value exceeds i64");
+    assert!(err.is_overflow(), "{err}");
+    assert_eq!(err.to_string(), "arithmetic overflow (math: signed value)");
     let total = crate::margin::view::cross_fold(&mut ctx, ALICE, None, None, None).unwrap();
     assert_eq!(total, crate::margin::view::CrossFold { faulted_legs: 1, ..sound });
 }

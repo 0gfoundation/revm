@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{perp_err, PerpError};
+use crate::error::{perp_overflow, PerpError};
 
 pub const PRICE_BASIS_WINDOW_SIZE: usize = 30;
 
@@ -132,7 +132,7 @@ impl PriceBasisWindow {
             Ok(0)
         } else {
             i64::try_from(weighted_sum / window_weight as i128)
-                .map_err(|_| perp_err("price basis window: moving average exceeds i64 range"))
+                .map_err(|_| perp_overflow("price basis window: moving average"))
         }
     }
 
@@ -255,14 +255,14 @@ impl PremiumIndexAccumulator {
         let next_count = self
             .sample_count
             .checked_add(1)
-            .ok_or_else(|| perp_err("premium accumulator: sample count overflow"))?;
+            .ok_or_else(|| perp_overflow("premium accumulator: sample count"))?;
         let weighted = (pi as i128)
             .checked_mul(next_count as i128)
-            .ok_or_else(|| perp_err("premium accumulator: weighted sample overflow"))?;
+            .ok_or_else(|| perp_overflow("premium accumulator: weighted sample"))?;
         self.weighted_sum = self
             .weighted_sum
             .checked_add(weighted)
-            .ok_or_else(|| perp_err("premium accumulator: weighted sum overflow"))?;
+            .ok_or_else(|| perp_overflow("premium accumulator: weighted sum"))?;
         self.sample_count = next_count;
         Ok(())
     }
@@ -316,7 +316,7 @@ impl PremiumIndexAccumulator {
         // The loop's first-slot refusal, kept even when no slot fits before `end_ts`.
         self.last_sample_ts
             .checked_add(sample_interval)
-            .ok_or_else(|| perp_err("premium accumulator: sample timestamp overflow"))?;
+            .ok_or_else(|| perp_overflow("premium accumulator: sample timestamp"))?;
         let n = (end_ts - self.last_sample_ts) / sample_interval;
         if n == 0 {
             return Ok(());
@@ -324,17 +324,17 @@ impl PremiumIndexAccumulator {
         let c = self.sample_count;
         let count = c
             .checked_add(n)
-            .ok_or_else(|| perp_err("premium accumulator: sample count overflow"))?;
+            .ok_or_else(|| perp_overflow("premium accumulator: sample count"))?;
         // Σ k for k = c+1 ..= c+n, in u128: `n · (n + 1)` < 2^128 for any u64 `n`.
         let weights = (n as u128)
             .checked_mul(c as u128)
             .and_then(|a| a.checked_add((n as u128) * (n as u128 + 1) / 2))
             .and_then(|v| i128::try_from(v).ok())
-            .ok_or_else(|| perp_err("premium accumulator: weighted sample overflow"))?;
+            .ok_or_else(|| perp_overflow("premium accumulator: weighted sample"))?;
         let mut weighted_sum = (self.last_pi as i128)
             .checked_mul(weights)
             .and_then(|v| self.weighted_sum.checked_add(v))
-            .ok_or_else(|| perp_err("premium accumulator: weighted sum overflow"))?;
+            .ok_or_else(|| perp_overflow("premium accumulator: weighted sum"))?;
         // `≤ end_ts`, so it cannot overflow.
         let last_slot = self.last_sample_ts + n * sample_interval;
         let mut last_pi = self.last_pi;
@@ -342,7 +342,7 @@ impl PremiumIndexAccumulator {
             weighted_sum = (pi as i128 - self.last_pi as i128)
                 .checked_mul(count as i128)
                 .and_then(|v| weighted_sum.checked_add(v))
-                .ok_or_else(|| perp_err("premium accumulator: weighted sum overflow"))?;
+                .ok_or_else(|| perp_overflow("premium accumulator: weighted sum"))?;
             last_pi = pi;
         }
         self.weighted_sum = weighted_sum;
@@ -360,12 +360,12 @@ impl PremiumIndexAccumulator {
         }
         let total_weight = (self.sample_count as u128)
             .checked_mul(self.sample_count.saturating_add(1) as u128)
-            .ok_or_else(|| perp_err("premium accumulator: total weight overflow"))?
+            .ok_or_else(|| perp_overflow("premium accumulator: total weight"))?
             / 2;
         let total_weight = i64::try_from(total_weight)
-            .map_err(|_| perp_err("premium accumulator: total weight exceeds i64::MAX"))?;
+            .map_err(|_| perp_overflow("premium accumulator: total weight"))?;
         i64::try_from(self.weighted_sum / total_weight as i128)
-            .map_err(|_| perp_err("premium accumulator: average exceeds i64 range"))
+            .map_err(|_| perp_overflow("premium accumulator: average"))
     }
 }
 
@@ -437,7 +437,7 @@ mod premium_fill_tests {
         let mut slot_ts = acc
             .last_sample_ts
             .checked_add(sample_interval)
-            .ok_or_else(|| perp_err("premium accumulator: sample timestamp overflow"))?;
+            .ok_or_else(|| perp_overflow("premium accumulator: sample timestamp"))?;
         while slot_ts <= end_ts {
             let pi = if endpoint_pi.is_some() && slot_ts == end_ts {
                 endpoint_pi.unwrap_or(acc.last_pi)
@@ -543,10 +543,9 @@ mod premium_fill_tests {
         let mut acc = started(10, 100);
         acc.weighted_sum = i128::MAX - 10;
         let mut reference = acc.clone();
-        assert_eq!(
-            acc.fill_slots_until(11, 1, Some(-1)).unwrap_err().to_string(),
-            "premium accumulator: weighted sum overflow"
-        );
+        let err = acc.fill_slots_until(11, 1, Some(-1)).unwrap_err();
+        assert!(err.is_overflow(), "{err}");
+        assert_eq!(err.to_string(), "arithmetic overflow (premium accumulator: weighted sum)");
         fill_slots_until_reference(&mut reference, 11, 1, Some(-1)).unwrap();
         assert_eq!((reference.sample_count, reference.weighted_sum), (2, i128::MAX - 12));
         assert!(reference.average().is_err(), "the loop's state has no average either");

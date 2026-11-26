@@ -1282,7 +1282,8 @@ fn nonce_overflow_is_rejected_rather_than_clamped() {
     let mut ctx = make_ctx();
     setup(&mut ctx);
     let err = commit_batch_order_nonce(&mut ctx, ALICE, u64::MAX, 1).unwrap_err();
-    assert!(err.to_string().contains("order nonce overflow"), "{err}");
+    assert!(err.is_overflow(), "{err}");
+    assert_eq!(err.to_string(), "arithmetic overflow (placeOrder: order nonce)");
     assert_eq!(nonce(&mut ctx, ALICE), 0, "and nothing was written");
 }
 

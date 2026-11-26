@@ -943,7 +943,7 @@ fn t10_precondition_errors_are_unchanged() {
         assert_refused_whole(
             &mut ctx,
             amount,
-            "removePositionMargin: amount: value exceeds i64::MAX",
+            "arithmetic overflow (removePositionMargin: amount)",
         );
     }
     assert_refused_whole_on(

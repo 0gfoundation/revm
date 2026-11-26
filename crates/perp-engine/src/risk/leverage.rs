@@ -132,7 +132,7 @@ fn set_leverage_core<H: PerpHost>(
         market.price_decimals,
     )?
     .checked_abs()
-    .ok_or_else(|| perp_err("setLeverage: tier notional abs overflow"))?;
+    .ok_or_else(|| perp_overflow("setLeverage: tier notional abs"))?;
     let cap = max_leverage_for_notional(&market.tiers, abs_notional) as u64;
     // `0`: the position is at or past the table's terminal `notionalCap` (reachable only by mark
     // drift or a later `setMarginTiers`), where no leverage is admitted — Binance's `-2027`.

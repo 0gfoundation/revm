@@ -119,7 +119,7 @@ pub fn run_add_position_margin<H: PerpHost>(
     pos.margin = pos
         .margin
         .checked_add(amount)
-        .ok_or_else(|| perp_err("addPositionMargin: margin overflow"))?;
+        .ok_or_else(|| perp_overflow("addPositionMargin: margin"))?;
 
     // ── APPLY (all rejects passed) ──
     if let Some(p) = pending_funding {

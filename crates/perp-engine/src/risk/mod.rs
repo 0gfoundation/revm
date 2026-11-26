@@ -9,7 +9,7 @@ use crate::{
     account::signing::{
         check_api_key_expiry, check_recv_window, gc_seen_buckets_best_effort, verify_ed25519,
     },
-        errors::perp_err,
+        errors::{perp_err, perp_overflow},
     events::emit_position_changed,
     risk::funding::{apply_funding_settlement, compute_funding_settlement},
     interface::IPerpDex::{

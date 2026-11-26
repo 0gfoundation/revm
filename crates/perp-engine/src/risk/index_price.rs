@@ -311,10 +311,10 @@ fn apply_index_price_update<H: PerpHost>(
         // PI = (mark_price − index_price) × FUNDING_RATE_ONE / index_price
         let pi = ((mark_price as i128 - index_price as i128)
             .checked_mul(FUNDING_RATE_ONE as i128)
-            .ok_or_else(|| perp_err("index price update: premium index overflow"))?
+            .ok_or_else(|| perp_overflow("index price update: premium index"))?
             / index_price as i128)
             .try_into()
-            .map_err(|_| perp_err("index price update: premium index exceeds i64::MAX"))?;
+            .map_err(|_| perp_overflow("index price update: premium index"))?;
 
         // Initialize epoch on first oracle update. The first observed PI is the
         // first theoretical sample slot for this funding epoch.
@@ -323,7 +323,7 @@ fn apply_index_price_update<H: PerpHost>(
             if funding.next_funding_ts == 0 {
                 funding.next_funding_ts = effective_timestamp
                     .checked_add(market.funding_interval)
-                    .ok_or_else(|| perp_err("index price update: next funding timestamp overflow"))?;
+                    .ok_or_else(|| perp_overflow("index price update: next funding timestamp"))?;
             }
         }
 
@@ -342,11 +342,11 @@ fn apply_index_price_update<H: PerpHost>(
             // can settle lazily against the delta since their last touch.
             let index_step = (mark_price as i128)
                 .checked_mul(rate as i128)
-                .ok_or_else(|| perp_err("index price update: funding index step overflow"))?;
+                .ok_or_else(|| perp_overflow("index price update: funding index step"))?;
             funding.cumulative_funding_index = funding
                 .cumulative_funding_index
                 .checked_add(index_step)
-                .ok_or_else(|| perp_err("index price update: funding index overflow"))?;
+                .ok_or_else(|| perp_overflow("index price update: funding index"))?;
             // The first boundary after this push, in one step however many epochs the oracle
             // was silent for (Q2: the loop it replaces ran once per missed epoch). Settles ONE
             // epoch at this mark either way.
@@ -355,7 +355,7 @@ fn apply_index_price_update<H: PerpHost>(
                 effective_timestamp,
                 market.funding_interval,
             )
-            .ok_or_else(|| perp_err("index price update: next funding timestamp overflow"))?;
+            .ok_or_else(|| perp_overflow("index price update: next funding timestamp"))?;
             save_funding = true;
 
             acc = PremiumIndexAccumulator::default();

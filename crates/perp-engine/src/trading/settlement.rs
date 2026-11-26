@@ -4,7 +4,7 @@ use primitives::{Address, Log};
 
 use super::execute_order_cancellation;
 use crate::{
-        errors::{perp_err, perp_invariant_err},
+        errors::{perp_err, perp_invariant_err, perp_overflow},
     interface::IPerpDex,
     math::{
         calc_maker_fee_for_order_qty, calc_trading_fee,
@@ -145,7 +145,7 @@ impl TakerSettlement {
         let next = self
             .fee_notional
             .checked_add(fill_notional)
-            .ok_or_else(|| perp_err("placeOrder: taker fee notional overflow"))?;
+            .ok_or_else(|| perp_overflow("placeOrder: taker fee notional"))?;
         calc_trading_fee(next, self.taker_fee_ppm)?
             .checked_sub(calc_trading_fee(self.fee_notional, self.taker_fee_ppm)?)
             .ok_or_else(|| perp_invariant_err("taker fee share: cumulative floor decreased"))
@@ -197,7 +197,7 @@ impl TakerSettlement {
         self.fee_notional = self
             .fee_notional
             .checked_add(fill_notional)
-            .ok_or_else(|| perp_err("placeOrder: taker fee notional overflow"))?;
+            .ok_or_else(|| perp_overflow("placeOrder: taker fee notional"))?;
         self.fills.push(RecordedFill {
             price: fill_price,
             quantity: fill_qty,
@@ -1412,7 +1412,7 @@ impl MatchRegistry {
         self.rebate_total = self
             .rebate_total
             .checked_add(amount)
-            .ok_or_else(|| perp_err("placeOrder: maker rebate total overflow"))?;
+            .ok_or_else(|| perp_overflow("placeOrder: maker rebate total"))?;
         Ok(())
     }
 
@@ -1435,7 +1435,7 @@ impl MatchRegistry {
         self.admin_credit_pending = self
             .admin_credit_pending
             .checked_add(amount)
-            .ok_or_else(|| perp_err("placeOrder: admin fee credit overflow"))?;
+            .ok_or_else(|| perp_overflow("placeOrder: admin fee credit"))?;
         Ok(())
     }
 
@@ -2121,19 +2121,19 @@ fn finalize_core(
         )?;
         let fill_opening_value = fill_value
             .checked_sub(fill_closing_value)
-            .ok_or_else(|| perp_err("settlement: fill opening value underflow"))?;
+            .ok_or_else(|| perp_overflow("settlement: fill opening value"))?;
         closing_qty = closing_qty
             .checked_add(fill_closing_qty)
-            .ok_or_else(|| perp_err("placeOrder: closing quantity overflow"))?;
+            .ok_or_else(|| perp_overflow("placeOrder: closing quantity"))?;
         closing_value = closing_value
             .checked_add(fill_closing_value)
-            .ok_or_else(|| perp_err("placeOrder: closing value overflow"))?;
+            .ok_or_else(|| perp_overflow("placeOrder: closing value"))?;
         opening_qty = opening_qty
             .checked_add(fill_opening_qty)
-            .ok_or_else(|| perp_err("placeOrder: opening quantity overflow"))?;
+            .ok_or_else(|| perp_overflow("placeOrder: opening quantity"))?;
         opening_value = opening_value
             .checked_add(fill_opening_value)
-            .ok_or_else(|| perp_err("placeOrder: opening value overflow"))?;
+            .ok_or_else(|| perp_overflow("placeOrder: opening value"))?;
 
         // ── This fill's step of the telescoping split (see the note above the loop) ─────────────
         //
@@ -2162,7 +2162,7 @@ fn finalize_core(
                 fill_closing_value as i128
             };
             i64::try_from(vq_fraction + fill_close_quote_delta)
-                .map_err(|_| perp_err("settlement: per-fill realized PnL exceeds i64 range"))?
+                .map_err(|_| perp_overflow("settlement: per-fill realized PnL"))?
         };
     }
 
@@ -2214,7 +2214,7 @@ fn finalize_core(
     // while only the opening leg funds margin, so a naive `margin -= fee` would over-draw.
     let fee_notional = closing_value
         .checked_add(opening_value)
-        .ok_or_else(|| perp_err("placeOrder: taker fee notional overflow"))?;
+        .ok_or_else(|| perp_overflow("placeOrder: taker fee notional"))?;
     let fee = calc_trading_fee(fee_notional, taker_fee_ppm)?;
     // The per-fill shares `Trade.takerFee` reports (`TakerSettlement::fee_share_of_next_fill`) were
     // fixed during the walk, before this fee existed; they must TELESCOPE to it with no residual.
@@ -2230,7 +2230,7 @@ fn finalize_core(
     pos.margin = pos
         .margin
         .checked_sub(from_margin_i64)
-        .ok_or_else(|| perp_err("settlement: margin fee underflow"))?;
+        .ok_or_else(|| perp_overflow("settlement: margin fee"))?;
 
     // The market's position-size bound (Q7, `math::position_fits_market`): an open may not leave a
     // position worth more than `i64::MAX` quote units at `max(maxPrice, mark)`. Every later
@@ -2282,7 +2282,7 @@ fn finalize_core(
             market.price_decimals,
         )?
         .checked_abs()
-        .ok_or_else(|| perp_err("placeOrder: tier notional abs overflow"))?;
+        .ok_or_else(|| perp_overflow("placeOrder: tier notional abs"))?;
         let tier_cap = max_leverage_for_notional(&market.tiers, abs_notional);
         // `0`: past the table's terminal `notionalCap` — no leverage admits this size.
         if tier_cap == 0 {
@@ -2306,7 +2306,7 @@ fn finalize_core(
     let total_required = fill_outcome
         .opening_margin
         .checked_add(fee_from_wallet)
-        .ok_or_else(|| perp_err("placeOrder: opening margin + fee overflow"))?;
+        .ok_or_else(|| perp_overflow("placeOrder: opening margin + fee"))?;
 
     Ok(TakerFillCore {
         bad_debt: fill_outcome.bad_debt,
@@ -2465,7 +2465,7 @@ pub(super) fn settle_maker_fill_core(
     trial_pos.margin = trial!(trial_pos
         .margin
         .checked_sub(from_margin_i64)
-        .ok_or_else(|| perp_err("settlement: margin fee underflow")));
+        .ok_or_else(|| perp_overflow("settlement: margin fee")));
     // The wallet is `i128`: a `u64` off it is exact (see `types::UserAccount::perp_wallet_balance`).
     trial_wallet -= i128::from(fee_from_wallet);
 
@@ -2621,7 +2621,7 @@ pub(super) fn settle_maker_fill_core(
         )
         .and_then(|n| {
             n.checked_abs()
-                .ok_or_else(|| perp_err("settlement: tier notional abs overflow"))
+                .ok_or_else(|| perp_overflow("settlement: tier notional abs"))
         }));
         // `tier_cap == 0` (past the terminal `notionalCap`) refuses through the same comparison.
         let tier_cap = max_leverage_for_notional(&market.tiers, abs_notional);
@@ -2773,7 +2773,7 @@ fn split_position_fill(
     )?;
     let opening_value = fill_value
         .checked_sub(closing_value)
-        .ok_or_else(|| perp_err("split_position_fill: opening value underflow"))?;
+        .ok_or_else(|| perp_overflow("split_position_fill: opening value"))?;
 
     Ok(PositionFill {
         is_buy,
@@ -3202,11 +3202,11 @@ pub(crate) fn apply_position_fill(
         // the debt on a smaller (or, on a full close, FLAT) position.
         let remaining_margin =
             i64::try_from(pos.margin as i128 * remaining_qty as i128 / pos_abs as i128)
-                .map_err(|_| perp_err("settlement: remaining margin exceeds i64 range"))?;
+                .map_err(|_| perp_overflow("settlement: remaining margin"))?;
         let margin_release = pos.margin - remaining_margin;
         let remaining_vq = pos.v_quote_balance as i128 * remaining_qty as i128 / pos_abs as i128;
         let remaining_vq = i64::try_from(remaining_vq)
-            .map_err(|_| perp_err("settlement: remaining vQuote exceeds i64 range"))?;
+            .map_err(|_| perp_overflow("settlement: remaining vQuote"))?;
         let vq_fraction = pos.v_quote_balance - remaining_vq;
         let closing_value = checked_u64_to_i64(closing_value, "settlement: closing value")?;
         let close_quote_delta: i64 = if is_buy {
@@ -3216,7 +3216,7 @@ pub(crate) fn apply_position_fill(
         };
         realized_pnl = vq_fraction
             .checked_add(close_quote_delta)
-            .ok_or_else(|| perp_err("settlement: realized PnL overflow"))?;
+            .ok_or_else(|| perp_overflow("settlement: realized PnL"))?;
         // ── `cr`: the LIFETIME accumulator, incremented HERE and nowhere else ────────────────────
         //
         // This is the choke point for close PnL on every ordinary path — the taker settlement
@@ -3263,7 +3263,7 @@ pub(crate) fn apply_position_fill(
         pos.margin = pos
             .margin
             .checked_sub(margin_release)
-            .ok_or_else(|| perp_err("settlement: margin overflow"))?;
+            .ok_or_else(|| perp_overflow("settlement: margin"))?;
         if cross {
             // CROSSED (cross report G2): no silo to draw from and no per-fill bad debt. The close
             // settles against the CROSS WALLET whatever its sign — a profit raises `W`, a loss
@@ -3296,7 +3296,7 @@ pub(crate) fn apply_position_fill(
             // close at this price would make it. Deepening the remainder's debt instead would hide
             // the shortfall from `adl_fill`'s bad-debt-free trial.
             let deficit = u64::try_from(-settlement_credit)
-                .map_err(|_| perp_err("settlement: close credit overflow"))?;
+                .map_err(|_| perp_overflow("settlement: close credit"))?;
             let remaining_margin = pos.margin.max(0) as u64;
             let from_margin = deficit.min(remaining_margin);
             pos.margin = pos
@@ -3305,7 +3305,7 @@ pub(crate) fn apply_position_fill(
                     from_margin,
                     "settlement: margin drawdown",
                 )?)
-                .ok_or_else(|| perp_err("settlement: margin overflow"))?;
+                .ok_or_else(|| perp_overflow("settlement: margin"))?;
             bad_debt = deficit - from_margin;
         }
 
@@ -3314,18 +3314,18 @@ pub(crate) fn apply_position_fill(
             pos.amount = pos
                 .amount
                 .checked_add(closing_qty)
-                .ok_or_else(|| perp_err("settlement: position amount overflow"))?;
+                .ok_or_else(|| perp_overflow("settlement: position amount"))?;
         } else {
             let closing_qty = checked_u64_to_i64(closing_qty, "settlement: closing quantity")?;
             pos.amount = pos
                 .amount
                 .checked_sub(closing_qty)
-                .ok_or_else(|| perp_err("settlement: position amount overflow"))?;
+                .ok_or_else(|| perp_overflow("settlement: position amount"))?;
         }
         pos.v_quote_balance = pos
             .v_quote_balance
             .checked_sub(vq_fraction)
-            .ok_or_else(|| perp_err("settlement: vQuote overflow"))?;
+            .ok_or_else(|| perp_overflow("settlement: vQuote"))?;
     }
 
     let opening_margin = if opening_qty > 0 {
@@ -3371,26 +3371,26 @@ pub(crate) fn apply_position_fill(
         pos.margin = pos
             .margin
             .checked_add(initial_margin_i64)
-            .ok_or_else(|| perp_err("settlement: margin overflow"))?;
+            .ok_or_else(|| perp_overflow("settlement: margin"))?;
 
         if is_buy {
             pos.amount = pos
                 .amount
                 .checked_add(opening_qty_i64)
-                .ok_or_else(|| perp_err("settlement: position amount overflow"))?;
+                .ok_or_else(|| perp_overflow("settlement: position amount"))?;
             pos.v_quote_balance = pos
                 .v_quote_balance
                 .checked_sub(opening_value_i64)
-                .ok_or_else(|| perp_err("settlement: vQuote overflow"))?;
+                .ok_or_else(|| perp_overflow("settlement: vQuote"))?;
         } else {
             pos.amount = pos
                 .amount
                 .checked_sub(opening_qty_i64)
-                .ok_or_else(|| perp_err("settlement: position amount overflow"))?;
+                .ok_or_else(|| perp_overflow("settlement: position amount"))?;
             pos.v_quote_balance = pos
                 .v_quote_balance
                 .checked_add(opening_value_i64)
-                .ok_or_else(|| perp_err("settlement: vQuote overflow"))?;
+                .ok_or_else(|| perp_overflow("settlement: vQuote"))?;
         }
         initial_margin
     } else {
@@ -3749,7 +3749,7 @@ mod isolated_margin_tests {
     /// wallet EXACTLY — it used to be refused (and, before that, saturated).
     #[test]
     fn an_isolated_insolvent_close_credit_past_i64_is_bad_debt() {
-        let overflow = crate::errors::perp_err("settlement: close credit overflow");
+        let overflow = crate::errors::perp_overflow("settlement: close credit");
         // `(bad debt, realized PnL)` of closing `qty` of `p` for `value` (a SELL if `p` is long),
         // with the position and wallet it leaves.
         let close = |mut p: PerpPosition, qty: u64, value: u64| {

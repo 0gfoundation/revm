@@ -465,7 +465,7 @@ pub fn margin_info_of(
     // ONLY rounding in it is the truncation already inside `signedNotional`.
     let unrealized_profit = signed_notional
         .checked_add(pos.v_quote_balance)
-        .ok_or_else(|| perp_err("marginInfo: unrealized profit overflow"))?;
+        .ok_or_else(|| perp_overflow("marginInfo: unrealized profit"))?;
 
     // ── isolatedMargin ──────────────────────────────────────────────────────────────────
     // `isolatedWallet + unrealizedProfit`, where `isolatedWallet` is `pos.margin`.
@@ -473,7 +473,7 @@ pub fn margin_info_of(
     let isolated_margin = pos
         .margin
         .checked_add(unrealized_profit)
-        .ok_or_else(|| perp_err("marginInfo: isolated margin overflow"))?;
+        .ok_or_else(|| perp_overflow("marginInfo: isolated margin"))?;
 
     // ── positionInitialMargin / initialMargin / openOrderInitialMargin ──────────────────
     // The formula itself lives in `math::open_order_margin` — ONE implementation, shared
@@ -808,7 +808,7 @@ pub fn cross_leg(
             leg.upnl = n as i128 + pos.v_quote_balance as i128;
         }
         leg.pim = derived.margin.position_initial_margin as i128;
-        let abs_n = n.checked_abs().ok_or_else(|| perp_err("cross fold: notional abs overflow"))?;
+        let abs_n = n.checked_abs().ok_or_else(|| perp_overflow("cross fold: notional abs"))?;
         leg.mm = maintenance_margin(&market.tiers, abs_n)? as i128;
         leg.pending_funding = crate::risk::funding::pending_funding_payment(
             market.cumulative_funding_index,
@@ -1044,7 +1044,7 @@ fn cross_health_leg(
     let n =
         calc_value_i64(market.mark_price, leg.amount, market.base_decimals, market.price_decimals)?;
     let upnl = if market.mark_price != 0 { n as i128 + leg.v_quote_balance as i128 } else { 0 };
-    let abs_n = n.checked_abs().ok_or_else(|| perp_err("cross fold: notional abs overflow"))?;
+    let abs_n = n.checked_abs().ok_or_else(|| perp_overflow("cross fold: notional abs"))?;
     let mm = maintenance_margin(&market.tiers, abs_n)? as i128;
     let pending_funding = crate::risk::funding::pending_funding_of(
         market.cumulative_funding_index,
@@ -2046,10 +2046,10 @@ pub fn account_margin_scalars<H: PerpHost, I: IntoIterator<Item = u64>>(
     // requirements, over at most `MAX_USER_MARKETS` legs. A state that trips one of these makes the
     // view revert (a reverted `eth_call`: no write, no halt) rather than report a wrong number.
     let narrow_u64 = |v: u128, what: &str| {
-        u64::try_from(v).map_err(|_| perp_err(format!("{who}: {what} exceeds u64")))
+        u64::try_from(v).map_err(|_| perp_overflow(format_args!("{who}: {what}")))
     };
     let narrow_i64 = |v: i128, what: &str| {
-        i64::try_from(v).map_err(|_| perp_err(format!("{who}: {what} exceeds i64")))
+        i64::try_from(v).map_err(|_| perp_overflow(format_args!("{who}: {what}")))
     };
 
     let total_unrealized_profit =

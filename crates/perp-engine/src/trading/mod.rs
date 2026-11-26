@@ -53,7 +53,7 @@ use crate::{
         write_signed_header,
     },
         batch::{self, PerpBatchTag},
-    errors::{perp_err, perp_invariant_err},
+    errors::{perp_err, perp_invariant_err, perp_overflow},
     interface::IPerpDex::{
         self, batchCancelOrdersCall, batchCancelOrdersSignedCall, batchPlaceOrdersCall,
         batchPlaceOrdersSignedCall, cancelOrderCall, cancelOrderSignedCall, getBookLevelCall,

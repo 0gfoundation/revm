@@ -517,10 +517,10 @@ pub(super) fn rest_in_book<H: PerpHost>(
         };
         *qty_field = qty_field
             .checked_add(qty)
-            .ok_or_else(|| perp_err(format!("placeOrder: total {label} qty overflow")))?;
+            .ok_or_else(|| perp_overflow(format_args!("placeOrder: total {label} qty")))?;
         *notional_field = notional_field
             .checked_add(entry_notional)
-            .ok_or_else(|| perp_err(format!("placeOrder: total {label} notional overflow")))?;
+            .ok_or_else(|| perp_overflow(format_args!("placeOrder: total {label} notional")))?;
     }
     // ── A CROSS order's Open Loss (Binance F8: `Cost = IM + Open Loss`) ──
     //

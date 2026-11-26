@@ -4,7 +4,7 @@
 //! Quote amounts use 6-decimal fixed-point (`QUOTE_DECIMALS = 6`).
 
 use crate::{
-    error::{perp_err, perp_invariant_err, PerpError},
+    error::{perp_err, perp_invariant_err, perp_overflow, PerpError},
     types::{MarginTier, MarginTiers, Market, OrderEntry, MMR_PPM_ONE},
 };
 
@@ -430,19 +430,21 @@ pub fn position_fits_market(market: &Market, mark_price: u64, amount: i64) -> bo
 fn pow10_u128(exp: u32) -> Result<u128, PerpError> {
     10u128
         .checked_pow(exp)
-        .ok_or_else(|| perp_err("math: decimal exponent overflow"))
+        .ok_or_else(|| perp_overflow("math: decimal exponent"))
 }
 
 #[inline]
 fn pow10_i128(exp: u32) -> Result<i128, PerpError> {
     10i128
         .checked_pow(exp)
-        .ok_or_else(|| perp_err("math: decimal exponent overflow"))
+        .ok_or_else(|| perp_overflow("math: decimal exponent"))
 }
 
+/// `value` as an `i64`, or the arithmetic-overflow reject naming `context` as its site
+/// (`arithmetic overflow (<context>)`, [`perp_overflow`]).
 #[inline]
 pub fn checked_u64_to_i64(value: u64, context: &str) -> Result<i64, PerpError> {
-    i64::try_from(value).map_err(|_| perp_err(format!("{context}: value exceeds i64::MAX")))
+    i64::try_from(value).map_err(|_| perp_overflow(context))
 }
 
 /// `price * quantity * 10^QUOTE_DECIMALS / (10^price_decimals * 10^base_decimals)` in quote units.
@@ -457,12 +459,12 @@ pub fn calc_value(
     let numerator = (price as u128)
         .checked_mul(quantity as u128)
         .and_then(|v| v.checked_mul(quote_scale))
-        .ok_or_else(|| perp_err("math: value numerator overflow"))?;
+        .ok_or_else(|| perp_overflow("math: value numerator"))?;
     let denominator = pow10_u128(price_decimals)?
         .checked_mul(pow10_u128(base_decimals)?)
-        .ok_or_else(|| perp_err("math: value denominator overflow"))?;
+        .ok_or_else(|| perp_overflow("math: value denominator"))?;
     let value = numerator / denominator;
-    u64::try_from(value).map_err(|_| perp_err("math: value exceeds u64"))
+    u64::try_from(value).map_err(|_| perp_overflow("math: value"))
 }
 
 /// Trading fee in quote units for a NON-NEGATIVE rate in ppm, rounded down.
@@ -470,9 +472,9 @@ pub fn calc_value(
 pub fn calc_trading_fee(notional: u64, fee_ppm: u64) -> Result<u64, PerpError> {
     let fee = (notional as u128)
         .checked_mul(fee_ppm as u128)
-        .ok_or_else(|| perp_err("math: trading fee overflow"))?
+        .ok_or_else(|| perp_overflow("math: trading fee"))?
         / FEE_PPM_DENOMINATOR as u128;
-    u64::try_from(fee).map_err(|_| perp_err("math: trading fee exceeds u64"))
+    u64::try_from(fee).map_err(|_| perp_overflow("math: trading fee"))
 }
 
 /// Maker fee (quote units) for `qty` of an order resting at `price`, at the order's snapshotted
@@ -502,12 +504,12 @@ pub fn calc_value_i64(
     let numerator = (price as i128)
         .checked_mul(quantity as i128)
         .and_then(|v| v.checked_mul(quote_scale))
-        .ok_or_else(|| perp_err("math: signed value numerator overflow"))?;
+        .ok_or_else(|| perp_overflow("math: signed value numerator"))?;
     let denominator = pow10_i128(price_decimals)?
         .checked_mul(pow10_i128(base_decimals)?)
-        .ok_or_else(|| perp_err("math: signed value denominator overflow"))?;
+        .ok_or_else(|| perp_overflow("math: signed value denominator"))?;
     let value = numerator / denominator;
-    i64::try_from(value).map_err(|_| perp_err("math: signed value exceeds i64"))
+    i64::try_from(value).map_err(|_| perp_overflow("math: signed value"))
 }
 
 /// Maintenance margin required for a position of `abs_notional` quote units under a
@@ -559,7 +561,7 @@ pub fn maintenance_margin(tiers: &MarginTiers, abs_notional: i64) -> Result<i64,
         cur = tier;
     }
     acc += tier_slice_maintenance(cur, n - lo);
-    i64::try_from(acc).map_err(|_| perp_err("math: maintenance margin exceeds i64"))
+    i64::try_from(acc).map_err(|_| perp_overflow("math: maintenance margin"))
 }
 
 /// Maintenance charged on `slice` quote units of notional inside `tier`'s band, floored once.
@@ -843,9 +845,9 @@ pub const ASSUMING_PRICE_MARKUP_DEN: u128 = 10_000;
 pub fn assuming_price_floor(last_traded: u64, mark_price: u64) -> Result<u64, PerpError> {
     let bumped = (last_traded as u128)
         .checked_mul(ASSUMING_PRICE_MARKUP_NUM)
-        .ok_or_else(|| perp_err("math: assuming price numerator overflow"))?
+        .ok_or_else(|| perp_overflow("math: assuming price numerator"))?
         .div_ceil(ASSUMING_PRICE_MARKUP_DEN);
-    let bumped = u64::try_from(bumped).map_err(|_| perp_err("math: assuming price exceeds u64"))?;
+    let bumped = u64::try_from(bumped).map_err(|_| perp_overflow("math: assuming price"))?;
     Ok(bumped.max(mark_price))
 }
 
@@ -968,18 +970,18 @@ pub fn open_order_margin(
 
     let bid_branch = n
         .checked_add(bid as i128)
-        .ok_or_else(|| perp_err("math: ooIM bid branch overflow"))?
+        .ok_or_else(|| perp_overflow("math: ooIM bid branch"))?
         .unsigned_abs();
     let ask_branch = n
         .checked_sub(ask as i128)
-        .ok_or_else(|| perp_err("math: ooIM ask branch overflow"))?
+        .ok_or_else(|| perp_overflow("math: ooIM ask branch"))?
         .unsigned_abs();
 
     let position_initial_margin =
         u64::try_from(round_up_div(signed_notional.unsigned_abs() as u128, lev))
-            .map_err(|_| perp_err("math: position initial margin exceeds u64"))?;
+            .map_err(|_| perp_overflow("math: position initial margin"))?;
     let initial_margin = u64::try_from(round_up_div(bid_branch.max(ask_branch), lev))
-        .map_err(|_| perp_err("math: initial margin exceeds u64"))?;
+        .map_err(|_| perp_overflow("math: initial margin"))?;
 
     Ok(OpenOrderMargin {
         position_initial_margin,
@@ -1046,7 +1048,7 @@ fn is_above_maintenance_margin_i128(
         tiers,
         notional
             .checked_abs()
-            .ok_or_else(|| perp_err("math: maintenance margin abs overflow"))?,
+            .ok_or_else(|| perp_overflow("math: maintenance margin abs"))?,
     )?;
     Ok(position_value >= threshold as i128)
 }
@@ -1064,7 +1066,7 @@ pub fn calc_position_equity(
     calc_value_i64(mark_price, amount, base_decimals, price_decimals)?
         .checked_add(v_quote_balance)
         .and_then(|v| v.checked_add(margin))
-        .ok_or_else(|| perp_err("math: position equity overflow"))
+        .ok_or_else(|| perp_overflow("math: position equity"))
 }
 
 /// Proportionally scale `initial_margin` down by the unfilled portion.
@@ -1080,9 +1082,9 @@ pub fn calc_remaining_margin(
     let remaining = (total_quantity - incoming_quantity) as i128;
     let scaled = remaining
         .checked_mul(initial_margin as i128)
-        .ok_or_else(|| perp_err("math: remaining margin overflow"))?
+        .ok_or_else(|| perp_overflow("math: remaining margin"))?
         / total_quantity as i128;
-    i64::try_from(scaled).map_err(|_| perp_err("math: remaining margin exceeds i64"))
+    i64::try_from(scaled).map_err(|_| perp_overflow("math: remaining margin"))
 }
 
 /// Entry price derived from position state. Returns 0 if `amount == 0`.
@@ -1099,12 +1101,12 @@ pub fn calc_entry_price(
     let numerator = (-(v_quote_balance as i128))
         .checked_mul(pow10_i128(price_decimals)?)
         .and_then(|v| v.checked_mul(pow10_i128(base_decimals).ok()?))
-        .ok_or_else(|| perp_err("math: entry price numerator overflow"))?;
+        .ok_or_else(|| perp_overflow("math: entry price numerator"))?;
     let denominator = (amount as i128)
         .checked_mul(pow10_i128(QUOTE_DECIMALS)?)
-        .ok_or_else(|| perp_err("math: entry price denominator overflow"))?;
+        .ok_or_else(|| perp_overflow("math: entry price denominator"))?;
     let price = numerator / denominator;
-    u64::try_from(price).map_err(|_| perp_err("math: entry price exceeds u64"))
+    u64::try_from(price).map_err(|_| perp_overflow("math: entry price"))
 }
 
 /// Bankruptcy price: the price at which the position's equity is exactly zero
@@ -1191,10 +1193,10 @@ pub fn calc_bankruptcy_price(
     let numerator = (-(v_quote_balance as i128 + margin as i128))
         .checked_mul(pow10_i128(price_decimals)?)
         .and_then(|v| v.checked_mul(pow10_i128(base_decimals).ok()?))
-        .ok_or_else(|| perp_err("math: bankruptcy price numerator overflow"))?;
+        .ok_or_else(|| perp_overflow("math: bankruptcy price numerator"))?;
     let denominator = (amount as i128)
         .checked_mul(pow10_i128(QUOTE_DECIMALS)?)
-        .ok_or_else(|| perp_err("math: bankruptcy price denominator overflow"))?;
+        .ok_or_else(|| perp_overflow("math: bankruptcy price denominator"))?;
     // Integer division truncates toward zero. For a long (num>0, den>0) that floors,
     // so round UP to keep equity(P_b) >= 0; a short (num<0, den<0) yields a floored
     // positive, which is already the DOWN rounding we want.
@@ -1216,7 +1218,7 @@ pub fn calc_bankruptcy_price(
         let p = match u64::try_from(price) {
             Ok(p) => p,
             Err(_) if long_saturates => return Ok(u64::MAX),
-            Err(_) => return Err(perp_err("math: bankruptcy price exceeds u64")),
+            Err(_) => return Err(perp_overflow("math: bankruptcy price")),
         };
         let notional = match calc_value_i64(p, amount, base_decimals, price_decimals) {
             Ok(v) => v,
@@ -1226,13 +1228,13 @@ pub fn calc_bankruptcy_price(
         let eq = notional
             .checked_add(v_quote_balance)
             .and_then(|v| v.checked_add(margin))
-            .ok_or_else(|| perp_err("math: bankruptcy equity overflow"))?;
+            .ok_or_else(|| perp_overflow("math: bankruptcy equity"))?;
         if eq >= 0 {
             return Ok(p);
         }
         price += if amount > 0 { 1 } else { -1 };
     }
-    u64::try_from(price).map_err(|_| perp_err("math: bankruptcy price exceeds u64"))
+    u64::try_from(price).map_err(|_| perp_overflow("math: bankruptcy price"))
 }
 
 /// Upper end of the mark-price domain [`calc_liquidation_price`] searches: the largest `P` at
@@ -1604,10 +1606,10 @@ pub fn calc_funding_payment(
 ) -> Result<i64, PerpError> {
     let numerator = (amount as i128)
         .checked_mul(index_delta)
-        .ok_or_else(|| perp_err("math: funding payment numerator overflow"))?;
+        .ok_or_else(|| perp_overflow("math: funding payment numerator"))?;
     let denominator = pow10_i128(price_decimals)?
         .checked_mul(pow10_i128(base_decimals)?)
-        .ok_or_else(|| perp_err("math: funding payment denominator overflow"))?;
+        .ok_or_else(|| perp_overflow("math: funding payment denominator"))?;
     // `floor(−numerator / denominator)`. `div_euclid` is the floor ONLY for a positive divisor —
     // a negative one would round the other way without failing (`checked_div_euclid` refuses only
     // a zero divisor and `MIN / −1`) — so the sign is checked explicitly. The denominator is a
@@ -1620,9 +1622,9 @@ pub fn calc_funding_payment(
     }
     let payment = numerator
         .checked_neg()
-        .ok_or_else(|| perp_err("math: funding payment numerator overflow"))?
+        .ok_or_else(|| perp_overflow("math: funding payment numerator"))?
         .div_euclid(denominator);
-    i64::try_from(payment).map_err(|_| perp_err("math: funding payment exceeds i64"))
+    i64::try_from(payment).map_err(|_| perp_overflow("math: funding payment"))
 }
 
 // `calc_funding_payment` cancels `10^QUOTE_DECIMALS` (numerator) against `FUNDING_RATE_ONE`
@@ -1660,11 +1662,11 @@ pub fn sum_side_totals(
     for e in entries {
         qty = qty
             .checked_add(e.amount)
-            .ok_or_else(|| perp_err("math: side total qty overflow"))?;
+            .ok_or_else(|| perp_overflow("math: side total qty"))?;
         let v = e.margin_notional(base_decimals, price_decimals)?;
         notional = notional
             .checked_add(v)
-            .ok_or_else(|| perp_err("math: side total notional overflow"))?;
+            .ok_or_else(|| perp_overflow("math: side total notional"))?;
     }
     Ok((qty, notional))
 }
@@ -1842,7 +1844,8 @@ mod bankruptcy_price_tests {
         assert_eq!(calc_bankruptcy_price(1, -18_446_745, 0, 18, 0).unwrap(), u64::MAX);
 
         let short = calc_bankruptcy_price(-1, i64::MAX, 0, 18, 0).unwrap_err();
-        assert!(short.to_string().contains("math: bankruptcy price exceeds u64"), "{short}");
+        assert!(short.is_overflow(), "{short}");
+        assert_eq!(short.to_string(), "arithmetic overflow (math: bankruptcy price)");
         let past = calc_bankruptcy_price(i64::MAX, -i64::MAX, -92_233_720_368_547_765, 10, 9);
         assert!(past.is_err(), "{past:?}");
     }
@@ -2132,28 +2135,30 @@ mod funding_payment_tests {
     fn the_i64_edge_is_judged_on_the_rounded_payment() {
         const TWO_64: i128 = 1 << 64;
         assert_eq!(calc_funding_payment(5, TWO_64, 0, 1).unwrap(), i64::MIN);
+        const PAST_I64: &str = "arithmetic overflow (math: funding payment)";
         let err = calc_funding_payment(5, TWO_64 + 1, 0, 1).unwrap_err();
-        assert!(err.to_string().contains("math: funding payment exceeds i64"), "{err}");
+        assert!(err.is_overflow() && err.to_string() == PAST_I64, "{err}");
         assert!(!err.to_string().contains("[INVARIANT]"), "a user-range fault, not a bug: {err}");
         assert_eq!(calc_funding_payment(-5, TWO_64 - 1, 0, 1).unwrap(), i64::MAX);
         let err = calc_funding_payment(-5, TWO_64 + 1, 0, 1).unwrap_err();
-        assert!(err.to_string().contains("math: funding payment exceeds i64"), "{err}");
+        assert!(err.is_overflow() && err.to_string() == PAST_I64, "{err}");
     }
 
-    /// The overflow refusals keep their strings and stay `perp_err`.
+    /// The overflow refusals name their site (`perp_overflow`, T2) and stay clean rejects.
     #[test]
     fn overflow_is_still_a_perp_err() {
         let err = calc_funding_payment(i64::MAX, i128::MAX, 0, 0).unwrap_err();
-        assert!(err.to_string().contains("math: funding payment numerator overflow"), "{err}");
+        assert_eq!(err, perp_overflow("math: funding payment numerator"));
         let err = calc_funding_payment(i64::MIN, i128::MAX, 0, 0).unwrap_err();
-        assert!(err.to_string().contains("math: funding payment numerator overflow"), "{err}");
+        assert_eq!(err, perp_overflow("math: funding payment numerator"));
         let err = calc_funding_payment(1, 1, 20, 20).unwrap_err();
-        assert!(err.to_string().contains("math: funding payment denominator overflow"), "{err}");
+        assert_eq!(err, perp_overflow("math: funding payment denominator"));
         for err in [
             calc_funding_payment(i64::MAX, i128::MAX, 0, 0).unwrap_err(),
             calc_funding_payment(1, 1, 20, 20).unwrap_err(),
             calc_funding_payment(5, (1 << 64) + 1, 0, 1).unwrap_err(),
         ] {
+            assert!(err.is_overflow(), "{err}");
             assert!(!err.to_string().contains("[INVARIANT]"), "{err}");
         }
     }
@@ -2170,13 +2175,13 @@ mod funding_payment_tests {
     ///   the denominator's when both apply, the denominator being checked first.
     #[test]
     fn the_overflow_refusals_in_order() {
-        let says = |r: Result<i64, PerpError>, what: &str| {
+        let says = |r: Result<i64, PerpError>, site: &str| {
             let err = r.unwrap_err();
-            assert!(err.to_string().contains(what), "{what}: {err}");
-            assert!(!err.to_string().contains("[INVARIANT]"), "{err}");
+            assert!(err.is_overflow(), "{site}: {err}");
+            assert_eq!(err, perp_overflow(site), "{site}");
         };
-        const NUM: &str = "math: funding payment numerator overflow";
-        const DEN: &str = "math: funding payment denominator overflow";
+        const NUM: &str = "math: funding payment numerator";
+        const DEN: &str = "math: funding payment denominator";
         // The product, before the fields and the denominator.
         says(calc_funding_payment(i64::MAX, i128::MAX, 0, 39), NUM);
         says(calc_funding_payment(1 << 62, 1 << 66, 0, 39), NUM);
@@ -2186,13 +2191,13 @@ mod funding_payment_tests {
         // The fields: 38 fits, 39 does not.
         assert_eq!(calc_funding_payment(1, 1, 0, 38).unwrap(), -1);
         assert_eq!(calc_funding_payment(1, 1, 38, 0).unwrap(), -1);
-        says(calc_funding_payment(1, 1, 0, 39), "math: decimal exponent overflow");
+        says(calc_funding_payment(1, 1, 0, 39), "math: decimal exponent");
         // The negation of `i128::MIN`: after the denominator, as the numerator's.
         says(calc_funding_payment(2, -(1 << 126), 20, 20), DEN);
         says(calc_funding_payment(2, -(1 << 126), 3, 2), NUM);
         says(calc_funding_payment(-2, 1 << 126, 3, 2), NUM);
         // One unit inside it, the payment's own refusal: `2^127 − 2` over `10^5` is past `i64`.
-        says(calc_funding_payment(2, -(1 << 126) + 1, 3, 2), "math: funding payment exceeds i64");
+        says(calc_funding_payment(2, -(1 << 126) + 1, 3, 2), "math: funding payment");
     }
 
     /// Deterministic xorshift (no rng dependency in this crate).
@@ -2273,7 +2278,7 @@ mod funding_payment_tests {
                 Err(_) => {
                     refused += 1;
                     let e = got.expect_err("a floor past i64 must be refused");
-                    assert!(e.to_string().contains("math: funding payment exceeds i64"), "{e}");
+                    assert_eq!(e, perp_overflow("math: funding payment"));
                 }
             }
         }
@@ -2401,8 +2406,10 @@ mod funding_payment_tests {
                                 let past_i64 = wide_floor(a, d, sum)
                                     .is_none_or(|w| i64::try_from(w).is_err());
                                 assert!(
-                                    (e.contains("numerator overflow") && overflowed)
-                                        || (e.contains("exceeds i64") && past_i64),
+                                    (e == "arithmetic overflow (math: funding payment numerator)"
+                                        && overflowed)
+                                        || (e == "arithmetic overflow (math: funding payment)"
+                                            && past_i64),
                                     "({a}, {d}, {bd}, {pd}): {e}"
                                 );
                                 refused_past_i64 += 1;
@@ -2437,8 +2444,9 @@ mod decimals_sum_bound_tests {
         v
     }
 
-    fn says<T: core::fmt::Debug>(r: &Result<T, PerpError>, what: &str) -> bool {
-        matches!(r, Err(e) if e.to_string().contains(what))
+    /// `r` is exactly the arithmetic-overflow reject of `site` (`perp_overflow`, T2).
+    fn says<T: core::fmt::Debug>(r: &Result<T, PerpError>, site: &str) -> bool {
+        matches!(r, Err(e) if e.is_overflow() && *e == perp_overflow(site))
     }
 
     /// The largest `|amount|` the Q7 bound admits at `price` on a market of decimals sum
@@ -2462,7 +2470,7 @@ mod decimals_sum_bound_tests {
     #[test]
     fn the_bound_is_the_bankruptcy_price_numerators_i128_edge() {
         assert_eq!(MAX_MARKET_DECIMALS_SUM, 18);
-        const OVERFLOW: &str = "math: bankruptcy price numerator overflow";
+        const OVERFLOW: &str = "math: bankruptcy price numerator";
         let widest = [
             (1, i64::MIN, i64::MIN),
             (i64::MAX, i64::MIN, i64::MIN),
@@ -2561,7 +2569,7 @@ mod decimals_sum_bound_tests {
                             Err(e) => {
                                 let past = exact.is_none_or(|x| x > u64::MAX as u128);
                                 assert!(past, "{at}: {e}");
-                                let numerator = e.to_string().contains("value numerator overflow");
+                                let numerator = e == perp_overflow("math: value numerator");
                                 value_overflows += numerator as u32;
                             }
                         }
@@ -2571,14 +2579,14 @@ mod decimals_sum_bound_tests {
                             Err(e) => {
                                 let edge = if q < 0 { 1u128 << 63 } else { i64::MAX as u128 };
                                 assert!(exact.is_none_or(|x| x > edge), "{at}: {e}");
-                                let numerator = e.to_string().contains("numerator overflow");
+                                let numerator = e == perp_overflow("math: signed value numerator");
                                 signed_overflows += numerator as u32;
                             }
                         }
                         // calc_entry_price: `−vQuote · 10^sum`, at the widest `vQuote` of each sign
                         for vq in [i64::MIN, i64::MAX] {
                             let r = calc_entry_price(q, vq, bd, pd);
-                            let numerator = says(&r, "entry price numerator overflow");
+                            let numerator = says(&r, "math: entry price numerator");
                             assert!(!numerator, "{at} {vq}: {r:?}");
                         }
                     }
@@ -2594,14 +2602,14 @@ mod decimals_sum_bound_tests {
         // 5·10^4 units at $10^8: worth 5·10^18 µUSDC (fits u64 and i64), numerator 5·10^38.
         let (p, q) = (1_000_000_000_000_000_000u64, 500_000_000_000_000u64);
         assert_eq!(exact_value(p, q, 20), Some(5_000_000_000_000_000_000));
-        const SIGNED: &str = "math: signed value numerator overflow";
-        assert!(says(&calc_value(p, q, bd, pd), "math: value numerator overflow"));
+        const SIGNED: &str = "math: signed value numerator";
+        assert!(says(&calc_value(p, q, bd, pd), "math: value numerator"));
         assert!(says(&calc_value_i64(p, q as i64, bd, pd), SIGNED));
         assert!(says(&calc_value_i64(p, -(q as i64), bd, pd), SIGNED));
         // A long of ≈ 922,337 units bought for `i64::MAX` µUSDC, at $10^7 a unit (raw 10^17):
         // numerator 9.2·10^38. One decimal less, at 19, it fits.
         let r = calc_entry_price(9_223_372_036_854_775, -i64::MAX, bd, pd);
-        assert!(says(&r, "math: entry price numerator overflow"), "{r:?}");
+        assert!(says(&r, "math: entry price numerator"), "{r:?}");
         assert!(calc_entry_price(9_223_372_036_854_775, -i64::MAX, 9, 10).is_ok());
     }
 }

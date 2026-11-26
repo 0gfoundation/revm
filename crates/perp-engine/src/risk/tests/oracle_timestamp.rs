@@ -220,7 +220,7 @@ const HUGE_FUNDING_INTERVAL: u64 = u64::MAX - u64::MAX % 15;
 /// into a panic in a debug build.
 #[test]
 fn a_push_whose_funding_step_fails_is_refused_with_nothing_written() {
-    const OVERFLOW: &str = "index price update: next funding timestamp overflow";
+    const OVERFLOW: &str = "arithmetic overflow (index price update: next funding timestamp)";
     let set_funding_interval = |ctx: &mut TestCtx, fi: u64| {
         let mut market = storage::load_market(ctx, MARKET_ID).unwrap().unwrap();
         market.funding_interval = fi;

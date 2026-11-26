@@ -91,7 +91,7 @@ use crate::host::PerpHost;
 use primitives::{Address, Bytes, Log};
 
 use crate::{
-        errors::{perp_err, perp_invariant_err},
+        errors::{perp_err, perp_invariant_err, perp_overflow},
     interface::IPerpDex::{
         self, drainDeferredWorkCall, getAveragePremiumIndexCall, getAveragePremiumIndexReturn,
         getFundingStateCall, getFundingStateReturn,
@@ -191,7 +191,7 @@ pub(crate) fn pending_funding_of(
     }
     let delta = index
         .checked_sub(last_funding_index)
-        .ok_or_else(|| perp_err("funding: index delta overflow"))?;
+        .ok_or_else(|| perp_overflow("funding: index delta"))?;
     calc_funding_payment(amount, delta, market.base_decimals, market.price_decimals)
 }
 
@@ -305,7 +305,7 @@ fn funding_settle_arithmetic(
     } else {
         let margin_after = margin
             .checked_add(payment)
-            .ok_or_else(|| perp_err("funding: position margin overflow"))?;
+            .ok_or_else(|| perp_overflow("funding: position margin"))?;
         Ok((margin_after, cross_wallet))
     }
 }

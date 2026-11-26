@@ -1936,12 +1936,11 @@ fn a_funding_payment_past_i64_is_faulted_write_free() {
     save_position(&mut ctx, QTY, -ENTRY_VALUE);
     let market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
     let pos = position(&mut ctx, ALICE);
-    assert_eq!(
+    let err =
         crate::risk::funding::pending_funding_payment(100_000_000_000_000_000_000, &pos, &market)
-            .unwrap_err()
-            .to_string(),
-        "math: funding payment exceeds i64"
-    );
+            .unwrap_err();
+    assert!(err.is_overflow(), "{err}");
+    assert_eq!(err.to_string(), "arithmetic overflow (math: funding payment)");
     let _ = JournalTr::take_logs(ctx.journal_mut());
 
     let before = alice_untouched_snapshot(&mut ctx);

@@ -228,7 +228,7 @@ pub fn run_batch_place_orders<H: PerpHost>(
         |ctx, k| {
             let nonce = base_nonce
                 .checked_add(ids_consumed)
-                .ok_or_else(|| perp_err("placeOrder: order nonce overflow"))?;
+                .ok_or_else(|| perp_overflow("placeOrder: order nonce"))?;
             let order_id = derive_order_id(caller, nonce);
             let tag = place_batch_item(ctx, caller, order_id, &orders[k], &mut touch_left)?;
             // Reached only on acceptance — a reject returned above and consumed no id.
@@ -412,7 +412,7 @@ pub(super) fn commit_batch_order_nonce<H: PerpHost>(
     // derivation in the loop uses, same message.
     let next = base_nonce
         .checked_add(accepted)
-        .ok_or_else(|| perp_err("placeOrder: order nonce overflow"))?;
+        .ok_or_else(|| perp_overflow("placeOrder: order nonce"))?;
     commit_order_nonce(context, account, next)
 }
 
