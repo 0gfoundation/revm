@@ -30,6 +30,11 @@ pub(crate) mod tx_frame;
 #[cfg(test)]
 mod undo_backstop;
 
+/// T2 RS11: a rest that overtakes reduce-only orders is refused pre-write when its transient
+/// pre-eviction aggregate sum overflows (a clean revert; a per-item reject in a batch).
+#[cfg(test)]
+mod rest_transient_sum;
+
 /// Every `PerpError::Fatal` producer is allowlisted (T4 P0): a new one is a new way to fail the
 /// block, so it is a reviewed decision.
 #[cfg(test)]

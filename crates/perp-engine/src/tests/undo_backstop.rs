@@ -329,7 +329,7 @@ impl PerpHost for Faulty {
 
 /// Everything a failed call must leave untouched.
 #[derive(Debug, PartialEq)]
-struct Print {
+pub(super) struct Print {
     /// The block's net perp delta so far (both tiers), sorted.
     delta: Vec<(B256, Vec<u8>)>,
     balances: Vec<((Address, Address), U256)>,
@@ -337,7 +337,7 @@ struct Print {
     attached: bool,
 }
 
-fn print(h: &InMemoryHost) -> Print {
+pub(super) fn print(h: &InMemoryHost) -> Print {
     let mut delta: Vec<_> = h.clone().end_block().into_iter().map(|(k, e)| (k, e.bytes)).collect();
     delta.sort();
     let mut balances: Vec<_> = h.balances.iter().map(|(k, v)| (*k, *v)).collect();
@@ -377,7 +377,7 @@ pub(super) fn assert_batch_absorbed(what: &str, out: &PerpOutput, reference: &Pe
 }
 
 /// One un-armed call as its own transaction: the output and the call's logs.
-fn tx(h: &mut InMemoryHost, caller: Address, input: &[u8]) -> (PerpOutput, Vec<Log>) {
+pub(super) fn tx(h: &mut InMemoryHost, caller: Address, input: &[u8]) -> (PerpOutput, Vec<Log>) {
     let n = h.logs.len();
     let out = run_perp_dex_call(input, GAS, caller, U256::ZERO, false, h)
         .unwrap_or_else(|e| panic!("hard failure: {e:?}"));

@@ -53,6 +53,12 @@ pub(super) fn debug_assert_totals(
 /// construction — PHASE 1 performed the identical `checked_add` on the identical values (the
 /// `debug_assert_eq!` against the basis is what holds "identical" to account), so an overflow here
 /// means the basis diverged from the flushed state, which is a BUG and not a user's arithmetic.
+///
+/// "Identical values" includes the eviction case (T2, RS11): the stored aggregates are
+/// `pos_basis`'s, which still hold the reduce-only orders the overtake pass evicts only after this
+/// add, and PHASE 1 checks that transient pre-eviction sum as well as the post-eviction one it
+/// measures the gate on. Before T2 it checked only the latter, so a rest overtaking reduce-only
+/// orders worth nearly `u64::MAX` reached this `Err` after the match's flush.
 #[inline]
 fn add_decided_aggregate(current: u64, addend: u64, field: &str) -> Result<u64, PerpError> {
     current.checked_add(addend).ok_or_else(|| {
@@ -521,6 +527,28 @@ pub(super) fn rest_in_book<H: PerpHost>(
         *notional_field = notional_field
             .checked_add(entry_notional)
             .ok_or_else(|| perp_overflow(format_args!("placeOrder: total {label} notional")))?;
+    }
+    // T2 (RS11): PHASE 2 adds `qty` / `entry_notional` onto the STORED aggregates. Those are
+    // `pos_basis`'s: they still hold the reduce-only orders the eviction pass removes only
+    // afterwards (the pass at the end of PHASE 2). So that TRANSIENT sum must fit too, or PHASE 2's
+    // `add_decided_aggregate` fails behind the write barrier. When nothing is evicted,
+    // `pre == pos_basis` and the check above already is this one.
+    //
+    // Intended refusal (H12): an order whose post-eviction state fits but whose transient sum does
+    // not is refused here, pre-write — a clean revert for a user order, a per-item `Rejected` (253)
+    // in a batch. It needs a side holding reduce-only orders worth nearly `u64::MAX` of notional (or
+    // quantity) at once.
+    if pos_pre.is_some() {
+        let (q0, n0, label) = match side {
+            Side::Buy => (pos_basis.total_buy_qty, pos_basis.total_buy_notional, "buy"),
+            Side::Sell => (pos_basis.total_sell_qty, pos_basis.total_sell_notional, "sell"),
+        };
+        if q0.checked_add(qty).is_none() {
+            return Err(perp_overflow(format_args!("placeOrder: total {label} qty")));
+        }
+        if n0.checked_add(entry_notional).is_none() {
+            return Err(perp_overflow(format_args!("placeOrder: total {label} notional")));
+        }
     }
     // ── A CROSS order's Open Loss (Binance F8: `Cost = IM + Open Loss`) ──
     //
