@@ -1477,11 +1477,26 @@ pub fn calc_liquidation_price(
 /// Compute the funding rate using Binance's formula:
 ///   F = P + clamp(interest_rate − P, CLAMP_LOWER_BOUND, CLAMP_UPPER_BOUND)
 ///   F_final = clamp(F, MIN_FUNDING_RATE, MAX_FUNDING_RATE)
+///
+/// TOTAL for every input (T2 D4-a; it used to be bare `i64` arithmetic, which wrapped silently in a
+/// release build — `interestRate = i64::MIN` at `P = 1` gave `+501` instead of `−499` — and
+/// panicked in a debug one). The arithmetic is `i128` with saturating ops, and the outcome is exact:
+/// - a saturated `I − P` is more than `2^126` away from the ±500 band, on the same side as the exact
+///   difference, so the inner clamp gives the same value;
+/// - `P + c` with `|c| ≤ 500` saturates only within 500 of `i128`'s range, where the exact sum is far
+///   outside ±7_500 on the same side, so the outer clamp gives the same value;
+/// - the narrowing is exact: after the outer clamp `|F| ≤ 7_500`.
 #[inline]
-pub fn calc_funding_rate(average_premium_index: i64, interest_rate: i64) -> i64 {
-    let clamped =
-        (interest_rate - average_premium_index).clamp(CLAMP_LOWER_BOUND, CLAMP_UPPER_BOUND);
-    (average_premium_index + clamped).clamp(MIN_FUNDING_RATE, MAX_FUNDING_RATE)
+pub fn calc_funding_rate(average_premium_index: i128, interest_rate: i64) -> i64 {
+    let p = average_premium_index;
+    let c = i128::from(interest_rate)
+        .saturating_sub(p)
+        .clamp(i128::from(CLAMP_LOWER_BOUND), i128::from(CLAMP_UPPER_BOUND));
+    let f = p
+        .saturating_add(c)
+        .clamp(i128::from(MIN_FUNDING_RATE), i128::from(MAX_FUNDING_RATE));
+    // Exact: `f` is in [MIN_FUNDING_RATE, MAX_FUNDING_RATE] = [−7_500, 7_500].
+    f as i64
 }
 
 /// The first funding boundary strictly after `now` on the grid `next + k · interval` (`k ≥ 0`):
@@ -2630,7 +2645,7 @@ mod funding_rate_tests {
     #[test]
     fn the_funding_rate_matches_the_hand_computed_table() {
         // (avg premium P, interest I, F)
-        let table: &[(i64, i64, i64)] = &[
+        let table: &[(i128, i64, i64)] = &[
             (0, 0, 0),
             (0, 100, 100),          // no premium: F = I
             (300, 0, 0),            // |I − P| = 300 ≤ 500: F = P + (I − P) = I
@@ -2651,6 +2666,47 @@ mod funding_rate_tests {
         ];
         for &(p, i, f) in table {
             assert_eq!(calc_funding_rate(p, i), f, "calc_funding_rate(P = {p}, I = {i})");
+        }
+    }
+
+    /// T2 D4-a: the rate is TOTAL — no input wraps (release) or panics (debug) — and still exact.
+    /// The first row is probe K: `interestRate = i64::MIN` at `P = 1` used to wrap `I − P` in a
+    /// release build to `i64::MAX`, clamped to `+500`, for a rate of `+501` instead of `−499`; a
+    /// debug build panicked. The rest are the extremes of both operands, each far outside the bands
+    /// on a known side.
+    #[test]
+    fn the_funding_rate_cannot_wrap() {
+        let table: &[(i128, i64, i64)] = &[
+            (1, i64::MIN, -499),                     // probe K: I − P → −500, F = 1 − 500
+            (i128::from(i64::MAX), 500, 7_500),      // I − P → −500, F = i64::MAX − 500 → cap
+            (i128::from(i64::MAX), -500, 7_500),     // the same with a negative I
+            (i128::from(i64::MIN), 500, -7_500),     // I − P → +500, F = i64::MIN + 500 → floor
+            (1 << 70, 0, 7_500),                     // a premium past i64 (TP-pi's cap)
+            (-1_000_000, 500, -7_500),               // the lowest reachable premium sample
+            (i128::MAX, i64::MIN, 7_500),            // I − P saturates at i128::MIN → −500
+            (i128::MIN, i64::MAX, -7_500),           // I − P saturates at i128::MAX → +500
+            (i128::MAX, i64::MAX, 7_500),            // P + c saturates at i128::MAX
+            (i128::MIN, i64::MIN, -7_500),           // P + c saturates at i128::MIN
+            (0, i64::MAX, 500),                      // |I| past the band at P = 0: F = ±500
+            (0, i64::MIN, -500),
+        ];
+        for &(p, i, f) in table {
+            assert_eq!(calc_funding_rate(p, i), f, "calc_funding_rate(P = {p}, I = {i})");
+        }
+        // Wherever the old `i64` form did not overflow, the result is bit-identical.
+        let old = |p: i64, i: i64| -> Option<i64> {
+            let d = i.checked_sub(p)?.clamp(CLAMP_LOWER_BOUND, CLAMP_UPPER_BOUND);
+            Some(p.checked_add(d)?.clamp(MIN_FUNDING_RATE, MAX_FUNDING_RATE))
+        };
+        let edges = [i64::MIN, i64::MIN + 1, -8_001, -7_500, -501, -500, -1, 0, 1, 500, 501, 7_500];
+        let edges: Vec<i64> =
+            edges.iter().flat_map(|&e| [e, e.checked_neg().unwrap_or(i64::MAX)]).collect();
+        for &p in &edges {
+            for &i in &edges {
+                if let Some(want) = old(p, i) {
+                    assert_eq!(calc_funding_rate(i128::from(p), i), want, "P = {p}, I = {i}");
+                }
+            }
         }
     }
 }

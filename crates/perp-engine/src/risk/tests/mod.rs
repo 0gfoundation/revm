@@ -1443,7 +1443,7 @@ fn mark_price_event_carries_the_predicted_rate_not_the_settled_one() {
     let avg = getAveragePremiumIndexCall::abi_decode_returns(&avg).unwrap();
     assert_eq!(
         mid.fundingRate,
-        crate::math::calc_funding_rate(avg.avgPremiumIndex, 100),
+        crate::math::calc_funding_rate(i128::from(avg.avgPremiumIndex), 100),
         "the event's rate must be reproducible from the published average premium index"
     );
 

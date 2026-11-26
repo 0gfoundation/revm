@@ -334,7 +334,7 @@ fn apply_index_price_update<H: PerpHost>(
                 .saturating_sub(market.price_update_interval);
             acc.fill_slots_until(epoch_last_slot_ts, market.price_update_interval, None)?;
             let avg_pi = acc.average()?;
-            let rate = calc_funding_rate(avg_pi, market.interest_rate);
+            let rate = calc_funding_rate(i128::from(avg_pi), market.interest_rate);
             let sample_count = acc.sample_count;
 
             funding.last_funding_rate = rate;
@@ -374,7 +374,7 @@ fn apply_index_price_update<H: PerpHost>(
         // Recomputed on EVERY push, from the accumulator as it now stands — after this sample was
         // folded in (`fill_slots_until`), or after the boundary reset re-seeded it with this sample.
         // One i128 division; no new storage, and `market.interest_rate` is already loaded.
-        predicted_rate = calc_funding_rate(acc.average()?, market.interest_rate);
+        predicted_rate = calc_funding_rate(i128::from(acc.average()?), market.interest_rate);
 
         funding_writes = Some((save_funding, acc));
     }
