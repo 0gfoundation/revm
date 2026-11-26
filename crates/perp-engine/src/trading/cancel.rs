@@ -409,3 +409,73 @@ pub(super) fn stored_side_list_with_reduce_only<H: PerpHost>(
     };
     Ok(list.iter().any(|e| e.reduce_only).then(|| (*list).clone()))
 }
+
+#[cfg(test)]
+mod cancel_invariant_tests {
+    use super::release_open_order_margin_core;
+    use crate::types::{MarginTiers, Market, OrderEntry, PerpPosition, Side};
+    use crate::PerpError;
+    use std::collections::VecDeque;
+
+    /// **T2 (decision 3, spec item 6, H8): the cancel path has no arithmetic refusal.** A resting
+    /// entry's `margin_notional` is one summand of its side's `u64` aggregate, so it cannot fail on
+    /// a consistent list; a planted entry whose frozen basis cannot be valued (`assuming_price`
+    /// `u64::MAX` on `1e9`) is a CORRUPT list, and the in-match cancel (a refused maker's, a
+    /// liquidation book leg's, the taker's cover simulation) fails as an `[INVARIANT]` — batch
+    /// reason 254, never the item's own 253 overflow that T4's Reject arms would treat as a
+    /// refusal. The aggregates are not touched.
+    #[test]
+    fn a_corrupt_entry_on_the_in_match_cancel_is_an_invariant() {
+        let market = Market {
+            market_id: 1,
+            base_decimals: 0,
+            price_decimals: 0,
+            tick_size: 1,
+            step_size: 1,
+            min_quantity: 1,
+            max_quantity: u64::MAX,
+            max_price: 1_000_000,
+            price_update_interval: 15,
+            active: true,
+            funding_interval: 0,
+            interest_rate: 0,
+            liquidation_fee_rate_bps: 0,
+            price_band_bps: 0,
+            mark_price: 1,
+            tiers: MarginTiers::default(),
+            basis_mode: 0,
+            deferred_work: 0,
+            cumulative_funding_index: 0,
+        };
+        let id = [7u8; 32];
+        let entry = OrderEntry {
+            order_id: id,
+            price: 1,
+            amount: 1_000_000_000,
+            maker_fee_ppm: 0,
+            assuming_price: u64::MAX,
+            reduce_only: false,
+            stp: Default::default(),
+        };
+        let mut pos = PerpPosition {
+            total_buy_qty: 1_000_000_000,
+            total_buy_notional: u64::MAX,
+            ..PerpPosition::default()
+        };
+        let before = pos.clone();
+        let mut buys = VecDeque::from([entry]);
+        let mut sells = VecDeque::new();
+        let err = release_open_order_margin_core(
+            &mut pos, &mut buys, &mut sells, Side::Buy, &id, 1, &market,
+        )
+        .unwrap_err();
+        let PerpError::Reject(msg) = &err else { panic!("{err:?}") };
+        assert_eq!(
+            msg,
+            "[INVARIANT] cancel: a resting entry's margin notional does not fit u64 (its side \
+             aggregate holds it)"
+        );
+        assert!(!err.is_overflow());
+        assert_eq!(pos, before, "the aggregates are not touched");
+    }
+}

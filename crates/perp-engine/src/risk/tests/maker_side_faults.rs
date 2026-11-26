@@ -219,3 +219,57 @@ fn the_flush_resync_of_a_corrupt_list_is_an_invariant() {
     assert!(msg.starts_with("[INVARIANT] match flush: side aggregate resync for "), "{msg}");
     assert!(!err.is_overflow(), "{msg}");
 }
+
+/// **T2 (decision 3, H8): a cancel of a CORRUPT resting entry is an `[INVARIANT]`, on the user's
+/// cancel and in-match.** The vehicle: MAKER (long 5) rests a buy of 10, its entry then planted
+/// with a frozen basis that cannot be valued (`assuming_price` `u64::MAX` on `1e9`) — a corrupt
+/// list (the side aggregate, which holds every entry's term, could not have taken it).
+///
+/// * `cancelOrder`: the entry's term is the one the cancel subtracts, so it fails as an
+///   `[INVARIANT]` — never "arithmetic overflow (math: value)", the item's own refusal.
+/// * A taker reaching the order while MAKER is QUARANTINED (T4 A1: a non-reduce-only maker fill is
+///   refused): the walk refuses the fill and cancels the order in-match, and that release fails the
+///   whole match as the same `[INVARIANT]` — nothing of it is flushed — instead of an overflow
+///   reject the taker would take as its own.
+#[test]
+fn a_cancel_of_a_corrupt_entry_is_an_invariant() {
+    const CANCEL: &str = "[INVARIANT] cancel: a resting entry's margin notional does not fit u64 \
+                          (its side aggregate holds it)";
+    for in_match in [false, true] {
+        let mut ctx = make_ctx();
+        market(&mut ctx, 0, 1_000_000_000, S4_PRICE);
+        // MAKER: an ISOLATED long of 5 @ $1M (so the position can be quarantined), well margined.
+        let vq = -(calc_value(S4_PRICE, 5, 0, 0).unwrap() as i64);
+        seed_position_account(&mut ctx, MAKER, 5, vq, -vq, 3, 1_000_000_000_000_000);
+        seed_position_account(&mut ctx, ALICE, 0, 0, 0, 3, 1_000_000_000_000_000);
+        let out = place(&mut ctx, MAKER, Side::Buy, S4_PRICE, 10, TimeInForce::Gtc).unwrap();
+        let id = placeOrderCall::abi_decode_returns(&out).unwrap().0;
+        let mut list = storage::load_buy_orders(&mut ctx, MAKER, MARKET_ID).unwrap();
+        list[0].assuming_price = u64::MAX;
+        list[0].amount = 1_000_000_000;
+        storage::save_buy_orders(&mut ctx, MAKER, MARKET_ID, &list).unwrap();
+        let err = if in_match {
+            storage::quarantine_position(&mut ctx, MAKER, MARKET_ID).unwrap();
+            let _ = JournalTr::take_logs(ctx.journal_mut());
+            let w0 = ctx.perp_write_count();
+            let err =
+                place(&mut ctx, ALICE, Side::Sell, S4_PRICE, 10, TimeInForce::Ioc).unwrap_err();
+            assert_eq!(ctx.perp_write_count(), w0, "nothing of the match was flushed");
+            err
+        } else {
+            let cancel = crate::interface::IPerpDex::cancelOrderCall {
+                orderId: id.into(),
+                marketId: MARKET_ID,
+            };
+            crate::trading::run_cancel_order(
+                &cancel.abi_encode(),
+                MAKER,
+                &mut ctx,
+            )
+            .unwrap_err()
+        };
+        let PerpError::Reject(msg) = &err else { panic!("{err:?}") };
+        assert_eq!(msg, CANCEL, "in_match {in_match}");
+        assert!(!err.is_overflow(), "in_match {in_match}");
+    }
+}
