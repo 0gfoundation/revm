@@ -1355,8 +1355,9 @@ fn c9_k9_cancels_a_maker_open_on_a_debt_laden_position() {
 /// exactly at the floor or at `i64::MAX` lands. In the liquidation's mode the same landings are
 /// FLOORED / CAPPED, the excess carried out exactly (to the fund, to the wallet), and identical to
 /// `Refuse` wherever that lands. A CROSSED settle has no silo. `funding_settlement_fits` is false
-/// exactly where the landing refuses, and an owner's own `addPositionMargin` on a silo whose funding
-/// would land at `i64::MIN` is refused before any write.
+/// exactly where the landing refuses, and an owner's own `addPositionMargin` whose FINAL silo would
+/// be `i64::MIN` is refused before any write (the call is judged on the silo it leaves, amendment
+/// Q2 — see `silo_exit` for one that brings the silo back).
 #[test]
 fn the_silo_floor_bounds_every_funding_landing() {
     use crate::risk::funding::{isolated_landing, SiloExcess, SiloOverflow, SILO_FLOOR};
@@ -1397,7 +1398,7 @@ fn the_silo_floor_bounds_every_funding_landing() {
     assert!(isolated_landing(-1, i128::MIN, SiloOverflow::Liquidation).is_err());
     refused(refuse(-1, i128::MIN));
 
-    // A long of 10 on a silo of `SILO_FLOOR + 5` owing 6: lands at `i64::MIN`, refused.
+    // A long of 10 on a silo of `SILO_FLOOR + 5` owing 6: lands at `i64::MIN`, not settleable.
     let mut ctx = make_ctx();
     setup_market(&mut ctx);
     seed_anchored(&mut ctx, ALICE, QTY, -ENTRY_VALUE, SILO_FLOOR + 5, USER_WALLET as i64, 0);
@@ -1407,10 +1408,12 @@ fn the_silo_floor_bounds_every_funding_landing() {
     assert_eq!(crate::risk::funding::pending_funding_payment(60, &pos, &market).unwrap(), -6);
     let account = storage::load_account(&mut ctx, ALICE).unwrap();
     assert!(!crate::risk::funding::funding_settlement_fits(60, &pos, &account, &market));
+    // Owing 11 instead (`M = SILO_FLOOR − 6`), adding 5 would leave exactly `i64::MIN`.
+    set_funding_index(&mut ctx, 110);
     let _ = JournalTr::take_logs(ctx.journal_mut());
     let w0 = ctx.perp_write_count();
     let err = run_add_position_margin(
-        &addPositionMarginCall { marketId: MARKET_ID, amount: 1 }.abi_encode(),
+        &addPositionMarginCall { marketId: MARKET_ID, amount: 5 }.abi_encode(),
         ALICE,
         &mut ctx,
     )

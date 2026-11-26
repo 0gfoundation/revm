@@ -8,8 +8,9 @@
 //!   tranches), so a position larger than that closes in steps, and each step must land. This
 //!   keeps T4's quarantine exit (amendment A1: a quarantined position trades reduce-only, and
 //!   closing it ends the quarantine), which a refused landing would have locked.
-//! * `removePositionMargin` takes the post-funding silo `M` exactly (`i128`) and needs only
-//!   `M − amount` to fit.
+//! * `addPositionMargin` and `removePositionMargin` take the post-funding silo `M` exactly (`i128`)
+//!   and need only `M ± amount` to fit (amendment Q2: every operation whose FINAL silo fits must
+//!   succeed).
 //! * Everything else keeps the pre-write refusal "arithmetic overflow (funding: position margin)"
 //!   (amendment Q2): an order whose fills open, increase or flip the position here.
 //!
@@ -371,4 +372,67 @@ fn remove_position_margin_works_when_the_final_silo_fits() {
 
     remove(&mut ctx, 1_000_000).expect("an ordinary removal");
     assert_eq!(position(&mut ctx, ALICE).margin, i64::MAX - 1_000_000);
+}
+
+/// **…and so does `addPositionMargin` (amendment Q2).** ALICE long 10 @ $100 on a silo of
+/// `SILO_FLOOR + 5`, owing 15 at index 150: `M = SILO_FLOOR − 10`, below the floor.
+///
+/// * `add(9)` would leave exactly `i64::MIN`, below the floor: refused before any write, with the
+///   funding landing's text (H6 — the final silo is held to the floor too).
+/// * `add(10)` leaves exactly `SILO_FLOOR`: accepted. Its funding group is `FundingSettled(−15)`
+///   and the header (`wb` carrying `M` exactly) WITHOUT a position row — its `int64` margin cannot
+///   carry `M` — and the call's own group, right after, carries the final row; the wallet pays the
+///   10.
+#[test]
+fn add_position_margin_works_when_the_final_silo_fits() {
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    seed_alice(&mut ctx, QTY, SILO_FLOOR + 5);
+    set_funding_index(&mut ctx, 150);
+    let market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
+    let alice = position(&mut ctx, ALICE);
+    assert_eq!(crate::risk::funding::pending_funding_payment(150, &alice, &market).unwrap(), -15);
+    let account = storage::load_account(&mut ctx, ALICE).unwrap();
+    let (w0, sigma0) = (account.perp_wallet_balance, account.total_position_margin);
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    let add = |ctx: &mut TestCtx, amount: u64| {
+        run_add_position_margin(
+            &addPositionMarginCall { marketId: MARKET_ID, amount }.abi_encode(),
+            ALICE,
+            ctx,
+        )
+    };
+
+    let before = untouched(&mut ctx);
+    let err = add(&mut ctx, 9).unwrap_err();
+    assert!(err.is_overflow(), "{err}");
+    assert_eq!(err.to_string(), OVERFLOW);
+    assert_eq!(untouched(&mut ctx), before, "the refused add wrote");
+    assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty());
+
+    add(&mut ctx, 10).expect("the final silo is SILO_FLOOR");
+    let logs = JournalTr::take_logs(ctx.journal_mut());
+    let rows = super::funding_liquidation_rows(&logs);
+    assert_eq!(
+        rows,
+        ["FundingSettled", "AccountBalanceChanged", "AccountBalanceChanged", "PositionChanged"],
+        "the funding group has no row; the add's group carries the final one"
+    );
+    assert_eq!(decode_events::<FundingSettled>(&logs)[0].amount, -15);
+    let headers = decode_events::<AccountBalanceChanged>(&logs);
+    let m = i128::from(SILO_FLOOR) - 10;
+    assert_eq!(
+        (headers[0].totalCrossWalletBalance, headers[0].totalWalletBalance),
+        (w0, w0 + sigma0 - i128::from(SILO_FLOOR + 5) + m),
+        "the funding header: the wallet unmoved, the silo at M"
+    );
+    let adjusted = decode_events::<PositionMarginAdjusted>(&logs);
+    assert_eq!((adjusted[0].delta, adjusted[0].margin), (10, SILO_FLOOR));
+    let after = position(&mut ctx, ALICE);
+    assert_eq!((after.margin, after.last_funding_index), (SILO_FLOOR, 150));
+    assert_eq!(storage::load_account(&mut ctx, ALICE).unwrap().perp_wallet_balance, w0 - 10);
+    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), before.2, "no fund leg");
+
+    add(&mut ctx, 1_000_000).expect("an ordinary add");
+    assert_eq!(position(&mut ctx, ALICE).margin, SILO_FLOOR + 1_000_000);
 }

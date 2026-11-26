@@ -2075,6 +2075,14 @@ sol! {
         /// unchanged). Update any matcher on the old text. The `-4049` strings are new and
         /// reachable only on a market CROSSED in force. (`removePositionMargin`'s cap refusals
         /// gained their code, `-4051`, at the cross flip — see there.)
+        /// T2: the pending funding is settled EXACTLY, and only the silo the call LEAVES has to lie
+        /// in [−(2^63 − 1), 2^63 − 1] — a funding debt may take the intermediate `isolatedWallet`
+        /// below it (the call is then the owner's way to bring it back). Such a settle's
+        /// `FundingSettled` group is its `AccountBalanceChanged(FUNDING_FEE)` header alone, with no
+        /// `PositionChanged` (its margin is not an int64); the call's own group right after
+        /// carries the final row. A call that would leave the silo out of that range is refused
+        /// before any write with `arithmetic overflow (funding: position margin)` (the landing out
+        /// of range too) or `arithmetic overflow (addPositionMargin: margin)` (past int64 max).
         function addPositionMargin(uint64 marketId, uint64 amount) external;
         /// Remove isolated margin from an open position back to the caller's perp wallet.
         ///
@@ -3331,12 +3339,13 @@ sol! {
         // * above 2^63 − 1: the silo lands at 2^63 − 1, and the excess is credited to the cross
         //   wallet that header shows (it becomes free collateral);
         // so `iw_after = clamp(iw_before + amount, −(2^63 − 1), 2^63 − 1)` there.
-        // `removePositionMargin` needs only the silo it LEAVES to fit: its funding group then has
-        // no `PositionChanged` (see there). On every other path (an order whose fills open,
-        // increase or flip the position) an ISOLATED settle that would leave that range reverts
-        // the call — or, settled in passing on another user's call, the holder is
-        // passed over (a maker cancelled `MakerInsolvent`, even one whose fill would reduce it; an
-        // ADL winner skipped); a CROSSED one always lands (the cross wallet is int128).
+        // `addPositionMargin` and `removePositionMargin` need only the silo they LEAVE to fit:
+        // their funding group then has no `PositionChanged` (see there). On every other path (an
+        // order whose fills open, increase or flip the position) an ISOLATED settle that would
+        // leave that range reverts the call — or, settled in passing on another user's call, the
+        // holder is passed over (a maker cancelled `MakerInsolvent`, even one whose fill would
+        // reduce it; an ADL winner skipped); a CROSSED one always lands (the cross wallet is
+        // int128).
         //
         // ⚠️ ABI CHANGE (overflow → tx fails, never halt; T2): `amount` is `int128` (was `int64`),
         // so the TOPIC0 MOVED (0x1df83c4e… → 0xddf9cb42…); the data word is identical for every

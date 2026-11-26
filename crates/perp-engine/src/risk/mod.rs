@@ -11,7 +11,7 @@ use crate::{
     },
         errors::{perp_err, perp_overflow},
     events::emit_position_changed,
-    risk::funding::{apply_funding_settlement, compute_funding_settlement},
+    risk::funding::apply_funding_settlement,
     interface::IPerpDex::{
         self, addMarketCall, addPositionMarginCall, depositInsuranceFundCall, getAdminCall,
         getIndexModeCall, getIndexModeReturn, getIndexPriceCall,

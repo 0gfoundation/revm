@@ -92,10 +92,31 @@ pub fn run_add_position_margin<H: PerpHost>(
     let mut account = storage::load_account(context, caller)?;
     // validate-then-apply (#23): compute funding IN MEMORY; its events are emitted only by
     // `apply_funding_settlement` after the checks, so a reject below leaves no write and no event.
-    // The credit/charge lands on the in-memory `pos.margin` of an ISOLATED position (it never
-    // touches the account-global wallet), or on this `account` copy's wallet for a CROSSED one.
-    let pending_funding =
-        compute_funding_settlement(context, caller, &market, &mut pos, Some(&mut account))?;
+    // The credit/charge lands on the in-memory `pos.margin` (an ISOLATED position's — a CROSSED one
+    // was refused above); it never touches the account-global wallet.
+    //
+    // ── The FINAL silo must fit, not the landing (T2, amendment Q2) ──
+    //
+    // `silo` is exact (`i128`): a funding DEBT can take it below `SILO_FLOOR`, and an add that
+    // brings it back is exactly the call that must not be refused on the landing. So only
+    // `silo + amount` — what this call leaves — has to fit `[SILO_FLOOR, i64::MAX]`. A landing out
+    // of range whose final silo is out of range too keeps the pre-write funding refusal here, ahead
+    // of the cap gate, as before; one that lands but overflows with the add keeps
+    // "addPositionMargin: margin" below. See `funding::compute_funding_settlement_exact` for how
+    // such a settle publishes.
+    let (pending_funding, silo) = crate::risk::funding::compute_funding_settlement_exact(
+        context,
+        caller,
+        &market,
+        &mut pos,
+        &mut account,
+    )?;
+    let new_margin = i64::try_from(silo + i128::from(amount))
+        .ok()
+        .filter(|&m| m >= crate::risk::funding::SILO_FLOOR);
+    if new_margin.is_none() && i128::from(pos.margin) != silo {
+        return Err(perp_overflow("funding: position margin"));
+    }
     // Derived money-out gate. A CASH move (wallet → position margin), not an open-order
     // requirement: it changes neither `Bid`/`Ask` nor `N` nor `L`, so Σ ooIM is unchanged and the
     // requirement is exactly `amount`. It must come out of the WITHDRAWABLE balance, not the raw
@@ -116,10 +137,7 @@ pub fn run_add_position_margin<H: PerpHost>(
         return Err(perp_err(ADD_MARGIN_CAP_REJECT));
     }
     account.debit_perp(args.amount)?;
-    pos.margin = pos
-        .margin
-        .checked_add(amount)
-        .ok_or_else(|| perp_overflow("addPositionMargin: margin"))?;
+    pos.margin = new_margin.ok_or_else(|| perp_overflow("addPositionMargin: margin"))?;
 
     // ── APPLY (all rejects passed) ──
     if let Some(p) = pending_funding {
@@ -200,8 +218,8 @@ pub fn run_remove_position_margin<H: PerpHost>(
     // and refusing that landing would lock the owner out of the very call that brings the silo
     // back. So only `silo − amount` — what this call leaves — has to fit; past that, the
     // pre-write overflow refusal stands (amendment Q2: a call that leaves the silo open cannot hold
-    // it). See `funding::compute_funding_settlement_for_removal` for how such a settle publishes.
-    let (pending_funding, silo) = crate::risk::funding::compute_funding_settlement_for_removal(
+    // it). See `funding::compute_funding_settlement_exact` for how such a settle publishes.
+    let (pending_funding, silo) = crate::risk::funding::compute_funding_settlement_exact(
         context,
         caller,
         &market,

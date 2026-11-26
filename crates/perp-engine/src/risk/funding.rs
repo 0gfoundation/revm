@@ -71,8 +71,8 @@
 //!   (amendment H2): so the owner can always close out, in as many steps as `maxQuantity` and the
 //!   book require — the T4 quarantine's exit. A MAKER does not: one whose silo cannot land is
 //!   passed over (cancelled `MakerInsolvent`) whatever its fill would do;
-//! * `removePositionMargin` takes the landing exactly and needs only what it LEAVES to fit
-//!   ([`compute_funding_settlement_for_removal`]).
+//! * `addPositionMargin` and `removePositionMargin` take the landing exactly and need only what
+//!   they LEAVE to fit ([`compute_funding_settlement_exact`], amendment Q2).
 //!
 //! # A position CROSSED in force (cross margin P2)
 //!
@@ -155,9 +155,9 @@ pub(crate) struct PendingFunding {
     /// header alone — when:
     /// * the position is CROSSED in force: the payment landed on the caller's account wallet, not
     ///   on `pos.margin` (Binance's B-only funding push — see the module docs);
-    /// * an ISOLATED silo landed past `int64` and only `removePositionMargin`'s FINAL silo fits it
-    ///   (T2, amendment H2 — [`compute_funding_settlement_for_removal`]): that row's margin cannot
-    ///   be published, and the call's own group right after carries the final row.
+    /// * an ISOLATED silo landed outside its range and only an `add`/`removePositionMargin`'s
+    ///   FINAL silo fits (T2, amendments Q2/H2 — [`compute_funding_settlement_exact`]): that row's
+    ///   margin cannot be published, and the call's own group right after carries the final row.
     row: bool,
     /// The `AccountBalanceChanged` HEADER for the funding group, captured at compute time.
     ///
@@ -308,21 +308,23 @@ pub(crate) fn compute_funding_settlement_in<H: PerpHost>(
     settle_funding_in_memory(context, user, market, &funding, pos, Some(account), mode)
 }
 
-/// `removePositionMargin`'s settle (T2, amendment H2): validate the FINAL silo, not the landing.
-/// Returns the pending settlement and the post-funding silo `M = margin + payment`, EXACT in `i128`;
-/// the caller requires only `M − amount` to fit.
+/// The isolated-margin transfers' settle — `addPositionMargin` and `removePositionMargin` (T2,
+/// amendments Q2/H2): validate the FINAL silo, not the landing. Returns the pending settlement and
+/// the post-funding silo `M = margin + payment`, EXACT in `i128`; the caller requires only `M ±
+/// amount` to fit `[SILO_FLOOR, i64::MAX]`.
 ///
 /// * `M` inside `[SILO_FLOOR, i64::MAX]` — exactly [`compute_funding_settlement`] (`pos.margin` is
 ///   `M`).
-/// * outside it (an ISOLATED position only; the call refuses a CROSSED one first) — `pos.margin` is
-///   left at its stored value for the caller to set to the final silo, the anchor is re-set, and the
-///   group is the `FundingSettled` row and its header (`wb` with `M` in its `Σ` leg, `i128`) WITHOUT
-///   the position row, whose `int64` margin cannot carry `M`; the call's own group, right after,
-///   carries the final row. A DEBT that far down can never pass the call's first gate (`M <
-///   amount`), so in practice this is the AM-3 receiver's CREDIT.
+/// * outside it (an ISOLATED position only; both calls refuse a CROSSED one first) — `pos.margin`
+///   is left at its stored value for the caller to set to the final silo, the anchor is re-set, and
+///   the group is the `FundingSettled` row and its header (`wb` with `M` in its `Σ` leg, `i128`)
+///   WITHOUT the position row, whose `int64` margin cannot carry `M`; the call's own group, right
+///   after, carries the final row. For a removal that is the AM-3 receiver's CREDIT (a DEBT that
+///   far down never passes its first gate, `M < amount`); for an add, a DEBT past the floor the
+///   amount brings back.
 ///
 /// Nothing is written either way: the call refuses or commits after it.
-pub(crate) fn compute_funding_settlement_for_removal<H: PerpHost>(
+pub(crate) fn compute_funding_settlement_exact<H: PerpHost>(
     context: &mut H,
     user: Address,
     market: &Market,
