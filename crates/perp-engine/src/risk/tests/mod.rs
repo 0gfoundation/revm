@@ -2251,6 +2251,72 @@ fn a_funding_credit_past_the_silo_cap_is_spilled_to_the_wallet() {
     assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), if0, "the fund is untouched");
 }
 
+/// **T2 (D5-d, amendment H4): the CAP, CLOSED — the clearance fee's J5 base is the wallet BEFORE
+/// the spill.** The cap vehicle above (ALICE short 1 at the mark `9_223_372_036_854`, `M =
+/// i64::MAX + 900`, equity `uPnL + M = 1_776_707`), now with MAKER's ask of 1 AT the mark and a
+/// 125 bps fee, so this pass closes her. The fee due (1.25 % of `|N|`) is far above the close
+/// credit, so J5 caps it at the credit the close returns to her wallet — in the EXACT model
+/// `M + uPnL_p = 1_776_707`, which counts the `900` the cap spilled. So the reward is `1_776_707`,
+/// the fund gains exactly that, and her wallet ends where it started: the spill and the close
+/// credit both go to the fee. Read after the spill, the base would leave her the `900` and charge
+/// `1_775_807`.
+#[test]
+fn a_capped_silo_closed_by_its_liquidation_is_charged_on_the_exact_close_credit() {
+    use crate::interface::IPerpDex::{FundingSettled, Liquidation, Trade};
+    const MARK: u64 = 9_223_372_036_854;
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    let mut market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
+    market.price_decimals = 0;
+    market.max_price = MARK;
+    market.max_quantity = 1;
+    market.liquidation_fee_rate_bps = 125;
+    storage::save_market(&mut ctx, &market).unwrap();
+    storage::save_mark_price(&mut ctx, MARKET_ID, MARK).unwrap();
+    storage::save_account(
+        &mut ctx,
+        MAKER,
+        UserAccount { perp_wallet_balance: i128::from(i64::MAX), ..UserAccount::default() },
+        AccountUpdateReason::Adjustment,
+    )
+    .unwrap();
+    try_place_order(&mut ctx, MAKER, Side::Sell as u8, MARK, 1).expect("MAKER's ask rests");
+    storage::save_position(
+        &mut ctx,
+        ALICE,
+        MARKET_ID,
+        &PerpPosition {
+            amount: -1,
+            v_quote_balance: 1_000_000,
+            margin: i64::MAX - 100,
+            leverage: 1,
+            last_funding_index: 0,
+            ..crate::margin::margin_type::never_set_position()
+        },
+        AccountUpdateReason::Adjustment,
+    )
+    .unwrap();
+    set_funding_index(&mut ctx, 1_000);
+    let w0 = storage::load_account(&mut ctx, ALICE).unwrap().perp_wallet_balance;
+    let if0 = storage::load_insurance_fund(&mut ctx).unwrap();
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+
+    liquidate(&mut ctx, ALICE).expect("liquidated");
+    let logs = JournalTr::take_logs(ctx.journal_mut());
+    assert_eq!(decode_events::<FundingSettled>(&logs)[0].amount, 1_000);
+    let trades: Vec<(Address, u64, u64)> =
+        decode_events::<Trade>(&logs).iter().map(|t| (t.taker, t.price, t.quantity)).collect();
+    assert_eq!(trades, [(ALICE, MARK, 1)], "closed into MAKER's ask at the mark");
+    let liq = decode_events::<Liquidation>(&logs);
+    assert_eq!(liq.len(), 1);
+    assert_eq!(liq[0].reward, 1_776_707, "J5: the exact close credit M + uPnL_p, spill included");
+    let after = position(&mut ctx, ALICE);
+    assert_eq!((after.amount, after.margin), (0, 0));
+    let w = storage::load_account(&mut ctx, ALICE).unwrap().perp_wallet_balance;
+    assert_eq!(w, w0, "the spill and the close credit both went to the fee");
+    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), if0 + 1_776_707);
+}
+
 /// Everything a REFUSED call must leave bit-identical: ALICE's stored position (`margin` AND
 /// `last_funding_index`, i.e. the funding was not settled on the way out), her account, the
 /// insurance fund and the perp write counter. Paired with an empty log journal at each call site.
