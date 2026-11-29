@@ -407,10 +407,13 @@ fn a_funding_interval_change_resizes_the_running_epoch() {
 /// epoch of 3_600 s started at 1500, pushes every 15 s through 1650, then cut to 60 s: the boundary
 /// becomes 1560 — already behind the block (1650), and `getFundingState` says so (0, 60, 1560).
 /// The next accepted push (1665) settles the epoch ONCE, at its own mark, over EVERY slot it holds
-/// — 1500..1650, eleven, the seven at or after 1560 included — and the next epoch starts at the
-/// first 60 s boundary after the push: `nextFundingTime` 1680, epoch start 1620. `[1560, 1620)`
-/// belongs to no epoch: the whole elapsed time was charged as one epoch (the documented rule; a
-/// cut such as 8 h → 1 h at a random point of an epoch is usually overdue).
+/// — 1500..1650, eleven, the seven at or after 1560 included — and moves the boundary to the first
+/// 60 s boundary after the push: `nextFundingTime` 1680. The epoch ending there is nominally
+/// `[1620, 1680)` (epoch start 1620) but opens with that push's own sample at 1665: a 15 s epoch
+/// that settles one full 60 s rate at 1680 (`sampleCount` 1), as the first epoch after an oracle
+/// silence does. `[1560, 1620)` belongs to no epoch: the whole elapsed time was charged as one
+/// epoch (the documented rule; a cut such as 8 h → 1 h at a random point of an epoch is usually
+/// overdue).
 #[test]
 fn an_overdue_resize_settles_the_epoch_once_at_the_next_push() {
     let mut ctx = premium_world();
@@ -433,7 +436,8 @@ fn an_overdue_resize_settles_the_epoch_once_at_the_next_push() {
     assert_eq!(e.nextFundingTime, 1_680);
     let pi = pi_of(&e);
     assert_eq!(acc(&mut ctx), (pi, 1, 1_620, pi, 1_665));
-    // The epoch [1620, 1680) holds the one sample it saw (1665); the boundaries are 60 s apart.
+    // The epoch [1620, 1680) holds the one sample it saw (1665) and settles a full rate on it; the
+    // boundaries are 60 s apart from here on.
     let (e, f) = push(&mut ctx, 1_680, 10_000);
     assert_eq!(settled(&f).map(|s| (s.2, s.3)), Some((1, 1_680)));
     assert_eq!(e.nextFundingTime, 1_740);

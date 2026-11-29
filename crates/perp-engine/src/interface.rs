@@ -854,9 +854,13 @@ sol! {
         ///   — `nextFundingTime` becomes the epoch's start + the new F (price1 and `getFundingState`
         ///   follow immediately; later boundaries are start + k × new F). If that is not after the
         ///   last accepted price window the epoch is OVERDUE: the next accepted push settles it ONCE,
-        ///   at that push's mark, over every slot it holds, and the next epoch starts at the first
-        ///   new-F boundary after that push. To change F "from the next epoch", call right after a
-        ///   boundary push. Without an epoch running (no push since funding started) nothing moves.
+        ///   at that push's mark, over every slot it holds, and moves `nextFundingTime` to the first
+        ///   start + k × new F after that push (rounded up onto the P grid). The epoch ending there
+        ///   opens with that push's sample, so it can be much shorter than the new F — an 8 h → 1 h
+        ///   cut 7.5 h into an epoch leaves it 30 minutes — and it still settles one full per-epoch
+        ///   rate, as the first epoch after an oracle silence does. To change F "from the next
+        ///   epoch", call right after a boundary push. Without an epoch running (no push since
+        ///   funding started) nothing moves.
         /// * F set to 0 (funding OFF) FORFEITS the running epoch — no `FundingRateComputed`, no
         ///   funding-index step — and clears the clock: `nextFundingTime` 0 and no premium average
         ///   (`getAveragePremiumIndex` (0, 0)). The last SETTLED rate is kept, so

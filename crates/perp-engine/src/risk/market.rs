@@ -631,7 +631,10 @@ struct FundingClockChange {
 /// a mistaken long interval can be shortened, and every later boundary is `epoch_start + k · new`.
 /// If the resized boundary is not after the last accepted window, the epoch is OVERDUE: the next
 /// accepted push settles it ONCE, at its own mark, over every slot it holds (those at or after the
-/// new boundary included), and the next epoch starts at the first `new` boundary after that push.
+/// new boundary included), and the next boundary is the first `epoch_start + k · new` after that
+/// push (rounded up onto the P grid). The epoch ending there nominally starts `new` before it, at or
+/// before that push, but holds only the samples from that push on: shorter than `new`, it still
+/// settles one full per-epoch rate, as the first epoch after an oracle silence does.
 /// No epoch running (no push since funding started), or nothing moving: no write.
 ///
 /// Rule D4: funding switched OFF (`new == 0`) FORFEITS the running epoch — no
