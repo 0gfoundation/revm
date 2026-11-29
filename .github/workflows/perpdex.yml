@@ -113,14 +113,18 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --release -p perp-engine --lib --features fault-inject --locked
       # The fault sweeps' full mode: EVERY call of every fixture scenario (the default run above
-      # sweeps every 7th of the random and scene fixtures). #[ignore]d and env-gated, so only here.
+      # sweeps every 7th of the random and scene fixtures, plus each scenario's key calls), under
+      # BOTH failpoints: the write sweeps (`fault_sweep::full::*`) and the read sweeps
+      # (`fault_sweep::reads::full::*`). libtest filters are substrings, and `fault_sweep::full`
+      # does not match `fault_sweep::reads::full::...`, so both groups are named. #[ignore]d and
+      # env-gated, so only here.
       - name: Fault sweep, full (release)
         if: ${{ !cancelled() }}
         env:
           PERP_FAULT_SWEEP_FULL: "1"
         run: >-
           cargo test --release -p perp-engine --lib --features fault-inject --locked
-          fault_sweep::full -- --ignored
+          -- --ignored fault_sweep::full fault_sweep::reads::full
       # No `--features fault-inject`: the lib tests (golden commitment included) and standalone_host
       # on the engine build a node ships.
       - name: Test perp-engine shipped build (release, production profile, no fault-inject; lib + standalone_host)

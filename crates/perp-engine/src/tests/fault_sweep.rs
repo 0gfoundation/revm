@@ -49,7 +49,10 @@
 //! scenarios every `PERP_FAULT_SWEEP_STRIDE`-th (default 7), plus the calls a scenario marks as KEY
 //! calls ([`sweep_next_call`]: `same_second`'s liquidation and trigger-fire ticks and its first
 //! collecting signed call), whatever the stride. The `#[ignore]`d `full::*` and `reads::full::*`
-//! tests sweep every call of those too, under `PERP_FAULT_SWEEP_FULL=1` (release CI).
+//! tests sweep every call of those too, under `PERP_FAULT_SWEEP_FULL=1` — release CI runs
+//! `cargo test --release -p perp-engine --lib --features fault-inject -- --ignored
+//! fault_sweep::full fault_sweep::reads::full`, naming BOTH groups: libtest filters are substrings,
+//! and `fault_sweep::full` alone never selects `fault_sweep::reads::full::*`.
 //!
 //! Run: `cargo test -p perp-engine --lib --features fault-inject fault_sweep`. The oracle-tick
 //! trigger sweep lives with its fixture (`risk::tests::algo::algo_trigger_rejected`).
@@ -1056,9 +1059,10 @@ mod fixtures {
     }
 }
 
-/// The strided fixture scenarios with EVERY call swept — release CI
-/// (`PERP_FAULT_SWEEP_FULL=1 cargo test --release -p perp-engine --lib --features fault-inject
-/// fault_sweep -- --include-ignored`). Without `PERP_FAULT_SWEEP_FULL=1` they return at once.
+/// The strided fixture scenarios with EVERY call swept — release CI, with their read twins in
+/// `reads::full` (`PERP_FAULT_SWEEP_FULL=1 cargo test --release -p perp-engine --lib --features
+/// fault-inject -- --ignored fault_sweep::full fault_sweep::reads::full`; locally `fault_sweep --
+/// --include-ignored` runs every sweep). Without `PERP_FAULT_SWEEP_FULL=1` they return at once.
 mod full {
     use super::*;
 

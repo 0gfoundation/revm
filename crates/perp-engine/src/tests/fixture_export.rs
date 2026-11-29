@@ -72,6 +72,20 @@
 //! The tests are `#[ignore]`d — they are a tool, not a gate on the engine. Without
 //! `PERP_FIXTURE_OUT` they still build every fixture and run its checks, and write nothing.
 //!
+//! A re-cut is checked by: a second export into another directory, byte-identical to the first;
+//! a masked diff of every old file against its new one, each changed JSON path explained (the
+//! generator's `umiCommit` aside); and the fault sweeps over the exporters — `cargo test -p
+//! perp-engine --lib --features fault-inject fault_sweep` (strided, plus each scenario's key
+//! calls), then every call under both failpoints, as release CI runs it:
+//!
+//! ```text
+//! PERP_FAULT_SWEEP_FULL=1 cargo test --release -p perp-engine --lib --features fault-inject \
+//!   -- --ignored fault_sweep::full fault_sweep::reads::full
+//! ```
+//!
+//! (libtest filters are substrings: `fault_sweep::full` alone never selects the read sweeps,
+//! `fault_sweep::reads::full::*`.)
+//!
 //! # What stands in for the chain
 //!
 //! * ERC-20 USDC is the host's external balance map. The precompile writes the token's balance
