@@ -62,8 +62,14 @@ sol! {
         /// timestamp: Unix seconds. recvWindow: max age in seconds (capped at 60).
         /// keyId: which API key slot to verify against.
         /// A signature is single-use and is spent by SUBMISSION, not by success: once this call has
-        /// been included, resubmitting the same signature reverts with "duplicate signature" EVEN IF
-        /// this call was rejected. Re-sign with a fresh timestamp to retry.
+        /// passed the key, recvWindow, expiry, signature and duplicate checks, resubmitting the
+        /// same signature reverts with "duplicate signature" EVEN IF this call was then rejected.
+        /// To retry, sign again with a LATER second's timestamp.
+        /// ONE SIGNATURE PER PAYLOAD PER SECOND (the replay rule, stated on `placeOrderSigned`): a
+        /// transfer has no client id, so the same amount signed twice within one second is the same
+        /// signature and the second reverts "duplicate signature". To move the same amount again
+        /// within that second, wait for the next one, or change any signed field — another amount,
+        /// or another `recvWindow`.
         function transferToPerpSigned(
             address account,
             uint64 amount,
@@ -96,8 +102,14 @@ sol! {
         /// text, with no `transferFromPerpSigned:` prefix — and the signature is still spent.
         ///
         /// A signature is single-use and is spent by SUBMISSION, not by success: once this call has
-        /// been included, resubmitting the same signature reverts with "duplicate signature" EVEN IF
-        /// this call was rejected. Re-sign with a fresh timestamp to retry.
+        /// passed the key, recvWindow, expiry, signature and duplicate checks, resubmitting the
+        /// same signature reverts with "duplicate signature" EVEN IF this call was then rejected.
+        /// To retry, sign again with a LATER second's timestamp.
+        /// ONE SIGNATURE PER PAYLOAD PER SECOND (the replay rule, stated on `placeOrderSigned`): a
+        /// transfer has no client id, so the same amount signed twice within one second is the same
+        /// signature and the second reverts "duplicate signature". To move the same amount again
+        /// within that second, wait for the next one, or change any signed field — another amount,
+        /// or another `recvWindow`.
         function transferFromPerpSigned(
             address account,
             uint64 amount,
@@ -1227,6 +1239,11 @@ sol! {
         /// ⚠️ BEHAVIOUR CHANGE (TS-3b): the market, its active flag and the parameter checks used
         /// to come before the burn, so a signature refused on a paused market stayed live and could
         /// be relayed, and placed, once the market was re-activated.
+        /// ONE SIGNATURE PER PAYLOAD PER SECOND (the replay rule, stated on `placeOrderSigned`):
+        /// the same conditional order signed twice within one second is the same signature, and
+        /// the second reverts "duplicate signature". To place an identical one again within that
+        /// second, give it another `clientAlgoId` (it is signed: the signature, and with it the
+        /// algoId, change).
         /// Message: "perpdex_v1_algo"(15) || chainId(8) || account(20) || algoType(1) || marketId(8)
         ///          || side(1) || orderType(1) || triggerPrice(8) || price(8) || quantity(8)
         ///          || tif(1) || workingType(1) || clientAlgoId(16) || flags(1)
@@ -1253,6 +1270,12 @@ sol! {
         /// `cancelAlgoOrder` for `account`, authenticated by ed25519 signature.
         /// Message: "perpdex_v1_algocancel"(21) || chainId(8) || account(20) || algoId(32)
         ///          || marketId(8) || timestamp(8) || recvWindow(8) || keyId(1)
+        /// A signature is single-use and spent by SUBMISSION, as on `placeOrderSigned`:
+        /// resubmitting it reverts with "duplicate signature" even if the cancel was refused.
+        /// ONE SIGNATURE PER PAYLOAD PER SECOND (the replay rule, stated on `placeOrderSigned`): a
+        /// cancel has no client id, so the same cancel signed twice within one second is the same
+        /// signature, and the second reverts "duplicate signature" — never "not found". Wait for
+        /// the next second, or change `recvWindow`, to sign it again.
         function cancelAlgoOrderSigned(
             address account,
             bytes32 algoId,
@@ -1412,8 +1435,14 @@ sol! {
         /// Message: "perpdex_v1_leverage"(19) || chainId(8) || account(20) || marketId(8) || leverage(8)
         ///          || timestamp(8) || recvWindow(8) || keyId(1)
         /// A signature is single-use and is spent by SUBMISSION, not by success: once this call has
-        /// been included, resubmitting the same signature reverts with "duplicate signature" EVEN IF
-        /// this call was rejected. Re-sign with a fresh timestamp to retry.
+        /// passed the key, recvWindow, expiry, signature and duplicate checks, resubmitting the
+        /// same signature reverts with "duplicate signature" EVEN IF this call was then rejected.
+        /// To retry, sign again with a LATER second's timestamp.
+        /// ONE SIGNATURE PER PAYLOAD PER SECOND (the replay rule, stated on `placeOrderSigned`):
+        /// there is no client id, so the same leverage signed twice within one second is the same
+        /// signature — leverage 10, then 3, then 10 again inside one second: the third reverts
+        /// "duplicate signature". Wait for the next second, or change `recvWindow`, to sign it
+        /// again.
         function setLeverageSigned(
             address account,
             uint64 marketId,
@@ -1533,8 +1562,14 @@ sol! {
         /// position goes away), and a refused signature must not stay replayable until it does.
         /// ⚠️ BEHAVIOUR CHANGE (TS-3b): refusal 1 used to come before the burn.
         /// A signature is single-use and is spent by SUBMISSION, not by success: once this call has
-        /// been included, resubmitting the same signature reverts with "duplicate signature" EVEN IF
-        /// this call was rejected. Re-sign with a fresh timestamp to retry.
+        /// passed the key, recvWindow, expiry, signature and duplicate checks, resubmitting the
+        /// same signature reverts with "duplicate signature" EVEN IF this call was then rejected.
+        /// To retry, sign again with a LATER second's timestamp.
+        /// ONE SIGNATURE PER PAYLOAD PER SECOND (the replay rule, stated on `placeOrderSigned`):
+        /// there is no client id, so the same type signed twice within one second is the same
+        /// signature — ISOLATED, then CROSSED, then ISOLATED again inside one second: the third
+        /// reverts "duplicate signature". Wait for the next second, or change `recvWindow`, to sign
+        /// it again.
         function setMarginTypeSigned(
             address account,
             uint64 marketId,
@@ -2389,8 +2424,36 @@ sol! {
         /// keyId: which API key slot to verify against.
         /// orderId = keccak256(signature) — replay protection via the seen-signature set.
         /// A signature is single-use and is spent by SUBMISSION, not by success: once this call has
-        /// been included, resubmitting the same signature reverts with "duplicate signature" EVEN IF
-        /// this call was rejected. Re-sign with a fresh timestamp to retry.
+        /// passed the key, recvWindow, expiry, signature and duplicate checks, resubmitting the
+        /// same signature reverts with "duplicate signature" EVEN IF this call was then rejected.
+        /// To retry, sign again with a LATER second's timestamp.
+        ///
+        /// ⚠️ ONE SIGNATURE PER PAYLOAD PER SECOND — the replay rule of EVERY signed selector,
+        /// stated here once:
+        /// * Spent by submission. Every submission that passes the key, recvWindow, expiry,
+        ///   signature and duplicate checks spends its signature, whatever happens next — filled,
+        ///   rested, cancelled or refused — on every signed selector alike. A refusal BY those
+        ///   checks, or by the calldata checks ahead of them (bad calldata, no key, outside
+        ///   recvWindow, an expired key, a bad signature, a duplicate), spends nothing.
+        /// * The guard is keyed on the signature BYTES (`keccak256(signature)`), and `timestamp` is
+        ///   whole Unix SECONDS. With a deterministic (RFC 8032) ed25519 signer one key over one
+        ///   message is always the same 64 bytes, so the same request signed twice within one
+        ///   second IS the same signature, and every submission after the first reverts
+        ///   "duplicate signature (already submitted)". 0G seals several blocks a second, so a
+        ///   client can see an outcome and act again inside that second — a re-quote after a fill,
+        ///   a retry after a refusal — and re-signing the same payload there reproduces the spent
+        ///   signature.
+        /// * Two identical ORDERS in one second need different client ids: `clientOrderId` here
+        ///   and per item of `batchPlaceOrdersSigned`, `clientAlgoId` on `placeAlgoOrderSigned`.
+        ///   The id is signed, so the signature — and every id derived from it — changes.
+        /// * A message with NO client id (the transfers, `setLeverageSigned`,
+        ///   `setMarginTypeSigned`, the cancels): wait for the next second, or change any signed
+        ///   field. Every field of every signed message is covered, `recvWindow` included, so that
+        ///   too gives a new signature (a value above 60 still acts as 60).
+        /// * A NON-deterministic (randomized-nonce) signer produces a new signature at every
+        ///   signing, so the guard does not dedupe a re-signed retry: both execute. It is a replay
+        ///   guard, not an idempotency key — a client that wants an idempotent retry re-sends the
+        ///   SAME signed bytes and never re-signs.
         function placeOrderSigned(
             address account,
             uint64 marketId,
@@ -2415,6 +2478,10 @@ sol! {
         /// marketId is part of the signed message for ABI compatibility but ignored by the cancel logic.
         /// A signature is single-use and spent by SUBMISSION, as on `placeOrderSigned`:
         /// resubmitting it reverts with "duplicate signature" even if the cancel was refused.
+        /// ONE SIGNATURE PER PAYLOAD PER SECOND (the replay rule, stated on `placeOrderSigned`): a
+        /// cancel has no client id, so the same cancel signed twice within one second is the same
+        /// signature, and the second reverts "duplicate signature" — never "order not found". Wait
+        /// for the next second, or change `recvWindow`, to sign it again.
         function cancelOrderSigned(
             address account,
             bytes32 orderId,
@@ -2438,6 +2505,10 @@ sol! {
         /// every item was rejected, and a batch whose post-write item failure reverted the whole
         /// transaction (the burn is sticky: it survives the revert). Resubmitting the same
         /// signature reverts the whole call.
+        /// ONE SIGNATURE PER PAYLOAD PER SECOND (the replay rule, stated on `placeOrderSigned`):
+        /// the same id list signed twice within one second is the same signature, and the second
+        /// reverts "duplicate signature". Another list (another id, or the same ids in another
+        /// order) or another `recvWindow` is another signature; otherwise wait for the next second.
         ///
         /// Returns the same index-aligned 34-byte-per-item `statuses` blob as batchCancelOrders,
         /// under the same per-item / whole-transaction contract.
@@ -2471,6 +2542,11 @@ sol! {
         /// acceptance; and the burn survives a whole-transaction revert too (sticky), so a batch
         /// whose post-write item failure reverted cannot be replayed either. Resubmitting reverts
         /// the whole call.
+        /// ONE SIGNATURE PER PAYLOAD PER SECOND (the replay rule, stated on `placeOrderSigned`):
+        /// the same batch signed twice within one second is the same signature, and the second
+        /// reverts "duplicate signature". To send identical orders again within that second,
+        /// change an item's `clientOrderId` (every item is in the digest, and every orderId
+        /// changes with the signature).
         ///
         /// Returns the same index-aligned 34-byte-per-item `statuses` blob as batchPlaceOrders,
         /// under the same per-item / whole-transaction contract.
