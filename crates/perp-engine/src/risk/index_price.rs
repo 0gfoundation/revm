@@ -364,6 +364,22 @@ fn apply_index_price_update<H: PerpHost>(
                 market.funding_interval,
             )
             .ok_or_else(|| perp_overflow("index price update: next funding timestamp"))?;
+            // ... rounded UP onto the grid of the interval in force (SIDE-1, S1). After a
+            // `priceUpdateInterval` change the boundary keeps the phase of the epoch's first window
+            // and can sit OFF the new grid; a boundary off the grid settles at the first window
+            // after it, so every later epoch would settle late by the same `P − phase` seconds
+            // (up to `P − 1`), for good, behind a published `nextFundingTime` no feed can hit.
+            // Rounding up keeps the next epoch's start `next − F` on the grid as well (F is a
+            // multiple of P) and at or before this window. A no-op while the boundary is on the
+            // grid — always, while P never changed; only the transitional epoch (the one running
+            // at the change) keeps the off-grid boundary, and the `next − 1` fill above covers it.
+            let p = market.price_update_interval;
+            if p > 0 && funding.next_funding_ts % p != 0 {
+                funding.next_funding_ts = funding
+                    .next_funding_ts
+                    .checked_add(p - funding.next_funding_ts % p)
+                    .ok_or_else(|| perp_overflow("index price update: next funding timestamp"))?;
+            }
             save_funding = true;
 
             acc = PremiumIndexAccumulator::default();

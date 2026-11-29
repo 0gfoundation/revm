@@ -166,9 +166,47 @@ fn side1_a_price_interval_cut_mid_epoch_keeps_sampling() {
     let funding = storage::load_funding_state(&mut ctx, MARKET_ID).unwrap();
     assert_eq!((funding.last_funding_rate, funding.cumulative_funding_index), (2_038, 10_030 * 2_038));
     assert_eq!(pi_of(&e), 3_000);
-    // The next epoch keeps the boundary's phase (1575 + 60 = 1635); it starts with this push.
-    assert_eq!(e.nextFundingTime, 1_635);
-    assert_eq!(acc(&mut ctx), (3_000, 1, 1_575, 3_000, 1_580));
+    // The next boundary, 1575 + 60 = 1635, is rounded UP onto the 10 s grid (S1): 1640, so the
+    // next epoch starts at 1640 − 60 = 1580, this push's own window.
+    assert_eq!(e.nextFundingTime, 1_640);
+    assert_eq!(acc(&mut ctx), (3_000, 1, 1_580, 3_000, 1_580));
+}
+
+/// S1, the rollover snap: after a P change leaves the funding phase off the new grid, only the
+/// TRANSITIONAL epoch (the one running at the change) settles late — at the first window after its
+/// off-grid boundary; every later boundary is on the new grid and settles exactly at the published
+/// `nextFundingTime`. A push every second from 1516 to 2400, epoch started at 1515 (boundary 1575):
+///
+/// ```text
+/// P 10: settles 1580, 1640, 1700, …  nextFundingTime after each: 1640, 1700, 1760, …
+/// P 20: settles 1580, 1640, 1700, …  (1635 rounds up to 1640)
+/// P 60: settles 1620, 1680, 1740, …  (1635 rounds up to 1680)
+/// ```
+///
+/// Before (no snap), every epoch settled `P − phase` seconds behind its boundary for good: at P 60,
+/// settles 1620 / 1680 / 1740 against a published 1635 / 1695 / 1755 — 45 s late, every epoch.
+#[test]
+fn side1_every_epoch_after_a_price_interval_change_settles_on_its_boundary() {
+    for (p, first_settle, next_after) in [(10u64, 1_580u64, 1_640u64), (20, 1_580, 1_640), (60, 1_620, 1_680)]
+    {
+        let mut ctx = epoch_at_1515();
+        assert_eq!(update_market(&mut ctx, p, 60, 0), 1);
+        // (settlement window, nextFundingTime published by that push)
+        let mut rows = Vec::new();
+        for ts in 1_516..2_400u64 {
+            let (e, f) = push_opt(&mut ctx, ts, 10_000);
+            if let Some((_, _, _, at)) = settled(&f) {
+                rows.push((at, e.expect("a settling push publishes").nextFundingTime));
+            }
+        }
+        assert_eq!(rows[0], (first_settle, next_after), "P {p}: the transitional epoch");
+        assert!(rows.len() >= 10, "P {p}: {rows:?}");
+        for w in rows.windows(2) {
+            let ((_, published), (at, next)) = (w[0], w[1]);
+            assert_eq!(at, published, "P {p}: settled exactly at the published boundary: {rows:?}");
+            assert_eq!((next % p, next - at), (0, 60), "P {p}: on the grid, one interval on");
+        }
+    }
 }
 
 /// T-E2: a RAISE, 15 → 30, with the epoch's first slot at 1515: the push at 1530 — the first 30 s
