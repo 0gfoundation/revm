@@ -22,7 +22,7 @@
 //!   is EXACTLY as before, burn included; the call then re-runs exactly like the reference.
 //! * **Absorbed** (`Ok`, not reverted, after an injected `Reject`) is accepted only where the
 //!   contract absorbs a reject by design, each listed in [`Absorbed`]: the signed calls'
-//!   best-effort seen-bucket GC, and a SYSTEM-LOOP ITEM's skip (T4 — a liquidation candidate, a
+//!   best-effort seen-log GC, and a SYSTEM-LOOP ITEM's skip (T4 — a liquidation candidate, a
 //!   trigger fire or an out-of-band expiry whose attempt faulted inside its own checkpoint is rolled
 //!   back and skipped; the tick stands). A skip is verified EXACTLY ([`assert_skip_exact`]): the
 //!   trial must equal a FORCED-SKIP REFERENCE — the same call, on the same state, with the same
@@ -283,7 +283,7 @@ pub(crate) struct Stats {
 /// batch now reverts whole on a fault after an item's first write.)
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Absorbed {
-    /// A signed call's best-effort seen-bucket GC (`signing::gc_seen_buckets_best_effort`): the
+    /// A signed call's best-effort seen-log GC (`signing::gc_seen_buckets_best_effort`): the
     /// GC is storage bounding only, and its partial deletes are sticky replay-guard writes.
     pub signed_gc: u64,
     /// A liquidation candidate's skip (T4): rolled back by its own checkpoint, quarantined, and
@@ -1246,7 +1246,9 @@ mod reads {
 /// `transferToPerpSigned` / `transferFromPerpSigned`, `placeAlgoOrderSigned` and
 /// `cancelAlgoOrderSigned` — the signed selectors none of the fixture scenarios sends — each swept
 /// in full on the standalone host. The clock jumps six seen buckets between two blocks, so the
-/// next signed call's best-effort GC has a bucket to drop and faults land inside it too.
+/// next signed call's best-effort GC has a seen-log page to collect and faults land inside it too.
+/// (The log's other shapes — partial pages, two-page GCs, readiness caching, full-page rolls — are
+/// swept by [`seen_log_shapes`].)
 #[test]
 fn remaining_signed_selectors() {
     let s = remaining_signed_selectors_swept(Sweeping::start(1));
@@ -1255,7 +1257,7 @@ fn remaining_signed_selectors() {
     assert_eq!((s.calls, s.swept), (7, 7));
     // Every one of the seven burned its signature before it could fail.
     assert!(s.kept_burn >= 7, "{s:?}");
-    assert!(s.absorbed.signed_gc > 0, "no fault landed in the seen-bucket GC: {s:?}");
+    assert!(s.absorbed.signed_gc > 0, "no fault landed in the seen-log GC: {s:?}");
     assert!(s.fatal_mid_batch > 0, "no Fatal landed inside a signed batch: {s:?}");
     assert!(s.reject_mid_batch > 0, "no Reject reverted a signed batch whole: {s:?}");
 }
@@ -1334,7 +1336,7 @@ fn remaining_signed_selectors_swept(sweeping: Sweeping) -> Stats {
         }
         .abi_encode(),
     );
-    // Six seen buckets later: block 1's bucket is the one the next signed call's GC drops.
+    // Six seen buckets later: block 1's seen-log page is the one the next signed call's GC drops.
     h.end_block();
     h.now = t0 + crate::storage::SEEN_RETENTION_BUCKETS * crate::storage::SEEN_BUCKET_WIDTH_SECS;
     let t1 = h.now;

@@ -65,7 +65,7 @@
 //!   left (a leak of at most P markers, never a replay), the head advances, and the event is
 //!   counted node-locally ([`PERP_SEEN_LOG_CORRUPT_PAGE_COUNT`]). One corrupt page never stalls the
 //!   GC for everything behind it. Under `cfg(test)` the skip PANICS unless the thread holds
-//!   [`allow_corrupt_seen_log_page`] — the `sweep_skip` rule: no ordinary test may hit it.
+//!   `allow_corrupt_seen_log_page()` — the `sweep_skip` rule: no ordinary test may hit it.
 //! * The GC runs best-effort after the burn (`signing::gc_seen_buckets_best_effort`): an ordinary
 //!   error is dropped, a `Fatal` propagates. A GC cut short (only an injected fault can) resumes at
 //!   the persisted `(head, head_pos)` on the next call: its deletes are idempotent, and an absent

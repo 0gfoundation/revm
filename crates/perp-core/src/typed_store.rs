@@ -634,7 +634,7 @@ pub struct TypedPerpStore {
     //   bid_levels / ask_levels / bid_prices / ask_prices /
     //   market_fee_total / trade_count / position_registry / api_keys / api_key_ids /
     //   index_price / index_history / basis_window / funding_state / premium_accumulator /
-    //   roles (admin/oracle/market_manager) / insurance_fund / seen_sig / seen_bucket
+    //   roles (admin/oracle/market_manager) / insurance_fund / seen_sig / seen_log
     /// The main sub-maps' write bookkeeping ([`WriteLog`]): the block's dirty set — keys written
     /// this block → the slot to read their final value from at block end, deduplicated by `B256`
     /// (a key written N times keeps one entry; the value read at block end is the last-written

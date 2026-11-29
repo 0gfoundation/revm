@@ -41,9 +41,10 @@ pub fn run_place_order<H: PerpHost>(
 /// orderId = keccak256(signature). Replay protection lives in the seen-signature set (the #23
 /// order-lifecycle redesign): delete-on-terminal removes a filled/cancelled order from the map, so
 /// the order-id is no longer a durable replay witness — the seen-set is. A second submission of the
-/// same signature hits the same seen marker and is rejected. The marker is time-bucketed and
-/// reclaimed once the signature's recv window has fully elapsed (a stale replay is rejected by
-/// `check_recv_window` first, so reclaiming the marker is safe).
+/// same signature hits the same seen marker and is rejected. The marker is indexed in the seen log
+/// (`storage::seen_log`) and reclaimed a retention margin after the signature's recv window has
+/// fully elapsed (a stale replay is rejected by `check_recv_window` first, so reclaiming the marker
+/// is safe).
 ///
 /// The signature is spent by SUBMISSION, not by success: a rejected placement has spent it just the
 /// same, so it cannot be resubmitted once conditions change. See the note at the burn site.
@@ -125,7 +126,8 @@ pub fn run_place_order_signed<H: PerpHost>(
     // ⚠️ Two invariants hold this together, and both are load-bearing:
     //   * the burn stays AFTER `verify_ed25519` — burning before authentication would let anyone
     //     write replay markers from arbitrary bytes;
-    //   * ONLY the replay-guard namespace is sticky (`mark_signature_seen` / `gc_seen_buckets`).
+    //   * ONLY the replay-guard namespace is sticky (the markers and the seen log:
+    //     `mark_signature_seen` / `gc_seen_buckets`).
     //     Anything `place_order_core` writes before its own reject is rolled back by the shell and
     //     counted by its validate-then-apply witness, exactly as for an unsigned placement.
     //

@@ -826,11 +826,12 @@ fn the_reservation_only_route_cannot_move_the_margin_type() {
 }
 
 /// `setMarginTypeSigned` runs the seen-signature GC after its burn, like every signed selector. The
-/// GC collects only the ONE bucket that is exactly `SEEN_RETENTION_BUCKETS` behind the block's, so
-/// a signed selector that skipped it would leave that bucket's markers in off-trie state for good
-/// whenever it was the only signed traffic in the window. Here it is the only signed traffic: a
-/// signature burned at `t` must be gone once a second `setMarginTypeSigned` lands in the bucket that
-/// collects `t`'s, and the second one's own marker must be kept.
+/// GC collects a seen-log page once the block's bucket is `SEEN_RETENTION_BUCKETS` past the bucket
+/// of the page's newest signature, and only a signed call runs it, so a signed selector that skipped
+/// it would leave the markers in off-trie state for as long as it was the only signed traffic. Here
+/// it is the only signed traffic: a signature burned at `t` must be gone once a second
+/// `setMarginTypeSigned` lands in the bucket that collects `t`'s page — not one bucket earlier — and
+/// the later ones' markers must be kept.
 #[test]
 fn the_signed_switch_collects_the_expired_seen_bucket() {
     use crate::storage::{SEEN_BUCKET_WIDTH_SECS as W, SEEN_RETENTION_BUCKETS as R};

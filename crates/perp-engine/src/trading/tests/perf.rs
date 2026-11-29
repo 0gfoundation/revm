@@ -427,9 +427,17 @@ fn perf_block_bbo_churn() {
 /// (e): placeOrderSigned taker, single fill — ed25519 verify path.
 /// Signatures are pre-generated OUTSIDE the timed loop so only the
 /// precompile-side cost (decode, api-key load, recvWindow, verify_strict,
-/// keccak(sig) orderId, duplicate check, matching) is measured. Compare the
-/// taker leg against perf_match_single_fill's direct taker to isolate the
-/// signed-path overhead.
+/// keccak(sig) orderId, duplicate check, the burn and the seen log's GC,
+/// matching) is measured. Compare the taker leg against perf_match_single_fill's
+/// direct taker to isolate the signed-path overhead.
+///
+/// Re-baselined with the seen log (TS-1, 2026-11-29, release, one pinned core):
+/// ~75 µs per signed taker against ~14.4 µs direct, so ~61 µs of signed path,
+/// most of it `verify_strict` (~47 µs). Before the seen log the same run read
+/// ~214 µs: its 5,500 signatures (one frozen clock, no tx boundary) all landed
+/// in ONE seen-signature bucket, which every burn unpacked, re-packed and
+/// re-stored whole (and the sticky list cloned), so the bench measured that
+/// bucket rather than the signed path.
 #[test]
 #[ignore = "perf baseline; run with --release --ignored --nocapture"]
 fn perf_match_single_fill_signed() {
@@ -922,8 +930,10 @@ fn perf_tx_batch() {
 
 /// placeOrderSigned (the sticky replay-guard path): ALICE's signed GTC buy fills BOB's resting
 /// sell. Signatures are made outside the timed region. The block clock advances one seen-bucket
-/// width (15 s) per block, so each GC bucket holds one block of signatures and the lazy GC runs —
-/// with a frozen clock `mark_signature_seen`'s O(bucket) repack would drown the call.
+/// width (15 s) per block, so the seen log rolls a page per block and its GC collects them. The
+/// step is kept for A/B continuity: the per-bucket index the seen log replaced re-packed its whole
+/// bucket on every burn, which drowned the call on a frozen clock; the seen log's cost is flat
+/// either way (`perf_seen_log_*` measure it at the 50 blocks/s cadence).
 #[test]
 #[ignore = "T3 A/B tx-framed perf; run with --release --ignored --nocapture"]
 fn perf_tx_signed() {

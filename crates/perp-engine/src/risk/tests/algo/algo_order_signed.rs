@@ -510,11 +510,12 @@ fn the_signed_path_refuses_prices_above_max_price_before_the_burn() {
 }
 
 /// Q12: `placeAlgoOrderSigned` runs the seen-signature GC on the BLOCK clock, like every other
-/// signed selector. The GC drops the one bucket exactly `SEEN_RETENTION_BUCKETS` behind the
-/// clock it is given, so the clock is observable: each call here is signed 30 s (two buckets)
-/// before its block, inside the 60 s recv window. On the block clock the third call collects the
-/// first call's bucket; on the message clock it would collect the bucket two older, and the first
-/// marker would stay in off-trie state for good (nothing else signs here).
+/// signed selector. The GC collects a seen-log page once the clock's bucket is
+/// `SEEN_RETENTION_BUCKETS` past the bucket of the page's newest signature, so the clock is
+/// observable: each call here is signed 30 s (two buckets) before its block, inside the 60 s recv
+/// window. On the block clock the third call collects the first call's page; on the message clock
+/// it would still be two buckets short, and the first marker would stay in off-trie state (nothing
+/// else signs here).
 #[test]
 fn the_signed_place_collects_the_expired_seen_bucket_on_the_block_clock() {
     use crate::storage::{SEEN_BUCKET_WIDTH_SECS as W, SEEN_RETENTION_BUCKETS as R};

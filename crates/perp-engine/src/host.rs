@@ -51,8 +51,9 @@ pub trait PerpHost {
 
     /// Byte-tier STICKY write: [`Self::perp_store`], except that the write survives every
     /// rollback inside the current transaction and is lost only with the whole transaction — the
-    /// signed-call replay guard (`storage::mark_signature_seen` / `gc_seen_buckets`), so a
-    /// rejected signed call keeps its signature burned.
+    /// signed-call replay guard (its `seen` markers and the seen log that indexes them:
+    /// `storage::mark_signature_seen` / `gc_seen_buckets`), so a rejected signed call keeps its
+    /// signature burned.
     ///
     /// REQUIRED, with no default: a silent non-sticky default on some host would make a rejected
     /// signature replayable once failed calls are rolled back.
