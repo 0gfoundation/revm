@@ -183,8 +183,9 @@ fn side1_a_price_interval_cut_mid_epoch_keeps_sampling() {
 /// P 60: settles 1620, 1680, 1740, …  (1635 rounds up to 1680)
 /// ```
 ///
-/// Before (no snap), every epoch settled `P − phase` seconds behind its boundary for good: at P 60,
-/// settles 1620 / 1680 / 1740 against a published 1635 / 1695 / 1755 — 45 s late, every epoch.
+/// Before (no snap), every later epoch settled `P − phase` seconds behind its published boundary,
+/// for good: at P 60 the published 1635, 1695, 1755, … settled at 1680, 1740, 1800, … — 45 s late,
+/// every epoch (5 s at P 10 and P 20).
 #[test]
 fn side1_every_epoch_after_a_price_interval_change_settles_on_its_boundary() {
     for (p, first_settle, next_after) in [(10u64, 1_580u64, 1_640u64), (20, 1_580, 1_640), (60, 1_620, 1_680)]
@@ -521,6 +522,7 @@ fn average_view(ctx: &mut TestCtx) -> (i128, u64) {
     (r.avgPremiumIndex, r.sampleCount)
 }
 
+/// The stored `FundingState` as `(last_funding_rate, next_funding_ts, cumulative_funding_index)`.
 fn funding_state(ctx: &mut TestCtx) -> (i64, u64, i128) {
     let f = storage::load_funding_state(ctx, MARKET_ID).unwrap();
     (f.last_funding_rate, f.next_funding_ts, f.cumulative_funding_index)
@@ -614,8 +616,8 @@ fn a_settled_rate_survives_funding_off_and_on_zeroes_it() {
     );
 }
 
-/// T-E8, D4 + D5 inside ONE epoch: OFF at 1515's epoch, a push while off (1530), ON again before the
-/// old boundary (1560). The next push (1545) starts a fresh epoch — one sample, its own PI, boundary
+/// T-E8, D4 + D5 inside ONE epoch: OFF after the pushes at 1500 and 1515, a push while off (1530),
+/// ON again before the old boundary (1560). The next push (1545) starts a fresh epoch — one sample, its own PI, boundary
 /// 1605. Before: the clock survived, the OFF period was forward-filled with the pre-OFF premium
 /// (four slots, 1530 included) and the boundary stayed 1560.
 #[test]
