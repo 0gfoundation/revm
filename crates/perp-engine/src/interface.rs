@@ -820,6 +820,52 @@ sol! {
         /// can, the fund taking its shortfall. A lowering bounds what a position may grow to, not
         /// the entry value it already carries: an opening fill that would take that past `int64`
         /// is refused (a resting order cancelled, `OrderCancelled` reason 2).
+        ///
+        /// INTERVAL CHANGES while a funding epoch runs (SIDE-1; fixed — before, a
+        /// `priceUpdateInterval` change could freeze the epoch's premium samples, an F change left
+        /// the epoch on its old schedule, and re-enabling funding settled a phantom epoch):
+        /// * `priceUpdateInterval` (P). An epoch's premium samples are SLOTS on the grid of the P in
+        ///   force when each is filled — its multiples (see `updateIndexPrice`) — so a change takes
+        ///   effect from the epoch's last filled slot: earlier slots stay on the old grid, every
+        ///   later one is on the new grid, and every accepted push lands its own sample. The epoch
+        ///   rate stays SLOT-weighted (the k-th slot weighs k), with no time weighting, so a finer
+        ///   grid after a change carries more slots per second: with `fundingInterval` 8 h and P cut
+        ///   from 15 s to 1 s at mid-epoch, the first half's 960 slots carry 0.39% of the epoch's
+        ///   weight (25.0% at a constant 15 s). To keep an epoch on ONE grid, change P right after a
+        ///   boundary push: the next epoch then runs on the new grid whole. Only the epoch running at
+        ///   the change can settle late — at the first price window after its boundary, which may
+        ///   be off the new grid; every later `nextFundingTime` is a multiple of the new P and
+        ///   settles exactly there. A CUT tightens at once the `3 × priceUpdateInterval` age past
+        ///   which a cross liquidation treats this market's mark as stale, so the feed must push at
+        ///   the new cadence (a raise only relaxes it).
+        /// * `fundingInterval` (F), funding on before and after: the running epoch is RESIZED at once
+        ///   — `nextFundingTime` becomes the epoch's start + the new F (price1 and `getFundingState`
+        ///   follow immediately; later boundaries are start + k × new F). If that is not after the
+        ///   last accepted price window the epoch is OVERDUE: the next accepted push settles it ONCE,
+        ///   at that push's mark, over every slot it holds, and the next epoch starts at the first
+        ///   new-F boundary after that push. To change F "from the next epoch", call right after a
+        ///   boundary push. Without an epoch running (no push since funding started) nothing moves.
+        /// * F set to 0 (funding OFF) FORFEITS the running epoch — no `FundingRateComputed`, no
+        ///   funding-index step — and clears the clock: `nextFundingTime` 0 and no premium average
+        ///   (`getAveragePremiumIndex` (0, 0)). The last SETTLED rate is kept, so
+        ///   `MarkPriceUpdated.fundingRate` and `estimatedSettlePrice` keep reporting it while funding
+        ///   is off (the market charges nothing); positions still settle the funding accrued before.
+        /// * F set from 0 (funding ON) starts the clock as on a new market: the settled rate is
+        ///   zeroed, and the first accepted push starts the first epoch (`nextFundingTime` = its
+        ///   window + F, price1 = the index). A lazy settle of funding accrued before an OFF then
+        ///   reports `FundingSettled.fundingRate` 0 (the market's settled rate at the touch).
+        /// * No event beyond `MarketUpdated`: `getFundingState` reflects the clock at once, and the
+        ///   next `MarkPriceUpdated` carries it.
+        /// * ⚠️ GOVERNANCE: whoever may call `updateMarket` (admin or market manager) decides when a
+        ///   funding epoch ends — a resize whose boundary is already past settles the running epoch
+        ///   at the next push, and an OFF forfeits it — even with funding switched back on in the
+        ///   same block.
+        /// * `interestRate` is a PER-EPOCH rate (like the rate's ±0.05% inner and ±0.75% outer
+        ///   clamps) and is not rescaled when F changes: retune it in the same call. It applies at
+        ///   settlement, to the epoch in progress.
+        /// * A call that keeps F writes the market alone. One that changes it decides the clock
+        ///   before writing anything; it can revert `arithmetic overflow (updateMarket: next funding
+        ///   timestamp)` (not on a real clock), nothing written.
         function updateMarket(uint64 marketId, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, bool active, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps, uint32 priceBandBps) external;
         /// Read the current mark price for a market.
         function getMarkPrice(uint64 marketId) external view returns (uint64 price);
@@ -2233,7 +2279,15 @@ sol! {
         ///
         /// However long the oracle was silent, a push that crosses the funding boundary settles
         /// ONE epoch (at this push's mark) and moves `nextFundingTime` to the first boundary after
-        /// the floored timestamp.
+        /// the floored timestamp — rounded up to a multiple of `priceUpdateInterval`, which it
+        /// already is unless `updateMarket` changed the interval (SIDE-1).
+        ///
+        /// The epoch's premium samples are SLOTS at the multiples of the `priceUpdateInterval` in
+        /// force (an absolute grid, SIDE-1): every accepted push is one, with its own premium; the
+        /// slots between two pushes are forward-filled with the earlier one's premium; and the push
+        /// that crosses the boundary first fills every slot strictly before `nextFundingTime` that
+        /// way, then starts the next epoch with its own premium. The k-th slot of an epoch weighs k
+        /// (`FundingRateComputed`).
         ///
         /// Callable by admin or the configured oracle address.
         function updateIndexPrice(uint64 marketId, uint64 indexPrice, uint64 timestamp) external;
@@ -2270,6 +2324,10 @@ sol! {
 
         /// Query the current funding state for a market.
         /// interestRate is in getMarket.
+        ///
+        /// `nextFundingTime` 0 means no epoch is running: funding is off, or no `updateIndexPrice`
+        /// has been accepted since it was switched on (SIDE-1, see `updateMarket`). `fundingRate`
+        /// is the last SETTLED rate: kept while funding is off, zeroed when it is switched on.
         ///
         /// ⚠️ RETURN NAMES CHANGED (metadata only — the selector is unchanged, return names are not
         /// hashed, so a name-bound decoder sees a field vanish rather than a wrong value):
@@ -3255,7 +3313,11 @@ sol! {
         //                       fills. At a boundary the accumulator has just been reset, so this
         //                       is the prediction for the NEW epoch off its first sample. Falls
         //                       back to the last settled rate on a market with funding disabled
-        //                       (`fundingInterval == 0`), where no accumulator exists.
+        //                       (`fundingInterval == 0`), where no accumulator exists: the rate
+        //                       settled before funding was switched off, kept — with an
+        //                       `estimatedSettlePrice` off it — until it is switched on again,
+        //                       which zeroes it (SIDE-1, `updateMarket`). Such a market charges no
+        //                       funding whatever this field says.
         // * `estimatedSettlePrice`
         //                     — the `@markPrice` stream's `P`: `mark / (1 + fundingRate)`, the mark
         //                       with one funding period's predicted premium discounted out
@@ -3268,7 +3330,10 @@ sol! {
         //                       It is a function of `markPrice` and `fundingRate`, both in THIS
         //                       event, so a consumer can verify ours or compute its own.
         // * `nextFundingTime` — `FundingState.next_funding_ts` AFTER this call, i.e.
-        //                       `getFundingState().nextFundingTime`.
+        //                       `getFundingState().nextFundingTime`: 0 while funding is off (SIDE-1:
+        //                       switching it off clears the clock), and a multiple of
+        //                       `priceUpdateInterval` except for the epoch running when
+        //                       `updateMarket` changed the interval.
         // * `price1`/`price2` — the two intermediate components of the median, diagnostic only.
         //                       `price2` is `index + MA30s(mid − index)`, i.e. a moving average of
         //                       the BASIS, NOT of the mark. It is therefore **not** the `@markPrice`
@@ -3351,6 +3416,12 @@ sol! {
         // so the TOPIC0 MOVED (0x1df83c4e… → 0xddf9cb42…); the data word is identical for every
         // in-range value. It is the FULL payment, never narrowed: a payment past int64 used to be
         // refused, which left the position unsettleable (and an isolated one unliquidatable).
+        //
+        // `fundingRate` is the market's last SETTLED rate at the moment of the touch
+        // (`getFundingState().fundingRate`), not the rate of the epochs `amount` pays — a touch
+        // can settle several. After funding is switched off and on again it reads 0 on a settle of
+        // funding accrued before the OFF, with a non-zero `amount` (SIDE-1: switching funding on
+        // zeroes the settled rate, see `updateMarket`).
         event FundingSettled(uint64 indexed marketId, address indexed user, int64 fundingRate, int128 amount, uint64 markPrice);
 
         // Feeds: insurance fund balance history
@@ -3402,7 +3473,9 @@ sol! {
         //   TOPIC0 MOVED (0x6ea2c39d… → 0x2ee628ce…). The data word is identical for every in-range
         //   value.
         // fundingRate: final rate after Binance formula + clamp.
-        // sampleCount: number of updateIndexPrice calls that contributed to this rate.
+        // sampleCount: the epoch's premium SLOTS — its accepted pushes and the slots forward-filled
+        //   between them and before the boundary (see `updateIndexPrice`); the k-th weighs k. Not a
+        //   count of `updateIndexPrice` calls.
         event FundingRateComputed(uint64 indexed marketId, int64 fundingRate, int128 avgPremiumIndex, uint64 sampleCount, uint64 timestamp);
     }
 }
