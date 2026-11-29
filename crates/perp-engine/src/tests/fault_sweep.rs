@@ -1172,6 +1172,16 @@ mod reads {
         assert_eq!((s.calls, s.swept), (7, 7));
     }
 
+    /// The seen log's shapes ([`super::seen_log_shapes`]): its meta and page reads — before the
+    /// burn in the mark, after it in the GC — every one failed in turn.
+    #[test]
+    fn seen_log_shapes() {
+        let s = super::seen_log_shapes_swept(Sweeping::start_reads(1));
+        report("reads seen log shapes", &s);
+        assert_read_covered("seen log shapes", &s);
+        assert_eq!((s.calls, s.swept), (5, 5));
+    }
+
     /// `setBasisMode`, `updateIndexPriceFromBook` and the feed's handover on an EWMA-basis market
     /// ([`super::index_mode_selectors`]) — the only scenario that reads the EWMA basis, the index
     /// mode state and the ramp — every read of every call failed in turn.
@@ -1463,6 +1473,141 @@ fn remaining_signed_selectors_swept(sweeping: Sweeping) -> Stats {
     let s = sweeping.finish();
     assert!(storage::load_position(&mut h, ALICE, MARKET_ID).unwrap().amount == 1);
     s
+}
+
+// ── The seen log's shapes (TS-1) ─────────────────────────────────────────────────────────────
+
+/// The seen log's write shapes under the sweep (P9): five `setLeverageSigned` calls, each swept in
+/// full, whose burns and GCs land on every shape the log has — a roll on a new bucket (S1, S3, S4)
+/// and on a full page (S5), an append (S2), a GC that exhausts its K_e budget inside a page
+/// (`head_pos`, S1), one that continues there (S5), one that visits two pages (S2–S5: a page
+/// delete then the next head), and one that caches a head page's readiness (`head_ready`, S2, S3,
+/// S5). Every hooked GC write is absorbed by contract (`signed_gc`): 9 + 7 + 5 + 10 + 7 = 38. The
+/// real calls run un-armed; the scenario pins the meta after each, so the shapes are proven
+/// reached on the real path.
+#[test]
+fn seen_log_shapes() {
+    let s = seen_log_shapes_swept(Sweeping::start(1));
+    report("seen log shapes", &s);
+    assert_covered("seen log shapes", &s);
+    assert_eq!((s.calls, s.swept), (5, 5));
+    assert!(s.kept_burn >= 5, "a call did not keep its burn through a rollback: {s:?}");
+    assert_eq!(s.absorbed.signed_gc, 38, "the GC writes swept: {s:?}");
+}
+
+/// The scenario of [`seen_log_shapes`] under `sweeping` (the write or the READ failpoint); returns
+/// its totals. The seen log is shaped between the swept calls through the storage API (dummy
+/// burns at the block clock, extra GC passes), which is not swept.
+fn seen_log_shapes_swept(sweeping: Sweeping) -> Stats {
+    use super::undo_backstop::{world, ALICE, BOB, GAS, MARKET_ID};
+    use crate::account::signing::{put, write_signed_header};
+    use crate::storage::{self, seen_log::{load_meta, SeenLogMeta}};
+    use ed25519_dalek::{Signer, SigningKey};
+    use IPerpDex::setLeverageSignedCall;
+
+    const W: u64 = crate::storage::SEEN_BUCKET_WIDTH_SECS;
+    let t0 = 1_700_000_010 - 1_700_000_010 % W;
+    let b0 = t0 / W;
+    let sk = SigningKey::from_bytes(&[0x5b; 32]);
+    let mut h = world();
+    storage::save_api_key(
+        &mut h,
+        ALICE,
+        0,
+        crate::types::ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 },
+    )
+    .unwrap();
+    h.end_block();
+    let chain = h.chain_id;
+    let mut dummies = 0u64;
+    // `n` burns of unrelated signatures at the block clock, outside any swept call.
+    let mut burn = |h: &mut InMemoryHost, n: u64| {
+        for _ in 0..n {
+            dummies += 1;
+            let s = primitives::keccak256((0x5eed_u64 << 32 | dummies).to_be_bytes()).0;
+            let now = h.now;
+            storage::mark_signature_seen(h, &s, now).unwrap();
+            h.commit_tx();
+        }
+        h.end_block();
+    };
+    let meta = |h: &mut InMemoryHost| load_meta(h).unwrap();
+    let m = |head, next, tail, head_ready, head_pos| SeenLogMeta {
+        head,
+        next,
+        tail_bucket: b0 + tail,
+        head_ready: if head_ready == 0 { 0 } else { b0 + head_ready },
+        head_pos,
+    };
+
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    let mut calls = 0u64;
+    // One signed call, swept on copies and then run for real (a relayer sends it), its own block.
+    let mut send = |h: &mut InMemoryHost| {
+        calls += 1;
+        let (ts, leverage, recv) = (h.now, 2 + calls % 2, 60 + calls);
+        let mut msg = [0u8; 80];
+        let mut c = write_signed_header(&mut msg, b"perpdex_v1_leverage", chain);
+        c = put(&mut msg, c, ALICE.as_slice());
+        c = put(&mut msg, c, &MARKET_ID.to_be_bytes());
+        c = put(&mut msg, c, &leverage.to_be_bytes());
+        c = put(&mut msg, c, &ts.to_be_bytes());
+        c = put(&mut msg, c, &recv.to_be_bytes());
+        c = put(&mut msg, c, &[0]);
+        assert_eq!(c, msg.len());
+        let input = setLeverageSignedCall {
+            account: ALICE,
+            marketId: MARKET_ID,
+            leverage,
+            timestamp: ts,
+            recvWindow: recv,
+            keyId: 0,
+            signature: sk.sign(&msg).to_bytes().to_vec().into(),
+        }
+        .abi_encode();
+        maybe_sweep(h, BOB, &input, GAS);
+        let out = run_perp_dex_call(&input, GAS, BOB, U256::ZERO, false, h)
+            .unwrap_or_else(|e| panic!("hard failure {e:?}"));
+        assert!(!out.reverted, "reverted: {}", revert_reason(&out));
+        h.commit_tx();
+        h.end_block();
+    };
+
+    // Bucket b0: pages 0 (32) and 1 (5); bucket b0 + 1: page 2 (3).
+    h.now = t0;
+    burn(&mut h, 37);
+    h.now = t0 + W;
+    burn(&mut h, 3);
+    assert_eq!(meta(&mut h), m(0, 3, 1, 0, 0));
+
+    // S1, bucket b0 + 6: a roll on a new bucket (page 3); the GC takes K_e of page 0 (head_pos).
+    h.now = (b0 + 6) * W;
+    send(&mut h);
+    assert_eq!(meta(&mut h), m(0, 4, 6, 0, 8));
+    for _ in 0..3 {
+        storage::gc_seen_buckets(&mut h).unwrap();
+        h.commit_tx();
+    }
+    h.end_block();
+    assert_eq!(meta(&mut h), m(1, 4, 6, 0, 0), "page 0 collected");
+    // S2: an append (page 3); the GC collects page 1 (5) and caches page 2's readiness (b0 + 7).
+    send(&mut h);
+    assert_eq!(meta(&mut h), m(2, 4, 6, 7, 0));
+    // S3, bucket b0 + 7: a roll (page 4); the GC collects page 2 (3) and caches page 3's (b0 + 12).
+    h.now = (b0 + 7) * W;
+    send(&mut h);
+    assert_eq!(meta(&mut h), m(3, 5, 7, 12, 0));
+    burn(&mut h, 10); // page 4: 11 entries
+    // S4, bucket b0 + 13: a roll (page 5); the GC collects page 3 (2), then 6 of page 4 (head_pos).
+    h.now = (b0 + 13) * W;
+    send(&mut h);
+    assert_eq!(meta(&mut h), m(4, 6, 13, 0, 6));
+    burn(&mut h, 31); // page 5 full
+    // S5: a roll on a full page (page 6); the GC finishes page 4 (5) and caches page 5's (b0 + 19).
+    send(&mut h);
+    assert_eq!(meta(&mut h), m(5, 7, 13, 19, 0));
+
+    sweeping.finish()
 }
 
 // ── The admin index selectors the scenarios do not reach ─────────────────────────────────────
