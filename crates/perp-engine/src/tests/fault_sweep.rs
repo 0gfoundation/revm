@@ -1079,9 +1079,10 @@ mod full {
 /// Every host read of the pinned scenarios' calls fails in turn (`fault::arm_read`): each must be
 /// `Err(Fatal)`, never a revert, a skip, a `Rejected` batch tag or a `TriggerRejected` (T4 P0:
 /// a node-local storage error must never become a deterministic-looking outcome on one node).
-/// The goldens every call, the fixture scenarios every `PERP_FAULT_SWEEP_STRIDE`-th, and the two
-/// standalone scenarios no fixture covers — the remaining signed selectors and the index-mode
-/// selectors (the only reader of the EWMA basis) — every call; the real calls run un-armed, so each
+/// The goldens every call, the fixture scenarios every `PERP_FAULT_SWEEP_STRIDE`-th, and the
+/// standalone scenarios no fixture covers — the remaining signed selectors, the seen log's shapes,
+/// the index-mode selectors (the only reader of the EWMA basis) and the market-interval selectors
+/// (`updateMarket`'s funding-clock writes) — every call; the real calls run un-armed, so each
 /// scenario still ends at its pins.
 mod reads {
     use super::*;
@@ -1191,6 +1192,17 @@ mod reads {
         report("reads index mode selectors", &s);
         assert_read_covered("index mode selectors", &s);
         assert_eq!((s.calls, s.swept), (4, 4));
+    }
+
+    /// `updateMarket`'s funding-clock reads and writes and the pushes around them
+    /// ([`super::market_interval_selectors`]) — the only scenario that changes an interval — every
+    /// read of every call failed in turn.
+    #[test]
+    fn market_interval_selectors() {
+        let s = super::market_interval_selectors_swept(Sweeping::start_reads(1));
+        report("reads market interval selectors", &s);
+        assert_read_covered("market interval selectors", &s);
+        assert_eq!((s.calls, s.swept), (9, 9));
     }
 
     /// The strided fixture scenarios with EVERY call read-swept (release CI, under
@@ -1680,4 +1692,110 @@ fn index_mode_selectors_swept(sweeping: Sweeping) -> Stats {
         crate::types::BASIS_MODE_EWMA
     );
     s
+}
+
+// ── updateMarket's funding-clock writes (SIDE-1) ─────────────────────────────────────────────
+
+/// `updateMarket` moving the funding clock (SIDE-1) — D3's resize (two writes: the Market and the
+/// funding state), D4's forfeit (three: the accumulator deleted too), D5's fresh start with a
+/// settled rate to zero (two) and a P-only change (one) — with the oracle pushes around them (an
+/// epoch's sample, the resized epoch's boundary settle, a push with funding off, the fresh epoch's
+/// start, the first push on the new grid), each swept in full on the standalone host. A `Reject`
+/// after the Market write must revert the whole call exactly, a `Fatal` discard exactly; no golden
+/// or fixture changes an interval, so no other scenario reaches these writes.
+#[test]
+fn market_interval_selectors() {
+    let s = market_interval_selectors_swept(Sweeping::start(1));
+    report("market interval selectors", &s);
+    assert_covered("market interval selectors", &s);
+    assert_eq!((s.calls, s.swept), (9, 9));
+}
+
+/// The scenario of [`market_interval_selectors`] under `sweeping` (the write or the READ
+/// failpoint); returns its totals. Funding is switched on and the first epoch started before the
+/// first swept call (not swept: the fixtures sweep a plain push).
+fn market_interval_selectors_swept(sweeping: Sweeping) -> Stats {
+    use super::undo_backstop::{world, ADMIN, GAS, MARKET_ID, PRICE};
+    use crate::storage;
+    use IPerpDex::*;
+
+    let mut h = world();
+    let market = storage::load_market_ref(&mut h, MARKET_ID).unwrap().unwrap();
+    let update = |p: u64, f: u64| {
+        updateMarketCall {
+            marketId: MARKET_ID,
+            tickSize: market.tick_size,
+            stepSize: market.step_size,
+            minQuantity: market.min_quantity,
+            maxQuantity: market.max_quantity,
+            maxPrice: market.max_price,
+            priceUpdateInterval: p,
+            active: true,
+            fundingInterval: f,
+            interestRate: 100,
+            liquidationFeeRateBps: market.liquidation_fee_rate_bps,
+            priceBandBps: market.price_band_bps,
+        }
+        .abi_encode()
+    };
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    // One transaction (swept on copies first when `sweep`), its own block; returns its writes.
+    let send = |h: &mut InMemoryHost, input: &[u8], sweep: bool| -> u64 {
+        if sweep {
+            maybe_sweep(h, ADMIN, input, GAS);
+        }
+        let writes = h.perp_write_count();
+        let out = run_perp_dex_call(input, GAS, ADMIN, U256::ZERO, false, h)
+            .unwrap_or_else(|e| panic!("hard failure {e:?}"));
+        assert!(!out.reverted, "reverted: {}", revert_reason(&out));
+        let writes = h.perp_write_count() - writes;
+        h.commit_tx();
+        h.end_block();
+        writes
+    };
+    let push = |h: &mut InMemoryHost, at: u64| {
+        h.now = at;
+        let input =
+            updateIndexPriceCall { marketId: MARKET_ID, indexPrice: PRICE, timestamp: at }.abi_encode();
+        send(h, &input, true);
+    };
+    let clock = |h: &mut InMemoryHost| {
+        let f = storage::load_funding_state(h, MARKET_ID).unwrap();
+        let a = storage::load_premium_accumulator(h, MARKET_ID).unwrap();
+        (f.last_funding_rate, f.next_funding_ts, a.sample_count, a.epoch_start_ts)
+    };
+
+    let t0 = h.now; // 1_700_000_000; its 15 s window is t0 − 5
+    let e0 = t0 - 5;
+    // Not swept: funding on (interest 100, mark = index, so each epoch settles rate 100), and the
+    // first epoch started.
+    assert_eq!(send(&mut h, &update(15, 60), false), 1);
+    h.now = t0;
+    let first = updateIndexPriceCall { marketId: MARKET_ID, indexPrice: PRICE, timestamp: t0 }
+        .abi_encode();
+    send(&mut h, &first, false);
+    assert_eq!(clock(&mut h), (0, e0 + 60, 1, e0));
+
+    push(&mut h, t0 + 15);
+    // D3: the running epoch resized to 120 s.
+    assert_eq!(send(&mut h, &update(15, 120), true), 2);
+    assert_eq!(clock(&mut h), (0, e0 + 120, 2, e0));
+    // The resized boundary: settled (rate 100) with the slots between forward-filled.
+    push(&mut h, t0 + 120);
+    assert_eq!(clock(&mut h), (100, e0 + 240, 1, e0 + 120));
+    // D4: OFF forfeits the epoch — the funding state and the accumulator delete.
+    assert_eq!(send(&mut h, &update(15, 0), true), 3);
+    assert_eq!(clock(&mut h), (100, 0, 0, 0));
+    push(&mut h, t0 + 135);
+    // D5: ON zeroes the settled rate; the clock is already clear.
+    assert_eq!(send(&mut h, &update(15, 60), true), 2);
+    assert_eq!(clock(&mut h), (0, 0, 0, 0));
+    push(&mut h, t0 + 150);
+    assert_eq!(clock(&mut h), (0, e0 + 150 + 60, 1, e0 + 150));
+    // P alone: the Market.
+    assert_eq!(send(&mut h, &update(10, 60), true), 1);
+    push(&mut h, t0 + 160);
+    assert_eq!(clock(&mut h), (0, e0 + 210, 3, e0 + 150), "t0 + 150 forward-filled, t0 + 160");
+
+    sweeping.finish()
 }
