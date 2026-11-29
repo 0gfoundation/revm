@@ -1333,7 +1333,8 @@ sol! {
         /// Select which basis mechanism feeds Price 2 of this market's mark.
         ///
         ///   0 = the 30-second time-weighted window, sampled at the first best-quote change of
-        ///       each block.
+        ///       each block-SECOND (each new block timestamp: blocks that share a second share
+        ///       one sample).
         ///       Every market is created on this and the USD-M markets stay on it — they are
         ///       aligned to Binance here and do not move.
         ///   1 = an oracle-cadence EWMA of `mid - index` (tau 150s, clamped to +/-300bps of the
@@ -2262,7 +2263,8 @@ sol! {
         ///   Price2 = indexPrice + basis, where the basis is the market's `setBasisMode`:
         ///     0 (every market's default) — the time-weighted average of (midPrice - indexPrice)
         ///       over the 30 s before the floored timestamp, the mid recorded at the first
-        ///       best-quote change of each block and the index the one in force at the time;
+        ///       best-quote change of each block-second (blocks sharing a second share one sample)
+        ///       and the index the one in force at the time;
         ///     1 — an EWMA of (midPrice - indexPrice) sampled by this call (tau 150 s), clamped to
         ///       +/-300 bps of indexPrice.
         ///   ContractPrice = last on-chain fill price (falls back to indexPrice if no trades yet)

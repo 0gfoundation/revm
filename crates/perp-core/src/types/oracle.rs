@@ -53,8 +53,9 @@ impl PriceBasisWindow {
 
     /// Records a top-of-book mid-price observation for `timestamp`. Returns `true` if the window
     /// was mutated, `false` if the observation was ignored (a same-or-older timestamp, which is
-    /// every quote change after the first within a block, since the block timestamp is constant) —
-    /// so the caller can skip re-storing an unchanged ~hundreds-of-bytes blob (P4/#17).
+    /// every quote change after the first within a block-SECOND: the block timestamp is constant
+    /// within a block, and consecutive blocks can share a second) — so the caller can skip
+    /// re-storing an unchanged ~hundreds-of-bytes blob (P4/#17).
     #[must_use]
     pub fn record_observation(&mut self, timestamp: u64, mid_price: u64) -> bool {
         if self.count == 0 {
