@@ -1030,6 +1030,28 @@ fn fixture_export_the_shape_check_is_strict_unless_opted_in() {
     check_shape(&r);
 }
 
+/// … and, for a scenario that opted in, the shape check refuses a block EARLIER than the one before
+/// it on its own. `next_block` cannot be the only guard: a scenario may write the clock directly
+/// inside a block (as `cross_golden`'s `at` does), and a block ended after a write backwards
+/// records the earlier time.
+#[test]
+#[should_panic(expected = "block timestamps must not decrease")]
+fn fixture_export_the_same_second_shape_check_refuses_a_decrease() {
+    const ADMIN: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let mut r = Recorder::new(100, 1);
+    r.allow_same_second();
+    r.ok(ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
+    r.next_block(100);
+    r.ok(ADMIN, &setOracleAddressCall { oracle: ADMIN }.abi_encode());
+    r.next_block(100);
+    r.h.now = 99;
+    r.ok(ADMIN, &setMarketManagerAddressCall { manager: ADMIN }.abi_encode());
+    r.end_block();
+    let shape: Vec<(u64, u64)> = r.blocks.iter().map(|b| (b.number, b.timestamp)).collect();
+    assert_eq!(shape, [(1, 100), (2, 100), (3, 99)], "the decrease is recorded, for check_shape");
+    check_shape(&r);
+}
+
 // ── (a) the isolated golden scenario ───────────────────────────────────────────────────────────
 
 mod isolated_golden {
