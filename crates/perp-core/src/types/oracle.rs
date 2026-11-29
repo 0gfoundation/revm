@@ -294,24 +294,42 @@ impl PremiumIndexAccumulator {
 
     /// Fills sample slots through `end_ts`.
     ///
+    /// The slots are the MULTIPLES of `sample_interval` in `(last_sample_ts, end_ts]` — an absolute
+    /// grid (SIDE-1), not the relative `last_sample_ts + k · sample_interval`. The two are the same
+    /// slots whenever `last_sample_ts` is itself a multiple of `sample_interval`, which every state
+    /// a constant `priceUpdateInterval` reaches is (each accepted window is floored to it, and the
+    /// fills and epoch starts store only those windows and grid slots). They differ only once
+    /// `updateMarket` changed the interval with a slot already on the old grid: the relative form
+    /// then walked a residue off the new grid that no pushed window ever met again, so no later
+    /// push's PI landed (the epoch averaged a frozen sample until it rolled over), and a raise
+    /// could drop a push outright. On the absolute grid every accepted push lands its own slot,
+    /// because its window is floored to the interval in force; a change takes effect from the
+    /// last filled slot, so the epoch's earlier slots stay on the old grid.
+    ///
     /// Slots before `end_ts` use the latest known PI. If `endpoint_pi` is set
     /// and `end_ts` lands exactly on a sample slot, the endpoint slot uses it.
     ///
-    /// O(1) (Q2): the `n` slots `last_sample_ts + k · sample_interval ≤ end_ts` are folded in one
-    /// step instead of one push each. They carry weights `c + 1 ..= c + n` (`c` the count so far),
-    /// whose sum is `n · c + n(n + 1)/2`, all at `last_pi` — then the endpoint slot, when it is
-    /// `end_ts` itself, swaps `last_pi` for `endpoint_pi` at its weight `c + n`. The same state as
-    /// filling slot by slot (`fill_slots_until_reference` in the tests), so a long gap or an epoch
-    /// of many slots (`fundingInterval / priceUpdateInterval` has no protocol bound) costs nothing
-    /// extra. Refuses everything the loop refused — a first slot past `u64::MAX`, a count or a
-    /// weighted sum past its width — and, on a reachable accumulator, nothing more while the
-    /// epoch's sums stay representable. It can refuse more beyond that: it adds `last_pi`
+    /// O(1) (Q2): the `n = ⌊end_ts / P⌋ − ⌊last_sample_ts / P⌋` slots (`P = sample_interval`) are
+    /// folded in one step instead of one push each. They carry weights `c + 1 ..= c + n` (`c` the
+    /// count so far), whose sum is `n · c + n(n + 1)/2`, all at `last_pi` — then the endpoint
+    /// slot, when it is `end_ts` itself, swaps `last_pi` for `endpoint_pi` at its weight `c + n`.
+    /// The same state as filling slot by slot (`fill_slots_until_reference` in the tests), so a
+    /// long gap or an epoch of many slots (`fundingInterval / priceUpdateInterval` has no protocol
+    /// bound) costs nothing extra. Refuses everything the loop refused — a first slot past
+    /// `u64::MAX`, a count or a weighted sum past its width — and, on a reachable accumulator,
+    /// nothing more while the epoch's sums stay representable. It can refuse more beyond that: it adds `last_pi`
     /// over all `n` slots before swapping the endpoint in, so its intermediate sum can lie
     /// further from zero than any partial sum of the loop. But a reachable sum is `Σ k · PI_k`
     /// over one epoch's slots with every `PI_k` in `(−10^6, 2^70]` ([`crate::math::PI_CAP`]), so
     /// every intermediate here stays below `2^119` and neither form refuses on a reachable
     /// accumulator (`premium_fill_tests` pins the difference on an unreachable one, and the cap's
     /// extreme).
+    ///
+    /// An epoch holds at most one year of one-second slots, within the count
+    /// [`crate::math::PI_CAP`]'s proof assumes, whatever the interval changes: its slots are distinct
+    /// integer seconds in `[epoch_start_ts, epoch_start_ts + 1 year)`, because the engine fills a
+    /// slot only before the funding boundary in force, and every boundary in force is one
+    /// `fundingInterval` (≤ one year) after the epoch's start.
     #[inline]
     pub fn fill_slots_until(
         &mut self,
@@ -322,11 +340,16 @@ impl PremiumIndexAccumulator {
         if sample_interval == 0 || self.last_sample_ts == 0 || end_ts <= self.last_sample_ts {
             return Ok(());
         }
-        // The loop's first-slot refusal, kept even when no slot fits before `end_ts`.
-        self.last_sample_ts
-            .checked_add(sample_interval)
+        let k_last = self.last_sample_ts / sample_interval;
+        // The loop's first-slot refusal — the first grid slot after `last_sample_ts` past
+        // `u64::MAX` — kept even when no slot fits before `end_ts`. `k_last + 1` cannot overflow:
+        // `k_last ≤ last_sample_ts < end_ts`.
+        (k_last + 1)
+            .checked_mul(sample_interval)
             .ok_or_else(|| perp_overflow("premium accumulator: sample timestamp"))?;
-        let n = (end_ts - self.last_sample_ts) / sample_interval;
+        // `end_ts > last_sample_ts`, so `k_end ≥ k_last`.
+        let k_end = end_ts / sample_interval;
+        let n = k_end - k_last;
         if n == 0 {
             return Ok(());
         }
@@ -345,8 +368,8 @@ impl PremiumIndexAccumulator {
             .checked_mul(weights)
             .and_then(|v| self.weighted_sum.checked_add(v))
             .ok_or_else(|| perp_overflow("premium accumulator: weighted sum"))?;
-        // `≤ end_ts`, so it cannot overflow.
-        let last_slot = self.last_sample_ts + n * sample_interval;
+        // The last grid slot `≤ end_ts`, so it cannot overflow.
+        let last_slot = k_end * sample_interval;
         let mut last_pi = self.last_pi;
         if let Some(pi) = endpoint_pi.filter(|_| last_slot == end_ts) {
             weighted_sum = pi
@@ -440,7 +463,9 @@ pub struct IndexModeState {
 mod premium_fill_tests {
     use super::*;
 
-    /// The slot-by-slot loop `fill_slots_until` replaced, verbatim: the reference it must equal.
+    /// The slot-by-slot loop `fill_slots_until` replaced: the reference it must equal. Its first
+    /// slot is the first multiple of `sample_interval` after `last_sample_ts` (SIDE-1, changed in
+    /// lockstep with the closed form; it was `last_sample_ts + sample_interval`).
     fn fill_slots_until_reference(
         acc: &mut PremiumIndexAccumulator,
         end_ts: u64,
@@ -450,9 +475,8 @@ mod premium_fill_tests {
         if sample_interval == 0 || acc.last_sample_ts == 0 || end_ts <= acc.last_sample_ts {
             return Ok(());
         }
-        let mut slot_ts = acc
-            .last_sample_ts
-            .checked_add(sample_interval)
+        let mut slot_ts = (acc.last_sample_ts / sample_interval + 1)
+            .checked_mul(sample_interval)
             .ok_or_else(|| perp_overflow("premium accumulator: sample timestamp"))?;
         while slot_ts <= end_ts {
             let pi = if endpoint_pi.is_some() && slot_ts == end_ts {
@@ -506,7 +530,7 @@ mod premium_fill_tests {
     const MAX: u64 = u64::MAX;
 
     /// `(start, interval, pre-filled slots at PI −13, end_ts, endpoint)`.
-    const CASES: [(u64, u64, u64, u64, Option<i128>); 10] = [
+    const CASES: [(u64, u64, u64, u64, Option<i128>); 13] = [
         (15, 15, 0, 60, Some(300)),
         // The endpoint is off the grid, so it does not apply.
         (15, 15, 0, 61, Some(300)),
@@ -515,11 +539,20 @@ mod premium_fill_tests {
         (15, 15, 0, 30, None),
         // end_ts not after the last slot: a no-op.
         (15, 15, 5, 15, Some(9)),
+        // An endpoint SWAP after pre-filled slots on a non-unit grid (98 = 14 · 7, 7_098 = 1014 · 7:
+        // `the_closed_form_equals_the_slot_loop` asserts the swap), and the same fill ending off
+        // the grid (7_104), where the endpoint does not apply.
+        (98, 7, 3, 7_098, Some(-50)),
+        (98, 7, 3, 7_104, Some(-50)),
+        // An OFF-grid start (SIDE-1: 100 is no multiple of 7): the slots are 105, 112, …, so 7_100
+        // (= 100 + 1000 · 7, the relative grid's endpoint) is not one, and 7_105 is.
         (100, 7, 3, 7_100, Some(-50)),
-        (100, 7, 3, 7_106, Some(-50)),
+        (100, 7, 3, 7_105, Some(-50)),
         (1, 1, 0, 2, Some(i64::MIN as i128 / 4)),
-        // The top of u64: the loop stops at the last representable slot.
+        // The top of u64: the grid's last slot below it. `u64::MAX ≡ 5 (mod 10)`, so the fill stops
+        // at MAX − 5 and the endpoint is off the grid; `u64::MAX ≡ 0 (mod 15)`, so there it lands.
         (MAX - 30, 10, 0, MAX, Some(5)),
+        (MAX - 30, 15, 0, MAX, Some(5)),
         // The first slot itself is past u64::MAX: both refuse.
         (MAX - 5, 10, 0, MAX, Some(5)),
     ];
@@ -542,11 +575,25 @@ mod premium_fill_tests {
                 (a, b) => panic!("{case:?}: closed form {a:?}, loop {b:?}"),
             }
         }
-        // The two refusals and the top-of-range fill really are what the table says.
+        // The two refusals and the top-of-range fills really are what the table says.
         let mut top = started(MAX - 30, 11);
         top.fill_slots_until(MAX, 10, Some(5)).unwrap();
-        assert_eq!((top.sample_count, top.last_sample_ts, top.last_pi), (4, MAX, 5));
+        assert_eq!((top.sample_count, top.last_sample_ts, top.last_pi), (4, MAX - 5, 11));
+        let mut top = started(MAX - 30, 11);
+        top.fill_slots_until(MAX, 15, Some(5)).unwrap();
+        assert_eq!((top.sample_count, top.last_sample_ts, top.last_pi), (3, MAX, 5));
         assert!(started(MAX - 5, 11).fill_slots_until(MAX, 10, Some(5)).is_err());
+        // The non-unit-grid row really swaps its endpoint in after the pre-filled slots: the start
+        // 11 at weight 1, −13 at weights 2..=1_003 (three pre-filled, 999 forward-filled) and the
+        // endpoint −50 at 1_004.
+        let mut swap = started(98, 11);
+        for _ in 0..3 {
+            swap.push_slot(-13).unwrap();
+        }
+        swap.last_pi = -13;
+        swap.fill_slots_until(7_098, 7, Some(-50)).unwrap();
+        assert_eq!((swap.sample_count, swap.last_sample_ts, swap.last_pi), (1_004, 7_098, -50));
+        assert_eq!(swap.weighted_sum, 11 - 13 * (1_003 * 1_004 / 2 - 1) - 50 * 1_004);
     }
 
     /// Where the closed form refuses and the loop does not: `last_pi` is added over all `n` slots
@@ -694,6 +741,170 @@ mod premium_fill_tests {
             acc.fill_slots_until(end_ts, interval, endpoint).unwrap();
             fill_slots_until_reference(&mut reference, end_ts, interval, endpoint).unwrap();
             assert_eq!(acc, reference, "({start}, {interval}, {end_ts}, {endpoint:?})");
+        }
+    }
+
+    /// SIDE-1, the audit's probe at the type: an epoch started at 1515 on the 15 s grid, then
+    /// `priceUpdateInterval` cut to 10 and four pushes on the new grid, PIs 500 / 900 / −400 / 700.
+    /// Every push lands its own slot (1520 is forward-filled at weight 2), so the samples are
+    /// `100·1 + 100·2 + 500·3 + 900·4 − 400·5 + 700·6 = 7_600` over a total weight of 21: average
+    /// 361. Before the fix the slots walked the residue 1525, 1535, … (`1515 + k · 10`), no pushed
+    /// window was ever a slot, and the epoch averaged the stale 100 over five slots.
+    #[test]
+    fn side1_the_audit_probe_samples_on_the_new_grid() {
+        let mut acc = started(1515, 100);
+        for (ts, pi) in [(1530u64, 500i128), (1540, 900), (1550, -400), (1560, 700)] {
+            acc.fill_slots_until(ts, 10, Some(pi)).unwrap();
+            assert_eq!((acc.last_sample_ts, acc.last_pi), (ts, pi), "push {ts} lands its slot");
+        }
+        assert_eq!(
+            (acc.sample_count, acc.weighted_sum, acc.last_pi, acc.last_sample_ts),
+            (6, 7_600, 700, 1_560)
+        );
+        assert_eq!(acc.average().unwrap(), 361);
+        // A RAISE (15 → 30): the push at 1530 is the first 30 s slot after 1515 and lands, where
+        // the relative step (1515 + 30 = 1545 > 1530) filled nothing at all.
+        let mut up = started(1515, 100);
+        up.fill_slots_until(1530, 30, Some(500)).unwrap();
+        assert_eq!(
+            (up.sample_count, up.weighted_sum, up.last_pi, up.last_sample_ts),
+            (2, 1_100, 500, 1_530)
+        );
+    }
+
+    /// The closed form BEFORE SIDE-1, verbatim (the relative grid `last_sample_ts + k ·
+    /// sample_interval`): the identity oracle of [`side1_on_grid_states_fill_exactly_as_before`].
+    fn fill_relative(
+        acc: &mut PremiumIndexAccumulator,
+        end_ts: u64,
+        sample_interval: u64,
+        endpoint_pi: Option<i128>,
+    ) -> Result<(), PerpError> {
+        if sample_interval == 0 || acc.last_sample_ts == 0 || end_ts <= acc.last_sample_ts {
+            return Ok(());
+        }
+        // The loop's first-slot refusal, kept even when no slot fits before `end_ts`.
+        acc.last_sample_ts
+            .checked_add(sample_interval)
+            .ok_or_else(|| perp_overflow("premium accumulator: sample timestamp"))?;
+        let n = (end_ts - acc.last_sample_ts) / sample_interval;
+        if n == 0 {
+            return Ok(());
+        }
+        let c = acc.sample_count;
+        let count = c
+            .checked_add(n)
+            .ok_or_else(|| perp_overflow("premium accumulator: sample count"))?;
+        // Σ k for k = c+1 ..= c+n, in u128: `n · (n + 1)` < 2^128 for any u64 `n`.
+        let weights = (n as u128)
+            .checked_mul(c as u128)
+            .and_then(|a| a.checked_add((n as u128) * (n as u128 + 1) / 2))
+            .and_then(|v| i128::try_from(v).ok())
+            .ok_or_else(|| perp_overflow("premium accumulator: weighted sample"))?;
+        let mut weighted_sum = acc
+            .last_pi
+            .checked_mul(weights)
+            .and_then(|v| acc.weighted_sum.checked_add(v))
+            .ok_or_else(|| perp_overflow("premium accumulator: weighted sum"))?;
+        // `≤ end_ts`, so it cannot overflow.
+        let last_slot = acc.last_sample_ts + n * sample_interval;
+        let mut last_pi = acc.last_pi;
+        if let Some(pi) = endpoint_pi.filter(|_| last_slot == end_ts) {
+            weighted_sum = pi
+                .checked_sub(acc.last_pi)
+                .and_then(|d| d.checked_mul(i128::from(count)))
+                .and_then(|v| weighted_sum.checked_add(v))
+                .ok_or_else(|| perp_overflow("premium accumulator: weighted sum"))?;
+            last_pi = pi;
+        }
+        acc.weighted_sum = weighted_sum;
+        acc.sample_count = count;
+        acc.last_pi = last_pi;
+        acc.last_sample_ts = last_slot;
+        Ok(())
+    }
+
+    /// SIDE-1 changes nothing a constant interval reaches: on 20_000 random states whose last slot
+    /// is ON the grid — every state the engine stores while `priceUpdateInterval` never changed —
+    /// the absolute-grid fill equals the relative one ([`fill_relative`]), refusals included. The
+    /// proof: for `last = a·P`, `⌊end/P⌋ − a = ⌊(end − a·P)/P⌋` (the same `n`), `⌊end/P⌋·P =
+    /// a·P + n·P` (the same last slot) and `(a + 1)·P = last + P` (the same first-slot refusal).
+    #[test]
+    fn side1_on_grid_states_fill_exactly_as_before() {
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut refusals = 0;
+        for i in 0..20_000u64 {
+            let interval = 1 + rnd() % 900;
+            // Every 50th state near the top of u64, where the first-slot refusal binds.
+            let start = if i % 50 == 0 {
+                (MAX / interval - rnd() % 3) * interval
+            } else {
+                interval * (1 + rnd() % 1_000_000)
+            };
+            let pi = (rnd() % 2_000_001) as i128 - 1_000_000;
+            let mut acc = started(start, pi);
+            for _ in 0..rnd() % 4 {
+                acc.push_slot(pi).unwrap();
+            }
+            let end_ts = start.saturating_add(rnd() % (interval * 60));
+            let endpoint = match rnd() % 3 {
+                0 => None,
+                _ => Some((rnd() % 2_000_001) as i128 - 1_000_000),
+            };
+            let mut old = acc.clone();
+            let got = acc.fill_slots_until(end_ts, interval, endpoint);
+            let want = fill_relative(&mut old, end_ts, interval, endpoint);
+            let case = (start, interval, end_ts, endpoint);
+            match (got, want) {
+                (Ok(()), Ok(())) => assert_eq!(acc, old, "{case:?}"),
+                (Err(a), Err(b)) => {
+                    assert_eq!(a.to_string(), b.to_string(), "{case:?}");
+                    refusals += 1;
+                }
+                (a, b) => panic!("{case:?}: absolute {a:?}, relative {b:?}"),
+            }
+        }
+        assert!(refusals > 0, "no state reached the first-slot refusal");
+    }
+
+    /// The closed form equals the slot loop ACROSS interval changes: 5_000 random sequences of one
+    /// to eight fills, each at a random interval in `1..=120`, from random (mostly off-grid)
+    /// starts, ending on and off each fill's grid, with and without an endpoint PI.
+    #[test]
+    fn side1_closed_form_equals_the_grid_loop_across_interval_changes() {
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15 ^ 0xABCD;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..5_000 {
+            let start = 1 + rnd() % 1_000_000;
+            let mut acc = started(start, (rnd() % 2_000_001) as i128 - 1_000_000);
+            let mut reference = acc.clone();
+            let mut t = start;
+            for _ in 0..1 + rnd() % 8 {
+                let interval = 1 + rnd() % 120;
+                t += match rnd() % 3 {
+                    // Onto the new grid, so the endpoint can land.
+                    0 => interval - t % interval,
+                    _ => rnd() % 400,
+                };
+                let endpoint = match rnd() % 3 {
+                    0 => None,
+                    _ => Some((rnd() % 2_000_001) as i128 - 1_000_000),
+                };
+                acc.fill_slots_until(t, interval, endpoint).unwrap();
+                fill_slots_until_reference(&mut reference, t, interval, endpoint).unwrap();
+                assert_eq!(acc, reference, "({start}, {interval}, {t}, {endpoint:?})");
+            }
         }
     }
 }
