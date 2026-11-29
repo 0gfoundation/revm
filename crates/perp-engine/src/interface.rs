@@ -844,12 +844,16 @@ sol! {
         ///   grid after a change carries more slots per second: with `fundingInterval` 8 h and P cut
         ///   from 15 s to 1 s at mid-epoch, the first half's 960 slots carry 0.39% of the epoch's
         ///   weight (25.0% at a constant 15 s). To keep an epoch on ONE grid, change P right after a
-        ///   boundary push: the next epoch then runs on the new grid whole. Only the epoch running at
-        ///   the change can settle late — at the first price window after its boundary, which may
-        ///   be off the new grid; every later `nextFundingTime` is a multiple of the new P and
-        ///   settles exactly there. A CUT tightens at once the `3 × priceUpdateInterval` age past
-        ///   which a cross liquidation treats this market's mark as stale, so the feed must push at
-        ///   the new cadence (a raise only relaxes it).
+        ///   boundary push whose window is a multiple of the new P too (1560 for 15 s → 10 s): the
+        ///   epoch that push started then runs on the new grid whole. Otherwise that epoch is the
+        ///   transitional one — its first slot (that window) is on the old grid — and the epoch after
+        ///   it runs on the new grid whole (F being a multiple of the new P, either every boundary of
+        ///   the running schedule is on the new grid or none is). Only the epoch running at the
+        ///   change can settle late — at the first price window after its boundary, which may be off
+        ///   the new grid (up to the new P − 1 s late); every later `nextFundingTime` is a multiple
+        ///   of the new P and settles exactly there. A CUT tightens at once the
+        ///   `3 × priceUpdateInterval` age past which a cross liquidation treats this market's mark
+        ///   as stale, so the feed must push at the new cadence (a raise only relaxes it).
         /// * `fundingInterval` (F), funding on before and after: the running epoch is RESIZED at once
         ///   — `nextFundingTime` becomes the epoch's start + the new F (price1 and `getFundingState`
         ///   follow immediately; later boundaries are start + k × new F). If that is not after the

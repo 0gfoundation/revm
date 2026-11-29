@@ -296,10 +296,11 @@ fn side1_a_boundary_off_the_new_grid_counts_its_last_slot_once() {
     assert_eq!(settled(&f), Some((crate::math::calc_funding_rate(avg, 0), avg, 7, 1_580)));
 }
 
-/// T-E5(a): a P change right AFTER a boundary push puts the whole next epoch on the new grid — the
-/// way to change P without mixing grids inside an epoch. The epoch that settles at 1560 holds
-/// 1500..1545 at 15 s; the next starts at the boundary push (1560, on both grids) and holds
-/// 1560..1610 at 10 s: six slots, `F / P_new`, settled at 1620 (on the new grid).
+/// T-E5(a): a P change right AFTER a boundary push whose window is on the new grid too puts the
+/// whole next epoch on the new grid — the way to change P without mixing grids inside an epoch. The
+/// epoch that settles at 1560 holds 1500..1545 at 15 s; the next starts at the boundary push (1560,
+/// on both grids) and holds 1560..1610 at 10 s: six slots, `F / P_new`, settled at 1620 (on the new
+/// grid). T-E5(a′) is the same change after a boundary push OFF the new grid.
 #[test]
 fn side1_a_price_interval_change_right_after_a_boundary_starts_the_next_epoch_on_it() {
     let mut ctx = premium_world();
@@ -319,6 +320,45 @@ fn side1_a_price_interval_change_right_after_a_boundary_starts_the_next_epoch_on
     let (e, f) = push(&mut ctx, 1_620, 10_000);
     assert_eq!(settled(&f).map(|s| (s.2, s.3)), Some((6, 1_620)));
     assert_eq!(e.nextFundingTime, 1_680);
+}
+
+/// T-E5(a′): the same advice when the boundary push's window is OFF the new grid. The epoch from
+/// 1515 (P 15, F 60) settles at its boundary push, 1575; P is then cut 15 → 10. The epoch that push
+/// started is the TRANSITIONAL one: its first slot is 1575 (on the old grid only), the 10 s pushes
+/// add 1580..1630, and its boundary 1635 — off the 10 s grid, a window no push can hit — settles
+/// at 1640, the first 10 s window after it, 5 s behind the `nextFundingTime` it published. The
+/// rollover snap puts the next boundary at 1700 (1695 rounded up), so the epoch after it runs on the
+/// new grid whole: 1640..1690, settled at 1700. (Every boundary of the 1515 schedule is ≡ 5 mod 10,
+/// so on this market no on-time boundary push could have avoided the transitional epoch.)
+#[test]
+fn a_price_interval_change_right_after_an_off_grid_boundary_leaves_one_transitional_epoch() {
+    let mut ctx = epoch_at_1515();
+    for ts in [1_530u64, 1_545, 1_560] {
+        push(&mut ctx, ts, 10_000);
+    }
+    let (e, f) = push(&mut ctx, 1_575, 10_000);
+    assert_eq!(settled(&f).map(|s| (s.2, s.3)), Some((4, 1_575)));
+    assert_eq!(e.nextFundingTime, 1_635);
+    let pi = pi_of(&e);
+    assert_eq!(acc(&mut ctx), (pi, 1, 1_575, pi, 1_575), "its first slot, 1575, is off the 10 s grid");
+    assert_eq!(update_market(&mut ctx, 10, 60, 0), 1);
+    for ts in (1_580..=1_630u64).step_by(10) {
+        let (e, f) = push(&mut ctx, ts, 10_000);
+        assert_eq!((settled(&f), e.nextFundingTime), (None, 1_635));
+    }
+    let a = acc(&mut ctx);
+    assert_eq!((a.1, a.2, a.4), (7, 1_575, 1_630), "1575, then 1580..1630");
+    let (e, f) = push(&mut ctx, 1_640, 10_000);
+    assert_eq!(settled(&f).map(|s| (s.2, s.3)), Some((7, 1_640)), "5 s behind the published 1635");
+    assert_eq!(e.nextFundingTime, 1_700, "1695 rounded up onto the 10 s grid");
+    assert_eq!(acc(&mut ctx).2, 1_640);
+    for ts in (1_650..=1_690u64).step_by(10) {
+        let (e, f) = push(&mut ctx, ts, 10_000);
+        assert_eq!((settled(&f), e.nextFundingTime), (None, 1_700));
+    }
+    let (e, f) = push(&mut ctx, 1_700, 10_000);
+    assert_eq!(settled(&f).map(|s| (s.2, s.3)), Some((6, 1_700)), "on the new grid whole");
+    assert_eq!(e.nextFundingTime, 1_760);
 }
 
 // ── D3: a fundingInterval change resizes the running epoch ──────────────────────────────────
