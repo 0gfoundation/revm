@@ -1000,3 +1000,333 @@ fn perf_tx_signed() {
     m.report("signed_maker (BOB's resting sell before each signed taker)");
     f.report("signed (placeOrderSigned taker, 1 fill, sticky burn)");
 }
+
+// ── The signed-call replay guard at gravity cadence (TS-1) ──────────────────────────────────
+//
+// A gravity chain seals ~50 blocks per second of block clock — 750 blocks per 15 s seen bucket —
+// and every signed call burns one replay marker and runs the guard's GC. These two benches drive
+// that cadence with `k` signed calls per block and report, per `k`:
+//
+// * per signed call: mean / p50 / p99 / max time — the storage bench times
+//   `mark_signature_seen` + the GC + `commit_tx` on the standalone host, the call bench the whole
+//   framed call (shell, journal, ed25519 `verify_strict` included);
+// * per block: the replay guard's DIRTY BYTES in the block delta — Σ (36 + len) over the guard's
+//   keys (`keys::is_replay_guard_key`; 36 = the key and its u32 length frame in the commitment
+//   preimage) — its key and delete counts, and the time of the block commitment fold
+//   (`compute_block_commitment` over the whole delta; the call bench also times
+//   `take_perp_delta`);
+//
+// each over ALL blocks and over the GC-ACTIVE window alone (bucket index >= 7: the GC has been
+// dropping markers for a full bucket by then), which is the steady state. The guard's families
+// are matched by the predicate, so the same source measures any layout of the guard.
+//
+// `cargo test -p perp-engine --release --lib perf_seen_log -- --ignored --nocapture
+// --test-threads=1`. Knobs: `PERF_SEEN_K` (comma list, default `1,10,100`), `PERF_SEEN_BUCKETS`
+// (storage bench, default 14), `PERF_SEEN_BLOCKS` (call bench, default 6000 = 8 buckets),
+// `PERF_SEEN_SPREAD=1` (storage bench: one more `k = 10` run, each sig_ts uniform over
+// [T − 60, T + 5]). The names keep clear of the `perf_tx_` filter of the T3 gate runs.
+
+/// Blocks per second of block clock on a gravity chain.
+const SEEN_BPS: u64 = 50;
+/// First bucket index of the GC-active (steady-state) window.
+const SEEN_STEADY_BUCKET: u64 = 7;
+
+fn seen_env_u64(var: &str, default: u64) -> u64 {
+    std::env::var(var).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// `PERF_SEEN_K`: the signed calls per block to run, in order.
+fn seen_ks() -> Vec<u64> {
+    std::env::var("PERF_SEEN_K")
+        .ok()
+        .map(|s| s.split(',').map(|x| x.trim().parse().expect("PERF_SEEN_K: a comma list of u64")).collect())
+        .unwrap_or_else(|| vec![1, 10, 100])
+}
+
+/// A bucket-aligned block clock to start from.
+fn seen_t0() -> u64 {
+    let t = 1_700_000_010u64;
+    t - t % storage::SEEN_BUCKET_WIDTH_SECS
+}
+
+/// One signed call's seen-signature GC on the standalone host, on the host's block clock.
+fn seen_gc(h: &mut crate::host::InMemoryHost) {
+    let now = h.now;
+    storage::gc_seen_buckets(h, now).unwrap();
+}
+
+/// Samples, summarised as `(mean, p50, p99, max)`.
+#[derive(Default)]
+struct SeenStat(Vec<u64>);
+
+impl SeenStat {
+    fn push(&mut self, v: u64) {
+        self.0.push(v);
+    }
+
+    fn summary(&mut self) -> (f64, u64, u64, u64) {
+        if self.0.is_empty() {
+            return (0.0, 0, 0, 0);
+        }
+        self.0.sort_unstable();
+        let at = |p: f64| self.0[((self.0.len() - 1) as f64 * p).round() as usize];
+        let mean = self.0.iter().sum::<u64>() as f64 / self.0.len() as f64;
+        (mean, at(0.5), at(0.99), at(1.0))
+    }
+}
+
+/// The replay guard's share of a block delta: `(dirty bytes, keys, deletes)`.
+fn seen_guard_share(delta: &context_interface::journaled_state::PerpDelta) -> (u64, u64, u64) {
+    let (mut bytes, mut keys, mut dels) = (0, 0, 0);
+    for (k, e) in delta.iter() {
+        if storage::keys::is_replay_guard_key(k) {
+            bytes += 36 + e.bytes.len() as u64;
+            keys += 1;
+            dels += e.bytes.is_empty() as u64;
+        }
+    }
+    (bytes, keys, dels)
+}
+
+/// The storage-level bench: `PERF_SEEN_K` signed burns per block on the standalone host, each
+/// `mark_signature_seen` + GC + `commit_tx`, for `PERF_SEEN_BUCKETS` buckets.
+#[test]
+#[ignore = "TS-1 seen-log bench; run with --release --ignored --nocapture --test-threads=1"]
+fn perf_seen_log_storage() {
+    let buckets = seen_env_u64("PERF_SEEN_BUCKETS", 14);
+    for k in seen_ks() {
+        seen_storage_run(k, buckets, false);
+    }
+    if seen_env_u64("PERF_SEEN_SPREAD", 0) == 1 {
+        seen_storage_run(10, buckets, true);
+    }
+}
+
+fn seen_storage_run(k: u64, buckets: u64, spread: bool) {
+    let w = storage::SEEN_BUCKET_WIDTH_SECS;
+    let t0 = seen_t0();
+    let mut h = crate::host::InMemoryHost::new(t0);
+    let blocks = buckets * w * SEEN_BPS;
+    let steady_from = SEEN_STEADY_BUCKET * w * SEEN_BPS;
+    // [all blocks, the GC-active window]
+    let mut call: [SeenStat; 2] = Default::default();
+    let mut bytes: [SeenStat; 2] = Default::default();
+    let mut fold: [SeenStat; 2] = Default::default();
+    let (mut keys_ss, mut dels_ss) = (SeenStat::default(), SeenStat::default());
+    let mut c = U256::ZERO;
+    let mut i = 0u64;
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let wall = Instant::now();
+    for b in 0..blocks {
+        h.now = t0 + b / SEEN_BPS;
+        let steady = b >= steady_from;
+        for _ in 0..k {
+            i += 1;
+            let sig = primitives::keccak256(i.to_be_bytes()).0;
+            let sig_ts = if spread {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                h.now - 60 + rng % 66
+            } else {
+                h.now
+            };
+            let t = Instant::now();
+            storage::mark_signature_seen(&mut h, &sig, sig_ts).unwrap();
+            seen_gc(&mut h);
+            h.commit_tx();
+            let ns = t.elapsed().as_nanos() as u64;
+            call[0].push(ns);
+            if steady {
+                call[1].push(ns);
+            }
+        }
+        let delta = h.end_block();
+        let (gb, gk, gd) = seen_guard_share(&delta);
+        let t = Instant::now();
+        c = storage::compute_block_commitment(c, &delta);
+        let f = t.elapsed().as_nanos() as u64;
+        bytes[0].push(gb);
+        fold[0].push(f);
+        if steady {
+            bytes[1].push(gb);
+            fold[1].push(f);
+            keys_ss.push(gk);
+            dels_ss.push(gd);
+        }
+    }
+    let wall = wall.elapsed().as_secs_f64();
+    let live_guard = h.committed.keys().filter(|k| storage::keys::is_replay_guard_key(k)).count();
+    let live_markers = h.committed.keys().filter(|k| &k.0[..4] == b"seen").count();
+    let (keys_mean, ..) = keys_ss.summary();
+    let (dels_mean, ..) = dels_ss.summary();
+    println!("PERF SEEN storage k={k} spread={spread} buckets={buckets} calls={i} wall={wall:.1}s");
+    let mut line = format!("PERF_SEEN_STORAGE k={k} spread={spread} buckets={buckets}");
+    for (x, name) in [(0usize, "all"), (1, "ss")] {
+        let (cm, c50, c99, cmax) = call[x].summary();
+        let (bm, b50, _, bmax) = bytes[x].summary();
+        let (fm, _, _, fmax) = fold[x].summary();
+        println!(
+            "  {:<6} call ns mean={cm:.0} p50={c50} p99={c99} max={cmax} | guard bytes/block \
+             mean={bm:.0} p50={b50} max={bmax} | fold us/block mean={:.2} max={:.1}",
+            if x == 0 { "ALL" } else { "STEADY" },
+            fm / 1e3,
+            fmax as f64 / 1e3
+        );
+        line += &format!(
+            " {name}_call_mean_ns={cm:.0} {name}_call_p99_ns={c99} {name}_call_max_ns={cmax} \
+             {name}_bytes_mean={bm:.0} {name}_bytes_max={bmax} {name}_fold_mean_us={:.3} \
+             {name}_fold_max_us={:.1}",
+            fm / 1e3,
+            fmax as f64 / 1e3
+        );
+    }
+    println!(
+        "  STEADY guard keys/block={keys_mean:.1} deletes/block={dels_mean:.1} | live guard \
+         keys={live_guard} live markers={live_markers} final C={c:#x}"
+    );
+    println!("{line} ss_deletes_per_block={dels_mean:.1} live_markers={live_markers}");
+}
+
+/// The call-level bench: `PERF_SEEN_K` signed calls per block through the shell, the journal and
+/// ed25519 on a committed store, for `PERF_SEEN_BLOCKS` blocks. Half the calls are
+/// `setLeverageSigned` (they succeed), half `cancelOrderSigned` of an unknown order (refused AFTER
+/// the sticky burn, so the shell's rollback re-applies the guard's writes). `recvWindow = 1000 +
+/// n` makes every signature fresh while the window stays the 60 s cap.
+#[test]
+#[ignore = "TS-1 seen-log bench; run with --release --ignored --nocapture --test-threads=1"]
+fn perf_seen_log_signed_calls() {
+    let blocks = seen_env_u64("PERF_SEEN_BLOCKS", 6_000);
+    for k in seen_ks() {
+        seen_calls_run(k, blocks);
+    }
+}
+
+fn seen_calls_run(k: u64, blocks: u64) {
+    use crate::account::signing::{put, write_signed_header};
+    use crate::interface::IPerpDex::{cancelOrderSignedCall, setLeverageSignedCall};
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let w = storage::SEEN_BUCKET_WIDTH_SECS;
+    let mut ctx = tx_world(&[]);
+    let sk = SigningKey::from_bytes(&[7u8; 32]);
+    storage::save_api_key(
+        &mut ctx,
+        ALICE,
+        0,
+        ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 },
+    )
+    .unwrap();
+    ctx.journal_mut().commit_tx();
+    txf::end_block(&mut ctx);
+    let chain = PerpHost::chain_id(&ctx);
+    let t0 = seen_t0();
+    let steady_from = SEEN_STEADY_BUCKET * w * SEEN_BPS;
+    // [warm-up, the GC-active window], per leg and per block series.
+    let mut lev = [TxFramer::new(0), TxFramer::new(0)];
+    let mut can = [TxFramer::new(0), TxFramer::new(0)];
+    let mut bytes: [SeenStat; 2] = Default::default();
+    let mut take: [SeenStat; 2] = Default::default();
+    let mut fold: [SeenStat; 2] = Default::default();
+    let mut c_prev = U256::ZERO;
+    let mut n = 0u64;
+    let wall = Instant::now();
+    for b in 0..blocks {
+        let ts = t0 + b / SEEN_BPS;
+        ctx.block.timestamp = U256::from(ts);
+        let s = (b >= steady_from) as usize;
+        for j in 0..k {
+            n += 1;
+            let recv = 1_000 + n;
+            if j % 2 == 0 {
+                let leverage = 2 + n % 2;
+                let mut msg = [0u8; 80];
+                let mut c = write_signed_header(&mut msg, b"perpdex_v1_leverage", chain);
+                c = put(&mut msg, c, ALICE.as_slice());
+                c = put(&mut msg, c, &MARKET_ID.to_be_bytes());
+                c = put(&mut msg, c, &leverage.to_be_bytes());
+                c = put(&mut msg, c, &ts.to_be_bytes());
+                c = put(&mut msg, c, &recv.to_be_bytes());
+                c = put(&mut msg, c, &[0]);
+                assert_eq!(c, msg.len());
+                let input = setLeverageSignedCall {
+                    account: ALICE,
+                    marketId: MARKET_ID,
+                    leverage,
+                    timestamp: ts,
+                    recvWindow: recv,
+                    keyId: 0,
+                    signature: sk.sign(&msg).to_bytes().to_vec().into(),
+                }
+                .abi_encode();
+                lev[s].call_ok(&mut ctx, BOB, &input);
+            } else {
+                let oid = [0x77u8; 32];
+                let mut msg = [0u8; 102];
+                let mut c = write_signed_header(&mut msg, b"perpdex_v1_cancel", chain);
+                c = put(&mut msg, c, ALICE.as_slice());
+                c = put(&mut msg, c, &oid);
+                c = put(&mut msg, c, &MARKET_ID.to_be_bytes());
+                c = put(&mut msg, c, &ts.to_be_bytes());
+                c = put(&mut msg, c, &recv.to_be_bytes());
+                c = put(&mut msg, c, &[0]);
+                assert_eq!(c, msg.len());
+                let input = cancelOrderSignedCall {
+                    account: ALICE,
+                    orderId: oid.into(),
+                    marketId: MARKET_ID,
+                    timestamp: ts,
+                    recvWindow: recv,
+                    keyId: 0,
+                    signature: sk.sign(&msg).to_bytes().to_vec().into(),
+                }
+                .abi_encode();
+                let (out, _) = can[s].call(&mut ctx, BOB, &input);
+                assert!(
+                    out.reverted && !txf::reason(&out).contains("duplicate"),
+                    "the unknown-order cancel must be refused after its burn: {}",
+                    txf::reason(&out)
+                );
+            }
+        }
+        let t = Instant::now();
+        let delta = ctx.journal_mut().take_perp_delta();
+        take[s].push(t.elapsed().as_nanos() as u64);
+        let (gb, _, _) = seen_guard_share(&delta);
+        let t = Instant::now();
+        c_prev = storage::compute_block_commitment(c_prev, &delta);
+        fold[s].push(t.elapsed().as_nanos() as u64);
+        bytes[s].push(gb);
+        txf::merge_and_reset(&mut ctx, delta);
+    }
+    let wall = wall.elapsed().as_secs_f64();
+    println!("PERF SEEN calls k={k} blocks={blocks} calls={n} wall={wall:.1}s final C={c_prev:#x}");
+    let mut line = format!("PERF_SEEN_CALLS k={k} blocks={blocks}");
+    for (s, name) in [(0usize, "warm"), (1, "ss")] {
+        let lev_us = lev[s].report(&format!("seen_{name}_lev (setLeverageSigned, k={k})"));
+        let can_us = if k > 1 {
+            can[s].report(&format!("seen_{name}_cancel (cancelOrderSigned refused after the burn, k={k})"))
+        } else {
+            0.0
+        };
+        let (bm, b50, _, bmax) = bytes[s].summary();
+        let (tm, ..) = take[s].summary();
+        let (fm, _, _, fmax) = fold[s].summary();
+        println!(
+            "  {name}: guard bytes/block mean={bm:.0} p50={b50} max={bmax} | take_perp_delta \
+             us/block mean={:.2} | fold us/block mean={:.2} max={:.1}",
+            tm / 1e3,
+            fm / 1e3,
+            fmax as f64 / 1e3
+        );
+        line += &format!(
+            " {name}_lev_us={lev_us:.3} {name}_cancel_us={can_us:.3} {name}_bytes_mean={bm:.0} \
+             {name}_bytes_max={bmax} {name}_take_us={:.3} {name}_fold_mean_us={:.3} \
+             {name}_fold_max_us={:.1}",
+            tm / 1e3,
+            fm / 1e3,
+            fmax as f64 / 1e3
+        );
+    }
+    println!("{line}");
+}

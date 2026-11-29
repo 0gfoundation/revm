@@ -152,7 +152,9 @@ pub(crate) fn end_block(ctx: &mut TxCtx) -> usize {
     keys
 }
 
-fn merge_and_reset(ctx: &mut TxCtx, delta: context_interface::journaled_state::PerpDelta) {
+/// Merges a harvested block delta into the committed store and hands the journal a fresh live
+/// store — [`end_block`] for a caller that inspects the delta first.
+pub(crate) fn merge_and_reset(ctx: &mut TxCtx, delta: context_interface::journaled_state::PerpDelta) {
     for (k, e) in delta {
         if e.bytes.is_empty() {
             ctx.db_mut().perp.remove(&k);
