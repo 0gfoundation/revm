@@ -796,7 +796,7 @@ impl SlotModel {
             self.last_rate = rate;
             self.cum += i128::from(mark) * i128::from(rate);
             self.next = crate::math::next_funding_boundary_after(self.next, e, self.f).unwrap();
-            if self.next % self.p != 0 {
+            if !self.next.is_multiple_of(self.p) {
                 self.next += self.p - self.next % self.p;
             }
             self.start = self.next - self.f;
