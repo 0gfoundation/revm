@@ -998,8 +998,9 @@ fn t12_batch_item_with_the_reserved_mode_is_rejected_with_reason_34() {
 }
 
 /// T12 on the signed paths, each in the SAME shape as an unknown-bit reject on that path (plan
-/// §4): `placeOrderSigned` and `batchPlaceOrdersSigned` burn the signature first (so a resubmission
-/// is a duplicate), `placeAlgoOrderSigned` validates before its burn (so it writes nothing).
+/// §4): `placeOrderSigned`, `batchPlaceOrdersSigned` and `placeAlgoOrderSigned` all burn the
+/// signature first, so a resubmission is a duplicate. (`placeAlgoOrderSigned` validated before its
+/// burn, writing nothing and leaving the signature live, until TS-3b.)
 #[test]
 fn t12_signed_paths_refuse_the_reserved_mode_in_the_unknown_bit_shape() {
     // placeOrderSigned: measure the unknown-bit reject's write shape on a twin, then hold the
@@ -1030,8 +1031,8 @@ fn t12_signed_paths_refuse_the_reserved_mode_in_the_unknown_bit_shape() {
     assert!(logs.is_empty());
     assert!(world(&mut ctx) == before);
 
-    // placeAlgoOrderSigned: validated BEFORE the burn — zero writes, and resubmitting gets the same
-    // reject again rather than "duplicate".
+    // placeAlgoOrderSigned: burned before `validate` (TS-3b) — the unknown-bit reject's shape,
+    // measured here, and resubmitting is a duplicate.
     seed_pos(&mut ctx, ALICE, 10, 1);
     seed_pos(&mut ctx, CAROL, -10, 1);
     let unknown_writes = {
@@ -1041,10 +1042,10 @@ fn t12_signed_paths_refuse_the_reserved_mode_in_the_unknown_bit_shape() {
         assert_eq!(revert_reason(&out), format!("placeAlgoOrderSigned: {E_ALGO_UNKNOWN}"));
         ctx.perp_write_count() - w
     };
+    assert!(unknown_writes > 0, "the signed algo path burns before it validates");
     let input = signed_algo(&mut ctx, SELL, 9_500, 1, RSV | RO);
     rejected_burning(&mut ctx, DAVE, &input, E_ALGO_MODE_SIGNED, unknown_writes);
-    rejected_burning(&mut ctx, DAVE, &input, E_ALGO_MODE_SIGNED, unknown_writes);
-    assert_eq!(unknown_writes, 0);
+    rejected_burning(&mut ctx, DAVE, &input, E_DUP_ALGO_SIG, 0);
 }
 
 /// T12 on `placeAlgoOrder` and through `asSubAccount`. The mode check sits right after the

@@ -81,8 +81,8 @@
 //! satisfied by is refused (`placeAlgoOrder: order would immediately trigger`). Before the first
 //! oracle tick that mark is the market's `initialMarkPrice`; a zero mark — unreachable through
 //! the ABI — has no reference and skips the check, as the price band does. The refusal is
-//! TRANSIENT (the next tick may lift it), so on the signed path it comes after the signature is
-//! burned, like every other refusal that reads the mark or the owner's state.
+//! TRANSIENT (the next tick may lift it); on the signed path it comes after the signature is
+//! burned, as every refusal there does (TS-3b).
 //!
 //! # Nothing above `maxPrice` (Q4)
 //!
@@ -91,8 +91,9 @@
 //! `triggerPrice` (a trailing stop's activation price included) above `maxPrice` for every type —
 //! upward it could never fire, downward it would fire on any mark — and a limit pair's `price`
 //! above it, whose fire could only be voided (reason 10). Both read only the message and the
-//! market config, like the tick / step / `maxQuantity` checks beside them, so the signed path
-//! refuses them before the burn.
+//! market config, like the tick / step / `maxQuantity` checks beside them. The market config is
+//! stored state (`updateMarket` moves `maxPrice`), so on the signed path they come after the burn,
+//! like every refusal there (TS-3b).
 //!
 //! The one window where the stored mark IS above `maxPrice`: an `updateMarket` that lowers
 //! `maxPrice` under it leaves it there until the next `updateIndexPrice` (`drainDeferredWork` runs
@@ -225,8 +226,8 @@ fn validate(
     // (Between an `updateMarket` that lowers `maxPrice` under the stored mark and the next update,
     // such a trigger is either already `-2021` or exactly that from the update on — see the module
     // doc.) Refused HERE instead: it reads only the message and the market config, like the tick
-    // check above, so a signed request is refused before its signature is spent. Covers every
-    // type; 0 (activate now) passes.
+    // check above (on the signed path after the burn, like every refusal there — TS-3b). Covers
+    // every type; 0 (activate now) passes.
     if trigger_price > market.max_price {
         return Err(perp_err("placeAlgoOrder: triggerPrice exceeds maxPrice"));
     }
@@ -395,12 +396,12 @@ fn place_core<H: PerpHost>(
     // here" is filled at a price nobody chose. Binance answers "Order would immediately trigger".
     //
     // ⚠️ HERE and not in `validate`, because it is TRANSIENT: the mark moves every tick, so the
-    // same request can be refused now and accepted one tick later. The signed path runs `validate`
-    // BEFORE it burns the signature and this function AFTER, and a transient refusal must burn
-    // (`trading::run_place_order_signed`): otherwise a refused signature stays live for the rest of
-    // its recv window, and an observer can land it once the mark moves back — at a moment the
-    // owner believed it had failed. Same for the activate-now check below. Still pre-write on both
-    // paths.
+    // same request can be refused now and accepted one tick later. A transient refusal must burn
+    // a signed submission (`trading::run_place_order_signed`): otherwise a refused signature stays
+    // live for the rest of its recv window, and an observer can land it once the mark moves back —
+    // at a moment the owner believed it had failed. The signed path burns before `validate` and
+    // this function alike (TS-3b), so it does. Same for the activate-now check below. Still
+    // pre-write on both paths.
     //
     // `mark_price == 0` skips the check: there is no reference to compare against, the same
     // convention as the price band (`math::price_band` — "mark == 0: no band"). It is unreachable
@@ -822,11 +823,28 @@ pub fn run_place_algo_order_signed<H: PerpHost>(
         ));
     }
 
-    // Validate BEFORE the burn, so a malformed request costs no write at all. Only refusals that
-    // are PERMANENT for this message belong there; everything that reads the mark or the owner's
-    // state (would-immediately-trigger, the position binding, the caps) is in `place_core`, after
-    // the burn, because it can lift a tick later. Everything after this point either succeeds or
-    // is a reject after the (sticky) burn: the shell rolls the rest back, the burn survives.
+    // ── last pre-write fault has passed; the first write happens here ──
+    //
+    // The signature is burned UNCONDITIONALLY, right after the duplicate check and BEFORE anything
+    // else is checked — the rule every signed entrypoint follows: a one-shot authorization is
+    // consumed by SUBMISSION, not by success, the way an Ethereum nonce is spent by a failed
+    // transaction. Burning only on success leaves a REJECTED signature replayable for the rest of
+    // its recv window, which is reachable whenever the rejection was transient.
+    //
+    // TS-3b: the market, its `active` flag and `validate` used to run BEFORE the burn, as refusals
+    // "permanent for this message" that could cost no write. None of them is: each reads the
+    // STORED market — `updateMarket` re-activates a paused one and moves the tick, step,
+    // `maxQuantity` and `maxPrice` `validate` checks against, and `addMarket` lists an unknown
+    // one. A signature refused on a paused market stayed live, and once the market was
+    // re-activated anyone could relay the byte-identical calldata and PLACE the order its owner
+    // had seen refused.
+    storage::mark_signature_seen(context, &algo_id, a.timestamp)?;
+    // On the BLOCK clock, like every other signed selector. Best-effort inside: an ordinary error
+    // is dropped there; only a `Fatal` (a node / DB fault) propagates.
+    crate::account::signing::gc_seen_buckets_best_effort(context)?;
+
+    // Everything after this point either succeeds or is a reject after the (sticky) burn: the
+    // shell rolls the rest back, the burn survives, and a resubmission is `duplicate signature`.
     let market = storage::load_market_ref(context, a.marketId)?
         .ok_or_else(|| perp_err("placeAlgoOrderSigned: unknown market"))?;
     if !market.active {
@@ -845,16 +863,6 @@ pub fn run_place_algo_order_signed<H: PerpHost>(
         &market,
     )
     .map_err(|e| perp_err(&format!("placeAlgoOrderSigned: {e}")))?;
-
-    // ── the signature is burned UNCONDITIONALLY, BEFORE placement ──
-    // Same rule as every other signed entrypoint: a one-shot authorization is consumed by
-    // SUBMISSION, not by success, the way an Ethereum nonce is spent by a failed transaction.
-    // Burning only on success leaves a REJECTED signature replayable for the rest of its recv
-    // window, which is reachable whenever the rejection was transient.
-    storage::mark_signature_seen(context, &algo_id, a.timestamp)?;
-    // On the BLOCK clock, like every other signed selector. Best-effort inside: an ordinary error
-    // is dropped there; only a `Fatal` (a node / DB fault) propagates.
-    crate::account::signing::gc_seen_buckets_best_effort(context)?;
 
     place_core(context, a.account, a.marketId, &market, algo_id, v, a.clientAlgoId, a.flags)
 }

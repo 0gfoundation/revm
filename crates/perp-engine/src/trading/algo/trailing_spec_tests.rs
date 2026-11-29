@@ -2130,9 +2130,9 @@ fn signed_algo(
 
 /// The signed variant works unchanged: relayed by anyone, the algo id is keccak256(signature), an
 /// immediate one activates in the same transaction and a pending one in the tick, and both fire at
-/// their stops (H 10_200: b 50 → ⌊10_149⌋, b 100 → 10_098). A malformed request is refused BEFORE
-/// the burn (zero writes, resubmittable to the same answer); a refusal at placement (the opening
-/// side) comes after the burn — the signature is spent and its resubmission is a duplicate.
+/// their stops (H 10_200: b 50 → ⌊10_149⌋, b 100 → 10_098). Every refusal comes after the burn
+/// (TS-3b): a malformed request and a refusal at placement (the opening side) alike spend the
+/// signature, and its resubmission is a duplicate.
 #[test]
 fn t_the_signed_path_places_activates_and_fires_trailing_stops() {
     let mut ctx = trail_fixture();
@@ -2157,9 +2157,7 @@ fn t_the_signed_path_places_activates_and_fires_trailing_stops() {
     assert_eq!(triggered(&c.logs), vec![(id, 10_098, 10_098)]);
 
     let (bad, _) = signed_trail(&mut ctx, SELL, 0, 15, 1, 3);
-    let reason = format!("placeAlgoOrderSigned: {E_CALLBACK}");
-    rejected(&mut ctx, DAVE, &bad, &reason);
-    rejected(&mut ctx, DAVE, &bad, &reason);
+    refused_after_the_burn(&mut ctx, &bad, &format!("placeAlgoOrderSigned: {E_CALLBACK}"));
 
     let (wrong_side, _) = signed_trail(&mut ctx, BUY, 0, 100, 1, 4);
     let _ = take_logs(&mut ctx);
@@ -3287,14 +3285,14 @@ fn fix_cancel_order_refuses_an_untriggered_conditional_id() {
     assert!(storage::load_bid_prices(&mut ctx, MARKET_ID).unwrap().is_empty());
 }
 
-/// A relayed signed submission refused by `order would immediately trigger`, the burn's measured
-/// cost, then `duplicate signature`.
-fn refused_after_the_burn(ctx: &mut TestCtx, input: &[u8]) {
+/// A relayed signed submission refused by `reason` AFTER its burn: the burn's writes and nothing
+/// else, then `duplicate signature`.
+fn refused_after_the_burn(ctx: &mut TestCtx, input: &[u8], reason: &str) {
     let _ = take_logs(ctx);
     let before = world(ctx);
     let w = ctx.perp_write_count();
     let out = run_perp_dex_call(input, GAS, DAVE, U256::ZERO, false, ctx).unwrap();
-    assert_eq!(revert_reason(&out), E_IMMEDIATE);
+    assert_eq!(revert_reason(&out), reason);
     assert!(ctx.perp_write_count() > w, "the signature was burned");
     assert!(take_logs(ctx).is_empty());
     assert!(world(ctx) == before, "only the seen-signature set moved");
@@ -3320,21 +3318,40 @@ fn fix_a_mark_dependent_signed_refusal_burns_the_signature() {
     let (stop_in, _) = signed_algo(&mut ctx, STOP_MARKET, SELL, 9_950, 0, 1, RO, 2);
 
     tick(&mut ctx, 10_150);
-    refused_after_the_burn(&mut ctx, &trail_in);
+    refused_after_the_burn(&mut ctx, &trail_in, E_IMMEDIATE);
     tick(&mut ctx, 10_050);
     rejected(&mut ctx, DAVE, &trail_in, E_DUP_SIG);
 
     tick(&mut ctx, 9_950);
-    refused_after_the_burn(&mut ctx, &stop_in);
+    refused_after_the_burn(&mut ctx, &stop_in, E_IMMEDIATE);
     tick(&mut ctx, 10_000);
     rejected(&mut ctx, DAVE, &stop_in, E_DUP_SIG);
     assert!(open_algos(&mut ctx, ALICE).is_empty());
 
-    // A static refusal still costs nothing and gives the same answer again (the callback grid).
+    // A static refusal (the callback grid) spends the signature too (TS-3b).
     let (bad, _) = signed_trail(&mut ctx, SELL, 10_100, 15, 1, 3);
-    let reason = format!("placeAlgoOrderSigned: {E_CALLBACK}");
-    rejected(&mut ctx, DAVE, &bad, &reason);
-    rejected(&mut ctx, DAVE, &bad, &reason);
+    refused_after_the_burn(&mut ctx, &bad, &format!("placeAlgoOrderSigned: {E_CALLBACK}"));
+}
+
+/// TS-3b, the reproduced replay: a signed conditional refused because its market is PAUSED is
+/// spent like any other refused signature. `market is not active` reads the stored market and
+/// `updateMarket` lifts it, so it is not permanent for the message. Before the fix it was checked
+/// BEFORE the burn: the refusal wrote nothing, the marker stayed absent, and once the market was
+/// re-activated the byte-identical calldata — relayed by anyone, inside its recv window — PLACED
+/// the order its owner had seen refused.
+#[test]
+fn fix_a_signed_algo_refused_on_a_paused_market_stays_spent_after_reactivation() {
+    let mut ctx = trail_fixture();
+    register_alice_key(&mut ctx);
+    let (input, sig) = signed_algo(&mut ctx, STOP_MARKET, SELL, 9_500, 0, 1, RO, 7);
+
+    update_market_active(&mut ctx, false);
+    refused_after_the_burn(&mut ctx, &input, "placeAlgoOrderSigned: market is not active");
+    assert!(storage::is_signature_seen(&mut ctx, &keccak256(&sig).0).unwrap(), "seen() == 1");
+
+    update_market_active(&mut ctx, true);
+    rejected(&mut ctx, DAVE, &input, E_DUP_SIG);
+    assert!(open_algos(&mut ctx, ALICE).is_empty(), "the refused order was never placed");
 }
 
 fn update_market_active(ctx: &mut TestCtx, active: bool) {

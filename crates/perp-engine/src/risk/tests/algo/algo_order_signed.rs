@@ -17,6 +17,20 @@ fn register(ctx: &mut TestCtx, user: Address, sk: &SigningKey) {
     .unwrap();
 }
 
+/// `(perp writes, sticky perp writes)` so far — see [`assert_burned_only`].
+fn burn_counts(ctx: &mut TestCtx) -> (u64, u64) {
+    let j = ctx.journal_mut();
+    (JournalTr::perp_write_count(j), JournalTr::perp_sticky_write_count(j))
+}
+
+/// A signed call refused AFTER its burn (TS-3b: every refusal past the duplicate check): it wrote,
+/// and every write was a sticky replay-guard write — the burn and its seen-log upkeep.
+fn assert_burned_only(ctx: &mut TestCtx, (writes, sticky): (u64, u64), what: &str) {
+    let (w, s) = burn_counts(ctx);
+    assert!(w > writes, "{what}: the signature was not burned");
+    assert_eq!(w - writes, s - sticky, "{what}: a write outside the replay guard");
+}
+
 /// Rebuilds the canonical message INDEPENDENTLY of the engine. If the two ever disagree the
 /// signature stops verifying, which is the point — a helper that called the engine's own
 /// writer would pin nothing.
@@ -37,9 +51,10 @@ fn calldata_flags(sig: &[u8], trigger: u64, qty: u64, account: Address, flags: u
 }
 
 /// Every field of a signed conditional the tests vary. The default is the module's canonical
-/// order: a reduce-only SELL STOP_MARKET at 8_000 for `QTY`, signed at `TS`.
+/// order: a reduce-only SELL STOP_MARKET at 8_000 for `QTY` on `MARKET_ID`, signed at `TS`.
 #[derive(Clone, Copy)]
 struct Req {
+    market: u64,
     side: Side,
     kind: AlgoOrderType,
     trigger: u64,
@@ -53,6 +68,7 @@ struct Req {
 impl Default for Req {
     fn default() -> Self {
         Req {
+            market: MARKET_ID,
             side: Side::Sell,
             kind: AlgoOrderType::StopMarket,
             trigger: 8_000,
@@ -72,7 +88,7 @@ fn req_msg(chain_id: u64, account: Address, r: &Req) -> Vec<u8> {
     m.extend_from_slice(&chain_id.to_be_bytes());
     m.extend_from_slice(account.as_slice());
     m.push(0); // algoType = CONDITIONAL
-    m.extend_from_slice(&MARKET_ID.to_be_bytes());
+    m.extend_from_slice(&r.market.to_be_bytes());
     m.push(r.side as u8);
     m.push(r.kind as u8);
     m.extend_from_slice(&r.trigger.to_be_bytes());
@@ -92,7 +108,7 @@ fn req_calldata(sig: &[u8], account: Address, r: &Req) -> Vec<u8> {
     placeAlgoOrderSignedCall {
         account,
         algoType: 0,
-        marketId: MARKET_ID,
+        marketId: r.market,
         side: r.side as u8,
         orderType: r.kind as u8,
         triggerPrice: r.trigger,
@@ -118,9 +134,9 @@ fn submit_signed(ctx: &mut TestCtx, sk: &SigningKey, r: &Req) -> Result<[u8; 32]
         .map(|out| out[..32].try_into().unwrap())
 }
 
-/// The signed path decodes the STP bits with the same decoder: the reserved mode is refused
-/// BEFORE the burn (it is a validation failure, so the signature stays unspent and nothing is
-/// written), and a legal mode is stored for the trigger to inherit.
+/// The signed path decodes the STP bits with the same decoder: the reserved mode is refused AFTER
+/// the burn (TS-3b — every refusal there spends the signature: the replay guard's writes only, and
+/// the same calldata is then a duplicate), and a legal mode is stored for the trigger to inherit.
 #[test]
 fn the_signed_path_validates_and_stores_the_stp_mode() {
     let mut ctx = make_ctx();
@@ -131,14 +147,13 @@ fn the_signed_path_validates_and_stores_the_stp_mode() {
 
     let bad = RO | 0b1100;
     let sig = sk.sign(&msg_flags(chain_id, ALICE, 8_000, QTY as u64, bad)).to_bytes();
-    let writes = JournalTr::perp_write_count(ctx.journal_mut());
-    let e = crate::trading::algo::run_place_algo_order_signed(
-        &calldata_flags(&sig, 8_000, QTY as u64, ALICE, bad),
-        &mut ctx,
-    )
-    .unwrap_err();
+    let data = calldata_flags(&sig, 8_000, QTY as u64, ALICE, bad);
+    let writes = burn_counts(&mut ctx);
+    let e = crate::trading::algo::run_place_algo_order_signed(&data, &mut ctx).unwrap_err();
     assert!(format!("{e:?}").contains("invalid self-trade prevention mode"), "got {e:?}");
-    assert_eq!(JournalTr::perp_write_count(ctx.journal_mut()), writes, "pre-burn, write-clean");
+    assert_burned_only(&mut ctx, writes, "the reserved mode");
+    let e = crate::trading::algo::run_place_algo_order_signed(&data, &mut ctx).unwrap_err();
+    assert!(format!("{e:?}").contains("duplicate signature"), "spent: {e:?}");
 
     let good = RO | crate::types::StpMode::ExpireTaker.to_flags();
     let sig = sk.sign(&msg_flags(chain_id, ALICE, 8_000, QTY as u64, good)).to_bytes();
@@ -158,7 +173,8 @@ fn the_signed_path_validates_and_stores_the_stp_mode() {
 /// what can change under an unchanged message — "would immediately trigger" the stored mark,
 /// the position binding the owner's position — so both are checked in `place_core` beside the
 /// caps. Each is a reject after the (sticky) burn: the signature is spent and a replay is a
-/// duplicate. (The static RO|CP refusal stays a validation failure before the burn.)
+/// duplicate. So is the static RO|CP refusal, a `validate` failure (TS-3b: every refusal past the
+/// duplicate check spends the signature).
 #[test]
 fn the_signed_path_applies_the_close_position_parity_refusals() {
     const CP: u8 = 2;
@@ -188,13 +204,13 @@ fn the_signed_path_applies_the_close_position_parity_refusals() {
         format!("{e:?}").contains("duplicate signature"),
         "the refusal can lift a tick later, so the signature is spent: {e:?}"
     );
-    // A static refusal (RO|CP together) still costs nothing and stays resubmittable.
-    let writes = JournalTr::perp_write_count(ctx.journal_mut());
+    // A static refusal (RO|CP together) spends the signature too (TS-3b).
+    let writes = burn_counts(&mut ctx);
     let e = submit(&mut ctx, 9_000, 0, RO | CP).unwrap_err();
     assert!(format!("{e:?}").contains("reduceOnly cannot be sent with closePosition"), "{e:?}");
-    assert_eq!(JournalTr::perp_write_count(ctx.journal_mut()), writes, "pre-burn, write-clean");
+    assert_burned_only(&mut ctx, writes, "RO|CP");
     let e = submit(&mut ctx, 9_000, 0, RO | CP).unwrap_err();
-    assert!(format!("{e:?}").contains("reduceOnly cannot be sent"), "not a duplicate: {e:?}");
+    assert!(format!("{e:?}").contains("duplicate signature"), "spent: {e:?}");
 
     // closePosition with ALICE flat.
     let e = submit(&mut ctx, 9_000, 0, CP).unwrap_err();
@@ -468,13 +484,45 @@ fn the_same_signature_cannot_be_submitted_twice() {
     assert_eq!(storage::load_user_algo_orders(&mut ctx, ALICE, MARKET_ID).unwrap().len(), 1);
 }
 
-/// Q4 on the signed path: `maxPrice` is a property of the message alone, so a limit `price` or a
-/// `triggerPrice` above it is refused BEFORE the burn — write-clean, and the same signature is
-/// refused for the same reason again rather than as a duplicate. The downward case (a SELL stop
-/// above `maxPrice`) used to be the transient `order would immediately trigger`, AFTER the burn.
-/// `maxPrice` itself is accepted. The fixture market: tick 1, maxPrice 1_000_000, mark 10_000.
+/// TS-3b on an UNKNOWN market: the refusal spends the signature like any other. Markets are never
+/// deleted, but one can be LISTED, so `unknown market` is not permanent for the message. Before
+/// the fix it was checked before the burn, the signature stayed live through the refusal, and once
+/// the market was listed the same calldata reached the placement.
 #[test]
-fn the_signed_path_refuses_prices_above_max_price_before_the_burn() {
+fn the_signed_path_spends_the_signature_on_an_unknown_market() {
+    const UNLISTED: u64 = 99;
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    let sk = SigningKey::from_bytes(&[7u8; 32]);
+    register(&mut ctx, ALICE, &sk);
+    let r = Req { market: UNLISTED, ..Req::default() };
+    let sig = sk.sign(&req_msg(ctx.chain_id(), ALICE, &r)).to_bytes();
+    let data = req_calldata(&sig, ALICE, &r);
+    let sig_hash = primitives::keccak256(sig.as_ref()).0;
+
+    let writes = burn_counts(&mut ctx);
+    let e = crate::trading::algo::run_place_algo_order_signed(&data, &mut ctx).unwrap_err();
+    assert!(format!("{e:?}").contains("placeAlgoOrderSigned: unknown market"), "got {e:?}");
+    assert_burned_only(&mut ctx, writes, "unknown market");
+    assert!(storage::is_signature_seen(&mut ctx, &sig_hash).unwrap(), "seen() == 1");
+
+    // The market is listed (a copy of the fixture's); the same bytes are a duplicate.
+    let mut m = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
+    m.market_id = UNLISTED;
+    storage::save_market(&mut ctx, &m).unwrap();
+    let e = crate::trading::algo::run_place_algo_order_signed(&data, &mut ctx).unwrap_err();
+    assert!(format!("{e:?}").contains("duplicate signature"), "got {e:?}");
+    assert!(storage::load_user_algo_orders(&mut ctx, ALICE, UNLISTED).unwrap().is_empty());
+}
+
+/// Q4 on the signed path: a limit `price` or a `triggerPrice` above `maxPrice` is refused with the
+/// direct path's reason, AFTER the burn (TS-3b): `maxPrice` is the stored market's, which
+/// `updateMarket` can raise, so the refusal spends the signature like every other and the same
+/// calldata is then a duplicate. The downward case (a SELL stop above `maxPrice`) used to be the
+/// transient `order would immediately trigger`. `maxPrice` itself is accepted. The fixture market:
+/// tick 1, maxPrice 1_000_000, mark 10_000.
+#[test]
+fn the_signed_path_refuses_prices_above_max_price_after_the_burn() {
     const MAX: u64 = 1_000_000;
     let mut ctx = make_ctx();
     setup_market(&mut ctx);
@@ -489,17 +537,17 @@ fn the_signed_path_refuses_prices_above_max_price_before_the_burn() {
     ] {
         let sig = sk.sign(&req_msg(ctx.chain_id(), ALICE, &r)).to_bytes();
         let data = req_calldata(&sig, ALICE, &r);
-        let writes = JournalTr::perp_write_count(ctx.journal_mut());
-        for attempt in 0..2 {
-            let e = crate::trading::algo::run_place_algo_order_signed(&data, &mut ctx).unwrap_err();
-            assert!(
-                matches!(e, PerpError::Reject(_)) && format!("{e:?}").contains(want),
-                "attempt {attempt}: want a pre-burn {want:?}, got {e:?}"
-            );
-        }
-        assert_eq!(JournalTr::perp_write_count(ctx.journal_mut()), writes, "{want}: write-clean");
+        let writes = burn_counts(&mut ctx);
+        let e = crate::trading::algo::run_place_algo_order_signed(&data, &mut ctx).unwrap_err();
+        assert!(
+            matches!(e, PerpError::Reject(_)) && format!("{e:?}").contains(want),
+            "want {want:?}, got {e:?}"
+        );
+        assert_burned_only(&mut ctx, writes, want);
         let sig_hash = primitives::keccak256(sig.as_ref()).0;
-        assert!(!storage::is_signature_seen(&mut ctx, &sig_hash).unwrap(), "{want}: not burned");
+        assert!(storage::is_signature_seen(&mut ctx, &sig_hash).unwrap(), "{want}: burned");
+        let e = crate::trading::algo::run_place_algo_order_signed(&data, &mut ctx).unwrap_err();
+        assert!(format!("{e:?}").contains("duplicate signature"), "{want}: spent: {e:?}");
     }
 
     submit_signed(&mut ctx, &sk, &Req { price: MAX, ..buy_stop }).unwrap();
