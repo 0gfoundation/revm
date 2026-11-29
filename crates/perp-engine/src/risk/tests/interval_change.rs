@@ -209,6 +209,36 @@ fn side1_every_epoch_after_a_price_interval_change_settles_on_its_boundary() {
     }
 }
 
+/// S11's vehicle, on the engine: `priceUpdateInterval` changed and RESTORED with no push in between
+/// (15 → 10 → 15) changes nothing. The grid applies when a slot is FILLED, so an interval no push
+/// saw never reaches the accumulator: the epoch holds 1515, 1530, 1545 and 1560 — 1515 once — and
+/// settles them at 1575 exactly as without the two calls. (A mirror that re-anchored the last slot
+/// at each change instead — 1515 down to 1510 on the 10 s grid, then to 1500 on the 15 s one — would
+/// fill 1515 a second time at the next push.)
+#[test]
+fn a_price_interval_changed_and_restored_between_two_pushes_changes_nothing() {
+    let run = |toggle: bool| {
+        let mut ctx = epoch_at_1515();
+        if toggle {
+            assert_eq!(update_market(&mut ctx, 10, 60, 0), 1);
+            assert_eq!(update_market(&mut ctx, 15, 60, 0), 1);
+        }
+        let mut seen = Vec::new();
+        for (ts, index) in
+            [(1_530u64, 10_010u64), (1_545, 9_990), (1_560, 10_020), (1_575, 10_000), (1_590, 10_005)]
+        {
+            let (e, f) = push(&mut ctx, ts, index);
+            seen.push((e.markPrice, e.fundingRate, e.nextFundingTime, settled(&f), acc(&mut ctx)));
+        }
+        seen
+    };
+    let plain = run(false);
+    assert_eq!(run(true), plain);
+    let (_, _, _, _, after_1560) = plain[2];
+    assert_eq!(after_1560.1, 4, "1515, 1530, 1545, 1560");
+    assert_eq!(plain[3].3.map(|s| (s.2, s.3)), Some((4, 1_575)));
+}
+
 /// T-E2: a RAISE, 15 → 30, with the epoch's first slot at 1515: the push at 1530 — the first 30 s
 /// slot after it — lands as the epoch's second sample. Before, `1515 + 30 = 1545 > 1530` filled
 /// nothing: the push's PI was dropped outright and the accumulator stayed `(3_000, 1)`.
