@@ -253,6 +253,9 @@ pub fn run_update_market<H: PerpHost>(
     if let Some(funding) = &clock.funding {
         storage::save_funding_state(context, args.marketId, funding)?;
     }
+    if clock.clear_accumulator {
+        storage::clear_premium_accumulator(context, args.marketId)?;
+    }
 
     context.log(Log {
         address: PERP_DEX_ADDRESS,
@@ -610,6 +613,8 @@ fn validate_funding_config(
 struct FundingClockChange {
     /// The `FundingState` to store, when it moves.
     funding: Option<FundingState>,
+    /// Delete the premium accumulator (one is stored).
+    clear_accumulator: bool,
 }
 
 /// The funding clock after `updateMarket` moves `fundingInterval` from `old` to `new` (`old !=
@@ -626,6 +631,19 @@ struct FundingClockChange {
 /// accepted push settles it ONCE, at its own mark, over every slot it holds (those at or after the
 /// new boundary included), and the next epoch starts at the first `new` boundary after that push.
 /// No epoch running (no push since funding started), or nothing moving: no write.
+///
+/// Rule D4: funding switched OFF (`new == 0`) FORFEITS the running epoch — no
+/// `FundingRateComputed`, no index step — and clears the clock: `nextFundingTime := 0` and the
+/// accumulator deleted, so nothing stale shows while funding is off. The settled rate is KEPT (it is
+/// `MarkPriceUpdated.fundingRate`'s fallback while off) and so is the cumulative funding index
+/// (positions keep settling what accrued before against it).
+///
+/// Rule D5: funding switched ON (`old == 0`) zeroes the settled rate and clears whatever clock is
+/// left, so the first accepted push starts the first epoch exactly as on a new market (epoch start
+/// = its window, boundary = window + `new`, price1 = the index). Before, a re-enable settled a
+/// phantom epoch at the pre-OFF forward-filled average on its first push, or — within the same
+/// epoch — forward-filled the OFF gap with the stale premium. On a never-funded market (clean
+/// clock, rate 0) it writes nothing beyond the Market.
 fn funding_clock_change<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -635,13 +653,22 @@ fn funding_clock_change<H: PerpHost>(
     let funding = storage::load_funding_state(context, market_id)?;
     let acc = storage::load_premium_accumulator(context, market_id)?;
     let mut next = funding.clone();
-    if old != 0 && new != 0 && acc.epoch_start_ts != 0 {
+    let mut clear_accumulator = false;
+    if old == 0 || new == 0 {
+        // D4 / D5: the clock starts over.
+        next.next_funding_ts = 0;
+        if new != 0 {
+            next.last_funding_rate = 0;
+        }
+        clear_accumulator = acc != PremiumIndexAccumulator::default();
+    } else if acc.epoch_start_ts != 0 {
+        // D3.
         next.next_funding_ts = acc
             .epoch_start_ts
             .checked_add(new)
             .ok_or_else(|| perp_overflow("updateMarket: next funding timestamp"))?;
     }
-    Ok(FundingClockChange { funding: (next != funding).then_some(next) })
+    Ok(FundingClockChange { funding: (next != funding).then_some(next), clear_accumulator })
 }
 
 /// `liquidationFeeRateBps <= MAX_LIQUIDATION_FEE_RATE_BPS` for `addMarket` / `updateMarket`

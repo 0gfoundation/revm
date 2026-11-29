@@ -3555,6 +3555,16 @@ pub fn save_premium_accumulator<H: PerpHost>(
     store_blob(context, premium_accumulator_key(market_id), &buf)
 }
 
+/// Deletes a market's premium accumulator (an empty value marks the key absent; the next load
+/// returns the default, "no epoch running"): `updateMarket` clearing the funding clock when funding
+/// is switched off or on (SIDE-1, `risk::market::funding_clock_change`).
+pub fn clear_premium_accumulator<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+) -> Result<(), PerpError> {
+    store_blob(context, premium_accumulator_key(market_id), &[])
+}
+
 #[cfg(test)]
 mod commitment_tests;
 

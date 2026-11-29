@@ -477,3 +477,150 @@ fn an_update_changing_the_funding_interval_is_refused_write_clean() {
     );
     assert_eq!(storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap().funding_interval, 60);
 }
+
+// ── D4 / D5: funding switched off forfeits the epoch, switched on starts it fresh ────────────
+
+/// `getAveragePremiumIndex`'s `(avgPremiumIndex, sampleCount)` through the selector.
+fn average_view(ctx: &mut TestCtx) -> (i128, u64) {
+    let out = run_get_average_premium_index(
+        &getAveragePremiumIndexCall { marketId: MARKET_ID }.abi_encode(),
+        ctx,
+    )
+    .unwrap();
+    let r = getAveragePremiumIndexCall::abi_decode_returns(&out).unwrap();
+    (r.avgPremiumIndex, r.sampleCount)
+}
+
+fn funding_state(ctx: &mut TestCtx) -> (i64, u64, i128) {
+    let f = storage::load_funding_state(ctx, MARKET_ID).unwrap();
+    (f.last_funding_rate, f.next_funding_ts, f.cumulative_funding_index)
+}
+
+/// T-E7, D4 + D5. An epoch running from 1500 (PIs 3_000 / 1_998 / 3_003, boundary 1560), then
+/// funding OFF: the epoch is FORFEITED and the clock cleared — three writes (the Market, the funding
+/// state, the accumulator deleted). While off: the funding state is (0, 0, 0), the accumulator
+/// gone, `getFundingState` (0, 0, 0), `getAveragePremiumIndex` (0, 0), every push publishes
+/// `nextFundingTime` 0 and settles nothing. Then ON at 60 s on a clean clock (one write, the
+/// Market): the first push (1815) STARTS the first epoch as on a new market — nothing settles, the
+/// cumulative index stays 0, the boundary is 1875.
+///
+/// Before: OFF wrote the Market alone and left the clock frozen (`nextFundingTime` 1560, in the
+/// past, published on every push while off, and the stale accumulator in the views); the first push
+/// after ON settled a PHANTOM epoch at the pre-OFF forward-filled average —
+/// `FundingRateComputed(2_301, 2_801, 4)`, moving the cumulative index 0 → 23_079_030
+/// (= 10_030 · 2_301) — and set the boundary 1860.
+#[test]
+fn funding_off_forfeits_the_epoch_and_on_starts_it_fresh() {
+    let mut ctx = premium_world();
+    update_market(&mut ctx, 15, 60, 0);
+    for (ts, index, pi) in [(1_500u64, 10_000u64, 3_000i128), (1_515, 10_010, 1_998), (1_530, 9_990, 3_003)]
+    {
+        let (e, _) = push(&mut ctx, ts, index);
+        assert_eq!((pi_of(&e), e.nextFundingTime), (pi, 1_560));
+    }
+    assert_eq!(update_market(&mut ctx, 15, 0, 0), 3, "the Market, the funding state, the accumulator");
+    assert_eq!(funding_state(&mut ctx), (0, 0, 0));
+    assert_eq!(storage::load_premium_accumulator(&mut ctx, MARKET_ID).unwrap(), Default::default());
+    assert_eq!(funding_view(&mut ctx), (0, 0, 0));
+    assert_eq!(average_view(&mut ctx), (0, 0));
+    for ts in (1_545..=1_800u64).step_by(15) {
+        let (e, f) = push(&mut ctx, ts, 10_000);
+        assert_eq!((e.nextFundingTime, e.fundingRate, settled(&f)), (0, 0, None), "push {ts}");
+    }
+    assert_eq!(storage::load_premium_accumulator(&mut ctx, MARKET_ID).unwrap(), Default::default());
+
+    assert_eq!(update_market(&mut ctx, 15, 60, 0), 1, "ON on a clean clock writes the Market alone");
+    let (e, f) = push(&mut ctx, 1_815, 10_000);
+    assert_eq!(settled(&f), None, "no phantom epoch");
+    assert_eq!(e.price1, 10_000, "price1 is the index, as on a new market");
+    assert_eq!(e.nextFundingTime, 1_875);
+    let pi = pi_of(&e);
+    assert_eq!(acc(&mut ctx), (pi, 1, 1_815, pi, 1_815));
+    assert_eq!(funding_state(&mut ctx), (0, 1_875, 0));
+}
+
+/// T-E7's variant with a SETTLED rate, and the two event effects of D4/D5 (S6). A long of 10 on a
+/// market funded at interest 100 with mark = index: the epoch settles rate 100 over four slots at
+/// 1560, the cumulative index 10_000 · 100 = 1_000_000. OFF (three writes) keeps the rate, so every
+/// push while off publishes `MarkPriceUpdated.fundingRate` 100 — and an `estimatedSettlePrice` off
+/// it — on a market that charges nothing. ON zeroes it (two writes: the Market and the funding
+/// state). The cumulative index is kept throughout, so the position's pending funding is unchanged:
+/// it settles `−⌊1_000_000 · 10 / 100⌋ = −100_000`, but `FundingSettled.fundingRate` — the market's
+/// settled rate at the touch — reads 0.
+#[test]
+fn a_settled_rate_survives_funding_off_and_on_zeroes_it() {
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    update_market(&mut ctx, 15, 60, 100);
+    save_position(&mut ctx, QTY, -ENTRY_VALUE);
+    push(&mut ctx, 1_500, ENTRY_PRICE);
+    let (_, f) = push(&mut ctx, 1_560, ENTRY_PRICE);
+    assert_eq!(settled(&f).map(|s| (s.0, s.2)), Some((100, 4)));
+    assert_eq!(funding_state(&mut ctx), (100, 1_620, 1_000_000));
+
+    assert_eq!(update_market(&mut ctx, 15, 0, 100), 3);
+    assert_eq!(funding_state(&mut ctx), (100, 0, 1_000_000), "the rate and the index are kept");
+    assert_eq!(funding_view(&mut ctx), (100, 0, 0));
+    let (e, f) = push(&mut ctx, 1_575, ENTRY_PRICE);
+    assert_eq!((e.fundingRate, e.nextFundingTime, settled(&f)), (100, 0, None));
+    assert_eq!(
+        e.estimatedSettlePrice,
+        crate::math::calc_estimated_settle_price(e.markPrice, 100),
+        "the stale settled rate, while funding is off"
+    );
+
+    assert_eq!(update_market(&mut ctx, 15, 60, 100), 2, "ON zeroes the settled rate");
+    assert_eq!(funding_state(&mut ctx), (0, 0, 1_000_000));
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    let market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
+    let mut pos = storage::load_position(&mut ctx, ALICE, MARKET_ID).unwrap();
+    settle_position_funding(&mut ctx, ALICE, &market, &mut pos).unwrap();
+    let logs = JournalTr::take_logs(ctx.journal_mut());
+    let settled_events =
+        decode_events::<crate::interface::IPerpDex::FundingSettled>(&logs);
+    assert_eq!(
+        settled_events.iter().map(|f| (f.fundingRate, f.amount)).collect::<Vec<_>>(),
+        vec![(0, -100_000)]
+    );
+}
+
+/// T-E8, D4 + D5 inside ONE epoch: OFF at 1515's epoch, a push while off (1530), ON again before the
+/// old boundary (1560). The next push (1545) starts a fresh epoch — one sample, its own PI, boundary
+/// 1605. Before: the clock survived, the OFF period was forward-filled with the pre-OFF premium
+/// (four slots, 1530 included) and the boundary stayed 1560.
+#[test]
+fn funding_off_and_on_inside_an_epoch_starts_a_fresh_one() {
+    let mut ctx = premium_world();
+    update_market(&mut ctx, 15, 60, 0);
+    push(&mut ctx, 1_500, 10_000);
+    push(&mut ctx, 1_515, 10_010);
+    assert_eq!(update_market(&mut ctx, 15, 0, 0), 3);
+    push(&mut ctx, 1_530, 9_990);
+    assert_eq!(update_market(&mut ctx, 15, 60, 0), 1);
+    let (e, f) = push(&mut ctx, 1_545, 10_020);
+    assert_eq!(pi_of(&e), 998);
+    assert_eq!((settled(&f), e.nextFundingTime), (None, 1_605));
+    assert_eq!(acc(&mut ctx), (998, 1, 1_545, 998, 1_545));
+}
+
+/// T-E9, D5 on a NEVER-funded market, mid-life (pushes already published with funding off): one
+/// write, the Market — the clock is already clear and the rate 0, so nothing else moves — and the
+/// first push after it starts the first epoch at its window, the boundary one interval on. An OFF
+/// on a clock no push has started writes the Market alone too.
+#[test]
+fn funding_switched_on_mid_life_writes_the_market_alone() {
+    let mut ctx = premium_world();
+    for ts in [1_500u64, 1_515, 1_530] {
+        let (e, f) = push(&mut ctx, ts, 10_000);
+        assert_eq!((e.nextFundingTime, settled(&f)), (0, None));
+    }
+    let clean = storage::load_funding_state(&mut ctx, MARKET_ID).unwrap();
+    assert_eq!(update_market(&mut ctx, 15, 60, 0), 1, "the Market alone");
+    assert_eq!(storage::load_funding_state(&mut ctx, MARKET_ID).unwrap(), clean);
+    assert_eq!(update_market(&mut ctx, 15, 0, 0), 1, "OFF on a clock no push started: the Market");
+    assert_eq!(update_market(&mut ctx, 15, 60, 0), 1);
+    let (e, _) = push(&mut ctx, 1_545, 10_000);
+    assert_eq!(e.nextFundingTime, 1_605);
+    let pi = pi_of(&e);
+    assert_eq!(acc(&mut ctx), (pi, 1, 1_545, pi, 1_545));
+}
