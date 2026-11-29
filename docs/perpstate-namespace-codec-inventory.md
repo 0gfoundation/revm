@@ -4,6 +4,10 @@
 `storage/mod.rs` 2505 lines, `storage/keys.rs`, `types/*`, rmp-serde 1.3.0 + alloy-primitives
 sources). Line numbers refer to that commit.
 
+**Updated 2026-11-29** (VERSION 40, umi `perpdex`): the replay guard's rows (`seen`, the new
+`snlm` / `snlp`, the retired `snbk` — TS-1, TS-3b) and the funding-clock writers of `fund` /
+`pacc` / `idxh` (SIDE-1). Those cells name functions, not line numbers.
+
 **Purpose:** the typed store's `take_delta` must reproduce each namespace's canonical bytes AND
 delta key-set semantics EXACTLY (both feed the block commitment). This table is the ground truth
 for the Stage B cutover.
@@ -45,13 +49,15 @@ for the Stage B cutover.
 | orcl | `oracle_key()` :280 | `Address` | msgpack bin8(20), direct store_blob :1708 | save_oracle :1703 | load_oracle :1695 (raw; absent→ZERO) |
 | mkgr | `market_manager_key()` :289 | `Address` | same, direct :1724 | save_market_manager :1719 | load_market_manager :1711 |
 | idxp | `index_price_state_key(mid)` :294 | `IndexPriceState` | fixarray(2): [uint price, uint ts], direct :1746 | save :1740 | load :1729 (raw; absent→default) |
-| idxh | `index_price_history_key(mid)` :299 | `IndexPriceHistory` | **fixarray(1) WRAPPING** [array of fixarray(2)] (single-field struct), direct :1768 | save :1762 | load :1751 |
+| idxh | `index_price_history_key(mid)` :299 | `IndexPriceHistory` | **fixarray(1) WRAPPING** [array of fixarray(2)] (single-field struct), direct :1768 | save :1762 (since SIDE-1, 2026-11-29, the window basis pushes through `push_retaining`: right after a `priceUpdateInterval` raise the list can briefly hold more than ⌈30/P⌉+2 checkpoints — no codec change) | load :1751 |
 | bswn | `price_basis_window_key(mid)` :304 | `PriceBasisWindow` | fixarray(6): [array16(30), array16(30), uint u8, uint u8, uint, uint], direct :1788 | save :1782 | load :1771 |
-| fund | `funding_state_key(mid)` :309 | `FundingState` | fixarray(3): [int rate(i64), uint next_ts, bin8(16) i128 BE], direct :1828 | save :1822 | load :1811 |
-| pacc | `premium_accumulator_key(mid)` :314 | `PremiumIndexAccumulator` | fixarray(5): [bin8(16) i128 BE, uint, uint, int i64, uint], direct :1949 | save :1943 | load :1932 |
+| fund | `funding_state_key(mid)` :309 | `FundingState` | fixarray(3): [int rate(i64), uint next_ts, bin8(16) i128 BE], direct :1828 | save :1822 — the index push, and (SIDE-1, 2026-11-29) `updateMarket` when `fundingInterval` changes (`risk::market::funding_clock_change`: D3 resize, D4 off, D5 on) | load :1811 |
+| pacc | `premium_accumulator_key(mid)` :314 | `PremiumIndexAccumulator` | fixarray(5): [bin8(16) i128 BE, uint, uint, int i64, uint], direct :1949 | save :1943; `clear_premium_accumulator` (SIDE-1, 2026-11-29): an empty-value DELETE by `updateMarket` when funding is switched off or on (D4/D5) | load :1932 (absent → default, "no epoch running") |
 | infd | `insurance_fund_key()` :325 | **`u64`** (unsigned) | msgpack uint, direct :1846 | save :1841, absorb :1853 (load→min→save) | load :1833 (raw; absent→0) |
-| seen | `seen_sig_key(&h)` :338 = "seen"++keccak(sig)[..28] | presence marker | **RAW single byte `[0x01]`**; delete = &[] | mark_signature_seen :1891; **gc_seen_buckets :1911 deletes via `store_blob(B256::new(*id), &[])` :1925 — raw key bytes from bucket, bypassing key derivation** | is_signature_seen :1881 (!is_empty) |
-| snbk | `seen_bucket_key(bucket)` :348, bucket = ts/15, retention 6 | `Vec<[u8;32]>` of FULL seen-ns KEYS | **RAW pack_order_ids :1191: concatenated 32B, no count prefix**; empty/GC = &[] | mark_signature_seen :1900 (append), gc :1927 (delete) | (internal) |
+| seen | `seen_sig_key(&h)` = "seen"++keccak(sig)[..28] (packed, not hashed) | presence marker | **RAW single byte `[0x01]`**; delete = &[] | **STICKY only** (`store_blob_sticky`, survives the call's rollback): `storage::seen_log::mark_signature_seen` — the burn, by every signed selector right after its duplicate check (TS-3b, 2026-11-29); `gc_seen_buckets` deletes a collected page's markers by the key REBUILT from the page's 28-byte suffix (`seen_sig_key_from_suffix`) | is_signature_seen (!is_empty) |
+| snlm | `seen_log_meta_key()` = "snlm"++28 zero (TS-1, 2026-11-29) | seen-log meta | **RAW 36 B, BE: head(8) ‖ next(8) ‖ tail_bucket(8) ‖ head_ready(8) ‖ head_pos(4)**; head == next (the empty log) = &[] (delete) | STICKY only: mark_signature_seen (on a roll: a full tail or a new 15 s block-clock bucket), gc_seen_buckets (once, last, when anything moved) | `seen_log::load_meta` (absent → the empty log) |
+| snlp | `seen_log_page_key(page)` = "snlp"++page(8 BE)++20 zero (TS-1) | seen-log page | **RAW: max_sig_ts(8 BE) ‖ suffix(28) × n, 1 ≤ n ≤ 32**, mark order; a collected page = &[] (delete) | STICKY only: mark_signature_seen (append to the open tail, or a fresh page), gc_seen_buckets (delete) | mark (the open tail), gc (the head page) |
+| snbk | — | — | **RETIRED (TS-1, VERSION 40)**: the per-15 s signature bucket, a raw 32-byte-concat list of full seen keys; `keys::prefixes_distinct` fails if the prefix is ever reused | — | — |
 
 Excluded: `cmit` (on-trie sstore, finalize_block_commitment :259), erc20 (on-trie sload/sstore).
 
@@ -67,14 +73,18 @@ Excluded: `cmit` (on-trie sstore, finalize_block_commitment :259), erc20 (on-tri
    present. A delete-on-empty typed store forks the commitment. (Contrast: LevelBlob count==0 →
    EMPTY bytes = delete; preg empty = delete.)
 3. **Raw codecs** (never msgpack): preg (20B concat), bidl/askl (pack_level), seen ([0x01]),
-   snbk (32B concat). bidl/askl already flow through `perp_store_struct` with the custom `ser_level`
-   fn-ptr — the typed store arm reuses `pack_level`.
+   snlm (36B fixed) and snlp (8B header + 28B entries) — TS-1 replaced snbk (32B concat).
+   bidl/askl already flow through `perp_store_struct` with the custom `ser_level` fn-ptr — the
+   typed store arm reuses `pack_level`.
 4. **Bare-value msgpack**: mfee/tcnt/infd = variable-width uint; admn/orcl/mkgr = bin8(20) Address;
    bidp/askp = bare `Vec<u64>`; akid = array-of-uints (adding serde_bytes would fork).
 5. **save_position side effect**: registry_add/remove on amount zero-crossing — the typed
    `set_position` path must keep this hook (single choke point for preg).
-6. **gc_seen_buckets deletes by raw key bytes** (`B256::new(*id)`) — the snbk bucket stores derived
-   keys, so the typed store's seen-ns deletion API must accept a raw B256.
+6. **gc_seen_buckets deletes keys it rebuilds** — a seen-log page stores each marker's 28-byte
+   suffix, and the GC deletes `seen_sig_key_from_suffix(suffix)` (before TS-1 it deleted the raw
+   32-byte keys the snbk bucket stored). Every replay-guard write (seen, snlm, snlp) is STICKY —
+   it must survive a rejected call's rollback — so the seen-ns deletion API must accept a raw
+   B256 and keep the sticky flag.
 7. **Misc**: save/load_open_interest currently has no production caller; UserFeeRates is a view
    (never stored); load_position_registry re-unpacks every read (no cache — typed store improves
    this legitimately, value-identical); order tombstone = &[] used by 4 modules (delete-on-terminal).
