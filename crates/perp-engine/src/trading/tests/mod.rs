@@ -5872,6 +5872,14 @@ mod position_changed_derived_fields;
 #[cfg(test)]
 mod signed_replay;
 
+// ── the recvWindow half of the replay guard, on all ten signed selectors ─────────────────────
+//
+// The seen log's GC drops a marker once it is `R` buckets old because every signed site refuses
+// an expired signature BEFORE its duplicate probe; each site makes that check itself, so each is
+// pinned there.
+#[cfg(test)]
+mod signed_recv_window;
+
 // ── reduce-only, end to end ──────────────────────────────────────────────────────
 //
 // The unit tests in `crate::trading::reduce_only` pin the predicate as arithmetic. These drive it
