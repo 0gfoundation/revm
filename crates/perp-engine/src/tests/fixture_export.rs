@@ -301,6 +301,10 @@ struct Recorder {
     /// a scenario provokes on purpose, `engine_faults`): the strict checks are opted out of and the
     /// process-wide counters put back after the call, instead of pinned.
     faults: bool,
+    /// The scenario opted into SAME-SECOND blocks ([`Recorder::allow_same_second`]): consecutive
+    /// blocks may share a timestamp, as 0G seals several a second. Every other scenario keeps the
+    /// strict guard, so a clock that stalls by accident in one of them still fails loudly.
+    same_second: bool,
 }
 
 impl Recorder {
@@ -319,7 +323,14 @@ impl Recorder {
             genesis: Vec::new(),
             last_ret: Vec::new(),
             faults: false,
+            same_second: false,
         }
+    }
+
+    /// Opts this scenario into same-second blocks: [`Recorder::next_block`] and [`check_shape`]
+    /// then accept a block at its predecessor's timestamp (time still never goes back).
+    fn allow_same_second(&mut self) {
+        self.same_second = true;
     }
 
     fn actor(&mut self, a: Address, label: &str) {
@@ -478,10 +489,18 @@ impl Recorder {
         self.log_index = 0;
     }
 
-    /// Ends the open block and starts the next one at `t` (strictly later, as on chain).
+    /// Ends the open block and starts the next one at `t`: strictly later — or, for a scenario
+    /// that opted into same-second blocks ([`Recorder::allow_same_second`]), not earlier, so that
+    /// `t == now` starts another block in the same second (0G seals several a second). A block is
+    /// recorded only once a call lands in it, so with the open block empty this only sets the
+    /// clock.
     fn next_block(&mut self, t: u64) {
         self.end_block();
-        assert!(t > self.h.now || self.blocks.is_empty(), "block timestamps must increase");
+        if self.same_second {
+            assert!(t >= self.h.now || self.blocks.is_empty(), "block timestamps must not decrease");
+        } else {
+            assert!(t > self.h.now || self.blocks.is_empty(), "block timestamps must increase");
+        }
         self.h.now = t;
     }
 
@@ -880,13 +899,10 @@ pub(super) fn take_last_json() -> Option<String> {
     LAST_JSON.with(|j| j.borrow_mut().take())
 }
 
-/// Checks the fixture's own shape, prints its summary, and writes it when `PERP_FIXTURE_OUT` is
-/// set.
-fn emit(r: &Recorder, scenario: &str, description: &str, seed: Option<u64>) {
-    assert_eq!(r.open_calls, 0, "the last block was not ended");
-    assert!(!r.checkpoints.is_empty(), "a fixture needs at least its end checkpoint");
-    assert_eq!(r.checkpoints.last().unwrap().after_call, r.calls.len(), "end checkpoint is last");
-    // Block numbers and tx indexes are dense; timestamps strictly increase block to block.
+/// The recorded chain's block shape: block numbers and tx indexes dense, every call stamped with its
+/// block's number and timestamp, the blocks covering every call, and timestamps strictly increasing
+/// block to block — or never decreasing, for a scenario that opted into same-second blocks.
+fn check_shape(r: &Recorder) {
     let mut expect = 0usize;
     for (k, b) in r.blocks.iter().enumerate() {
         assert_eq!(b.number, k as u64 + 1);
@@ -895,11 +911,25 @@ fn emit(r: &Recorder, scenario: &str, description: &str, seed: Option<u64>) {
             assert_eq!((c.block, c.tx_index as usize, c.timestamp), (b.number, t, b.timestamp));
         }
         if k > 0 {
-            assert!(b.timestamp > r.blocks[k - 1].timestamp, "block timestamps must increase");
+            let prev = r.blocks[k - 1].timestamp;
+            if r.same_second {
+                assert!(b.timestamp >= prev, "block timestamps must not decrease");
+            } else {
+                assert!(b.timestamp > prev, "block timestamps must increase");
+            }
         }
         expect += b.calls;
     }
     assert_eq!(expect, r.calls.len());
+}
+
+/// Checks the fixture's own shape, prints its summary, and writes it when `PERP_FIXTURE_OUT` is
+/// set.
+fn emit(r: &Recorder, scenario: &str, description: &str, seed: Option<u64>) {
+    assert_eq!(r.open_calls, 0, "the last block was not ended");
+    assert!(!r.checkpoints.is_empty(), "a fixture needs at least its end checkpoint");
+    assert_eq!(r.checkpoints.last().unwrap().after_call, r.calls.len(), "end checkpoint is last");
+    check_shape(r);
     let json = to_json(r, scenario, description, seed);
     assert!(json.len() < MAX_FIXTURE_BYTES, "{scenario}: {} bytes", json.len());
     #[cfg(feature = "fault-inject")]
@@ -920,6 +950,62 @@ fn emit(r: &Recorder, scenario: &str, description: &str, seed: Option<u64>) {
         std::fs::write(&path, json).unwrap();
         eprintln!("  wrote {}", path.display());
     }
+}
+
+// ── The block shape (never `emit`, so an export run writes nothing for them) ───────────────────
+
+/// A scenario that opted into same-second blocks records several blocks at one `block.timestamp`,
+/// as 0G seals them, and its shape check accepts them.
+#[test]
+fn fixture_export_blocks_may_share_a_second() {
+    const ADMIN: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let mut r = Recorder::new(100, 1);
+    r.allow_same_second();
+    r.ok(ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
+    r.next_block(100);
+    r.ok(ADMIN, &setOracleAddressCall { oracle: ADMIN }.abi_encode());
+    r.next_block(100);
+    r.ok(ADMIN, &setMarketManagerAddressCall { manager: ADMIN }.abi_encode());
+    r.end_block();
+    let shape: Vec<(u64, u64)> = r.blocks.iter().map(|b| (b.number, b.timestamp)).collect();
+    assert_eq!(shape, [(1, 100), (2, 100), (3, 100)]);
+    check_shape(&r);
+}
+
+/// Even there, time never goes back.
+#[test]
+#[should_panic(expected = "block timestamps must not decrease")]
+fn fixture_export_blocks_never_go_back() {
+    const ADMIN: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let mut r = Recorder::new(100, 1);
+    r.allow_same_second();
+    r.ok(ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
+    r.next_block(99);
+}
+
+/// A scenario that did NOT opt in keeps the strict guard, in `next_block`…
+#[test]
+#[should_panic(expected = "block timestamps must increase")]
+fn fixture_export_other_scenarios_keep_strictly_later_blocks() {
+    const ADMIN: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let mut r = Recorder::new(100, 1);
+    r.ok(ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
+    r.next_block(100);
+}
+
+/// … and in the shape check `emit` runs.
+#[test]
+#[should_panic(expected = "block timestamps must increase")]
+fn fixture_export_the_shape_check_is_strict_unless_opted_in() {
+    const ADMIN: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let mut r = Recorder::new(100, 1);
+    r.allow_same_second();
+    r.ok(ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
+    r.next_block(100);
+    r.ok(ADMIN, &setOracleAddressCall { oracle: ADMIN }.abi_encode());
+    r.end_block();
+    r.same_second = false;
+    check_shape(&r);
 }
 
 // ── (a) the isolated golden scenario ───────────────────────────────────────────────────────────
