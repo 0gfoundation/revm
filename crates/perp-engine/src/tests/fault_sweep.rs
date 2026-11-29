@@ -46,8 +46,10 @@
 //! is never a revert, a skip, a `Rejected` batch tag or a `TriggerRejected` (T4 P0).
 //!
 //! Size: the two golden scenarios (and their fixture replays) sweep every call; the other fixture
-//! scenarios every `PERP_FAULT_SWEEP_STRIDE`-th (default 7). The `#[ignore]`d `full::*` tests
-//! sweep every call of those too, under `PERP_FAULT_SWEEP_FULL=1` (release CI).
+//! scenarios every `PERP_FAULT_SWEEP_STRIDE`-th (default 7), plus the calls a scenario marks as KEY
+//! calls ([`sweep_next_call`]: `same_second`'s liquidation and trigger-fire ticks and its first
+//! collecting signed call), whatever the stride. The `#[ignore]`d `full::*` and `reads::full::*`
+//! tests sweep every call of those too, under `PERP_FAULT_SWEEP_FULL=1` (release CI).
 //!
 //! Run: `cargo test -p perp-engine --lib --features fault-inject fault_sweep`. The oracle-tick
 //! trigger sweep lives with its fixture (`risk::tests::algo::algo_trigger_rejected`).
@@ -241,6 +243,9 @@ impl SweepHost for InMemoryHost {
 pub(crate) struct Stats {
     /// Calls the scenario made through a hooked choke point.
     pub calls: u64,
+    /// … of which the scenario marked as KEY calls ([`sweep_next_call`]): swept whatever the
+    /// stride.
+    pub key_calls: u64,
     /// Calls swept.
     pub swept: u64,
     /// Trials whose failpoint fired.
@@ -325,6 +330,16 @@ std::thread_local! {
     static MODE: RefCell<Option<Mode>> = const { RefCell::new(None) };
     /// Re-entrancy guard: the sweep's own reference and continuation calls are not swept.
     static INSIDE: Cell<bool> = const { Cell::new(false) };
+    /// [`sweep_next_call`] was called: the next call through [`maybe_sweep`] is a KEY call.
+    static KEY_NEXT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the NEXT call a scenario sends through its choke point as a KEY call: an active sweep
+/// sweeps it whatever its stride (amendment T3 — a strided sweep must not skip the calls a
+/// scenario exists for, such as `same_second`'s liquidation and trigger-fire ticks and its first
+/// collecting signed call). Consumed by that call, sweep or no sweep.
+pub(crate) fn sweep_next_call() {
+    KEY_NEXT.set(true);
 }
 
 /// RAII sweep mode on this thread; [`Sweeping::finish`] returns the totals.
@@ -384,11 +399,13 @@ pub(crate) fn maybe_sweep<H: SweepHost>(h: &H, caller: Address, input: &[u8], ga
     if INSIDE.get() {
         return;
     }
+    let key = KEY_NEXT.replace(false);
     let (due, reads) = MODE.with(|m| {
         let mut m = m.borrow_mut();
         let Some(mode) = m.as_mut() else { return (false, false) };
         mode.stats.calls += 1;
-        ((mode.stats.calls - 1) % mode.stride == 0, mode.reads)
+        mode.stats.key_calls += u64::from(key);
+        (key || (mode.stats.calls - 1) % mode.stride == 0, mode.reads)
     });
     if !due {
         return;
@@ -1025,6 +1042,18 @@ mod fixtures {
     fn cross_adl_window() {
         fixture("cross_adl_window", fx::fixture_export_cross_adl_window, fixture_stride());
     }
+    /// The stride, plus the scenario's KEY calls whatever the stride (amendment T3): the
+    /// liquidation and trigger-fire ticks of same-second blocks, and the first signed call that
+    /// collects the seen log's burst — so its sticky GC deletes, the liquidation skips and the fire
+    /// skips are faulted on every run, not only in release CI's full sweep.
+    #[test]
+    fn same_second() {
+        let s = fixture("same_second", fx::fixture_export_same_second, fixture_stride());
+        assert_eq!(s.key_calls, fx::SAME_SECOND_KEY_CALLS, "{s:?}");
+        assert!(s.kept_burn > 0, "no signed call kept its burn through a rollback: {s:?}");
+        assert!(s.absorbed.signed_gc > 0, "no fault landed in the seen-log GC: {s:?}");
+        assert!(s.absorbed.liquidation_skip > 0 && s.absorbed.fire_skip > 0, "{s:?}");
+    }
 }
 
 /// The strided fixture scenarios with EVERY call swept — release CI
@@ -1072,6 +1101,20 @@ mod full {
     fn cross_adl_window() {
         full("cross_adl_window", fx::fixture_export_cross_adl_window);
     }
+    /// Every call of the same-second scenario: the seen log's sticky GC deletes, the liquidation
+    /// and trigger sweeps of same-second blocks, all absorbed.
+    #[test]
+    #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+    fn same_second() {
+        if !full_mode() {
+            eprintln!("fault sweep full same_second: skipped (set PERP_FAULT_SWEEP_FULL=1)");
+            return;
+        }
+        let s = fixture("same_second", fx::fixture_export_same_second, 1);
+        assert_eq!(s.swept, s.calls, "same_second: every call is swept");
+        assert!(s.absorbed.signed_gc > 0, "no fault landed in the seen-log GC: {s:?}");
+        assert!(s.absorbed.liquidation_skip > 0 && s.absorbed.fire_skip > 0, "{s:?}");
+    }
 }
 
 // ── The READ failpoint (amendment A10) ───────────────────────────────────────────────────────
@@ -1079,8 +1122,8 @@ mod full {
 /// Every host read of the pinned scenarios' calls fails in turn (`fault::arm_read`): each must be
 /// `Err(Fatal)`, never a revert, a skip, a `Rejected` batch tag or a `TriggerRejected` (T4 P0:
 /// a node-local storage error must never become a deterministic-looking outcome on one node).
-/// The goldens every call, the fixture scenarios every `PERP_FAULT_SWEEP_STRIDE`-th, and the
-/// standalone scenarios no fixture covers — the remaining signed selectors, the seen log's shapes,
+/// The goldens every call, the fixture scenarios every `PERP_FAULT_SWEEP_STRIDE`-th (plus their key
+/// calls), and the standalone scenarios — the remaining signed selectors, the seen log's shapes,
 /// the index-mode selectors (the only reader of the EWMA basis) and the market-interval selectors
 /// (`updateMarket`'s funding-clock writes) — every call; the real calls run un-armed, so each
 /// scenario still ends at its pins.
@@ -1162,9 +1205,15 @@ mod reads {
     fn fixtures_cross_adl_window() {
         fixture_reads("cross_adl_window", fx::fixture_export_cross_adl_window, fixture_stride());
     }
+    /// The stride plus the scenario's key calls, as in `fixtures::same_second`.
+    #[test]
+    fn fixtures_same_second() {
+        let s = fixture_reads("same_second", fx::fixture_export_same_second, fixture_stride());
+        assert_eq!(s.key_calls, fx::SAME_SECOND_KEY_CALLS, "{s:?}");
+    }
 
-    /// The signed selectors no fixture sends ([`super::remaining_signed_selectors`]), every read of
-    /// every call failed in turn.
+    /// The seven signed selectors outside the golden scenarios
+    /// ([`super::remaining_signed_selectors`]), every read of every call failed in turn.
     #[test]
     fn remaining_signed_selectors() {
         let s = super::remaining_signed_selectors_swept(Sweeping::start_reads(1));
@@ -1249,18 +1298,25 @@ mod reads {
         fn cross_adl_window() {
             full("cross_adl_window", fx::fixture_export_cross_adl_window);
         }
+        #[test]
+        #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+        fn same_second() {
+            full("same_second", fx::fixture_export_same_second);
+        }
     }
 }
 
-// ── The signed selectors the fixtures do not reach ───────────────────────────────────────────
+// ── The signed selectors outside the golden scenarios ───────────────────────────────────────
 
 /// `batchPlaceOrdersSigned`, `batchCancelOrdersSigned`, `setMarginTypeSigned`,
 /// `transferToPerpSigned` / `transferFromPerpSigned`, `placeAlgoOrderSigned` and
-/// `cancelAlgoOrderSigned` — the signed selectors none of the fixture scenarios sends — each swept
-/// in full on the standalone host. The clock jumps six seen buckets between two blocks, so the
-/// next signed call's best-effort GC has a seen-log page to collect and faults land inside it too.
-/// (The log's other shapes — partial pages, two-page GCs, readiness caching, full-page rolls — are
-/// swept by [`seen_log_shapes`].)
+/// `cancelAlgoOrderSigned` — the seven signed selectors the golden scenarios do not send — each
+/// swept in full on the standalone host, every call. (The `same_second` fixture sends all ten, but
+/// its default sweep is strided; this stays their every-call write and read sweep.) The clock jumps
+/// six seen buckets between two blocks, so the next signed call's best-effort GC has a seen-log
+/// page to collect and faults land inside it too. (The log's other shapes — partial pages, two-page
+/// GCs, readiness caching, full-page rolls — are swept by [`seen_log_shapes`], and a long drain by
+/// `same_second`.)
 #[test]
 fn remaining_signed_selectors() {
     let s = remaining_signed_selectors_swept(Sweeping::start(1));

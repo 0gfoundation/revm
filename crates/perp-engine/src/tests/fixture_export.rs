@@ -48,6 +48,14 @@
 //!   candidate before its checkpoint, and one after it, quarantined). No call can produce an
 //!   engine fault, so its VEHICLES are committed records corrupted between blocks — the one
 //!   scenario here that touches the host outside a call (see `engine_faults`).
+//! * `same_second` — several blocks per `block.timestamp` second, as 0G seals them: the one
+//!   scenario that opts into same-second blocks (`Recorder::allow_same_second`; the others keep
+//!   strictly increasing timestamps). The signed-call replay guard across them — duplicates, the
+//!   recv window, every signed selector, a signature spent on a paused market (TS-3b), a burst over
+//!   several seen-log pages, the GC in every later bucket and the burst's collection — the mid
+//!   sampler's first change of a second, a funding boundary and an early rollover inside one
+//!   second, trigger fires and a trailing peak across same-second windows, two liquidations in
+//!   two blocks of one second, and an interval change between two pushes of one raw stamp.
 //!
 //! Every checkpoint also reads `getAccountMargin` over no market (the STORED wallet, which
 //! `AccountBalanceChanged` carries) and over each market an actor holds a position in (that leg's
@@ -4046,6 +4054,96 @@ pub(super) fn fixture_export_engine_faults() {
          before any checkpoint: SweepItemSkipped kind 0, not quarantined). The next tick passes \
          A over, liquidates P and expires X's bid; A closes itself reduce-only, which ends the \
          quarantine. These are not calls: nothing but this text records the vehicles.",
+        None,
+    );
+}
+
+// ── (j) same-second blocks: several blocks per block.timestamp second, as 0G seals them ────────
+
+mod same_second;
+
+/// The calls `same_second` marks as KEY calls, which `tests::fault_sweep` sweeps whatever the
+/// stride.
+#[cfg(feature = "fault-inject")]
+pub(super) const SAME_SECOND_KEY_CALLS: u64 = same_second::KEY_CALLS;
+
+#[test]
+#[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
+            fixture_export -- --ignored"]
+pub(super) fn fixture_export_same_second() {
+    let r = same_second::scenario();
+    let shared = r.blocks.windows(2).filter(|w| w[0].timestamp == w[1].timestamp).count();
+    assert!(shared >= 30, "blocks sharing a second: {shared}");
+    let mut per_second: BTreeMap<u64, usize> = BTreeMap::new();
+    for b in &r.blocks {
+        *per_second.entry(b.timestamp).or_default() += 1;
+    }
+    let most = per_second.values().copied().max().unwrap_or(0);
+    assert!(most >= 5, "the busiest second holds {most} blocks");
+    for (key, at_least) in [
+        ("Liquidation.marginType=1", 2),
+        ("FundingRateComputed", 3),
+        ("AlgoOrderTriggered", 5),
+        ("AlgoOrderActivated", 4),
+        ("FundingSettled.amount!=0", 3),
+    ] {
+        assert!(count(&r, key) >= at_least, "same_second: {key} < {at_least}");
+    }
+    // Every refusal, by reason — the multiset the harness pins. The duplicates: TS-3's same-second
+    // resends, the resends at the last valid second of the burst's oldest and youngest signatures
+    // and of the bucket-243 pair, the collection's own first order (TS-1); the recv window: a
+    // recvWindow-0 order a second late and K1 twice (its marker held, then collected); the
+    // refusals after a burn: a cancel of an order already gone and the paused market (TS-3b).
+    let mut reverts: BTreeMap<&str, usize> = BTreeMap::new();
+    for c in &r.calls {
+        if let Some(why) = c.revert.as_deref() {
+            *reverts.entry(why).or_default() += 1;
+        }
+    }
+    let dup = |f: &str| format!("{f}: duplicate signature (already submitted)");
+    let (place, cancel) = (dup("placeOrderSigned"), dup("cancelOrderSigned"));
+    let (algo, algo_cancel) = (dup("placeAlgoOrderSigned"), dup("cancelAlgoOrderSigned"));
+    let batch_place = dup("batchPlaceOrdersSigned");
+    let batch_cancel = dup("batchCancelOrdersSigned");
+    let (to, from) = (dup("transferToPerpSigned"), dup("transferFromPerpSigned"));
+    let (lev, mt) = (dup("setLeverageSigned"), dup("setMarginTypeSigned"));
+    let want: BTreeMap<&str, usize> = BTreeMap::from([
+        (place.as_str(), 7),
+        (cancel.as_str(), 5),
+        (algo.as_str(), 2),
+        (algo_cancel.as_str(), 1),
+        (batch_place.as_str(), 1),
+        (batch_cancel.as_str(), 1),
+        (to.as_str(), 1),
+        (from.as_str(), 1),
+        (lev.as_str(), 1),
+        (mt.as_str(), 1),
+        ("placeOrderSigned: timestamp expired (outside recvWindow)", 3),
+        ("placeOrderSigned: timestamp is in the future", 1),
+        ("cancelOrder: order not found", 1),
+        ("placeAlgoOrderSigned: market is not active", 1),
+        ("placeAlgoOrder: order would immediately trigger", 1),
+    ]);
+    assert_eq!(reverts, want, "same_second: the refusals");
+    eprintln!("same_second: {shared} block pairs share a second, at most {most} a second");
+    emit(
+        &r,
+        "same_second",
+        "Several blocks per block.timestamp second (0G's shape). SIG 60: a burst of signed calls \
+         in the seen-signature bucket of 3615 (duplicates refused, another clientOrderId / amount \
+         / the next second accepted, recvWindow 0, every signed selector, a signed conditional \
+         spent on the paused market (TS-3b), five seen-log pages); one signed pair in each clock \
+         bucket 242-246, resends of the oldest and youngest burst signatures at their last valid \
+         second (duplicates) and of the oldest after it (timestamp expired, its marker held); the \
+         burst collected by the signed calls of second 3705 on, whose own markers stay. MID 61: \
+         the mid sampler keeps the first best-quote change of second 3601 (price2 10_025 at window \
+         3645). FUND 62: the 3660 boundary across five blocks of one second, an early rollover \
+         (window 3720 in second 3700). ALGO 63: a stop and two trailing stops of one tag fired in \
+         FIFO in second 3645, then a trailing peak moved by a second accepted window of that \
+         block-second and two trailing stops of two tags fired by a third. LIQ 64: two \
+         liquidations in two blocks of second 3650, a stale re-tick between them. SIDE 65: \
+         priceUpdateInterval 15 -> 10 between two pushes of one raw stamp in second 3620, every \
+         later push landing its slot (SIDE-1), the epoch settled at 3660.",
         None,
     );
 }
