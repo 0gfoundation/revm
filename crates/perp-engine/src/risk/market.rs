@@ -224,6 +224,15 @@ pub fn run_update_market<H: PerpHost>(
         }
     }
 
+    // ── A fundingInterval change moves the funding clock (SIDE-1) ──
+    // Decided here, before the first write: two reads and one checked add, and only when the
+    // interval changes — a call that keeps it reads and writes exactly what it always did.
+    let clock = if args.fundingInterval != market.funding_interval {
+        funding_clock_change(context, args.marketId, market.funding_interval, args.fundingInterval)?
+    } else {
+        FundingClockChange::default()
+    };
+
     market.tick_size = args.tickSize;
     market.step_size = args.stepSize;
     market.min_quantity = args.minQuantity;
@@ -239,6 +248,11 @@ pub fn run_update_market<H: PerpHost>(
     // the LOADED market, so the risk table survives verbatim — retuning tick/step/funding
     // can never reset it. Tiers move only through `setMarginTiers`.
     storage::save_market(context, &market)?;
+    // After the Market, so `save_funding_state`'s index mirror reads the market just written (the
+    // index does not move here, so the mirror is not rewritten).
+    if let Some(funding) = &clock.funding {
+        storage::save_funding_state(context, args.marketId, funding)?;
+    }
 
     context.log(Log {
         address: PERP_DEX_ADDRESS,
@@ -542,7 +556,9 @@ pub const MAX_INTEREST_RATE_ABS: u64 = 500;
 pub const MAX_LIQUIDATION_FEE_RATE_BPS: u32 = 10_000;
 
 // `math::PI_CAP`'s rate-preservation proof (T2) counts the premium samples of ONE funding epoch,
-// and an epoch spans at most one `fundingInterval`: it holds only while that is at most a year.
+// and an epoch spans at most one `fundingInterval` — an `updateMarket` resize (SIDE-1 D3,
+// `funding_clock_change`) included: the slots it finds lie before the old boundary, later ones
+// before the new — so it holds only while that is at most a year.
 const _: () = assert!(
     MAX_MARKET_INTERVAL_SECS <= 31_536_000,
     "PI_CAP's rate-preservation proof assumes epochs of at most one year"
@@ -587,6 +603,45 @@ fn validate_funding_config(
         )));
     }
     Ok(())
+}
+
+/// What a `fundingInterval` change writes to the market's funding clock; the default is nothing.
+#[derive(Default)]
+struct FundingClockChange {
+    /// The `FundingState` to store, when it moves.
+    funding: Option<FundingState>,
+}
+
+/// The funding clock after `updateMarket` moves `fundingInterval` from `old` to `new` (`old !=
+/// new`), decided before the call's first write (validate-then-apply). Two reads; its one refusal,
+/// the overflow of `epoch_start + new`, is unreachable (an epoch starts at most 60 s after the block
+/// clock, `new` is at most a year) and reverts the call with nothing written.
+///
+/// SIDE-1, rule D3 (F-B, owner-accepted): with funding ON before and after and an epoch RUNNING
+/// (`epoch_start_ts != 0`), the running epoch is resized to the new interval AT ONCE —
+/// `nextFundingTime := epoch_start + new` — rather than finishing on the old schedule. Price1's
+/// `rate · (next − now) / F` then divides the epoch's remaining time by the interval it runs for,
+/// a mistaken long interval can be shortened, and every later boundary is `epoch_start + k · new`.
+/// If the resized boundary is not after the last accepted window, the epoch is OVERDUE: the next
+/// accepted push settles it ONCE, at its own mark, over every slot it holds (those at or after the
+/// new boundary included), and the next epoch starts at the first `new` boundary after that push.
+/// No epoch running (no push since funding started), or nothing moving: no write.
+fn funding_clock_change<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+    old: u64,
+    new: u64,
+) -> Result<FundingClockChange, PerpError> {
+    let funding = storage::load_funding_state(context, market_id)?;
+    let acc = storage::load_premium_accumulator(context, market_id)?;
+    let mut next = funding.clone();
+    if old != 0 && new != 0 && acc.epoch_start_ts != 0 {
+        next.next_funding_ts = acc
+            .epoch_start_ts
+            .checked_add(new)
+            .ok_or_else(|| perp_overflow("updateMarket: next funding timestamp"))?;
+    }
+    Ok(FundingClockChange { funding: (next != funding).then_some(next) })
 }
 
 /// `liquidationFeeRateBps <= MAX_LIQUIDATION_FEE_RATE_BPS` for `addMarket` / `updateMarket`

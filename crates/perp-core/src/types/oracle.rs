@@ -329,7 +329,9 @@ impl PremiumIndexAccumulator {
     /// [`crate::math::PI_CAP`]'s proof assumes, whatever the interval changes: its slots are distinct
     /// integer seconds in `[epoch_start_ts, epoch_start_ts + 1 year)`, because the engine fills a
     /// slot only before the funding boundary in force, and every boundary in force is one
-    /// `fundingInterval` (≤ one year) after the epoch's start.
+    /// `fundingInterval` (≤ one year) after the epoch's start — an `updateMarket` resize included
+    /// (SIDE-1 D3, `perp_engine::risk::market`: the boundary becomes `epoch_start + F_new`, and the
+    /// slots it finds all lie before the old one).
     #[inline]
     pub fn fill_slots_until(
         &mut self,

@@ -289,3 +289,191 @@ fn side1_a_price_interval_change_right_after_a_boundary_starts_the_next_epoch_on
     assert_eq!(settled(&f).map(|s| (s.2, s.3)), Some((6, 1_620)));
     assert_eq!(e.nextFundingTime, 1_680);
 }
+
+// ── D3: a fundingInterval change resizes the running epoch ──────────────────────────────────
+
+/// `updateMarket` refused with exactly `reason`: no perp write (so the strict backstop check stays
+/// quiet), no log, and the Market, the funding state and the accumulator exactly as before.
+fn refused(ctx: &mut TestCtx, input: &[u8], reason: &str) {
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    let before = (
+        storage::load_market(ctx, MARKET_ID).unwrap(),
+        storage::load_funding_state(ctx, MARKET_ID).unwrap(),
+        storage::load_premium_accumulator(ctx, MARKET_ID).unwrap(),
+    );
+    let writes = ctx.perp_write_count();
+    let out = run_perp_dex_call(input, GAS, ADMIN, U256::ZERO, false, ctx).unwrap();
+    assert!(out.reverted, "expected {reason:?}");
+    assert_eq!(alloy_sol_types::Revert::abi_decode(&out.bytes).map(|r| r.reason).unwrap(), reason);
+    assert_eq!(ctx.perp_write_count(), writes, "a refused updateMarket wrote");
+    assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty());
+    let after = (
+        storage::load_market(ctx, MARKET_ID).unwrap(),
+        storage::load_funding_state(ctx, MARKET_ID).unwrap(),
+        storage::load_premium_accumulator(ctx, MARKET_ID).unwrap(),
+    );
+    assert_eq!(after, before);
+}
+
+/// `getFundingState`'s `(fundingRate, fundingInterval, nextFundingTime)` through the selector.
+fn funding_view(ctx: &mut TestCtx) -> (i64, u64, u64) {
+    let out = run_get_funding_state(
+        &crate::interface::IPerpDex::getFundingStateCall { marketId: MARKET_ID }.abi_encode(),
+        ctx,
+    )
+    .unwrap();
+    let r = crate::interface::IPerpDex::getFundingStateCall::abi_decode_returns(&out).unwrap();
+    (r.fundingRate, r.fundingInterval, r.nextFundingTime)
+}
+
+/// T-E6, D3: a `fundingInterval` change with funding staying on RESIZES the running epoch at once —
+/// `nextFundingTime := epoch_start + F_new` (two writes: the Market and the funding state).
+///
+/// * An increase, 60 → 120: the epoch started at 1500 now ends at 1620, with its eight 15 s slots.
+///   Before: it kept its 1560 boundary (and price1 divided the old remaining time by the new F).
+/// * A decrease, still ahead: an epoch of 3_600 s started at 5100 (rate 100 settled there, next
+///   8700) cut to 60 s at 5115 — the boundary becomes 5160. Price1 at 5130 is `10_000 · (1 + 100 ·
+///   30 / 60 / 10^6) = 10_000` (before: `10_000 · (1 + 100 · 3_570 / 60 / 10^6) = 10_059`, the
+///   time to the OLD boundary over the NEW interval), `getFundingState` reads (100, 60, 5160)
+///   (before (100, 60, 8700)), and the push at 5175 settles the epoch once over 5100, 5115, 5130
+///   and 5145 (forward-filled), the next boundary 5220.
+#[test]
+fn a_funding_interval_change_resizes_the_running_epoch() {
+    // An increase.
+    let mut ctx = premium_world();
+    update_market(&mut ctx, 15, 60, 0);
+    push(&mut ctx, 1_500, 10_000);
+    push(&mut ctx, 1_515, 10_000);
+    assert_eq!(update_market(&mut ctx, 15, 120, 0), 2, "the Market and the funding state");
+    assert_eq!(funding_view(&mut ctx), (0, 120, 1_620));
+    for ts in (1_530..=1_605u64).step_by(15) {
+        let (e, f) = push(&mut ctx, ts, 10_000);
+        assert_eq!((settled(&f), e.nextFundingTime), (None, 1_620), "push {ts}");
+    }
+    let (e, f) = push(&mut ctx, 1_620, 10_000);
+    assert_eq!(settled(&f).map(|s| (s.2, s.3)), Some((8, 1_620)));
+    assert_eq!(e.nextFundingTime, 1_740);
+
+    // A decrease whose new boundary is still ahead.
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    update_market(&mut ctx, 15, 3_600, 100);
+    push(&mut ctx, 1_500, 10_000);
+    let (e, f) = push(&mut ctx, 5_100, 10_000);
+    assert_eq!((settled(&f).map(|s| s.0), e.nextFundingTime), (Some(100), 8_700));
+    push(&mut ctx, 5_115, 10_000);
+    assert_eq!(update_market(&mut ctx, 15, 60, 100), 2);
+    assert_eq!(funding_view(&mut ctx), (100, 60, 5_160));
+    let (e, f) = push(&mut ctx, 5_130, 10_000);
+    assert_eq!((e.price1, e.nextFundingTime, settled(&f)), (10_000, 5_160, None));
+    push(&mut ctx, 5_160 - 15, 10_000);
+    let (e, f) = push(&mut ctx, 5_175, 10_000);
+    assert_eq!(settled(&f).map(|s| (s.0, s.2, s.3)), Some((100, 4, 5_175)), "settled once");
+    assert_eq!(e.nextFundingTime, 5_220);
+}
+
+/// S2, the OVERDUE resize: a cut whose new boundary is not after the last accepted window. An
+/// epoch of 3_600 s started at 1500, pushes every 15 s through 1650, then cut to 60 s: the boundary
+/// becomes 1560 — already behind the block (1650), and `getFundingState` says so (0, 60, 1560).
+/// The next accepted push (1665) settles the epoch ONCE, at its own mark, over EVERY slot it holds
+/// — 1500..1650, eleven, the seven at or after 1560 included — and the next epoch starts at the
+/// first 60 s boundary after the push: `nextFundingTime` 1680, epoch start 1620. `[1560, 1620)`
+/// belongs to no epoch: the whole elapsed time was charged as one epoch (the documented rule; a
+/// cut such as 8 h → 1 h at a random point of an epoch is usually overdue).
+#[test]
+fn an_overdue_resize_settles_the_epoch_once_at_the_next_push() {
+    let mut ctx = premium_world();
+    update_market(&mut ctx, 15, 3_600, 0);
+    let mut pis = Vec::new();
+    for ts in (1_500..=1_650u64).step_by(15) {
+        let (e, f) = push(&mut ctx, ts, 10_000 + ts % 7);
+        assert_eq!((settled(&f), e.nextFundingTime), (None, 5_100));
+        pis.push(pi_of(&e));
+    }
+    assert_eq!(acc(&mut ctx).1, 11);
+    assert_eq!(update_market(&mut ctx, 15, 60, 0), 2);
+    assert_eq!(funding_view(&mut ctx), (0, 60, 1_560), "the new boundary is already past");
+    let (e, f) = push(&mut ctx, 1_665, 10_000);
+    // Σ k · PI_k over the eleven slots, each the push's own PI.
+    let weighted: i128 = pis.iter().zip(1i128..).map(|(pi, k)| k * pi).sum();
+    let avg = weighted / 66;
+    assert_eq!(settled(&f), Some((crate::math::calc_funding_rate(avg, 0), avg, 11, 1_665)));
+    assert_eq!((avg, crate::math::calc_funding_rate(avg, 0)), (2_634, 2_134));
+    assert_eq!(e.nextFundingTime, 1_680);
+    let pi = pi_of(&e);
+    assert_eq!(acc(&mut ctx), (pi, 1, 1_620, pi, 1_665));
+    // The epoch [1620, 1680) holds the one sample it saw (1665); the boundaries are 60 s apart.
+    let (e, f) = push(&mut ctx, 1_680, 10_000);
+    assert_eq!(settled(&f).map(|s| (s.2, s.3)), Some((1, 1_680)));
+    assert_eq!(e.nextFundingTime, 1_740);
+}
+
+/// T-E5(b): an F change right AFTER a boundary push is the way to change F "from the next epoch":
+/// the epoch that just started (at the boundary push, 1560) runs the new interval whole — 1680,
+/// `boundary + F_new`.
+#[test]
+fn a_funding_interval_change_right_after_a_boundary_applies_to_the_whole_next_epoch() {
+    let mut ctx = premium_world();
+    update_market(&mut ctx, 15, 60, 0);
+    for ts in [1_500u64, 1_515, 1_530, 1_545] {
+        push(&mut ctx, ts, 10_000);
+    }
+    let (e, f) = push(&mut ctx, 1_560, 10_000);
+    assert_eq!((settled(&f).map(|s| s.2), e.nextFundingTime), (Some(4), 1_620));
+    assert_eq!(update_market(&mut ctx, 15, 120, 0), 2);
+    assert_eq!(funding_view(&mut ctx), (2_500, 120, 1_680));
+    for ts in (1_575..=1_665u64).step_by(15) {
+        let (e, f) = push(&mut ctx, ts, 10_000);
+        assert_eq!((settled(&f), e.nextFundingTime), (None, 1_680), "push {ts}");
+    }
+    let (_, f) = push(&mut ctx, 1_680, 10_000);
+    assert_eq!(settled(&f).map(|s| (s.2, s.3)), Some((8, 1_680)));
+}
+
+/// T-E13: an `updateMarket` that KEEPS `fundingInterval` — the same parameters, or a new P or
+/// interest rate — writes exactly the Market while an epoch runs, and the funding state and the
+/// accumulator are untouched (no clock read or write: rule D3 runs only on an F change).
+#[test]
+fn an_update_keeping_the_funding_interval_writes_the_market_alone() {
+    let mut ctx = premium_world();
+    update_market(&mut ctx, 15, 60, 0);
+    push(&mut ctx, 1_500, 10_000);
+    push(&mut ctx, 1_515, 10_000);
+    let clock = |ctx: &mut TestCtx| {
+        (
+            storage::load_funding_state(ctx, MARKET_ID).unwrap(),
+            storage::load_premium_accumulator(ctx, MARKET_ID).unwrap(),
+        )
+    };
+    let before = clock(&mut ctx);
+    for (p, interest) in [(15u64, 0i64), (15, 100), (30, 100), (15, 0)] {
+        assert_eq!(update_market(&mut ctx, p, 60, interest), 1, "({p}, 60, {interest})");
+        assert_eq!(clock(&mut ctx), before);
+    }
+}
+
+/// T-E14: refusals stay write-clean with an F change in the call. A business refusal comes first
+/// (tick size 0); and the clock decision itself — the only new refusal, `epoch_start + F_new` past
+/// `u64::MAX`, reachable only on a seeded accumulator — is taken before the Market is written.
+#[test]
+fn an_update_changing_the_funding_interval_is_refused_write_clean() {
+    let mut ctx = premium_world();
+    update_market(&mut ctx, 15, 60, 0);
+    push(&mut ctx, 1_500, 10_000);
+    let mut zero_tick = update_input(15, 120, 0);
+    {
+        let mut call = updateMarketCall::abi_decode(&zero_tick).unwrap();
+        call.tickSize = 0;
+        zero_tick = call.abi_encode();
+    }
+    refused(&mut ctx, &zero_tick, "updateMarket: tick/step/min must be > 0");
+    let mut a = storage::load_premium_accumulator(&mut ctx, MARKET_ID).unwrap();
+    a.epoch_start_ts = u64::MAX - 10;
+    storage::save_premium_accumulator(&mut ctx, MARKET_ID, &a).unwrap();
+    refused(
+        &mut ctx,
+        &update_input(15, 120, 0),
+        "arithmetic overflow (updateMarket: next funding timestamp)",
+    );
+    assert_eq!(storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap().funding_interval, 60);
+}

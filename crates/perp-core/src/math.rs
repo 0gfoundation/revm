@@ -21,8 +21,10 @@ pub const CLAMP_LOWER_BOUND: i64 = -500; // -0.05%
 ///
 /// - every accumulator slot is a distinct integer second inside one epoch, which spans at most one
 ///   `fundingInterval ≤ MAX_MARKET_INTERVAL_SECS = 31_536_000` s (a const-assert beside that bound
-///   in `perp_engine::risk::market` pins it); so an epoch has at most `31_536_001` slots and the
-///   total weight `Σk ≤ W = 497_259_695_304_001`;
+///   in `perp_engine::risk::market` pins it; an `updateMarket` resize keeps every slot within one
+///   year of the epoch's start too — `types::oracle::PremiumIndexAccumulator::fill_slots_until`);
+///   so an epoch has at most `31_536_001` slots and the total weight
+///   `Σk ≤ W = 497_259_695_304_001`;
 /// - every sample is `> −10^6`, because the mark is `≥ 1` (`PI = (mark − index) · 10^6 / index`);
 /// - so ONE capped sample, even at weight 1, keeps the average at least
 ///   `2^70 / W − 10^6 = 1_374_195 > 8_000`, where [`calc_funding_rate`] returns `+7_500` whatever
