@@ -1,0 +1,253 @@
+//! SIDE-1: changing `priceUpdateInterval` (P) or `fundingInterval` (F) through `updateMarket` while
+//! a funding epoch runs.
+//!
+//! The premium slots are the multiples of the P in force when each is filled (an ABSOLUTE grid,
+//! `PremiumIndexAccumulator::fill_slots_until`), so a P change takes effect from the epoch's last
+//! filled slot and every accepted push lands its own sample; the boundary push fills every grid
+//! slot strictly before `nextFundingTime`. Every number here is worked by hand; the "before" values
+//! in the docs are what the engine did before the fix (umi `8203854e`).
+//!
+//! The world (`premium_world`): `setup_market` (P 15, F 0, interest 0) on the EWMA basis, a fixed
+//! book 10_029 / 10_031 and a last trade at 10_030, so the mark sits at 10_030 while the EWMA basis
+//! has not moved far and the premium index of a push is `(10_030 − index) · 10^6 / index` — read
+//! back from each `MarkPriceUpdated` rather than assumed.
+
+use super::*;
+use crate::interface::IPerpDex::{updateMarketCall, FundingRateComputed, MarkPriceUpdated};
+use alloy_sol_types::SolError;
+
+const GAS: u64 = 10_000_000;
+
+/// The fixture market's `updateMarket` with `(priceUpdateInterval, fundingInterval, interestRate)`
+/// replaced, everything else as `setup_market` stored it.
+fn update_input(p: u64, f: u64, interest: i64) -> Vec<u8> {
+    updateMarketCall {
+        marketId: MARKET_ID,
+        tickSize: 1,
+        stepSize: 1,
+        minQuantity: 1,
+        maxQuantity: 1_000_000,
+        maxPrice: 1_000_000,
+        priceUpdateInterval: p,
+        active: true,
+        fundingInterval: f,
+        interestRate: interest,
+        liquidationFeeRateBps: 0,
+        priceBandBps: 0,
+    }
+    .abi_encode()
+}
+
+/// `updateMarket(p, f, interest)` as ADMIN through the call shell, asserted accepted; returns how
+/// many perp writes it made.
+fn update_market(ctx: &mut TestCtx, p: u64, f: u64, interest: i64) -> u64 {
+    let writes = ctx.perp_write_count();
+    let out =
+        run_perp_dex_call(&update_input(p, f, interest), GAS, ADMIN, U256::ZERO, false, ctx).unwrap();
+    assert!(
+        !out.reverted,
+        "updateMarket({p}, {f}, {interest}) reverted: {:?}",
+        alloy_sol_types::Revert::abi_decode(&out.bytes).map(|r| r.reason)
+    );
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    ctx.perp_write_count() - writes
+}
+
+/// `updateIndexPrice(index)` stamped `ts`, at block time `ts`, asserted accepted and published:
+/// its `MarkPriceUpdated` and any `FundingRateComputed`.
+fn push(ctx: &mut TestCtx, ts: u64, index: u64) -> (MarkPriceUpdated, Vec<FundingRateComputed>) {
+    let (e, f) = push_opt(ctx, ts, index);
+    (e.unwrap_or_else(|| panic!("push {ts}: no price event (a stale window?)")), f)
+}
+
+/// [`push`] that may be a stale window (no event).
+fn push_opt(
+    ctx: &mut TestCtx,
+    ts: u64,
+    index: u64,
+) -> (Option<MarkPriceUpdated>, Vec<FundingRateComputed>) {
+    advance_block_to(ctx, ts);
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    let out = run_perp_dex_call(
+        &updateIndexPriceCall { marketId: MARKET_ID, indexPrice: index, timestamp: ts }.abi_encode(),
+        GAS,
+        ADMIN,
+        U256::ZERO,
+        false,
+        ctx,
+    )
+    .unwrap();
+    assert!(
+        !out.reverted,
+        "push {ts} reverted: {:?}",
+        alloy_sol_types::Revert::abi_decode(&out.bytes).map(|r| r.reason)
+    );
+    let logs = JournalTr::take_logs(ctx.journal_mut());
+    let mut events = mark_price_events(&logs);
+    assert!(events.len() <= 1, "push {ts}: one price event at most");
+    (events.pop(), decode_events::<FundingRateComputed>(&logs))
+}
+
+/// The premium index a push sampled, from its event: `(mark − index) · 10^6 / index`.
+fn pi_of(e: &MarkPriceUpdated) -> i128 {
+    (i128::from(e.markPrice) - i128::from(e.indexPrice)) * 1_000_000 / i128::from(e.indexPrice)
+}
+
+/// The accumulator as `(weighted_sum, sample_count, epoch_start_ts, last_pi, last_sample_ts)`.
+fn acc(ctx: &mut TestCtx) -> (i128, u64, u64, i128, u64) {
+    let a = storage::load_premium_accumulator(ctx, MARKET_ID).unwrap();
+    (a.weighted_sum, a.sample_count, a.epoch_start_ts, a.last_pi, a.last_sample_ts)
+}
+
+/// The settlement a push published: `(fundingRate, avgPremiumIndex, sampleCount, timestamp)`.
+fn settled(f: &[FundingRateComputed]) -> Option<(i64, i128, u64, u64)> {
+    assert!(f.len() <= 1, "one settlement per push at most");
+    f.first().map(|f| (f.fundingRate, f.avgPremiumIndex, f.sampleCount, f.timestamp))
+}
+
+/// `setup_market` on the EWMA basis with a fixed book (10_029 / 10_031) and last trade (10_030).
+fn premium_world() -> TestCtx {
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    let mut m = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
+    m.basis_mode = crate::types::BASIS_MODE_EWMA;
+    storage::save_market(&mut ctx, &m).unwrap();
+    storage::save_best_bid(&mut ctx, MARKET_ID, 10_029).unwrap();
+    storage::save_best_ask(&mut ctx, MARKET_ID, 10_031).unwrap();
+    storage::save_last_traded_price(&mut ctx, MARKET_ID, 10_030).unwrap();
+    ctx
+}
+
+/// [`premium_world`] with funding on (P 15, F 60) and the epoch started by a push at 1515
+/// (PI 3_000, `nextFundingTime` 1575) — the epoch's first slot is OFF the 10 s grid.
+fn epoch_at_1515() -> TestCtx {
+    let mut ctx = premium_world();
+    assert_eq!(update_market(&mut ctx, 15, 60, 0), 1, "funding on, on a clean clock: the Market");
+    let (e, f) = push(&mut ctx, 1_515, 10_000);
+    assert_eq!((pi_of(&e), e.nextFundingTime, settled(&f)), (3_000, 1_575, None));
+    assert_eq!(acc(&mut ctx), (3_000, 1, 1_515, 3_000, 1_515));
+    ctx
+}
+
+/// T-E1, the audit's engine probe. `priceUpdateInterval` cut 15 → 10 with the epoch's first slot at
+/// 1515: every push on the new grid lands its own sample, so the accumulator and the PREDICTED rate
+/// follow the premium, and the boundary push forward-fills 1570 — the last 10 s slot before
+/// `nextFundingTime` 1575 — at weight 7:
+///
+/// ```text
+/// slots  1515 3_000 w1 | 1520 3_000 (fwd) w2 | 1530 1_998 w3 | 1540 3_003 w4 | 1550 998 w5
+///        1560 3_006 w6 | 1570 3_006 (fwd, at the boundary) w7
+/// Σ = 71_074, Σw = 28 → avg 2_538 → rate = 2_538 + clamp(0 − 2_538, ±500) = 2_038
+/// ```
+///
+/// Before: the slots walked 1525, 1535, … (`1515 + k · 10`), no push ever landed, the accumulator
+/// went (9_000, 2) → (18_000, 3) → (30_000, 4) → (45_000, 5) at the stale 3_000, the predicted rate
+/// stayed 2_500, and the boundary settled `(2_500, 3_000, 6)` — none of the real premia counted.
+#[test]
+fn side1_a_price_interval_cut_mid_epoch_keeps_sampling() {
+    let mut ctx = epoch_at_1515();
+    assert_eq!(update_market(&mut ctx, 10, 60, 0), 1, "a P-only change writes the Market alone");
+    // (window, index, its PI, accumulator after, predicted rate)
+    for (ts, index, pi, after, predicted) in [
+        (1_530u64, 10_010u64, 1_998i128, (14_994i128, 3u64, 1_515u64, 1_998i128, 1_530u64), 1_999i64),
+        (1_540, 9_990, 3_003, (27_006, 4, 1_515, 3_003, 1_540), 2_200),
+        (1_550, 10_020, 998, (31_996, 5, 1_515, 998, 1_550), 1_633),
+        (1_560, 9_980, 3_006, (50_032, 6, 1_515, 3_006, 1_560), 1_882),
+    ] {
+        let (e, f) = push(&mut ctx, ts, index);
+        assert_eq!(pi_of(&e), pi, "push {ts}");
+        assert_eq!(settled(&f), None);
+        assert_eq!(acc(&mut ctx), after, "push {ts} lands its own slot");
+        assert_eq!(e.fundingRate, predicted, "push {ts}: the predicted rate follows the samples");
+        assert_eq!(e.nextFundingTime, 1_575);
+    }
+    let (e, f) = push(&mut ctx, 1_580, 10_000);
+    assert_eq!(settled(&f), Some((2_038, 2_538, 7, 1_580)), "1570 is the epoch's 7th slot");
+    let funding = storage::load_funding_state(&mut ctx, MARKET_ID).unwrap();
+    assert_eq!((funding.last_funding_rate, funding.cumulative_funding_index), (2_038, 10_030 * 2_038));
+    assert_eq!(pi_of(&e), 3_000);
+    // The next epoch keeps the boundary's phase (1575 + 60 = 1635); it starts with this push.
+    assert_eq!(e.nextFundingTime, 1_635);
+    assert_eq!(acc(&mut ctx), (3_000, 1, 1_575, 3_000, 1_580));
+}
+
+/// T-E2: a RAISE, 15 → 30, with the epoch's first slot at 1515: the push at 1530 — the first 30 s
+/// slot after it — lands as the epoch's second sample. Before, `1515 + 30 = 1545 > 1530` filled
+/// nothing: the push's PI was dropped outright and the accumulator stayed `(3_000, 1)`.
+#[test]
+fn side1_a_price_interval_raise_lands_the_next_push() {
+    let mut ctx = epoch_at_1515();
+    assert_eq!(update_market(&mut ctx, 30, 60, 0), 1);
+    let (e, f) = push(&mut ctx, 1_530, 10_010);
+    assert_eq!((pi_of(&e), settled(&f)), (1_998, None));
+    assert_eq!(acc(&mut ctx), (3_000 + 2 * 1_998, 2, 1_515, 1_998, 1_530));
+    // The boundary (1575, off the 30 s grid) settles at the first 30 s window after it, 1590, over
+    // slots 1515, 1530 and 1560 (no 30 s slot lies in (1560, 1575)).
+    push(&mut ctx, 1_560, 10_010);
+    let (_, f) = push(&mut ctx, 1_590, 10_000);
+    let (_, _, count, ts) = settled(&f).unwrap();
+    assert_eq!((count, ts), (3, 1_590));
+}
+
+/// T-E3: a change whose last slot is on BOTH grids (1530 for 15 → 10) fills exactly as the
+/// unchanged path would: the next push adds one slot at its own weight, no double count.
+#[test]
+fn side1_a_change_on_a_shared_slot_adds_no_slot_twice() {
+    let mut ctx = premium_world();
+    update_market(&mut ctx, 15, 60, 0);
+    push(&mut ctx, 1_500, 10_000);
+    push(&mut ctx, 1_515, 10_000);
+    push(&mut ctx, 1_530, 10_000);
+    let before = acc(&mut ctx);
+    assert_eq!((before.1, before.4), (3, 1_530));
+    update_market(&mut ctx, 10, 60, 0);
+    let (e, _) = push(&mut ctx, 1_540, 9_990);
+    let pi = pi_of(&e);
+    assert_eq!(acc(&mut ctx), (before.0 + 4 * pi, 4, 1_500, pi, 1_540));
+}
+
+/// T-E4: a boundary OFF the new grid. With `nextFundingTime` 1575 and P 10 the epoch's last slot is
+/// 1570: without a push there it is forward-filled at the boundary (T-E1's 7th slot); with one it
+/// carries that push's own PI and the boundary adds nothing. Before the fix the boundary filled to
+/// `next − P` = 1565 and 1570 was dropped either way unless pushed (one slot short).
+#[test]
+fn side1_a_boundary_off_the_new_grid_counts_its_last_slot_once() {
+    let mut ctx = epoch_at_1515();
+    update_market(&mut ctx, 10, 60, 0);
+    for (ts, index) in [(1_530u64, 10_010u64), (1_540, 9_990), (1_550, 10_020), (1_560, 9_980)] {
+        push(&mut ctx, ts, index);
+    }
+    // A push AT 1570: its own PI is the 7th sample.
+    let (e, _) = push(&mut ctx, 1_570, 10_005);
+    let pi = pi_of(&e);
+    assert_ne!(pi, 3_006, "the vehicle needs a PI that differs from the forward-filled one");
+    assert_eq!(acc(&mut ctx), (50_032 + 7 * pi, 7, 1_515, pi, 1_570));
+    let (_, f) = push(&mut ctx, 1_580, 10_000);
+    let avg = (50_032 + 7 * pi) / 28;
+    assert_eq!(settled(&f), Some((crate::math::calc_funding_rate(avg, 0), avg, 7, 1_580)));
+}
+
+/// T-E5(a): a P change right AFTER a boundary push puts the whole next epoch on the new grid — the
+/// way to change P without mixing grids inside an epoch. The epoch that settles at 1560 holds
+/// 1500..1545 at 15 s; the next starts at the boundary push (1560, on both grids) and holds
+/// 1560..1610 at 10 s: six slots, `F / P_new`, settled at 1620 (on the new grid).
+#[test]
+fn side1_a_price_interval_change_right_after_a_boundary_starts_the_next_epoch_on_it() {
+    let mut ctx = premium_world();
+    update_market(&mut ctx, 15, 60, 0);
+    for ts in [1_500u64, 1_515, 1_530, 1_545] {
+        push(&mut ctx, ts, 10_000);
+    }
+    let (e, f) = push(&mut ctx, 1_560, 10_000);
+    assert_eq!(settled(&f).map(|s| s.2), Some(4));
+    assert_eq!(e.nextFundingTime, 1_620);
+    update_market(&mut ctx, 10, 60, 0);
+    for ts in [1_570u64, 1_580, 1_590, 1_600, 1_610] {
+        let (e, f) = push(&mut ctx, ts, 10_000);
+        assert_eq!((settled(&f), e.nextFundingTime), (None, 1_620));
+    }
+    assert_eq!(acc(&mut ctx).1, 6);
+    let (e, f) = push(&mut ctx, 1_620, 10_000);
+    assert_eq!(settled(&f).map(|s| (s.2, s.3)), Some((6, 1_620)));
+    assert_eq!(e.nextFundingTime, 1_680);
+}

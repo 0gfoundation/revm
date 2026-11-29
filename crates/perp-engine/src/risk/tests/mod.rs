@@ -6670,6 +6670,11 @@ mod cross_liquidation_spec;
 #[cfg(test)]
 mod oracle_timestamp;
 
+/// SIDE-1: `priceUpdateInterval` / `fundingInterval` changed through `updateMarket` while a funding
+/// epoch runs — the premium slots on the absolute grid, the boundary's last slot.
+#[cfg(test)]
+mod interval_change;
+
 /// `baseDecimals + priceDecimals <= 18` (`math::MAX_MARKET_DECIMALS_SUM`, owner decision
 /// 2026-11-20): `addMarket` / `updateMarket` refusals, the accepted bound, and the review's three
 /// probes of the old 32 bound (funding, a fill's `PositionChanged`, the liquidation sweep) at 18.

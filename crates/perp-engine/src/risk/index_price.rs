@@ -334,9 +334,12 @@ fn apply_index_price_update<H: PerpHost>(
 
         // Epoch boundary: compute the new funding rate, reset accumulator.
         if effective_timestamp >= funding.next_funding_ts {
-            let epoch_last_slot_ts = funding
-                .next_funding_ts
-                .saturating_sub(market.price_update_interval);
+            // The epoch's last slots are EVERY grid slot strictly before the boundary, forward-filled
+            // (SIDE-1). That is `next − P` while the boundary is on the grid of the interval in
+            // force — always, while `priceUpdateInterval` never changed — but a change can leave
+            // `next` off the new grid, and then the last grid slot before it is not `next − P`: that
+            // slot was dropped (one slot short), unless a push happened to land on it.
+            let epoch_last_slot_ts = funding.next_funding_ts.saturating_sub(1);
             acc.fill_slots_until(epoch_last_slot_ts, market.price_update_interval, None)?;
             let avg_pi = acc.average()?;
             let rate = calc_funding_rate(avg_pi, market.interest_rate);
@@ -375,6 +378,15 @@ fn apply_index_price_update<H: PerpHost>(
             // Save updated next_funding_ts if it was just initialized.
             save_funding = true;
         }
+        // SIDE-1, invariant S1: an accepted push lands its OWN premium sample. Its window is a slot
+        // of the grid in force (floored to it) and after every slot already filled (the last one is
+        // at most the previous window, and the boundary fill stops before the boundary, which this
+        // window has passed), so the fill above — or the epoch start — ends on it with its PI.
+        debug_assert!(
+            acc.last_sample_ts == effective_timestamp && acc.last_pi == pi,
+            "SIDE-1: an accepted push lands its own premium sample ({acc:?} at {effective_timestamp}, \
+             PI {pi})"
+        );
 
         // Recomputed on EVERY push, from the accumulator as it now stands — after this sample was
         // folded in (`fill_slots_until`), or after the boundary reset re-seeded it with this sample.
