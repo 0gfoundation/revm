@@ -222,7 +222,7 @@ fn a_corrupt_open_tail_page_is_refused_until_the_tail_rolls() {
     h.end_block();
     assert_eq!(last_perp_seen_log_corrupt_page(), (n0 + 1, 0), "the skip is counted, page 0");
     assert_eq!(load_meta(&mut h).unwrap(), SeenLogMeta::default(), "both pages consumed: empty");
-    assert!(h.committed.get(&seen_log_page_key(0)).is_none(), "the corrupt page is deleted");
+    assert!(!h.committed.contains_key(&seen_log_page_key(0)), "the corrupt page is deleted");
     // Page 0's markers leaked (bounded, never a replay); page 1's was collected.
     let left: BTreeSet<B256> = leaked.iter().map(seen_sig_key).collect();
     assert_eq!(markers(&h), left);

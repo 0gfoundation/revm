@@ -3530,6 +3530,7 @@ pub use seen_log::{
     gc_seen_buckets, is_signature_seen, last_perp_seen_log_corrupt_page, mark_signature_seen,
     LAST_SEEN_LOG_CORRUPT_PAGE, PERP_SEEN_LOG_CORRUPT_PAGE_COUNT,
 };
+#[cfg(test)]
 pub(crate) use seen_log::{SEEN_BUCKET_WIDTH_SECS, SEEN_RETENTION_BUCKETS};
 
 // ── Premium index accumulator ─────────────────────────────────────────────────

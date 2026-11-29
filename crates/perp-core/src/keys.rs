@@ -657,10 +657,8 @@ mod const_key_tests {
                 assert_ne!(all[i], all[j], "duplicate prefix at {i},{j}");
             }
         }
-        // Retired prefixes stay retired.
-        for retired in [*b"snbk"] {
-            assert!(!all.contains(&retired), "retired prefix {retired:?} reused");
-        }
+        // Retired prefixes stay retired: "snbk", the per-bucket seen index (TS-1).
+        assert!(!all.contains(b"snbk"), "the retired prefix snbk is reused");
     }
 
     /// Known-answer pins. A layout/prefix change moves every key + the golden commitment (a
