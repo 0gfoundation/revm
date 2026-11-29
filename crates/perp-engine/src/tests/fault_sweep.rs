@@ -14,9 +14,10 @@
 //! and the typed store's non-dirty cache, which must agree wherever both sides hold an entry):
 //!
 //! * **`Reject`** → `Ok(reverted)`, and the state exactly as before — except that a SIGNED call may
-//!   keep its replay burn (`seen` / `snbk` keys: sticky writes). The transaction then continues
-//!   identically: the same call, un-armed, gives exactly the un-armed reference's output, logs and
-//!   state — or, once the signature is burned, reverts as a duplicate.
+//!   keep its replay burn (the replay guard's keys, `keys::is_replay_guard_key`: sticky writes).
+//!   The transaction then continues identically: the same call, un-armed, gives exactly the
+//!   un-armed reference's output, logs and state — or, once the signature is burned, reverts as a
+//!   duplicate.
 //! * **`Fatal`** → `Err(Fatal)` (never swallowed), and after the handler's `discard_tx` the state
 //!   is EXACTLY as before, burn included; the call then re-runs exactly like the reference.
 //! * **Absorbed** (`Ok`, not reverted, after an injected `Reject`) is accepted only where the
@@ -59,7 +60,7 @@ use context::{BlockEnv, CfgEnv, Context, ContextTr, Journal, JournalTr, TxEnv};
 use database::InMemoryDB;
 use primitives::{Address, Log, B256, U256};
 
-use perp_core::typed_store::TypedPerpStore;
+use perp_core::{keys::is_replay_guard_key, typed_store::TypedPerpStore};
 
 use crate::{
     fault::{self, FaultKind},
@@ -130,7 +131,8 @@ impl Print {
         keys
     }
 
-    /// Equal except in the signed-call replay guard's keys (`seen` / `snbk`) — the sticky writes.
+    /// Equal except in the signed-call replay guard's keys (`keys::is_replay_guard_key`) — the
+    /// sticky writes.
     fn eq_but_replay_guard(&self, other: &Print) -> bool {
         self.erc20 == other.erc20
             && self.logs == other.logs
@@ -138,11 +140,6 @@ impl Print {
             && self.depth == other.depth
             && self.delta_diff(other).iter().all(is_replay_guard_key)
     }
-}
-
-/// A key of the signed-call replay guard: a seen-signature marker or a seen bucket.
-fn is_replay_guard_key(k: &B256) -> bool {
-    matches!(&k.0[..4], b"seen" | b"snbk")
 }
 
 /// A host the sweep can copy, frame and fingerprint.

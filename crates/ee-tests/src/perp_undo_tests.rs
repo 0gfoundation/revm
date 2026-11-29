@@ -20,7 +20,7 @@ use perp_engine::{
         addMarketCall, depositCall, initAdminCall, placeOrderCall, placeOrderSignedCall,
         registerApiKeyCall, transferToPerpCall,
     },
-    storage::keys::{erc20_balance_slot, position_key},
+    storage::keys::{erc20_balance_slot, is_replay_guard_key, position_key},
     PERP_DEX_ADDRESS, USDC_ADDRESS,
 };
 use revm::{
@@ -413,8 +413,8 @@ fn perp_undo_a_fatal_after_any_write_is_discarded_by_the_handler() {
 }
 
 /// Case 3: a GENUINE signed reject after the burn (a FOK with nothing to fill) — the receipt
-/// reverts, only the replay guard's keys (`seen` / `snbk`) moved, and the same signature is then
-/// a duplicate.
+/// reverts, only the replay guard's keys (`keys::is_replay_guard_key`) moved, and the same
+/// signature is then a duplicate.
 #[test]
 fn perp_undo_a_signed_reject_keeps_only_its_sticky_burn() {
     let mut evm = world();
@@ -481,7 +481,7 @@ fn perp_undo_a_signed_reject_keeps_only_its_sticky_burn() {
     };
     assert!(!moved.is_empty(), "the burn landed");
     assert!(
-        moved.iter().all(|k| &k[..4] == b"seen" || &k[..4] == b"snbk"),
+        moved.iter().all(is_replay_guard_key),
         "a non-replay-guard key moved under a rejected signed call: {moved:?}"
     );
     let r = send(&mut evm, BOB, &input).unwrap();

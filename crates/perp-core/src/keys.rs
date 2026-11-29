@@ -80,6 +80,8 @@ const PFX_MAX_MAKER_REBATE: [u8; 4] = *b"mrbt"; // global maker-rebate ceiling R
 const PFX_COMMITMENT: [u8; 4] = *b"cmit"; // global on-trie commitment anchor slot
 const PFX_SEEN_SIG: [u8; 4] = *b"seen"; // signed-order replay guard: seen signature markers
 const PFX_SEEN_BUCKET: [u8; 4] = *b"snbk"; // time-bucketed index of seen-sig keys (for GC)
+const PFX_SEEN_LOG_META: [u8; 4] = *b"snlm"; // seen log: global meta {head, next, tail_bucket, ..}
+const PFX_SEEN_LOG_PAGE: [u8; 4] = *b"snlp"; // seen log: one page of marker suffixes, by number
 
 // ── Packing helpers (catalog #12: pack, don't hash) ───────────────────────────
 // All produce `prefix ++ fields ++ zero-pad` in a stack `[u8; 32]` — no hash, no heap alloc.
@@ -563,6 +565,43 @@ pub fn seen_bucket_key(bucket_id: u64) -> B256 {
     pack_market(PFX_SEEN_BUCKET, bucket_id)
 }
 
+/// The marker key whose 28-byte suffix a seen-log page stores: `"seen" ++ suffix`, i.e.
+/// [`seen_sig_key`] of any hash whose first 28 bytes are `suffix`. The GC rebuilds the marker key
+/// it deletes from the page entry with this, so the two derivations must agree (pinned below).
+#[inline]
+pub fn seen_sig_key_from_suffix(suffix: &[u8; 28]) -> B256 {
+    let mut buf = [0u8; 32];
+    buf[..4].copy_from_slice(&PFX_SEEN_SIG);
+    buf[4..32].copy_from_slice(suffix);
+    B256::new(buf)
+}
+
+/// The seen log's one global meta (`"snlm" ++ 28 zero`): the GC cursor and the open tail page.
+pub const SEEN_LOG_META_KEY: B256 = packed_const(PFX_SEEN_LOG_META);
+
+/// See [`SEEN_LOG_META_KEY`].
+#[inline]
+pub fn seen_log_meta_key() -> B256 {
+    SEEN_LOG_META_KEY
+}
+
+/// One seen-log page by its global sequence number: `"snlp" ++ page(8 BE) ++ 20 zero` — the
+/// [`pack_market`] layout, with the page number in the id field.
+#[inline]
+pub fn seen_log_page_key(page: u64) -> B256 {
+    pack_market(PFX_SEEN_LOG_PAGE, page)
+}
+
+/// Whether `key` belongs to the signed-call replay guard — the ONE place that enumerates its key
+/// families. They are written ONLY sticky (`perp-engine`'s `store_blob_sticky`), so a rejected
+/// signed call keeps them through its rollback; tests that tell the burn from a leaked write ask
+/// this predicate rather than spelling the prefixes out.
+#[inline]
+pub fn is_replay_guard_key(key: &B256) -> bool {
+    let p = &key.0[..4];
+    p == PFX_SEEN_SIG || p == PFX_SEEN_BUCKET || p == PFX_SEEN_LOG_META || p == PFX_SEEN_LOG_PAGE
+}
+
 #[cfg(test)]
 mod const_key_tests {
     use super::*;
@@ -603,6 +642,8 @@ mod const_key_tests {
             PFX_COMMITMENT,
             PFX_SEEN_SIG,
             PFX_SEEN_BUCKET,
+            PFX_SEEN_LOG_META,
+            PFX_SEEN_LOG_PAGE,
             PFX_ALGO_UP_PRICES,
             PFX_ALGO_DOWN_PRICES,
             PFX_ALGO_UP_LEVEL,
@@ -681,6 +722,51 @@ mod const_key_tests {
         let mut wrebate = [0u8; 32];
         wrebate[..4].copy_from_slice(b"mrbt");
         assert_eq!(max_maker_rebate_key(), B256::new(wrebate));
+
+        // seen log: meta = "snlm" ++ 28 zero; page = "snlp" ++ page(8 BE) ++ 20 zero
+        let mut wsnlm = [0u8; 32];
+        wsnlm[..4].copy_from_slice(b"snlm");
+        assert_eq!(seen_log_meta_key(), B256::new(wsnlm));
+        let mut wsnlp = [0u8; 32];
+        wsnlp[..4].copy_from_slice(b"snlp");
+        wsnlp[4..12].copy_from_slice(&7u64.to_be_bytes());
+        assert_eq!(seen_log_page_key(7), B256::new(wsnlp));
+        // seen marker = "seen" ++ hash[..28], and a page entry (the 28-byte suffix) rebuilds it
+        let h: [u8; 32] = core::array::from_fn(|i| 0xA0 ^ i as u8);
+        let mut wseen = [0u8; 32];
+        wseen[..4].copy_from_slice(b"seen");
+        wseen[4..].copy_from_slice(&h[..28]);
+        assert_eq!(seen_sig_key(&h), B256::new(wseen));
+        let suffix: [u8; 28] = h[..28].try_into().unwrap();
+        assert_eq!(seen_sig_key_from_suffix(&suffix), seen_sig_key(&h));
+    }
+
+    /// The replay-guard predicate names exactly the guard's key families, whatever their fields.
+    #[test]
+    fn the_replay_guard_predicate_covers_exactly_the_guard_families() {
+        let a = Address::from([0x33u8; 20]);
+        for k in [
+            seen_sig_key(&[9u8; 32]),
+            seen_sig_key_from_suffix(&[0u8; 28]),
+            seen_bucket_key(5),
+            seen_log_meta_key(),
+            seen_log_page_key(0),
+            seen_log_page_key(u64::MAX),
+        ] {
+            assert!(is_replay_guard_key(&k), "{k}");
+        }
+        for k in [
+            account_key(a),
+            position_key(a, 1),
+            market_key(1),
+            api_key_key(a, 0),
+            trail_link_key(&[9u8; 32]),
+            commitment_slot(),
+            insurance_fund_key(),
+            B256::ZERO,
+        ] {
+            assert!(!is_replay_guard_key(&k), "{k}");
+        }
     }
 
     /// Same fields under different families must differ; the raw-order namespace must not equal
@@ -727,6 +813,10 @@ mod const_key_tests {
             (trail_meta_key(3), market_key(3)),
             (trail_link_key(&[7u8; 32]), order_key(&[7u8; 32])),
             (trail_link_key(&[7u8; 32]), seen_sig_key(&[7u8; 32])),
+            // The seen log's page and meta against the bucket family they sit beside.
+            (seen_log_page_key(7), seen_bucket_key(7)),
+            (seen_log_page_key(0), seen_log_meta_key()),
+            (seen_log_page_key(7), market_key(7)),
         ] {
             assert_ne!(a, b);
         }

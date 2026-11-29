@@ -270,9 +270,10 @@ fn rejected_signed_placement_writes_only_the_burn() {
 }
 
 /// Through the shell and the journal: a rejected signed placement is rolled back by the undo
-/// backstop EXCEPT its replay guard. The block's perp delta moves only in `seen` / `snbk` keys,
-/// the backstop's validate-then-apply witness stays silent (the burn is sticky, not a violation),
-/// and the replay is refused as a duplicate. A DISCARDED transaction loses even the burn.
+/// backstop EXCEPT its replay guard. The block's perp delta moves only in the guard's keys
+/// (`keys::is_replay_guard_key`), the backstop's validate-then-apply witness stays silent (the
+/// burn is sticky, not a violation), and the replay is refused as a duplicate. A DISCARDED
+/// transaction loses even the burn.
 #[test]
 fn a_rejected_signed_call_keeps_only_its_replay_guard_writes() {
     let _tripwire = lock_tripwire_counter();
@@ -297,7 +298,7 @@ fn a_rejected_signed_call_keeps_only_its_replay_guard_writes() {
     assert!(!moved.is_empty(), "the burn landed");
     for key in &moved {
         assert!(
-            key[..4] == *b"seen" || key[..4] == *b"snbk",
+            crate::storage::keys::is_replay_guard_key(key),
             "a non-replay-guard key moved under a rejected call: {key}"
         );
     }
