@@ -184,19 +184,21 @@ pub fn run_set_margin_type<H: PerpHost>(
 ///
 /// # Where the signature burn sits — and why there
 ///
-/// Same convention as `placeAlgoOrderSigned`: the refusals that are PERMANENT for this message run
-/// before the burn, so a malformed request costs no write; everything that reads the owner's state
-/// (or the gate) runs after it, in [`set_margin_type_core`], because it can lift later — a refused
-/// signature left unspent would be replayable for the rest of its recv window, the moment the
-/// owner's last order or position went away.
+/// The rule every signed entrypoint follows (TS-3b): once the key, recvWindow, expiry, signature
+/// and duplicate checks pass, the signature is spent, whatever happens next. Every refusal that
+/// reads stored state runs after the burn, in [`set_margin_type_core`], because it can lift later
+/// — a refused signature left unspent would be replayable for the rest of its recv window, the
+/// moment the market was listed or the owner's last order or position went away.
 ///
-/// * BEFORE: decode, refusal 0 (an invalid type code), key / recvWindow / expiry / signature, the
-///   duplicate check, refusal 1 (unknown market — markets are never deleted).
+/// * BEFORE: decode, refusal 0 (an invalid type code — a calldata check, before the key is even
+///   loaded), key / recvWindow / expiry / signature, the duplicate check.
 /// * AFTER, inside the shared core, in exactly the direct path's order and with its strings:
-///   `-4046`, `-4047`, `-4048`, `-2023`, the gate. The gate is constant for a given build
-///   (it lifted at the P3 flip) and it is the LAST check of the shared core, so keeping it there
-///   keeps the two paths' refusal precedence identical; a signature burned on it is one the owner
-///   signed for a mode the build does not offer.
+///   refusal 1 (unknown market), `-4046`, `-4047`, `-4048`, `-2023`, the gate. Refusal 1 used to
+///   run before the burn as "permanent for this message" (markets are never deleted), but
+///   `addMarket` can LIST the market later, so it spends the signature like the rest. The gate is
+///   constant for a given build (it lifted at the P3 flip) and it is the LAST check of the shared
+///   core, so keeping it there keeps the two paths' refusal precedence identical; a signature
+///   burned on it is one the owner signed for a mode the build does not offer.
 pub fn run_set_margin_type_signed<H: PerpHost>(
     input_bytes: &[u8],
     context: &mut H,
@@ -238,12 +240,10 @@ pub fn run_set_margin_type_signed<H: PerpHost>(
             "setMarginTypeSigned: duplicate signature (already submitted)",
         ));
     }
-    // Refusal 1, pre-burn: permanent for this message (see the function doc).
-    if storage::load_market_ref(context, args.marketId)?.is_none() {
-        return Err(perp_err("setMarginType: unknown market"));
-    }
 
     // ── last pre-write fault has passed; the first write happens here ──
+    // Right after the duplicate check: every refusal from refusal 1 on spends the signature (see
+    // the function doc).
     storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
     gc_seen_buckets_best_effort(context)?;
 
@@ -258,7 +258,7 @@ fn set_margin_type_core<H: PerpHost>(
     market_id: u64,
     requested: MarginType,
 ) -> Result<Bytes, PerpError> {
-    // 1. The market. (The signed path checked it before its burn; this re-read is a resident hit.)
+    // 1. The market. (On the signed path after the burn: `addMarket` can list it later.)
     if storage::load_market_ref(context, market_id)?.is_none() {
         return Err(perp_err("setMarginType: unknown market"));
     }

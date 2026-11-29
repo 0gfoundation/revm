@@ -647,17 +647,17 @@ fn the_signed_switch_succeeds_once_for_the_signing_account() {
     rejects(&mut ctx, BOB, &input, "setMarginTypeSigned: duplicate signature (already submitted)");
 }
 
-/// Refusals that are permanent for the message come BEFORE the burn — nothing written, and the
-/// signature stays unspent (resubmitting it is the same refusal, not a duplicate).
+/// The refusals BEFORE the burn — refusal 0 (a calldata check, run before the key is loaded) and
+/// the authentication failures — write nothing, and the signature stays unspent (resubmitting it is
+/// the same refusal, not a duplicate).
 #[test]
-fn signed_refusals_permanent_for_the_message_precede_the_burn() {
+fn signed_calldata_and_authentication_refusals_precede_the_burn() {
     let mut ctx = make_ctx();
     let sk = SigningKey::from_bytes(&[0x5a; 32]);
     register_key(&mut ctx, ALICE, &sk);
 
     for _ in 0..2 {
         rejects(&mut ctx, BOB, &signed(&sk, MARKET_ID, 2), E_INVALID);
-        rejects(&mut ctx, BOB, &signed(&sk, 99, ISOLATED), E_UNKNOWN_MARKET);
     }
     let stranger = SigningKey::from_bytes(&[0x77; 32]);
     rejects(
@@ -675,6 +675,17 @@ fn signed_refusals_permanent_for_the_message_precede_the_burn() {
         &no_key.abi_encode(),
         "setMarginTypeSigned: no api key registered for account",
     );
+}
+
+/// An unknown market is refused AFTER the burn (TS-3b), with the direct path's string: markets are
+/// never deleted, but `addMarket` can list one, so the refusal is not permanent for the message and
+/// must spend the signature. It used to come before the burn.
+#[test]
+fn signed_unknown_market_follows_the_burn() {
+    let mut ctx = make_ctx();
+    let sk = SigningKey::from_bytes(&[0x5a; 32]);
+    register_key(&mut ctx, ALICE, &sk);
+    rejects_after_burn(&mut ctx, &signed(&sk, 99, ISOLATED), E_UNKNOWN_MARKET);
 }
 
 /// Refusals that read state or the gate come AFTER the burn, in the direct path's order and with

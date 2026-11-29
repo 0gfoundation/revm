@@ -1761,12 +1761,14 @@ fn mt_signed_switch_succeeds_once_and_replays_are_duplicates() {
     assert_eq!(reported(&mut ctx, ALICE, M1), CROSSED);
 }
 
-/// Refusals that are permanent for the message come BEFORE the burn — zero writes, and the same
-/// calldata gets the same answer again (never "duplicate"): an invalid type, no key, a bad
-/// signature, a timestamp in the future or outside recvWindow, an expired key, an unknown market.
-/// Their documented order: type → key → (window / expiry / signature) → duplicate → market.
+/// The refusals BEFORE the burn — zero writes, and the same calldata gets the same answer again
+/// (never "duplicate"): an invalid type, no key, a bad signature, a timestamp in the future or
+/// outside recvWindow, an expired key. Their documented order: type → key → (window / expiry /
+/// signature) → duplicate. Everything after the duplicate check spends the signature — an unknown
+/// market included (TS-3b; it was the last pre-burn refusal): see
+/// `mt_signed_unknown_market_spends_the_signature`.
 #[test]
-fn mt_signed_permanent_refusals_precede_the_burn() {
+fn mt_signed_pre_burn_refusals_spend_nothing() {
     let _off = gate_off();
     let mut ctx = fresh();
     let sk = key(9);
@@ -1788,8 +1790,6 @@ fn mt_signed_permanent_refusals_precede_the_burn() {
     rejected_before_burn(&mut ctx, &base.call(&stranger), E_BAD_SIG);
     // The signature is checked before the market.
     rejected_before_burn(&mut ctx, &Msg { market: NO_MARKET, ..base }.call(&stranger), E_BAD_SIG);
-    // Unknown market, validly signed: pre-burn too.
-    rejected_before_burn(&mut ctx, &Msg { market: NO_MARKET, ..base }.call(&sk), E_MARKET);
     // Time: in the future beyond the 5 s skew, and outside recvWindow.
     rejected_before_burn(&mut ctx, &Msg { ts: SIGNED_TS + 6, ..base }.call(&sk), E_FUTURE);
     ctx.block.timestamp = U256::from(100);
@@ -1847,6 +1847,23 @@ fn mt_signed_state_refusals_follow_the_burn() {
     rejected_after_burn(&mut ctx, &same, E_4046);
     let fine = next(&ctx, ISOLATED);
     switch(&mut ctx, ERIN, ALICE, &fine.call(&sk), M1, ISOLATED, MT_GAS, true);
+}
+
+/// TS-3b: an UNKNOWN market is refused AFTER the burn too. Markets are never deleted, but one can
+/// be LISTED, so the refusal is not permanent for the message: before the fix it came before the
+/// burn, and the signature, left unspent, switched ALICE's type on the new market the moment it was
+/// listed. The same calldata is a duplicate before the listing and after it.
+#[test]
+fn mt_signed_unknown_market_spends_the_signature() {
+    let mut ctx = fresh();
+    let sk = key(9);
+    register(&mut ctx, ALICE, 1, &sk, 0);
+    let unknown = Msg::new(&ctx, ALICE, NO_MARKET, ISOLATED).call(&sk);
+    rejected_after_burn(&mut ctx, &unknown, E_MARKET);
+
+    storage::save_market(&mut ctx, &the_market(NO_MARKET, 0, 1_000_000)).unwrap();
+    rejected(&mut ctx, ERIN, &unknown, E_DUP);
+    assert_eq!(reported(&mut ctx, ALICE, NO_MARKET), CROSSED, "the type never switched");
 }
 
 /// The signature binds every field: the same signature with any one calldata field changed is a

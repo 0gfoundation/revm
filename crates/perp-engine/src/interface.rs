@@ -1525,12 +1525,13 @@ sol! {
         /// `setMarginType` for `account`, authenticated by ed25519 signature.
         /// Message: "perpdex_v1_margintype"(21) || chainId(8) || account(20) || marketId(8)
         ///          || marginType(1) || timestamp(8) || recvWindow(8) || keyId(1)
-        /// Refused BEFORE the signature is spent — the refusals that are permanent for this
-        /// message: undecodable calldata, refusal 0, an unregistered api key, recvWindow / expiry /
-        /// signature failures, an already-spent signature, and refusal 1. Refusals 2–6 read the
-        /// owner's state or the gate, can lift later, and so come AFTER the burn (a refused
-        /// signature must not stay replayable until they lift) — in the same order and with the
-        /// same strings as `setMarginType`.
+        /// Refused BEFORE the signature is spent: undecodable calldata, refusal 0, an unregistered
+        /// api key, recvWindow / expiry / signature failures, an already-spent signature. Every
+        /// other refusal — 1 (unknown market), 2–5 and the gate, in the same order and with the
+        /// same strings as `setMarginType` — comes AFTER the burn: each reads stored state that can
+        /// change under the same message (`addMarket` lists a market, the owner's last order or
+        /// position goes away), and a refused signature must not stay replayable until it does.
+        /// ⚠️ BEHAVIOUR CHANGE (TS-3b): refusal 1 used to come before the burn.
         /// A signature is single-use and is spent by SUBMISSION, not by success: once this call has
         /// been included, resubmitting the same signature reverts with "duplicate signature" EVEN IF
         /// this call was rejected. Re-sign with a fresh timestamp to retry.
