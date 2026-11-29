@@ -654,3 +654,393 @@ fn a_price_interval_raise_keeps_the_checkpoints_the_basis_window_reads() {
         [990, 995, 1_000, 1_005, 1_020]
     );
 }
+
+// ── The slot model (T-E12): the SIDE-1 rules, slot by slot ──────────────────────────────────
+
+/// The reference model of the funding clock under interval changes — the normative definition,
+/// written without the engine's closed form or accumulator: the running epoch's premium slots as an
+/// explicit list.
+///
+/// * D1 — a push at window `e` fills every multiple of the P in force in `(last slot, e]`, the slot
+///   `e` itself with its own PI and the rest forward-filled with the last one; the boundary push
+///   fills every multiple of P in `(last slot, next)` forward-filled, settles, and starts the next
+///   epoch with its own PI.
+/// * D2 — the rate is `calc_funding_rate(Σ k · PI_k / Σ k, interest)` over the slots in time order
+///   (`k = 1, 2, …`), folded into the cumulative index at the boundary push's mark.
+/// * S1 — the next boundary is the first `next + k · F` after the push, rounded UP onto the P grid.
+/// * D3 / D4 / D5 — `update_market`.
+#[derive(Default, Debug, Clone)]
+struct SlotModel {
+    p: u64,
+    f: u64,
+    interest: i64,
+    /// The last accepted window.
+    window_ts: u64,
+    next: u64,
+    start: u64,
+    /// The running epoch's slots `(ts, PI)`, in time order.
+    slots: Vec<(u64, i128)>,
+    last_rate: i64,
+    cum: i128,
+}
+
+impl SlotModel {
+    fn new(p: u64) -> Self {
+        SlotModel { p, ..Default::default() }
+    }
+
+    fn update_market(&mut self, p: u64, f: u64, interest: i64) {
+        if f != self.f {
+            if self.f == 0 || f == 0 {
+                // D4 / D5: the clock starts over; ON also zeroes the settled rate.
+                self.next = 0;
+                self.start = 0;
+                self.slots.clear();
+                if f != 0 {
+                    self.last_rate = 0;
+                }
+            } else if self.start != 0 {
+                // D3: the running epoch is resized.
+                self.next = self.start + f;
+            }
+        }
+        (self.p, self.f, self.interest) = (p, f, interest);
+    }
+
+    fn average(&self) -> i128 {
+        let (sum, weight) = self
+            .slots
+            .iter()
+            .zip(1i128..)
+            .fold((0i128, 0i128), |(s, w), (&(_, pi), k)| (s + k * pi, w + k));
+        if weight == 0 {
+            0
+        } else {
+            sum / weight
+        }
+    }
+
+    /// Price1 on the state BEFORE a push at window `e`: `index · (1 + rate · (next − e) / F)`.
+    fn price1(&self, index: u64, e: u64) -> u64 {
+        if self.f == 0 || self.next == 0 || self.next <= e {
+            return index;
+        }
+        let adjustment =
+            i128::from(self.last_rate) * i128::from(self.next - e) / i128::from(self.f);
+        (i128::from(index) * (1_000_000 + adjustment) / 1_000_000).max(1) as u64
+    }
+
+    /// Fills the multiples of P after the last slot while `keep(g)`, forward-filled except a slot
+    /// at `endpoint`, which takes `pi`.
+    fn fill(&mut self, keep: impl Fn(u64) -> bool, endpoint: Option<(u64, i128)>) {
+        let (last, last_pi) = *self.slots.last().expect("an epoch is running");
+        let mut g = (last / self.p + 1) * self.p;
+        while keep(g) {
+            let pi = endpoint.filter(|&(at, _)| at == g).map_or(last_pi, |(_, pi)| pi);
+            self.slots.push((g, pi));
+            g += self.p;
+        }
+    }
+
+    /// An accepted push at window `e` with the engine's `mark` and `index`: the settlement it makes,
+    /// `(fundingRate, avgPremiumIndex, sampleCount)`.
+    fn push(&mut self, e: u64, mark: u64, index: u64) -> Option<(i64, i128, u64)> {
+        self.window_ts = e;
+        if self.f == 0 {
+            return None;
+        }
+        let pi = ((i128::from(mark) - i128::from(index)) * 1_000_000 / i128::from(index))
+            .min(crate::math::PI_CAP);
+        if self.start == 0 {
+            self.start = e;
+            self.slots = vec![(e, pi)];
+            if self.next == 0 {
+                self.next = e + self.f;
+            }
+        }
+        if e >= self.next {
+            let next = self.next;
+            self.fill(|g| g < next, None);
+            let (avg, count) = (self.average(), self.slots.len() as u64);
+            let rate = crate::math::calc_funding_rate(avg, self.interest);
+            self.last_rate = rate;
+            self.cum += i128::from(mark) * i128::from(rate);
+            self.next = crate::math::next_funding_boundary_after(self.next, e, self.f).unwrap();
+            if self.next % self.p != 0 {
+                self.next += self.p - self.next % self.p;
+            }
+            self.start = self.next - self.f;
+            self.slots = vec![(e, pi)];
+            return Some((rate, avg, count));
+        }
+        self.fill(|g| g <= e, Some((e, pi)));
+        None
+    }
+
+    /// `MarkPriceUpdated.fundingRate` after a push.
+    fn predicted(&self) -> i64 {
+        if self.f == 0 {
+            self.last_rate
+        } else {
+            crate::math::calc_funding_rate(self.average(), self.interest)
+        }
+    }
+
+    /// The engine's accumulator for this state.
+    fn acc(&self) -> PremiumIndexAccumulator {
+        let Some(&(last, last_pi)) = self.slots.last() else {
+            return PremiumIndexAccumulator::default();
+        };
+        PremiumIndexAccumulator {
+            weighted_sum: self.slots.iter().zip(1i128..).map(|(&(_, pi), k)| k * pi).sum(),
+            sample_count: self.slots.len() as u64,
+            epoch_start_ts: self.start,
+            last_pi,
+            last_sample_ts: last,
+        }
+    }
+}
+
+/// What a [`Twin`] run reached.
+#[derive(Default, Debug)]
+struct Reached {
+    pushes: u64,
+    stale: u64,
+    settles: u64,
+    changes: u64,
+    /// F changes that resized a running epoch to a boundary not after the last window (S2).
+    overdue: u64,
+    toggles: u64,
+    price2_checked: u64,
+}
+
+/// The engine and the [`SlotModel`] side by side on [`premium_world`]'s book, on either basis;
+/// every operation is checked against the model.
+struct Twin {
+    ctx: TestCtx,
+    m: SlotModel,
+    window_basis: bool,
+    /// Every accepted window's index, never truncated: price2's oracle on the window basis.
+    history: Vec<crate::types::IndexPriceState>,
+    reached: Reached,
+}
+
+impl Twin {
+    fn new(basis_mode: u8) -> Self {
+        let mut ctx = premium_world();
+        let mut market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
+        market.basis_mode = basis_mode;
+        storage::save_market(&mut ctx, &market).unwrap();
+        Twin {
+            ctx,
+            m: SlotModel::new(15),
+            window_basis: basis_mode == crate::types::BASIS_MODE_WINDOW,
+            history: Vec::new(),
+            reached: Reached::default(),
+        }
+    }
+
+    fn update(&mut self, p: u64, f: u64, interest: i64, what: &str) {
+        let pre = self.m.clone();
+        update_market(&mut self.ctx, p, f, interest);
+        self.m.update_market(p, f, interest);
+        self.reached.changes += 1;
+        if (pre.f == 0) != (f == 0) {
+            self.reached.toggles += 1;
+        }
+        if pre.f != 0 && f != 0 && f != pre.f && pre.start != 0 && self.m.next <= pre.window_ts {
+            self.reached.overdue += 1;
+        }
+        self.check(what);
+    }
+
+    /// A best-quote change at block time `now` (the window basis samples it), then a push stamped
+    /// `now`; checked against the model.
+    fn push(&mut self, now: u64, index: u64, quote: (u64, u64), what: &str) {
+        let ctx = &mut self.ctx;
+        advance_block_to(ctx, now);
+        record_mid_price_sample_for_best_quote_change(ctx, MARKET_ID, quote.0, quote.1).unwrap();
+        storage::save_best_bid(ctx, MARKET_ID, quote.0).unwrap();
+        storage::save_best_ask(ctx, MARKET_ID, quote.1).unwrap();
+        let window = storage::load_price_basis_window(ctx, MARKET_ID).unwrap();
+        let e = now - now % self.m.p;
+        let (event, computed) = push_opt(ctx, now, index);
+        if e <= self.m.window_ts {
+            assert!(event.is_none() && computed.is_empty(), "{what}: a stale window published");
+            self.reached.stale += 1;
+            return self.check(what);
+        }
+        self.reached.pushes += 1;
+        let event = event.unwrap_or_else(|| panic!("{what}: an accepted push published nothing"));
+        assert_eq!((event.priceWindowTs, event.indexPrice), (e, index), "{what}");
+        assert_eq!(event.price1, self.m.price1(index, e), "{what}: price1 ({:?})", self.m);
+        if self.window_basis {
+            let full = crate::types::IndexPriceHistory { checkpoints: self.history.clone() };
+            let basis = window.moving_average_basis(&full, e).unwrap();
+            assert_eq!(
+                event.price2,
+                (index as i64).saturating_add(basis).max(1) as u64,
+                "{what}: price2 against the never-truncated history (P {})",
+                self.m.p
+            );
+            self.reached.price2_checked += 1;
+            self.history.push(crate::types::IndexPriceState { index_price: index, timestamp: e });
+        }
+        let want = self.m.push(e, event.markPrice, index);
+        assert_eq!(settled(&computed).map(|s| (s.0, s.1, s.2)), want, "{what}: settlement");
+        if let Some(s) = settled(&computed) {
+            assert_eq!(s.3, e);
+            self.reached.settles += 1;
+        }
+        assert_eq!(event.nextFundingTime, self.m.next, "{what}: nextFundingTime");
+        assert_eq!(event.fundingRate, self.m.predicted(), "{what}: the predicted rate");
+        self.check(what);
+    }
+
+    /// The stored clock against the model's, and `getFundingState`.
+    fn check(&mut self, what: &str) {
+        let ctx = &mut self.ctx;
+        let acc = storage::load_premium_accumulator(ctx, MARKET_ID).unwrap();
+        assert_eq!(acc, self.m.acc(), "{what}: the accumulator ({:?})", self.m);
+        assert_eq!(funding_state(ctx), (self.m.last_rate, self.m.next, self.m.cum), "{what}");
+        assert_eq!(funding_view(ctx), (self.m.last_rate, self.m.f, self.m.next), "{what}");
+    }
+}
+
+/// T-E10: both intervals change in ONE call — P 15 → 10 and F 60 → 120 on the epoch started at
+/// 1515: D3 resizes the boundary to 1515 + 120 = 1635, OFF the new grid (the P change applies to the
+/// slots from the last filled one, D1); the boundary push at 1640 settles thirteen slots (1515, 1520
+/// forward-filled, 1530..1630), and the next boundary, 1640 + 120 = 1755 after the rollover, rounds
+/// up to 1760. Checked against the model after every operation, on both bases.
+#[test]
+fn both_intervals_changed_in_one_call() {
+    for mode in [crate::types::BASIS_MODE_EWMA, crate::types::BASIS_MODE_WINDOW] {
+        let mut t = Twin::new(mode);
+        let q = (10_029, 10_031);
+        t.update(15, 60, 0, "funding on");
+        t.push(1_515, 10_000, q, "1515");
+        t.update(10, 120, 0, "P 15 -> 10, F 60 -> 120");
+        assert_eq!(t.m.next, 1_635);
+        for ts in (1_530..=1_630u64).step_by(10) {
+            t.push(ts, 10_000 + ts % 13, q, &format!("mode {mode} push {ts}"));
+        }
+        assert_eq!(t.m.slots.len(), 13, "1515, 1520 forward-filled, 1530..=1630");
+        t.push(1_640, 10_000, q, "the boundary push");
+        assert_eq!((t.reached.settles, t.m.next, t.m.start), (1, 1_760, 1_640));
+    }
+}
+
+/// T-E11: many changes in one epoch — P 15 → 10 → 6 → 30 → 15, F 60 → 120 → 30 → 90, an OFF and an
+/// ON — with pushes between them, on and off each new grid; checked against the model after every
+/// operation, on both bases.
+#[test]
+fn many_interval_changes_in_one_epoch_follow_the_model() {
+    for mode in [crate::types::BASIS_MODE_EWMA, crate::types::BASIS_MODE_WINDOW] {
+        let mut t = Twin::new(mode);
+        let mut quote = 10_020u64;
+        let mut push = |t: &mut Twin, ts: u64| {
+            quote = 10_015 + (quote + 7) % 25;
+            t.push(ts, 9_990 + ts % 23, (quote, quote + 2), &format!("mode {mode} push {ts}"));
+        };
+        t.update(15, 60, 0, "on");
+        push(&mut t, 1_515);
+        push(&mut t, 1_530);
+        t.update(10, 120, 100, "P 10, F 120");
+        push(&mut t, 1_541);
+        push(&mut t, 1_557);
+        t.update(6, 30, 100, "P 6, F 30: overdue");
+        push(&mut t, 1_563);
+        push(&mut t, 1_571);
+        t.update(30, 90, -100, "P 30, F 90");
+        push(&mut t, 1_600);
+        push(&mut t, 1_633);
+        t.update(15, 90, -100, "P 15");
+        push(&mut t, 1_650);
+        t.update(15, 0, 0, "off");
+        push(&mut t, 1_665);
+        t.update(15, 90, 500, "on again");
+        for ts in (1_680..=1_900u64).step_by(7) {
+            push(&mut t, ts);
+        }
+        let r = &t.reached;
+        assert!(r.settles >= 3 && r.overdue >= 1 && r.toggles == 3 && r.stale > 0, "{r:?}");
+    }
+}
+
+/// T-E12, the property test: random interval changes, funding toggles, interest changes and pushes
+/// (on and off each grid, stale windows included, a best-quote change before each), the engine
+/// checked against the [`SlotModel`] after EVERY operation — the accumulator, the funding state,
+/// `getFundingState`, and per push `FundingRateComputed`, `nextFundingTime`, the predicted rate,
+/// price1 (from the pre-push state) and, on the window basis, price2 against a never-truncated index
+/// history (C5). Both bases, 150 sequences × 60 operations each (`SIDE1_PROPERTY_SEQS` overrides
+/// the count).
+fn interval_changes_match_the_slot_model(basis_mode: u8, seed: u64) -> Reached {
+    let seqs: u64 =
+        std::env::var("SIDE1_PROPERTY_SEQS").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
+    let mut x = seed;
+    let mut rnd = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    const PS: [u64; 11] = [1, 2, 3, 5, 6, 10, 12, 15, 20, 30, 60];
+    let mut total = Reached::default();
+    for seq in 0..seqs {
+        let mut t = Twin::new(basis_mode);
+        let mut now: u64 = 1_000 + rnd() % 100;
+        for op in 0..60u64 {
+            let what = format!("mode {basis_mode} seq {seq} op {op}");
+            match rnd() % 10 {
+                0 | 1 => {
+                    let p = PS[(rnd() % PS.len() as u64) as usize];
+                    let f = if rnd() % 4 == 0 { 0 } else { p * (1 + rnd() % 8) };
+                    let interest = [0i64, 100, -100, 500, -500][(rnd() % 5) as usize];
+                    t.update(p, f, interest, &what);
+                }
+                2 => {
+                    // P alone, where the stored F allows it.
+                    let p = PS[(rnd() % PS.len() as u64) as usize];
+                    let (f, interest) = (t.m.f, t.m.interest);
+                    if f == 0 || (f >= p && f % p == 0) {
+                        t.update(p, f, interest, &what);
+                    }
+                }
+                _ => {
+                    now += rnd() % (2 * t.m.p + 3) + 1;
+                    let bid = 10_015 + rnd() % 20;
+                    let quote = (bid, bid + 1 + rnd() % 10);
+                    t.push(now, 9_950 + rnd() % 100, quote, &what);
+                }
+            }
+        }
+        let r = &t.reached;
+        total.pushes += r.pushes;
+        total.stale += r.stale;
+        total.settles += r.settles;
+        total.changes += r.changes;
+        total.overdue += r.overdue;
+        total.toggles += r.toggles;
+        total.price2_checked += r.price2_checked;
+    }
+    println!("interval_changes_match_the_slot_model(basis {basis_mode}): {total:?}");
+    assert!(
+        total.pushes > 0 && total.stale > 0 && total.settles > 0 && total.overdue > 0,
+        "{total:?}"
+    );
+    assert!(total.toggles > 0 && total.changes > total.toggles, "{total:?}");
+    total
+}
+
+#[test]
+fn interval_changes_match_the_slot_model_ewma_basis() {
+    let r = interval_changes_match_the_slot_model(crate::types::BASIS_MODE_EWMA, 0x0123_4567_89AB_CDEF);
+    assert_eq!(r.price2_checked, 0);
+}
+
+#[test]
+fn interval_changes_match_the_slot_model_window_basis() {
+    let r =
+        interval_changes_match_the_slot_model(crate::types::BASIS_MODE_WINDOW, 0xDEAD_BEEF_1234_5678);
+    assert_eq!(r.price2_checked, r.pushes);
+}
