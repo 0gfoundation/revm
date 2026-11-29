@@ -576,6 +576,51 @@ use primitives::{B256, U256};
 // golden call reverts with an overflow, and no golden liquidation floors or caps a silo — VERIFIED:
 // both pins (0x82701ef4…54e9, 0xa2f30bae…88eb), BusinessSnapshot and CrossSnapshot are unchanged,
 // and the 9-fixture export differs only by the four moved topic0s. No re-pin.
+// TS-1 — the signed-call replay guard's index is a paged global FIFO, the SEEN LOG (owner decision
+// 2026-11-29). Same VERSION: T1 + T3 + T4 + T2 + TS-1 + SIDE-1 + TS-3b ship as one release.
+//   * LAYOUT: the markers keep their key and value ("seen" ++ keccak256(signature)[..28] → the
+//     byte 0x01). Their GC index, one blob per 15 s SIGNATURE bucket ("snbk" ++ bucket: the packed
+//     32-byte keys), is RETIRED (the prefix must never be reused) for the seen log: one meta "snlm"
+//     (36 B: head, next, tail_bucket, head_ready, head_pos; an empty log is a delete) and pages
+//     "snlp" ++ page# (`max_sig_ts(8) ‖ suffix(28) × n`, n ≤ 32, in mark order). All three
+//     families are written sticky only (`keys::is_replay_guard_key`).
+//   * EXECUTION: a page holds the signatures marked within one 15 s bucket of BLOCK clock; the GC
+//     pops at most 8 markers and 2 pages a call from the head, never the open tail, and drops a
+//     page once `⌊T/15⌋ ≥ ⌊max_sig_ts/15⌋ + 6` (every signature in it ≥ 76 s old, past any recv
+//     window). Nothing waits for "the bucket exactly 6 behind" any more, so sparse blocks and clock
+//     jumps no longer leak markers. A corrupt meta or open tail page is an `[INVARIANT]` reject
+//     BEFORE the burn; a corrupt head page is skipped by the GC (its markers left, counted
+//     node-locally).
+// The isolated golden's three signed calls write the new keys, so its pin is re-pinned
+// 0x82701ef4…54e9 → 0xc2120e52…b4c9 — VERIFIED by the legacy reconstruction: its block delta
+// with "snlm" / "snlp" dropped and "snbk" ++ 240 rebuilt from the three markers reproduces
+// 0x82701ef4…54e9 exactly (the proof is in the umi 56dcb3c9 commit message). The CROSS pin
+// 0xa2f30bae…88eb is unchanged (no signed call); BusinessSnapshot and CrossSnapshot UNCHANGED; of
+// the 9 harness fixtures only isolated_golden's two commitment fields move (block 0's
+// `perpCommitment` and `finalPerpCommitment`).
+// SIDE-1 — `priceUpdateInterval` / `fundingInterval` changes through `updateMarket` (owner
+// decisions 2026-11-29: F-B, D2 accepted). Same VERSION; no LAYOUT change.
+//   * EXECUTION, on interval-change paths only: premium slots on the ABSOLUTE P grid (the
+//     multiples of P after the last slot); the boundary push fills every grid slot before
+//     `nextFundingTime`; the rollover rounds the next boundary UP onto the P grid; a changed F
+//     resizes the running epoch to `start + F_new` (D3; an overdue one settles once, at the next
+//     accepted push), F → 0 forfeits the running epoch (D4: next 0, the accumulator deleted), 0 → F
+//     zeroes the settled rate and starts the clock fresh (D5); the window basis keeps every index
+//     checkpoint its window reads (`push_retaining`). `updateMarket` writes "fund" and deletes
+//     "pacc" only when F changes. New reason `arithmetic overflow (updateMarket: next funding
+//     timestamp)`.
+// None of it moves a value either golden or the 9 fixtures write (none changes an interval) —
+// VERIFIED: both pins (0xc2120e52…b4c9, 0xa2f30bae…88eb), BusinessSnapshot, CrossSnapshot and the
+// 9-fixture export (byte-identical to the TS-1 top's) are unchanged. No re-pin.
+// TS-3b — every signed selector spends its signature right after its duplicate check (owner
+// decision 2026-11-29). Same VERSION; no LAYOUT change. EXECUTION: `placeAlgoOrderSigned` refused
+// an unknown or paused market and every `validate` failure, and `setMarginTypeSigned` an unknown
+// market, BEFORE the burn — a refusal that wrote nothing and left the signature replayable once
+// the market was listed or re-activated. The burn (the marker, its seen-log append and the call's
+// best-effort GC, all sticky) now comes first: a WRITE-SET change for exactly those refused calls,
+// which now write the replay guard's keys. No reason text, gas or ABI change. No golden and no
+// fixture sends such a refusal — VERIFIED: both pins (0xc2120e52…b4c9, 0xa2f30bae…88eb),
+// BusinessSnapshot, CrossSnapshot and the 9-fixture export are unchanged. No re-pin.
 pub const BLOCK_COMMITMENT_VERSION: u8 = 40;
 
 /// Computes the per-BLOCK off-trie commitment over the block's NET delta (catalog #16d).
