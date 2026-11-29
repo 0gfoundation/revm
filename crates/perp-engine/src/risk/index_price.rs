@@ -266,7 +266,10 @@ fn apply_index_price_update<H: PerpHost>(
         let window = storage::load_price_basis_window(context, market_id)?;
         let max_index_checkpoints = max_index_price_checkpoints(market.price_update_interval);
         let mut index_history = storage::load_index_price_history(context, market_id)?;
-        index_history.push(prev_index_state, max_index_checkpoints);
+        // Retaining every checkpoint the window ending here reads, whatever the count the CURRENT
+        // interval allows (SIDE-1: right after a `priceUpdateInterval` raise that count is below
+        // what the finer old cadence left inside the window).
+        index_history.push_retaining(prev_index_state, max_index_checkpoints, effective_timestamp);
         let b = window.moving_average_basis(&index_history, effective_timestamp)?;
         legacy_history = Some((index_history, max_index_checkpoints));
         b
@@ -423,12 +426,13 @@ fn apply_index_price_update<H: PerpHost>(
         },
     )?;
     if let Some((mut index_history, max_index_checkpoints)) = legacy_history {
-        index_history.push(
+        index_history.push_retaining(
             IndexPriceState {
                 index_price: index_price,
                 timestamp: effective_timestamp,
             },
             max_index_checkpoints,
+            effective_timestamp,
         );
         storage::save_index_price_history(context, market_id, &index_history)?;
     }

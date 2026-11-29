@@ -184,8 +184,38 @@ pub struct IndexPriceHistory {
 impl IndexPriceHistory {
     #[inline]
     pub fn push(&mut self, state: IndexPriceState, max_checkpoints: usize) {
-        if state.index_price == 0 {
+        if self.insert(state) {
+            self.keep_newest(max_checkpoints.max(1));
+        }
+    }
+
+    /// [`Self::push`] that never drops a checkpoint the basis window ending at `window_end` reads
+    /// ([`PriceBasisWindow::moving_average_basis`]): every checkpoint newer than
+    /// `window_end − PRICE_BASIS_WINDOW_SIZE`, and the latest one at or before it (the index in
+    /// force when the window opens). It keeps more than `max_checkpoints` only when those need it.
+    ///
+    /// SIDE-1 (sibling F): the engine sizes `max_checkpoints` from the CURRENT `priceUpdateInterval`
+    /// (`⌈30 / P⌉ + 2`), so right after a raise it would truncate a history written at the finer
+    /// old cadence below what the window still spans — the basis then covered only part of the 30 s
+    /// it divides by, understated for one push. Identical to `push` while the interval is constant:
+    /// the needed checkpoints are then the pushed windows in `(window_end − 30, window_end]`, at
+    /// most `⌈30 / P⌉` multiples of P, plus one older — within `⌈30 / P⌉ + 2`.
+    #[inline]
+    pub fn push_retaining(&mut self, state: IndexPriceState, max_checkpoints: usize, window_end: u64) {
+        if !self.insert(state) {
             return;
+        }
+        let window_start = window_end.saturating_sub(PRICE_BASIS_WINDOW_SIZE as u64);
+        let newer = self.checkpoints.iter().filter(|c| c.timestamp > window_start).count();
+        let needed = newer + usize::from(newer < self.checkpoints.len());
+        self.keep_newest(max_checkpoints.max(1).max(needed));
+    }
+
+    /// Inserts `state` in timestamp order (replacing the price of a checkpoint at the same
+    /// timestamp); `false`, and nothing done, for a zero price.
+    fn insert(&mut self, state: IndexPriceState) -> bool {
+        if state.index_price == 0 {
+            return false;
         }
         if let Some(existing) = self
             .checkpoints
@@ -198,7 +228,11 @@ impl IndexPriceHistory {
         }
         self.checkpoints
             .sort_unstable_by_key(|state| state.timestamp);
-        let keep = max_checkpoints.max(1);
+        true
+    }
+
+    /// Drops the oldest checkpoints beyond `keep`.
+    fn keep_newest(&mut self, keep: usize) {
         if self.checkpoints.len() > keep {
             let drain_len = self.checkpoints.len() - keep;
             self.checkpoints.drain(0..drain_len);
@@ -906,6 +940,88 @@ mod premium_fill_tests {
                 acc.fill_slots_until(t, interval, endpoint).unwrap();
                 fill_slots_until_reference(&mut reference, t, interval, endpoint).unwrap();
                 assert_eq!(acc, reference, "({start}, {interval}, {t}, {endpoint:?})");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod index_history_retention_tests {
+    use super::*;
+
+    fn checkpoint(timestamp: u64) -> IndexPriceState {
+        IndexPriceState { index_price: 10_000, timestamp }
+    }
+
+    fn timestamps(h: &IndexPriceHistory) -> Vec<u64> {
+        h.checkpoints.iter().map(|c| c.timestamp).collect()
+    }
+
+    /// T-C6 (SIDE-1, sibling F): checkpoints at a 5 s cadence (960..=1005), then the interval
+    /// RAISED to 30 s — `max_checkpoints` drops to `⌈30 / 30⌉ + 2 = 3` — and the push at 1020 re-files
+    /// the previous checkpoint (1005). A plain `push` keeps [995, 1000, 1005]: the window [990, 1020)
+    /// then has no index in force over [990, 995), and with the mid at 10_010 since 950 the basis
+    /// covers 25 of the 30 s it divides by — `25 · 10 / 30 = 8`. `push_retaining` keeps 990 too:
+    /// `30 · 10 / 30 = 10`.
+    #[test]
+    fn push_retaining_keeps_the_checkpoint_the_window_opens_on() {
+        let mut window = PriceBasisWindow::default();
+        assert!(window.record_observation(950, 10_010));
+        let mut cadence_5 = IndexPriceHistory::default();
+        for ts in (960..=1_005u64).step_by(5) {
+            cadence_5.push(checkpoint(ts), 8);
+        }
+        assert_eq!(timestamps(&cadence_5), (970..=1_005).step_by(5).collect::<Vec<_>>());
+
+        let mut plain = cadence_5.clone();
+        plain.push(checkpoint(1_005), 3);
+        assert_eq!(timestamps(&plain), [995, 1_000, 1_005]);
+        assert_eq!(window.moving_average_basis(&plain, 1_020).unwrap(), 8);
+
+        let mut kept = cadence_5;
+        kept.push_retaining(checkpoint(1_005), 3, 1_020);
+        assert_eq!(timestamps(&kept), [990, 995, 1_000, 1_005]);
+        assert_eq!(window.moving_average_basis(&kept, 1_020).unwrap(), 10);
+        // The new checkpoint, as the engine files it after the basis: 990 is still the window's.
+        kept.push_retaining(checkpoint(1_020), 3, 1_020);
+        assert_eq!(timestamps(&kept), [990, 995, 1_000, 1_005, 1_020]);
+        // The next window (1050: [1020, 1050)) reads only 1020 — back to the interval's count.
+        kept.push_retaining(checkpoint(1_020), 3, 1_050);
+        assert_eq!(timestamps(&kept), [1_000, 1_005, 1_020]);
+        // A zero price is ignored, as by `push`.
+        kept.push_retaining(IndexPriceState { index_price: 0, timestamp: 1_050 }, 3, 1_050);
+        assert_eq!(timestamps(&kept), [1_000, 1_005, 1_020]);
+    }
+
+    /// `push_retaining` IS `push` at a constant interval: random intervals, random oracle gaps (whole
+    /// windows skipped), each window filed the engine's way — the previous checkpoint re-filed before
+    /// the basis, the new one after — with `max_checkpoints = ⌈30 / P⌉ + 2`.
+    #[test]
+    fn push_retaining_is_push_at_a_constant_interval() {
+        let mut x: u64 = 0x5EED_1DE5_0F00_0C5A;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..2_000 {
+            let p = 1 + rnd() % 120;
+            let keep = (PRICE_BASIS_WINDOW_SIZE as u64).div_ceil(p) as usize + 2;
+            let (mut plain, mut kept) = (IndexPriceHistory::default(), IndexPriceHistory::default());
+            let mut prev: Option<IndexPriceState> = None;
+            let mut window = p * (1 + rnd() % 1_000_000);
+            for _ in 0..1 + rnd() % 40 {
+                window += p * (1 + rnd() % 4);
+                let state = IndexPriceState { index_price: 1 + rnd() % 20_000, timestamp: window };
+                if let Some(prev) = prev.clone() {
+                    plain.push(prev.clone(), keep);
+                    kept.push_retaining(prev, keep, window);
+                }
+                plain.push(state.clone(), keep);
+                kept.push_retaining(state.clone(), keep, window);
+                assert_eq!(timestamps(&kept), timestamps(&plain), "P {p} at {window}");
+                prev = Some(state);
             }
         }
     }

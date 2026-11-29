@@ -624,3 +624,33 @@ fn funding_switched_on_mid_life_writes_the_market_alone() {
     let pi = pi_of(&e);
     assert_eq!(acc(&mut ctx), (pi, 1, 1_545, pi, 1_545));
 }
+
+// ── C5: a priceUpdateInterval raise keeps the index checkpoints the basis window reads ───────
+
+/// C5 (SIDE-1 sibling F), on the legacy WINDOW basis: pushes every 5 s (960..=1005) file index
+/// checkpoints at that cadence; the interval is then RAISED to 30 s, which sizes the history to
+/// `⌈30 / 30⌉ + 2 = 3` checkpoints. The push at 1020 averages `mid − index` over [990, 1020) with the
+/// mid at 10_010 since one best-quote change at 950: it needs the 990 checkpoint (the index in force
+/// when the window opens) — kept, so the basis covers all 30 s, `price2 = 10_000 + 10`. Before, the
+/// count truncation dropped 990 for this one push: the basis covered 25 s of the 30 it divides by,
+/// `price2 = 10_000 + 8`.
+#[test]
+fn a_price_interval_raise_keeps_the_checkpoints_the_basis_window_reads() {
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    assert_eq!(storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap().basis_mode, 0);
+    update_market(&mut ctx, 5, 0, 0);
+    advance_block_to(&mut ctx, 950);
+    record_mid_price_sample_for_best_quote_change(&mut ctx, MARKET_ID, 10_009, 10_011).unwrap();
+    for ts in (960..=1_005u64).step_by(5) {
+        push(&mut ctx, ts, 10_000);
+    }
+    assert_eq!(update_market(&mut ctx, 30, 0, 0), 1);
+    let (e, _) = push(&mut ctx, 1_020, 10_000);
+    assert_eq!((e.indexPrice, e.price2), (10_000, 10_010), "the whole window is covered");
+    let history = storage::load_index_price_history(&mut ctx, MARKET_ID).unwrap();
+    assert_eq!(
+        history.checkpoints.iter().map(|c| c.timestamp).collect::<Vec<_>>(),
+        [990, 995, 1_000, 1_005, 1_020]
+    );
+}
