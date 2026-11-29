@@ -74,3 +74,9 @@ pub use perp_engine::call::{
 pub use perp_engine::sweep_skip::{
     last_perp_sweep_skip, last_perp_sweep_skip_reason, PERP_SWEEP_SKIP_COUNT,
 };
+
+/// Re-exported diagnostics of the signed-call replay guard's seen log (TS-1): the count of corrupt
+/// seen-log pages its GC skipped — deleted without their markers, a bounded leak — and the last
+/// page number. Node-local; a corrupt page is an engine bug, so any movement should page an
+/// operator.
+pub use perp_engine::storage::{last_perp_seen_log_corrupt_page, PERP_SEEN_LOG_CORRUPT_PAGE_COUNT};

@@ -164,16 +164,38 @@ pub(crate) fn check() -> Result<(), PerpError> {
     Ok(())
 }
 
-/// Every write site in `storage.rs` carries its failpoint: a mutator call on the typed store, or a
-/// host write, with no `after_write` hook before the function's next write or its end is a site a
-/// fault sweep cannot reach. "Next write" skips only an exclusive branch's (past an `} else`, or a
-/// sibling `match` arm), so a fast path's dropped hook is not masked by its fallback's. Compiled
-/// with or without the feature (it reads the source).
+/// Every write site in `storage.rs` — and in `storage/seen_log.rs`, the replay guard's module,
+/// which must write only through `storage.rs`'s hooked sticky helpers — carries its failpoint: a
+/// mutator call on the typed store, or a host write, with no `after_write` hook before the
+/// function's next write or its end is a site a fault sweep cannot reach. "Next write" skips only
+/// an exclusive branch's (past an `} else`, or a sibling `match` arm), so a fast path's dropped hook
+/// is not masked by its fallback's. Compiled with or without the feature (it reads the source).
 #[cfg(test)]
 mod hook_coverage {
+    /// The seen log writes nothing directly: every one of its writes goes through
+    /// `store_blob_sticky(_owned)` (hooked in `storage.rs`), so the scan of its source finds no
+    /// write site — and it would find, and require a hook for, any direct host write added there.
+    #[test]
+    fn the_seen_log_writes_only_through_the_hooked_sticky_helpers() {
+        let src = include_str!("storage/seen_log.rs");
+        assert!(src.contains("store_blob_sticky(context,") && src.contains("store_blob_sticky_owned("));
+        for direct in ["context.perp_store(", "context.perp_store_sticky(", "typed_store_mut("] {
+            assert!(!src.contains(direct), "storage/seen_log.rs writes directly: `{direct}`");
+        }
+    }
+
     #[test]
     fn every_storage_write_site_is_followed_by_its_failpoint() {
-        let src = include_str!("storage.rs");
+        let mut missing = Vec::new();
+        let mut sites = scan("storage.rs", include_str!("storage.rs"), &mut missing);
+        sites += scan("storage/seen_log.rs", include_str!("storage/seen_log.rs"), &mut missing);
+        assert!(sites > 40, "the scan found only {sites} write sites — did the pattern rot?");
+        assert!(missing.is_empty(), "write sites without a failpoint:\n{}", missing.join("\n"));
+    }
+
+    /// Scans one source; returns its write-site count and pushes every unhooked site to
+    /// `missing`. The typed store's field mutators must all be FOUND in `storage.rs`.
+    fn scan(file: &str, src: &str, missing: &mut Vec<String>) -> usize {
         // Call-scoped scratch, not perp state: never in the delta (a rollback clears it).
         const NOT_STATE: [&str; 1] = ["cross_health_memo_mut("];
         // The typed store's narrow field mutators. Their names fit no prefix rule (only
@@ -206,7 +228,6 @@ mod hook_coverage {
         };
         let indent = |s: &str| s.len() - s.trim_start().len();
         let mut sites = 0;
-        let mut missing = Vec::new();
         for (i, l) in lines.iter().enumerate() {
             if !is_write(l) {
                 continue;
@@ -237,18 +258,19 @@ mod hook_coverage {
                 }
             }
             if !hooked {
-                missing.push(format!("storage.rs:{}: {}", i + 1, l.trim()));
+                missing.push(format!("{file}:{}: {}", i + 1, l.trim()));
             }
         }
-        assert!(sites > 40, "the scan found only {sites} write sites — did the pattern rot?");
-        for name in FIELD_WRITES {
-            let call = format!("typed_store_mut(context).{name}(");
-            assert!(
-                lines.iter().any(|l| l.contains(&call) && is_write(l)),
-                "no write site of the field mutator `{name}` in storage.rs — renamed?"
-            );
+        if file == "storage.rs" {
+            for name in FIELD_WRITES {
+                let call = format!("typed_store_mut(context).{name}(");
+                assert!(
+                    lines.iter().any(|l| l.contains(&call) && is_write(l)),
+                    "no write site of the field mutator `{name}` in storage.rs — renamed?"
+                );
+            }
         }
-        assert!(missing.is_empty(), "write sites without a failpoint:\n{}", missing.join("\n"));
+        sites
     }
 }
 

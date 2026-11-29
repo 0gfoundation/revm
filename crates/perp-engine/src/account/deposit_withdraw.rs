@@ -344,9 +344,8 @@ pub fn run_transfer_to_perp_signed<H: PerpHost>(
     }
 
     // ── last pre-write fault has passed; the first write happens here ──
-    let block_ts: u64 = context.timestamp();
     storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
-    gc_seen_buckets_best_effort(context, block_ts)?;
+    gc_seen_buckets_best_effort(context)?;
 
     transfer_to_perp_core(context, args.account, args.amount)
 }
@@ -392,9 +391,8 @@ pub fn run_transfer_from_perp_signed<H: PerpHost>(
     }
 
     // ── last pre-write fault has passed; the first write happens here ──
-    let block_ts: u64 = context.timestamp();
     storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
-    gc_seen_buckets_best_effort(context, block_ts)?;
+    gc_seen_buckets_best_effort(context)?;
 
     transfer_from_perp_core(context, args.account, args.amount)
 }

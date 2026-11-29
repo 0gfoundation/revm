@@ -363,6 +363,14 @@ fn every_overflow_reject_names_its_site() {
     // Non-vacuous: the scan really read the reject texts.
     assert!(checked > 300, "the scan checked only {checked} reject literals");
 
+    // Coverage: the replay guard's own module (TS-1 moved it out of `storage.rs`) is scanned as
+    // production code — its overflow is `perp_overflow("seen log: page index")`.
+    let seen_log = scanned_files
+        .get("perp-engine/src/storage/seen_log.rs")
+        .expect("perp-engine/src/storage/seen_log.rs not scanned");
+    assert!(seen_log.production.contains("pub fn mark_signature_seen<H: PerpHost>("));
+    assert!(seen_log.production.contains("perp_overflow(\"seen log: page index\")"));
+
     // Coverage (challenge H1): each of these files has an inline test module ABOVE production
     // code; the scan must read past it. The markers are production lines below that module.
     for (file, marker) in [

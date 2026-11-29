@@ -131,9 +131,8 @@ pub fn run_place_order_signed<H: PerpHost>(
     //
     // The GC is best-effort — see `gc_seen_buckets_best_effort`: a fallible write running after a
     // sticky burn, so surfacing its `Err` would revert a call whose signature is already spent.
-    let block_ts: u64 = context.timestamp();
     storage::mark_signature_seen(context, &order_id, args.timestamp)?;
-    gc_seen_buckets_best_effort(context, block_ts)?;
+    gc_seen_buckets_best_effort(context)?;
 
     place_order_core(
         args.account,
@@ -219,9 +218,8 @@ pub fn run_cancel_order_signed<H: PerpHost>(
     }
 
     // ── last pre-write fault has passed; the first write happens here ──
-    let block_ts: u64 = context.timestamp();
     storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
-    gc_seen_buckets_best_effort(context, block_ts)?;
+    gc_seen_buckets_best_effort(context)?;
 
     cancel_order_core(args.account, args.orderId.0, context)
 }

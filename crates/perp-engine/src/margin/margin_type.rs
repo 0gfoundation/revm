@@ -244,9 +244,8 @@ pub fn run_set_margin_type_signed<H: PerpHost>(
     }
 
     // ── last pre-write fault has passed; the first write happens here ──
-    let block_ts: u64 = context.timestamp();
     storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
-    gc_seen_buckets_best_effort(context, block_ts)?;
+    gc_seen_buckets_best_effort(context)?;
 
     set_margin_type_core(context, args.account, args.marketId, requested)
 }

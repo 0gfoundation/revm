@@ -5,25 +5,24 @@
 use crate::{host::PerpHost, storage, types::ApiKey, PerpError};
 use ed25519_dalek::{Signature, VerifyingKey};
 
-/// Best-effort seen-signature GC.
+/// Best-effort seen-signature GC, on the block clock (`storage::gc_seen_buckets` reads it from
+/// the host — the one clock the seen log opens pages on).
 ///
-/// The sweep is pure housekeeping — it drops replay markers whose recv window expired a full
+/// The GC is pure housekeeping — it drops replay markers whose recv window expired a full
 /// retention margin ago — but it is a fallible WRITE, and it runs after the signature has been
 /// burned. The burn is sticky, so an `Err` here would revert a call whose signature stays spent:
 /// that signature becomes permanently unusable while its work never happened. So an ordinary error
-/// is dropped on the floor (the GC's own deletes are sticky too, so a partial sweep stays). A
-/// half-done sweep is harmless by the same retention argument (`storage::gc_seen_buckets`): the
-/// markers it drops can no longer cause a false reject, and a bucket it fails to finish is
-/// re-visited or simply leaks stale markers until a wipe. (The fault sweeps list this as one of the
-/// places a reject is absorbed by contract.)
+/// is dropped on the floor (the GC's own deletes are sticky too, so a partial pass stays). A
+/// half-done pass is harmless by the same retention argument (`storage::gc_seen_buckets`): the
+/// markers it dropped can no longer cause a false reject, its deletes are idempotent, and the next
+/// signed call's GC resumes the seen log at the cursor it persisted — a page it did not finish is
+/// finished then, so nothing leaks. (The fault sweeps list this as one of the places a reject is
+/// absorbed by contract.)
 ///
 /// A [`PerpError::Fatal`] still propagates — that is a node/DB fault, not a housekeeping
 /// failure, and it must not be masked (same rule `drive_batch` applies to per-item errors).
-pub(crate) fn gc_seen_buckets_best_effort<H: PerpHost>(
-    context: &mut H,
-    block_ts: u64,
-) -> Result<(), PerpError> {
-    match storage::gc_seen_buckets(context, block_ts) {
+pub(crate) fn gc_seen_buckets_best_effort<H: PerpHost>(context: &mut H) -> Result<(), PerpError> {
+    match storage::gc_seen_buckets(context) {
         Err(PerpError::Fatal(e)) => Err(PerpError::Fatal(e)),
         _ => Ok(()),
     }
@@ -31,8 +30,11 @@ pub(crate) fn gc_seen_buckets_best_effort<H: PerpHost>(
 
 // ── Timestamp / recvWindow helpers ────────────────────────────────────────────
 
-const MAX_RECV_WINDOW: u64 = 60; // seconds
-const CLOCK_SKEW_ALLOWANCE: u64 = 5; // seconds of future tolerance
+/// The longest recv window a signed message may ask for, in seconds. The seen log's retention is
+/// pinned above it at compile time (`storage::seen_log`).
+pub(crate) const MAX_RECV_WINDOW: u64 = 60;
+/// Seconds a signed message's timestamp may lead the block clock.
+pub(crate) const CLOCK_SKEW_ALLOWANCE: u64 = 5;
 
 pub(crate) fn check_api_key_expiry<H: PerpHost>(
     context: &mut H,

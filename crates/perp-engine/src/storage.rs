@@ -27,9 +27,8 @@ use keys::{
     market_fee_total_key, max_maker_rebate_key,
     market_hot_key, market_key, market_manager_key, oracle_key, order_key, position_key,
     position_registry_key, premium_accumulator_key, price_basis_ewma_key, price_basis_window_key,
-    seen_bucket_key,
     algo_down_level_key, algo_down_prices_key, algo_up_level_key, algo_up_prices_key,
-    seen_sig_key, trade_count_key, user_algo_orders_key, user_buy_orders_key, user_markets_key,
+    trade_count_key, user_algo_orders_key, user_buy_orders_key, user_markets_key,
     user_sell_orders_key,
 };
 
@@ -183,11 +182,18 @@ pub(crate) fn store_blob<H: PerpHost>(
 
 /// [`store_blob`] taking the bytes BY VALUE — for a caller that built or edited its own buffer,
 /// which then moves into the overlay without a copy.
+///
+/// Never a replay-guard key (debug-asserted): those are written only sticky
+/// ([`store_blob_sticky`]), and a non-sticky write to a sticky key would lose to it on a rollback.
 pub(crate) fn store_blob_owned<H: PerpHost>(
     context: &mut H,
     key: B256,
     buf: Vec<u8>,
 ) -> Result<(), PerpError> {
+    debug_assert!(
+        !keys::is_replay_guard_key(&key),
+        "a non-sticky write to the replay guard's key {key}"
+    );
     #[cfg(test)]
     bench_counter::record_write(key, buf.len());
     context.perp_store(key, buf);
@@ -197,18 +203,33 @@ pub(crate) fn store_blob_owned<H: PerpHost>(
 /// [`store_blob`] as a STICKY write ([`PerpHost::perp_store_sticky`]): it survives every rollback
 /// inside the current transaction — only a discarded transaction loses it.
 ///
-/// Reserved for the signed-call replay guard ([`mark_signature_seen`], [`gc_seen_buckets`]), the
-/// only writers of the `seen` / `snbk` key families, so a sticky and a non-sticky write never share
-/// a key. The burn of a signature that is then rejected must stay: otherwise the same signed
-/// payload could be resubmitted.
+/// Reserved for the signed-call replay guard (`seen_log`: [`mark_signature_seen`],
+/// [`gc_seen_buckets`]), the only writers of its key families (`keys::is_replay_guard_key`: the
+/// `seen` markers and the seen log's `snlm` meta and `snlp` pages) — debug-asserted here and, the
+/// other way round, in [`store_blob_owned`] — so a sticky and a non-sticky write never share a
+/// key. The burn of a signature that is then rejected must stay: otherwise the same signed payload
+/// could be resubmitted.
 pub(crate) fn store_blob_sticky<H: PerpHost>(
     context: &mut H,
     key: B256,
     buf: &[u8],
 ) -> Result<(), PerpError> {
+    store_blob_sticky_owned(context, key, buf.to_vec())
+}
+
+/// [`store_blob_sticky`] taking the bytes BY VALUE (a seen-log page or meta the caller built).
+pub(crate) fn store_blob_sticky_owned<H: PerpHost>(
+    context: &mut H,
+    key: B256,
+    buf: Vec<u8>,
+) -> Result<(), PerpError> {
+    debug_assert!(
+        keys::is_replay_guard_key(&key),
+        "a sticky write outside the replay guard's key families: {key}"
+    );
     #[cfg(test)]
     bench_counter::record_write(key, buf.len());
-    context.perp_store_sticky(key, buf.to_vec());
+    context.perp_store_sticky(key, buf);
     crate::fault::after_write()
 }
 
@@ -2848,8 +2869,10 @@ pub fn save_ask_prices<H: PerpHost>(
 // ── Order book: FIFO queue at a price level ───────────────────────────────────
 
 /// Packs an order-id FIFO queue as raw concatenated 32-byte ids — the most compact form for a
-/// homogeneous fixed-size-id list, with zero msgpack overhead (P4/#20). An empty queue packs to an
-/// empty buf (which `store_blob` treats as a delete; `load_*_level` reads it back as `vec![]`).
+/// homogeneous fixed-size-id list, with zero msgpack overhead (P4/#20), the inverse of
+/// `unpack_order_ids`. Test-only since the seen log replaced the last production caller (the
+/// per-bucket seen index); the round-trip test keeps the shared layout pinned.
+#[cfg(test)]
 fn pack_order_ids(queue: &[[u8; 32]]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(queue.len() * 32);
     for id in queue {
@@ -2858,7 +2881,6 @@ fn pack_order_ids(queue: &[[u8; 32]]) -> Vec<u8> {
     buf
 }
 
-/// Inverse of [`pack_order_ids`]: chunks a raw blob into 32-byte ids.
 /// Cold read for a level (raw codec): cross-block decoded store (Arc<LevelBlob>, zero clone) →
 /// committed bytes → `unpack_level` once. Mirrors [`cold_load`] but for the non-msgpack level blob.
 fn cold_load_level<H: PerpHost>(
@@ -3498,76 +3520,17 @@ pub fn absorb_from_insurance_fund<H: PerpHost>(
 }
 
 // ── Signed-order replay guard (seen-signature set) ─────────────────────────────
-// Replaces the order-map presence check as the replay witness for `placeOrderSigned`. Under
-// delete-on-terminal a filled/cancelled signed order is DELETED, so its order-id no longer proves
-// "this signature was already submitted" — this set does, in its own key namespace. The hot-path
-// check is a single O(1) overlay lookup that REUSES the `keccak256(signature)` already computed for
-// the order id (no extra hash). A seen marker is tiny; time-bucketing bounds the set to the recv
-// window. Crucially, `check_recv_window` rejects any signature older than the window BEFORE the
-// seen check runs, so a stale marker can never cause a false reject — GC exists purely to bound
-// storage, and losing a marker late is harmless.
+// The seen-signature markers and the paged FIFO "seen log" that indexes them for GC — see
+// `seen_log`'s module docs. Every write there goes through `store_blob_sticky(_owned)` above (the
+// failpoint hook-coverage scan reads `seen_log.rs` too).
 
-pub(crate) const SEEN_BUCKET_WIDTH_SECS: u64 = 15;
-/// Buckets retained behind the current one before GC drops them. `RETENTION * WIDTH` must exceed
-/// the max recv window (+ clock skew) so a bucket is dropped only once EVERY signature it could
-/// hold is already recv-window-expired (hence its marker unreachable). 6 * 15 = 90s > 60s + 5s.
-pub(crate) const SEEN_RETENTION_BUCKETS: u64 = 6;
+pub(crate) mod seen_log;
 
-/// Replay check: has this signature (by `keccak256(signature)`) already been submitted?
-pub fn is_signature_seen<H: PerpHost>(
-    context: &mut H,
-    sig_hash: &[u8; 32],
-) -> Result<bool, PerpError> {
-    Ok(!load_blob(context, seen_sig_key(sig_hash))?.is_empty())
-}
-
-/// Records a signature as seen and indexes its seen-key in the GC bucket for the signature's OWN
-/// timestamp (`sig_ts`, already validated inside the recv window) — so the marker is reclaimed a
-/// fixed time after the signature was signed, independent of when it was submitted.
-///
-/// Both writes are STICKY ([`store_blob_sticky`]): the burn survives the rollback of a signed call
-/// rejected after it.
-pub fn mark_signature_seen<H: PerpHost>(
-    context: &mut H,
-    sig_hash: &[u8; 32],
-    sig_ts: u64,
-) -> Result<(), PerpError> {
-    let key = seen_sig_key(sig_hash);
-    store_blob_sticky(context, key, &[1u8])?; // non-empty marker ('empty' == absent)
-    let bucket = sig_ts / SEEN_BUCKET_WIDTH_SECS;
-    let bkey = seen_bucket_key(bucket);
-    let mut ids = unpack_order_ids(&load_blob(context, bkey)?)?;
-    ids.push(key.0);
-    store_blob_sticky(context, bkey, &pack_order_ids(&ids))
-}
-
-/// Lazy GC: drop the one bucket now `RETENTION` behind the block's current bucket, deleting every
-/// seen marker it indexed and then the bucket itself. Bounded (O(bucket size)) per call; the
-/// retention margin guarantees every signature in the dropped bucket is already recv-window-
-/// expired. Under continuous signed traffic each bucket is visited exactly once; a gap longer than
-/// one bucket width can skip a bucket, leaving harmless stale markers until a wipe (acceptable
-/// pre-production — they never cause false rejects). Call after each accepted signed order.
-///
-/// Every write is STICKY ([`store_blob_sticky`]), like the burn it runs next to: a rejected signed
-/// call keeps its GC deletes too, exactly the write set it has always had.
-pub fn gc_seen_buckets<H: PerpHost>(
-    context: &mut H,
-    block_ts: u64,
-) -> Result<(), PerpError> {
-    let cur = block_ts / SEEN_BUCKET_WIDTH_SECS;
-    if cur < SEEN_RETENTION_BUCKETS {
-        return Ok(());
-    }
-    let bkey = seen_bucket_key(cur - SEEN_RETENTION_BUCKETS);
-    let ids = unpack_order_ids(&load_blob(context, bkey)?)?;
-    if ids.is_empty() {
-        return Ok(());
-    }
-    for id in &ids {
-        store_blob_sticky(context, B256::new(*id), &[])?;
-    }
-    store_blob_sticky(context, bkey, &[])
-}
+pub use seen_log::{
+    gc_seen_buckets, is_signature_seen, last_perp_seen_log_corrupt_page, mark_signature_seen,
+    LAST_SEEN_LOG_CORRUPT_PAGE, PERP_SEEN_LOG_CORRUPT_PAGE_COUNT,
+};
+pub(crate) use seen_log::{SEEN_BUCKET_WIDTH_SECS, SEEN_RETENTION_BUCKETS};
 
 // ── Premium index accumulator ─────────────────────────────────────────────────
 

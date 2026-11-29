@@ -114,9 +114,8 @@ pub fn run_batch_cancel_orders_signed<H: PerpHost>(
         ));
     }
     // ── last pre-loop fault has passed; the first write happens here ──
-    let block_ts: u64 = context.timestamp();
     storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
-    gc_seen_buckets_best_effort(context, block_ts)?;
+    gc_seen_buckets_best_effort(context)?;
 
     let account = args.account;
     let run = batch::drive_batch(
@@ -312,9 +311,8 @@ pub fn run_batch_place_orders_signed<H: PerpHost>(
         ));
     }
     // ── last pre-loop fault has passed; the first write happens here ──
-    let block_ts: u64 = context.timestamp();
     storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
-    gc_seen_buckets_best_effort(context, block_ts)?;
+    gc_seen_buckets_best_effort(context)?;
 
     let account = args.account;
     // Q1: the batch-wide maker-touch budget, as on the direct path.

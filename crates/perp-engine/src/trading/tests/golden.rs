@@ -502,6 +502,16 @@ const NEW_ADMIN: Address = address!("6666666666666666666666666666666666666666");
 /// widened view returns with `try_from`). Prior value
 /// 0x1cfcca6b4e4814a503025dbcc2f028bd3ea062a2c77aff758f6013b69548463f (39, Q2).
 ///
+/// RE-PIN within 40 for TS-1 (the paged seen log): the signed-call replay guard's GC index moved
+/// from one blob per 15 s signature bucket (`snbk ++ bucket`, the concatenated 32-byte marker keys)
+/// to a global FIFO of pages (`snlp ++ page#`: `max_sig_ts ‖ 28-byte suffixes`) under one meta
+/// (`snlm`). This scenario's three signed calls share one block and one bucket (240), so its
+/// block delta trades `snbk/240` (96 B) for the meta (36 B) and page 0 (92 B, the same three
+/// suffixes in the same order); the markers and every other key are byte-identical. VERIFIED: the
+/// delta mapped back to the legacy bucket reproduces the previous pin exactly (the TS-1 commit
+/// message). `BusinessSnapshot` UNCHANGED; the cross golden does not move (no signed call).
+/// Prior value 0x82701ef4f641dbe74a0636b49750311bc079985e3bf281b4733ff99c5f8e54e9 (40, T1).
+///
 /// Prior values 0x7deaa0263925b95e203cf08b43fbf93b34f7af725d19933d6e72510cd6c86637 (39, P1
 /// margin type), 0xafd826451ed6c8e356b03def92beb67c4e2431333141b39bfc21aeef4f057b48 (39, P0
 /// maintenance-rate column), 0x37a18141947ba3bb4fe923fe0e05a07d4dc0a8d1987096250991ed7d0f3f79de (38,
@@ -521,7 +531,7 @@ const NEW_ADMIN: Address = address!("6666666666666666666666666666666666666666");
 /// 0xe533ca6b378b7819b0f45def0fe712a6c8449805cb09888d0466cfd8b33e0e20,
 /// 0xd1c1019a950f855852ea7ee35373c88a48cba0679de161c5e5f0ae5787c1c765.
 pub(crate) const GOLDEN_COMMITMENT: B256 =
-    b256!("0x82701ef4f641dbe74a0636b49750311bc079985e3bf281b4733ff99c5f8e54e9");
+    b256!("0xc2120e52a7176e3376944b492d561fa43b557dc405acbba3344df1d5e856b4c9");
 
 /// Business end-state read back through view calls after the scenario.
 /// Pins semantics independently of the commitment hash construction.

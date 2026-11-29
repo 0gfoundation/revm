@@ -173,15 +173,34 @@ fn block_commitment_from_overlay_writes() {
     assert_ne!(expected, U256::ZERO);
 }
 
-/// Signed-order replay guard (#23, decoupled from the order map): a marked
-/// signature reads back seen; an unrelated one does not; and the time-bucket GC reclaims the
-/// marker once the block clock is `RETENTION` buckets past the signature's own bucket.
+/// A host whose block clock a test can set (the seen log reads its clock from the host).
+trait SetClock: PerpHost {
+    fn set_clock(&mut self, ts: u64);
+}
+
+impl SetClock for TestCtx {
+    fn set_clock(&mut self, ts: u64) {
+        self.block.timestamp = U256::from(ts);
+    }
+}
+
+impl SetClock for crate::host::InMemoryHost {
+    fn set_clock(&mut self, ts: u64) {
+        self.now = ts;
+    }
+}
+
+/// Signed-order replay guard (#23, decoupled from the order map): a marked signature reads back
+/// seen; an unrelated one does not; and the seen log's GC reclaims the marker once the block clock
+/// is `RETENTION` buckets past the bucket of the signature's own timestamp — not one bucket
+/// earlier.
 #[test]
 fn seen_signature_guard_and_bucket_gc() {
     let mut ctx = new_test_ctx();
     let sig_a = [0x11u8; 32];
     let sig_b = [0x22u8; 32];
     let ts = 1_000u64;
+    ctx.set_clock(ts);
 
     assert!(!is_signature_seen(&mut ctx, &sig_a).unwrap());
     mark_signature_seen(&mut ctx, &sig_a, ts).unwrap();
@@ -195,47 +214,51 @@ fn seen_signature_guard_and_bucket_gc() {
     );
 
     let bucket_a = ts / SEEN_BUCKET_WIDTH_SECS;
-    // GC targeting a bucket BEFORE sig_a's must not touch it.
-    gc_seen_buckets(
-        &mut ctx,
-        (bucket_a + SEEN_RETENTION_BUCKETS - 1) * SEEN_BUCKET_WIDTH_SECS,
-    )
-    .unwrap();
+    // GC one bucket short of sig_a's bucket + RETENTION must not touch it.
+    ctx.set_clock((bucket_a + SEEN_RETENTION_BUCKETS - 1) * SEEN_BUCKET_WIDTH_SECS);
+    gc_seen_buckets(&mut ctx).unwrap();
     assert!(
         is_signature_seen(&mut ctx, &sig_a).unwrap(),
         "marker survives until its bucket is RETENTION behind the clock"
     );
     // GC exactly at sig_a's bucket + RETENTION reclaims it.
-    gc_seen_buckets(
-        &mut ctx,
-        (bucket_a + SEEN_RETENTION_BUCKETS) * SEEN_BUCKET_WIDTH_SECS,
-    )
-    .unwrap();
+    ctx.set_clock((bucket_a + SEEN_RETENTION_BUCKETS) * SEEN_BUCKET_WIDTH_SECS);
+    gc_seen_buckets(&mut ctx).unwrap();
     assert!(
         !is_signature_seen(&mut ctx, &sig_a).unwrap(),
         "GC reclaimed the expired marker"
     );
 }
 
-/// The replay guard's writes are STICKY on every host — the burn and its bucket index in
-/// `mark_signature_seen`, the marker and bucket deletes in `gc_seen_buckets` — and they are the
-/// only sticky writes: an ordinary `store_blob` is not. Every sticky write is also a write.
+/// The replay guard's writes are STICKY on every host — the burn, the seen log's meta and its page
+/// in `mark_signature_seen`, the marker, page and meta deletes in `gc_seen_buckets` — and they are
+/// the only sticky writes: an ordinary `store_blob` is not. Every sticky write is also a write.
 #[test]
 fn replay_guard_writes_are_sticky_on_every_host() {
-    fn run<H: PerpHost>(h: &mut H) {
+    fn run<H: SetClock>(h: &mut H) {
         let counts = |h: &H| (h.perp_write_count(), h.perp_sticky_write_count());
         let (w0, s0) = counts(h);
         store_blob(h, insurance_fund_key(), &[1]).unwrap();
         assert_eq!(counts(h), (w0 + 1, s0), "an ordinary write is not sticky");
 
         let ts = 1_000u64;
+        h.set_clock(ts);
         mark_signature_seen(h, &[0x11; 32], ts).unwrap();
         mark_signature_seen(h, &[0x22; 32], ts).unwrap();
-        assert_eq!(counts(h), (w0 + 5, s0 + 4), "marker + bucket, per signature");
+        assert_eq!(
+            counts(h),
+            (w0 + 6, s0 + 5),
+            "marker + page per signature, + the meta of the log's first page"
+        );
 
         let bucket = ts / SEEN_BUCKET_WIDTH_SECS;
-        gc_seen_buckets(h, (bucket + SEEN_RETENTION_BUCKETS) * SEEN_BUCKET_WIDTH_SECS).unwrap();
-        assert_eq!(counts(h), (w0 + 8, s0 + 7), "two marker deletes + the bucket delete");
+        h.set_clock((bucket + SEEN_RETENTION_BUCKETS) * SEEN_BUCKET_WIDTH_SECS);
+        gc_seen_buckets(h).unwrap();
+        assert_eq!(
+            counts(h),
+            (w0 + 10, s0 + 9),
+            "two marker deletes + the page delete + the meta delete (the log is empty)"
+        );
         assert!(!is_signature_seen(h, &[0x11; 32]).unwrap());
     }
     run(&mut new_test_ctx());

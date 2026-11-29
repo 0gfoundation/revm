@@ -260,11 +260,12 @@ fn rejected_signed_placement_writes_only_the_burn() {
     assert!(reverted, "FOK on an empty book must be rejected: {reason}");
     let delta = JournalTr::perp_write_count(ctx.journal_mut()) - before;
 
-    // 2 = the seen marker + its GC bucket. The sweep writes nothing at this block timestamp
-    // (`cur < SEEN_RETENTION_BUCKETS`), and a rejected FOK must not have written anything of
-    // its own. If this number grows, find out WHICH write grew before widening it.
+    // 3 = the seen marker + the seen log's meta + its first page (this burn opens the log; a later
+    // burn in the same bucket appends to the open page: 2). The GC writes nothing — the only page
+    // is the open tail — and a rejected FOK must not have written anything of its own. If this
+    // number grows, find out WHICH write grew before widening it.
     assert_eq!(
-        delta, 2,
+        delta, 3,
         "a rejected signed placement must write the replay burn and nothing else"
     );
 }

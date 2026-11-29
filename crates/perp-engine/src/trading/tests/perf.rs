@@ -1049,8 +1049,7 @@ fn seen_t0() -> u64 {
 
 /// One signed call's seen-signature GC on the standalone host, on the host's block clock.
 fn seen_gc(h: &mut crate::host::InMemoryHost) {
-    let now = h.now;
-    storage::gc_seen_buckets(h, now).unwrap();
+    storage::gc_seen_buckets(h).unwrap();
 }
 
 /// Samples, summarised as `(mean, p50, p99, max)`.

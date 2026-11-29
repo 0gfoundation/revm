@@ -79,9 +79,9 @@ const PFX_INSURANCE_FUND: [u8; 4] = *b"infd"; // global insurance fund balance
 const PFX_MAX_MAKER_REBATE: [u8; 4] = *b"mrbt"; // global maker-rebate ceiling R (u64 ppm)
 const PFX_COMMITMENT: [u8; 4] = *b"cmit"; // global on-trie commitment anchor slot
 const PFX_SEEN_SIG: [u8; 4] = *b"seen"; // signed-order replay guard: seen signature markers
-const PFX_SEEN_BUCKET: [u8; 4] = *b"snbk"; // time-bucketed index of seen-sig keys (for GC)
 const PFX_SEEN_LOG_META: [u8; 4] = *b"snlm"; // seen log: global meta {head, next, tail_bucket, ..}
 const PFX_SEEN_LOG_PAGE: [u8; 4] = *b"snlp"; // seen log: one page of marker suffixes, by number
+// Retired — never reuse: b"snbk", the per-15 s seen-signature bucket the seen log replaced (TS-1).
 
 // ── Packing helpers (catalog #12: pack, don't hash) ───────────────────────────
 // All produce `prefix ++ fields ++ zero-pad` in a stack `[u8; 32]` — no hash, no heap alloc.
@@ -547,6 +547,10 @@ pub fn max_maker_rebate_key() -> B256 {
 // key REUSES it (no extra hash) — a `prefix(4) ++ hash[..28]` direct-pack. 28-byte truncation of a
 // preimage-resistant hash keeps ~2^112 collision resistance, ample for a replay marker; the prefix
 // separates it from the raw-keccak order-id namespace so the two can never alias.
+//
+// The markers are indexed for GC by the SEEN LOG (`perp-engine`'s `storage::seen_log`): one global
+// FIFO of pages of marker suffixes, `snlp ++ page#`, with its cursor in the `snlm` meta. The log
+// stores each marker's 28-byte suffix and rebuilds the key with `seen_sig_key_from_suffix`.
 
 /// Replay-guard key for a signed order, derived from `keccak256(signature)` (`sig_hash`).
 #[inline]
@@ -555,14 +559,6 @@ pub fn seen_sig_key(sig_hash: &[u8; 32]) -> B256 {
     buf[..4].copy_from_slice(&PFX_SEEN_SIG);
     buf[4..32].copy_from_slice(&sig_hash[..28]);
     B256::new(buf)
-}
-
-/// Time bucket (`timestamp / bucket_width`) holding the seen-sig keys recorded in that window, as a
-/// raw-packed `Vec<[u8;32]>` (like a level FIFO). Enumerated ONLY by the lazy GC, which drops whole
-/// expired buckets; never consulted on the replay-check hot path.
-#[inline]
-pub fn seen_bucket_key(bucket_id: u64) -> B256 {
-    pack_market(PFX_SEEN_BUCKET, bucket_id)
 }
 
 /// The marker key whose 28-byte suffix a seen-log page stores: `"seen" ++ suffix`, i.e.
@@ -599,7 +595,7 @@ pub fn seen_log_page_key(page: u64) -> B256 {
 #[inline]
 pub fn is_replay_guard_key(key: &B256) -> bool {
     let p = &key.0[..4];
-    p == PFX_SEEN_SIG || p == PFX_SEEN_BUCKET || p == PFX_SEEN_LOG_META || p == PFX_SEEN_LOG_PAGE
+    p == PFX_SEEN_SIG || p == PFX_SEEN_LOG_META || p == PFX_SEEN_LOG_PAGE
 }
 
 #[cfg(test)]
@@ -641,7 +637,6 @@ mod const_key_tests {
             PFX_MAX_MAKER_REBATE,
             PFX_COMMITMENT,
             PFX_SEEN_SIG,
-            PFX_SEEN_BUCKET,
             PFX_SEEN_LOG_META,
             PFX_SEEN_LOG_PAGE,
             PFX_ALGO_UP_PRICES,
@@ -661,6 +656,10 @@ mod const_key_tests {
             for j in (i + 1)..all.len() {
                 assert_ne!(all[i], all[j], "duplicate prefix at {i},{j}");
             }
+        }
+        // Retired prefixes stay retired.
+        for retired in [*b"snbk"] {
+            assert!(!all.contains(&retired), "retired prefix {retired:?} reused");
         }
     }
 
@@ -748,7 +747,6 @@ mod const_key_tests {
         for k in [
             seen_sig_key(&[9u8; 32]),
             seen_sig_key_from_suffix(&[0u8; 28]),
-            seen_bucket_key(5),
             seen_log_meta_key(),
             seen_log_page_key(0),
             seen_log_page_key(u64::MAX),
@@ -764,6 +762,8 @@ mod const_key_tests {
             commitment_slot(),
             insurance_fund_key(),
             B256::ZERO,
+            // the retired per-bucket index ("snbk" ++ bucket(8 BE) ++ 20 zero)
+            B256::new(core::array::from_fn(|i| if i < 4 { b"snbk"[i] } else { 0 })),
         ] {
             assert!(!is_replay_guard_key(&k), "{k}");
         }
@@ -813,8 +813,7 @@ mod const_key_tests {
             (trail_meta_key(3), market_key(3)),
             (trail_link_key(&[7u8; 32]), order_key(&[7u8; 32])),
             (trail_link_key(&[7u8; 32]), seen_sig_key(&[7u8; 32])),
-            // The seen log's page and meta against the bucket family they sit beside.
-            (seen_log_page_key(7), seen_bucket_key(7)),
+            // The seen log's page and meta against each other and a same-shaped family.
             (seen_log_page_key(0), seen_log_meta_key()),
             (seen_log_page_key(7), market_key(7)),
         ] {

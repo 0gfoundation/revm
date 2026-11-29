@@ -851,11 +851,10 @@ pub fn run_place_algo_order_signed<H: PerpHost>(
     // SUBMISSION, not by success, the way an Ethereum nonce is spent by a failed transaction.
     // Burning only on success leaves a REJECTED signature replayable for the rest of its recv
     // window, which is reachable whenever the rejection was transient.
-    let block_ts: u64 = context.timestamp();
     storage::mark_signature_seen(context, &algo_id, a.timestamp)?;
     // On the BLOCK clock, like every other signed selector. Best-effort inside: an ordinary error
     // is dropped there; only a `Fatal` (a node / DB fault) propagates.
-    crate::account::signing::gc_seen_buckets_best_effort(context, block_ts)?;
+    crate::account::signing::gc_seen_buckets_best_effort(context)?;
 
     place_core(context, a.account, a.marketId, &market, algo_id, v, a.clientAlgoId, a.flags)
 }
@@ -912,9 +911,8 @@ pub fn run_cancel_algo_order_signed<H: PerpHost>(
     }
 
     // ── last pre-write fault has passed; the first write happens here ──
-    let block_ts: u64 = context.timestamp();
     storage::mark_signature_seen(context, &sig_hash, a.timestamp)?;
-    crate::account::signing::gc_seen_buckets_best_effort(context, block_ts)?;
+    crate::account::signing::gc_seen_buckets_best_effort(context)?;
 
     cancel_core(context, a.account, a.algoId.0, a.marketId)?;
     Ok(Bytes::new())

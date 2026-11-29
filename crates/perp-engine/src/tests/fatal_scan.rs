@@ -70,6 +70,14 @@ fn fatal_producers_are_allowlisted() {
         walk(&crates.join(root), &mut files);
     }
     assert!(files.len() > 50, "the scan found only {} sources — wrong root?", files.len());
+    // Submodule sources are scanned like any other: the seen log (the replay guard's module, moved
+    // out of `storage.rs` by TS-1) is one.
+    for must in ["perp-engine/src/storage.rs", "perp-engine/src/storage/seen_log.rs"] {
+        assert!(
+            files.iter().any(|p| p.ends_with(must)) && !is_test_source(must),
+            "{must} is not scanned"
+        );
+    }
     let mut over = Vec::new();
     let mut seen = 0usize;
     for path in &files {

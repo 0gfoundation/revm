@@ -253,8 +253,10 @@ fn rejected(ctx: &mut TestCtx, caller: Address, input: &[u8], expect: &str) {
     rejected_burning(ctx, caller, input, expect, 0);
 }
 
-/// [`rejected`], except that exactly `burn_writes` perp writes (a signed path's signature burn)
-/// are expected. The world must still be bit-identical.
+/// [`rejected`], except that when `burn_writes` (a signed path's signature burn, measured on a
+/// twin) is non-zero the burn is expected: sticky replay-guard writes, and no other write (a burn
+/// is 2 or 3 writes — an append to the seen log's open page, or a fresh page — so it is not held
+/// to the twin's count). The world must still be bit-identical.
 fn rejected_burning(
     ctx: &mut TestCtx,
     caller: Address,
@@ -264,14 +266,16 @@ fn rejected_burning(
 ) {
     let _ = take_logs(ctx);
     let before = world(ctx);
-    let writes = ctx.perp_write_count();
+    let (writes, sticky) = (ctx.perp_write_count(), ctx.perp_sticky_write_count());
     let out = run_perp_dex_call(input, GAS, caller, U256::ZERO, false, ctx).unwrap();
     assert!(out.reverted, "expected the revert `{expect}`, but the call SUCCEEDED");
     assert_eq!(revert_reason(&out), expect);
+    let (dw, ds) = (ctx.perp_write_count() - writes, ctx.perp_sticky_write_count() - sticky);
+    assert_eq!(dw - ds, 0, "[{expect}] the rejected call wrote perp state outside the burn");
     assert_eq!(
-        ctx.perp_write_count() - writes,
-        burn_writes,
-        "[{expect}] the rejected call wrote perp state"
+        ds > 0,
+        burn_writes > 0,
+        "[{expect}] {ds} sticky (replay-guard) writes, the measured burn is {burn_writes}"
     );
     assert!(take_logs(ctx).is_empty(), "[{expect}] the rejected call logged");
     assert!(world(ctx) == before, "[{expect}] the rejected call changed stored state");
