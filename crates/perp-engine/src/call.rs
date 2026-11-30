@@ -182,7 +182,7 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // strictly more work — one ed25519 `verify_strict` plus the burn (two or three seen-log
         // writes) and the seen log's bounded GC (at most 11 more) — so
         // parity is a standing under-charge across the whole signed surface, not something these two
-        // introduce. Worth revisiting as one decision for all seven signed selectors rather than
+        // introduce. Worth revisiting as one decision for all ten signed selectors rather than
         // diverging here; the note at `transferToPerp` about `(1)`-sized calls being freely
         // spammable applies to these too.
         m.insert(transferToPerpSignedCall::SELECTOR, (30_000, false));
