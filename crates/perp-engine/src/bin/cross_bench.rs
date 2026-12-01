@@ -452,6 +452,10 @@ impl PerpHost for Counting<'_> {
     fn call_depth(&self) -> usize {
         self.inner.call_depth()
     }
+
+    fn call_target(&self) -> Option<Address> {
+        self.inner.call_target()
+    }
 }
 
 /// Key → namespace for every key the scenarios can touch.

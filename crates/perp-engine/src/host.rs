@@ -124,9 +124,19 @@ pub trait PerpHost {
     fn perp_undo_len(&self) -> usize;
 
     /// Call-frame depth of the current execution, read once by the entry shell BEFORE it opens
-    /// its own checkpoint. The shell rejects `> 1` (EOA-direct calls only): a contract-mediated
-    /// call is refused before it can write.
+    /// its own checkpoint: 1 for a transaction's own call (0 when a test invokes the entry
+    /// directly), deeper for a call a contract makes. The shell refuses a signed selector from a
+    /// contract, and every call from a contract when [`Self::call_target`] is unknown.
     fn call_depth(&self) -> usize;
+
+    /// The current call's `target_address` as the EVM handler recorded it, read once by the entry
+    /// shell with [`Self::call_depth`]: [`crate::PERP_DEX_ADDRESS`] for a direct call (CALL /
+    /// STATICCALL), the calling contract for a DELEGATECALL / CALLCODE into the engine's code —
+    /// which the shell refuses. `None` = this host cannot tell; the shell then falls back to
+    /// EOA-direct only (refuses any call from a contract). Default: `None`.
+    fn call_target(&self) -> Option<Address> {
+        None
+    }
 }
 
 // ── Blanket host: any revm context ────────────────────────────────────────────
@@ -249,6 +259,10 @@ impl<CTX: ContextTr> PerpHost for CTX {
 
     fn call_depth(&self) -> usize {
         self.journal_ref().depth()
+    }
+
+    fn call_target(&self) -> Option<Address> {
+        self.journal_ref().precompile_call_target()
     }
 }
 

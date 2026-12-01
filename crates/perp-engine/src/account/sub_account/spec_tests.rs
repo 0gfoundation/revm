@@ -231,6 +231,7 @@ const E_DENIED_DW: &str =
     "asSubAccount: a sub-account cannot deposit or withdraw (move funds through its master)";
 const E_NO_SELECTOR: &str = "asSubAccount: inner call has no selector";
 const E_EOA: &str = "perpdex: EOA direct calls only";
+const E_DELEGATED: &str = "perpdex: DELEGATECALL and CALLCODE are not allowed";
 const E_CREATE_BY_SUB: &str = "createSubAccount: a sub-account cannot create sub-accounts";
 const E_CREATE_CAP: &str = "createSubAccount: sub-account limit reached (max 10)";
 const E_CREATE_CLAIMED: &str =
@@ -1198,18 +1199,29 @@ fn only_the_master_may_act_for_its_sub_and_the_wrapper_cannot_nest() {
         "transferToPerp: amount must be > 0",
     );
 
-    // EOA-direct only: a contract-mediated OUTER call is refused. The guard returns the reject
-    // straight out of the shell (the revm adapter turns it into the revert), before any write.
+    // The caller gate on the OUTER call, before any write: from a contract (depth 2), a host that
+    // cannot tell the call kind refuses it (EOA-direct only), and a DELEGATECALL / CALLCODE (the
+    // handler recorded another target) is refused — both clean reverts with their reason.
     ctx.journal_mut().inner.depth = 2;
     let _ = take_logs(&mut ctx);
     let before = world(&mut ctx);
     let writes = ctx.perp_write_count();
-    let err = run_perp_dex_call(&as_sub(SA0, inner()), GAS, MA, U256::ZERO, false, &mut ctx)
-        .unwrap_err();
-    assert!(matches!(&err, PerpError::Reject(m) if m == E_EOA), "{err:?}");
-    assert_eq!(ctx.perp_write_count(), writes);
-    assert!(take_logs(&mut ctx).is_empty());
-    assert!(world(&mut ctx) == before);
+    for (target, reason) in [(None, E_EOA), (Some(MA), E_DELEGATED)] {
+        ctx.journal_mut().set_precompile_call_target(target);
+        let out = run_perp_dex_call(&as_sub(SA0, inner()), GAS, MA, U256::ZERO, false, &mut ctx)
+            .unwrap();
+        assert!(out.reverted, "{target:?}");
+        assert_eq!(revert_reason(&out), reason);
+        assert_eq!(ctx.perp_write_count(), writes);
+        assert!(take_logs(&mut ctx).is_empty());
+        assert!(world(&mut ctx) == before);
+    }
+    // A direct CALL from a contract master goes through (the contract IS the master).
+    ctx.journal_mut().set_precompile_call_target(Some(crate::PERP_DEX_ADDRESS));
+    let out =
+        run_perp_dex_call(&as_sub(SA0, inner()), GAS, MA, U256::ZERO, false, &mut ctx).unwrap();
+    assert!(!out.reverted, "{}", revert_reason(&out));
+    ctx.journal_mut().set_precompile_call_target(None);
     ctx.journal_mut().inner.depth = 0;
 
     // Not static-callable.

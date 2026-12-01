@@ -696,9 +696,10 @@ pub fn begin_perp_call<H: PerpHost>(context: &mut H) {
 ///
 /// Called by `call::run_perp_dex_call` on the SUCCESS path only, after the dispatch returns `Ok` —
 /// so every snapshot is a settled post-transaction state and a reverted call publishes nothing.
-/// Top-level by construction: the shell rejects `call_depth() > 1` (EOA-direct only), so it cannot
-/// be re-entered and there is no inner call that could drain early. The
-/// liquidation sweep inside `updateIndexPrice`, and the batch drivers, are plain function calls in
+/// One drain per perp call, never nested: the engine makes no EVM call of its own, so no other perp
+/// call can start while this one runs and there is no inner call that could drain early (a contract
+/// may make several perp calls in one transaction, but one after another, each draining its own).
+/// The liquidation sweep inside `updateIndexPrice`, and the batch drivers, are plain function calls in
 /// this same frame — their marks coalesce into this one drain, which is exactly the intent.
 ///
 /// Failure mode: none of its own. The lean fold is an `i128` sum of two stored `i128` scalars and the

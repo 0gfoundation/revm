@@ -407,6 +407,10 @@ impl PerpHost for Rec {
     fn call_depth(&self) -> usize {
         self.h.call_depth()
     }
+
+    fn call_target(&self) -> Option<Address> {
+        self.h.call_target()
+    }
 }
 
 fn del(key: B256) -> (B256, Vec<u8>) {

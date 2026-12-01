@@ -8,7 +8,7 @@
 //!
 //! - **On-chain (revm)**: every `CTX: ContextTr` *is* a `PerpHost` via the blanket impl
 //!   in [`host`], so the precompile shell and any revm context call the `run_*` entry
-//!   points directly. The shell (selector routing, gas, EOA depth gate, revert encoding,
+//!   points directly. The shell (selector routing, gas, caller gate, revert encoding,
 //!   the block-end commitment anchor) stays in `revm-precompile`.
 //! - **Standalone (perf benches, other services)**: use [`host::InMemoryHost`] — no EVM
 //!   crates are built beyond the small `revm-context-interface` seam.

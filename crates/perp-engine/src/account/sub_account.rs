@@ -283,8 +283,8 @@ fn ensure_derived_address_unclaimed<H: PerpHost>(
 /// The inner call goes through [`crate::call::dispatch`] — the exact handler table a direct call
 /// reaches — so a sub's `placeOrder` IS `placeOrder`, not a re-implementation. What stays with the
 /// OUTER call in `run_perp_dex_call` is everything that must happen once per call: the gas charge
-/// (inner cost + overhead, see [`as_sub_account_dynamic_gas`]), the static check, the EOA depth
-/// guard, the undo backstop (the call's own savepoint), and the `AccountBalanceChanged` snapshot
+/// (inner cost + overhead, see [`as_sub_account_dynamic_gas`]), the static check, the caller
+/// gate, the undo backstop (the call's own savepoint), and the `AccountBalanceChanged` snapshot
 /// open/flush. The
 /// inner call therefore cannot re-open or drain the snapshot set early, and its marks (the sub's)
 /// drain with the outer call's, in address order.

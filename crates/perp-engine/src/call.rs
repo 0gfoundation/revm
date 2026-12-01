@@ -1,4 +1,4 @@
-//! The call shell: selector routing, flat gas, the EOA depth gate, dispatch, and
+//! The call shell: selector routing, flat gas, the caller gate, dispatch, and
 //! revert-payload encoding. Extracted verbatim from the precompile entry point — the
 //! revm layer keeps only a thin `PrecompileResult` adapter over [`run_perp_dex_call`].
 
@@ -21,7 +21,6 @@ use crate::{
         sub_account::{self, AS_SUB_ACCOUNT_OVERHEAD_GAS},
     },
     batch,
-    errors,
     interface::IPerpDex::{
         addMarketCall, addPositionMarginCall, asSubAccountCall, batchCancelOrdersCall,
         batchCancelOrdersSignedCall, batchPlaceOrdersCall, batchPlaceOrdersSignedCall,
@@ -92,6 +91,29 @@ impl PerpOutput {
     pub fn new_reverted(gas_used: u64, bytes: Bytes) -> Self {
         Self { gas_used, bytes, reverted: true }
     }
+}
+
+// ── Signed selectors ──────────────────────────────────────────────────────────
+
+/// The ten signed selectors: each authenticates an explicit `account` by an ed25519 signature
+/// and burns that signature with a STICKY write (the replay guard). [`run_perp_dex_call`] admits
+/// them only as a transaction's own call (EOA-direct) — see its caller gate.
+pub const SIGNED_SELECTORS: [[u8; 4]; 10] = [
+    placeOrderSignedCall::SELECTOR,
+    cancelOrderSignedCall::SELECTOR,
+    batchPlaceOrdersSignedCall::SELECTOR,
+    batchCancelOrdersSignedCall::SELECTOR,
+    setLeverageSignedCall::SELECTOR,
+    setMarginTypeSignedCall::SELECTOR,
+    transferToPerpSignedCall::SELECTOR,
+    transferFromPerpSignedCall::SELECTOR,
+    placeAlgoOrderSignedCall::SELECTOR,
+    cancelAlgoOrderSignedCall::SELECTOR,
+];
+
+/// Whether `selector` is one of the [`SIGNED_SELECTORS`].
+pub fn is_signed_selector(selector: [u8; 4]) -> bool {
+    SIGNED_SELECTORS.contains(&selector)
 }
 
 // ── Selector table ────────────────────────────────────────────────────────────
@@ -598,13 +620,41 @@ pub fn run_perp_dex_call<H: PerpHost>(
         charged_gas = cost;
     }
 
-    // EOA-direct calls only. Frame depth: a top-level (tx-level) call executes at depth 1 (0 when
-    // unit tests invoke this entry directly); ANY contract-mediated call — CALL or DELEGATECALL
-    // (which spoofs caller==origin but still adds a frame) — is deeper and is rejected here, before
-    // any write and before the call's own checkpoint below (which raises the depth). The
-    // in-process liquidation sweep is a plain function call inside this same frame, unaffected.
-    if context.call_depth() > 1 {
-        return Err(errors::perp_err("perpdex: EOA direct calls only"));
+    // Who may call. Decided before any write and before the call's own checkpoint below (which
+    // raises the depth). Frame depth: a transaction's own call executes at depth 1 (0 when unit
+    // tests invoke this entry directly); a call a contract makes is deeper.
+    //
+    // * A contract may call with CALL (and STATICCALL, for the views): `caller` is then the
+    //   contract itself, so it acts on its OWN account and nobody else's (a multisig admin, a
+    //   vault, a smart wallet). That is sound because the call is atomic with its caller: the
+    //   call's writes sit under the EVM frame checkpoints, so a frame above that reverts later
+    //   rolls them back too — perp state on both tiers, logs, the ERC-20 side (see the backstop).
+    // * DELEGATECALL / CALLCODE are refused: they run this code on behalf of the calling contract,
+    //   and a DELEGATECALL also inherits ITS caller — a contract a user merely calls could act as
+    //   that user (place orders, `internalTransfer` their funds out). The handler records the
+    //   call's target; it is this address only for a direct call.
+    // * A host that cannot tell (no target recorded) keeps the old rule: EOA-direct only.
+    // * Signed selectors stay EOA-direct only. Their replay burn is STICKY — it survives every
+    //   revert in the transaction — so from a contract, anyone holding a user's signed payload
+    //   could run it and then revert the frame above: the action undone, the signature burned.
+    //
+    // The in-process liquidation sweep is a plain function call inside this same frame, unaffected.
+    //
+    // A refusal is a clean revert with its reason (charged like any business reject), so the
+    // calling contract can read it; nothing has been written, so there is nothing to roll back.
+    let depth = context.call_depth();
+    let refusal = match context.call_target() {
+        Some(target) if target != crate::PERP_DEX_ADDRESS => {
+            Some("perpdex: DELEGATECALL and CALLCODE are not allowed")
+        }
+        None if depth > 1 => Some("perpdex: EOA direct calls only"),
+        _ if depth > 1 && is_signed_selector(selector) => {
+            Some("perpdex: signed calls must be sent directly by an EOA")
+        }
+        _ => None,
+    };
+    if let Some(reason) = refusal {
+        return Ok(PerpOutput::new_reverted(charged_gas, encode_revert_string(reason)));
     }
 
     // Write witnesses, sampled before the call's own checkpoint: a REVERTED exit that wrote more
@@ -649,10 +699,11 @@ pub fn run_perp_dex_call<H: PerpHost>(
     // SUCCESS PATH ONLY, and this is the whole reason it sits between the dispatch and the output:
     // a reverted call must publish nothing (the backstop rolls back whatever it wrote, logs
     // included), and a snapshot taken after the dispatch is a settled account state rather
-    // than one of the half-updated intermediates the old per-write emission produced. TOP-LEVEL by
-    // construction — the depth gate above rejects `> 1`, so this entry point cannot be nested and no
-    // inner call can drain early; the liquidation sweep and the batch drivers are plain calls in this
-    // same frame and coalesce into this drain. See `storage::flush_account_snapshots`.
+    // than one of the half-updated intermediates the old per-write emission produced. Never
+    // nested: the engine makes no EVM call of its own, so no other perp call can start inside this
+    // one and no inner call can drain early (a contract's several perp calls in one transaction run
+    // one after another); the liquidation sweep and the batch drivers are plain calls in this same
+    // frame and coalesce into this drain. See `storage::flush_account_snapshots`.
     //
     // "STILL-marked" is the granularity change: the trading paths publish at their own economic
     // events — one per FILL for a maker, one per ORDER for a taker — and clear those users' marks
@@ -783,7 +834,7 @@ fn record_backstop_rollback(
 /// Factored out of [`run_perp_dex_call`] so `asSubAccount` can run its inner call through EXACTLY
 /// the handlers a direct call reaches, with `caller` replaced by the sub-account
 /// (`account::sub_account::run_as_sub_account`). Everything that must happen ONCE per call — the
-/// gas charge, the static check, the EOA depth guard, the undo backstop (the call's own checkpoint
+/// gas charge, the static check, the caller gate, the undo backstop (the call's own checkpoint
 /// and its write witness) and the `AccountBalanceChanged` snapshot open/flush — stays in
 /// `run_perp_dex_call` and is deliberately NOT in here, so an inner call can neither re-open nor
 /// drain the snapshot set nor open a second backstop.

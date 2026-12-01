@@ -325,6 +325,10 @@ impl PerpHost for Faulty {
     fn call_depth(&self) -> usize {
         self.inner.call_depth()
     }
+
+    fn call_target(&self) -> Option<Address> {
+        self.inner.call_target()
+    }
 }
 
 /// Everything a failed call must leave untouched.

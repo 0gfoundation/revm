@@ -42,7 +42,7 @@ pub use perp_engine::{CANCEL_ORDER_GAS, PLACE_ORDER_GAS};
 
 /// Thin adapter over [`perp_engine::run_perp_dex_call`]: converts the engine's output and
 /// error shapes into the revm precompile ABI (`PrecompileResult`). All perp logic — the
-/// selector table, gas, the EOA depth gate, the undo backstop, dispatch, and revert encoding —
+/// selector table, gas, the caller gate, the undo backstop, dispatch, and revert encoding —
 /// lives in the engine crate; the revm context participates through the blanket `PerpHost` impl.
 pub fn run_perp_dex_call<CTX: ContextTr>(
     input_bytes: &[u8],

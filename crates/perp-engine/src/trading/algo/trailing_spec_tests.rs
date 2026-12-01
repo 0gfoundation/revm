@@ -2314,6 +2314,10 @@ impl PerpHost for Counting {
     fn call_depth(&self) -> usize {
         self.inner.call_depth()
     }
+
+    fn call_target(&self) -> Option<Address> {
+        self.inner.call_target()
+    }
 }
 
 /// The seven trailing key prefixes, as the ABI's data model names them (`keys.rs`).
