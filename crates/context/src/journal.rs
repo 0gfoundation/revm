@@ -393,6 +393,16 @@ impl<DB: Database, ENTRY: JournalEntryTr> JournalTr for Journal<DB, ENTRY> {
         self.inner.perp_live_get_mut()
     }
 
+    #[inline]
+    fn set_precompile_call_target(&mut self, target: Option<Address>) {
+        self.inner.precompile_call_target = target;
+    }
+
+    #[inline]
+    fn precompile_call_target(&self) -> Option<Address> {
+        self.inner.precompile_call_target
+    }
+
     /// Clear current journal resetting it to initial state and return changes state.
     #[inline]
     fn finalize(&mut self) -> Self::State {

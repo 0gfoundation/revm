@@ -463,6 +463,23 @@ pub trait JournalTr {
         None
     }
 
+    /// Records the `target_address` of the precompile call the handler is about to run (`Some`),
+    /// or clears it once that call returns (`None`). The handler's call frame sets it around every
+    /// `PrecompileProvider::run`, so a stateful precompile can tell a direct call (CALL /
+    /// STATICCALL: target == the precompile's own address) from a DELEGATECALL / CALLCODE into its
+    /// code (target == the calling contract). Not state: never journaled, never committed. The
+    /// default is a no-op.
+    fn set_precompile_call_target(&mut self, target: Option<Address>) {
+        let _ = target;
+    }
+
+    /// The target recorded by [`JournalTr::set_precompile_call_target`]: `Some` only while the
+    /// handler is running a precompile call; `None` outside one, or on a journal that does not
+    /// track it (the default) — a precompile must then treat the call kind as unknown.
+    fn precompile_call_target(&self) -> Option<Address> {
+        None
+    }
+
     /// Clear current journal resetting it to initial state and return changes state.
     fn finalize(&mut self) -> Self::State;
 }

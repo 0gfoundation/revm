@@ -193,16 +193,20 @@ impl EthFrame<EthInterpreter> {
         let is_static = inputs.is_static;
         let gas_limit = inputs.gas_limit;
 
-        if let Some(result) = precompiles
-            .run(
-                ctx,
-                &inputs.bytecode_address,
-                &interpreter_input,
-                is_static,
-                gas_limit,
-            )
-            .map_err(ERROR::from_string)?
-        {
+        // A stateful precompile reads the call's target to tell a direct call (CALL / STATICCALL)
+        // from a DELEGATECALL / CALLCODE into its code: the provider interface carries only the
+        // caller, which a DELEGATECALL inherits from the frame above. Cleared on every way out.
+        ctx.journal_mut()
+            .set_precompile_call_target(Some(inputs.target_address));
+        let run = precompiles.run(
+            ctx,
+            &inputs.bytecode_address,
+            &interpreter_input,
+            is_static,
+            gas_limit,
+        );
+        ctx.journal_mut().set_precompile_call_target(None);
+        if let Some(result) = run.map_err(ERROR::from_string)? {
             if result.result.is_ok() {
                 ctx.journal_mut().checkpoint_commit();
             } else {

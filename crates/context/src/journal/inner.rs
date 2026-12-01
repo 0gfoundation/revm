@@ -168,6 +168,11 @@ pub struct JournalInner<ENTRY> {
     /// [`Self::take_perp_delta`]. Rolled back with every checkpoint like [`Self::perp`]. `None`
     /// until the precompile initializes it.
     pub perp_live: Option<std::boxed::Box<dyn PerpStore>>,
+    /// The `target_address` of the precompile call the handler is running right now
+    /// (`JournalTr::set_precompile_call_target`): `Some` only for the duration of one
+    /// `PrecompileProvider::run`. Not state — never journaled or committed; reset at every
+    /// transaction boundary.
+    pub precompile_call_target: Option<Address>,
 }
 
 impl<ENTRY: JournalEntryTr> Default for JournalInner<ENTRY> {
@@ -194,6 +199,7 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             perp: PerpSection::default(),
             perp_commitment_log: Vec::new(),
             perp_live: None,
+            precompile_call_target: None,
         }
     }
 
@@ -345,6 +351,7 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             perp,
             perp_commitment_log,
             perp_live,
+            precompile_call_target,
         } = self;
         // Spec precompiles and state are not changed. It is always set again execution.
         let _ = spec;
@@ -356,6 +363,7 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         }
         transient_storage.clear();
         *depth = 0;
+        *precompile_call_target = None;
 
         // Do nothing with journal history so we can skip cloning present journal.
         journal.clear();
@@ -390,6 +398,7 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             perp,
             perp_commitment_log,
             perp_live,
+            precompile_call_target,
         } = self;
         let is_spurious_dragon_enabled = spec.is_enabled_in(SPURIOUS_DRAGON);
         // iterate over all journals entries and revert our global state
@@ -410,6 +419,7 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         perp_commitment_log.clear();
         transient_storage.clear();
         *depth = 0;
+        *precompile_call_target = None;
         logs.clear();
         *transaction_id += 1;
 
@@ -437,6 +447,7 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
             perp,
             perp_commitment_log,
             perp_live,
+            precompile_call_target,
         } = self;
         // Spec is not changed. And it is always set again in execution.
         let _ = spec;
@@ -470,6 +481,7 @@ impl<ENTRY: JournalEntryTr> JournalInner<ENTRY> {
         // clear journal and journal history.
         journal.clear();
         *depth = 0;
+        *precompile_call_target = None;
         // reset transaction id.
         *transaction_id = 0;
 
