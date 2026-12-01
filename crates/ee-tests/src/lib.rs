@@ -135,3 +135,6 @@ mod revm_tests;
 
 #[cfg(test)]
 mod perp_undo_tests;
+
+#[cfg(test)]
+mod perp_contract_caller_tests;

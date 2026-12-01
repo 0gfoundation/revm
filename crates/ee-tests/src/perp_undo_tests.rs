@@ -42,23 +42,23 @@ use revm::{
     ExecuteEvm, MainBuilder, MainContext,
 };
 
-const ADMIN: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-const ALICE: Address = address!("1111111111111111111111111111111111111111");
-const BOB: Address = address!("2222222222222222222222222222222222222222");
+pub(crate) const ADMIN: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+pub(crate) const ALICE: Address = address!("1111111111111111111111111111111111111111");
+pub(crate) const BOB: Address = address!("2222222222222222222222222222222222222222");
 const COINBASE: Address = address!("c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0");
 /// A beneficiary nothing has loaded yet: the DB is asked for it only at the reward.
 const FRESH_COINBASE: Address = address!("c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1");
-const MARKET_ID: u64 = 1;
-const PRICE: u64 = 50_000;
-const NOW: u64 = 1_700_000_000;
-const TX_GAS: u64 = 5_000_000;
-const USD: u64 = 1_000_000;
+pub(crate) const MARKET_ID: u64 = 1;
+pub(crate) const PRICE: u64 = 50_000;
+pub(crate) const NOW: u64 = 1_700_000_000;
+pub(crate) const TX_GAS: u64 = 5_000_000;
+pub(crate) const USD: u64 = 1_000_000;
 
 // ── The provider ────────────────────────────────────────────────────────────────────────────
 
 /// Mainnet precompiles plus the PerpDEX stateful precompile at `0x…1003`.
 #[derive(Debug, Clone, Default)]
-struct PerpPrecompiles {
+pub(crate) struct PerpPrecompiles {
     inner: EthPrecompiles,
 }
 
@@ -144,7 +144,7 @@ impl<CTX: ContextTr> PrecompileProvider<CTX> for PerpPrecompiles {
 
 /// The injected database error.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Unavailable {
+pub(crate) enum Unavailable {
     /// `basic(address)` failed.
     Account(Address),
     /// `perp_storage(key)` (the committed off-trie perp store's cold read) failed.
@@ -165,8 +165,8 @@ impl DBErrorMarker for Unavailable {}
 
 /// [`InMemoryDB`] whose `basic(fail)` and `perp_storage(fail_perp)` error.
 #[derive(Debug, Clone, Default)]
-struct FlakyDb {
-    inner: InMemoryDB,
+pub(crate) struct FlakyDb {
+    pub(crate) inner: InMemoryDB,
     fail: Option<Address>,
     fail_perp: Option<B256>,
 }
@@ -197,8 +197,8 @@ impl Database for FlakyDb {
     }
 }
 
-type Ctx = Context<BlockEnv, TxEnv, CfgEnv, FlakyDb, Journal<FlakyDb>, ()>;
-type PerpEvm = Evm<Ctx, (), EthInstructions<EthInterpreter, Ctx>, PerpPrecompiles, EthFrame>;
+pub(crate) type Ctx = Context<BlockEnv, TxEnv, CfgEnv, FlakyDb, Journal<FlakyDb>, ()>;
+pub(crate) type PerpEvm = Evm<Ctx, (), EthInstructions<EthInterpreter, Ctx>, PerpPrecompiles, EthFrame>;
 
 // ── The chain ───────────────────────────────────────────────────────────────────────────────
 
@@ -230,7 +230,7 @@ fn chain() -> PerpEvm {
 }
 
 /// One transaction from `from` to `0x…1003`.
-fn send(
+pub(crate) fn send(
     evm: &mut PerpEvm,
     from: Address,
     input: &[u8],
@@ -247,13 +247,13 @@ fn send(
 }
 
 #[track_caller]
-fn ok(evm: &mut PerpEvm, from: Address, input: &[u8]) -> ExecutionResult {
+pub(crate) fn ok(evm: &mut PerpEvm, from: Address, input: &[u8]) -> ExecutionResult {
     let r = send(evm, from, input).expect("not a hard failure");
     assert!(r.is_success(), "{from}: {r:?}");
     r
 }
 
-fn revert_reason(r: &ExecutionResult) -> String {
+pub(crate) fn revert_reason(r: &ExecutionResult) -> String {
     match r {
         ExecutionResult::Revert { output, .. } => alloy_sol_types::Revert::abi_decode(output)
             .map(|r| r.reason)
@@ -265,12 +265,12 @@ fn revert_reason(r: &ExecutionResult) -> String {
 /// What a failed transaction must leave untouched: the block's net perp delta (both tiers) and
 /// the USDC token's storage, as the journal holds them between transactions.
 #[derive(Debug, PartialEq, Eq)]
-struct Print {
+pub(crate) struct Print {
     delta: Vec<(B256, Vec<u8>)>,
     usdc: Vec<(U256, U256)>,
 }
 
-fn print(evm: &PerpEvm) -> Print {
+pub(crate) fn print(evm: &PerpEvm) -> Print {
     let mut ctx = evm.ctx.clone();
     let mut delta: Vec<_> =
         ctx.journal_mut().take_perp_delta().into_iter().map(|(k, e)| (k, e.bytes)).collect();
@@ -292,7 +292,7 @@ fn print(evm: &PerpEvm) -> Print {
     Print { delta, usdc }
 }
 
-fn place(side: u8, price: u64, qty: u64, tif: u8) -> Vec<u8> {
+pub(crate) fn place(side: u8, price: u64, qty: u64, tif: u8) -> Vec<u8> {
     placeOrderCall {
         marketId: MARKET_ID,
         side,
@@ -306,9 +306,70 @@ fn place(side: u8, price: u64, qty: u64, tif: u8) -> Vec<u8> {
     .abi_encode()
 }
 
+/// Registers a fixed ed25519 key as `account`'s API key 0 and returns it.
+pub(crate) fn register_key(evm: &mut PerpEvm, account: Address) -> SigningKey {
+    let sk = SigningKey::from_bytes(&[7u8; 32]);
+    ok(
+        evm,
+        account,
+        &registerApiKeyCall {
+            keyId: 0,
+            pubkey: FixedBytes(sk.verifying_key().to_bytes()),
+            expiry: 0,
+        }
+        .abi_encode(),
+    );
+    sk
+}
+
+/// A `placeOrderSigned` for `account`, signed by `sk` (key 0) at `NOW` with a 60 s window.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn signed_place(
+    evm: &PerpEvm,
+    sk: &SigningKey,
+    account: Address,
+    side: u8,
+    price: u64,
+    qty: u64,
+    order_type: u8,
+    tif: u8,
+) -> Vec<u8> {
+    let chain_id = evm.ctx.cfg().chain_id();
+    let mut msg = Vec::new();
+    msg.extend_from_slice(b"perpdex_v1_order");
+    msg.extend_from_slice(&chain_id.to_be_bytes());
+    msg.extend_from_slice(account.as_slice());
+    msg.extend_from_slice(&MARKET_ID.to_be_bytes());
+    msg.push(side);
+    msg.extend_from_slice(&price.to_be_bytes());
+    msg.extend_from_slice(&qty.to_be_bytes());
+    msg.extend_from_slice(&[order_type, tif]);
+    msg.extend_from_slice(&[0u8; 16]);
+    msg.extend_from_slice(&NOW.to_be_bytes());
+    msg.extend_from_slice(&60u64.to_be_bytes());
+    msg.extend_from_slice(&[0, 0]); // keyId, flags
+    assert_eq!(msg.len(), 105);
+    placeOrderSignedCall {
+        account,
+        marketId: MARKET_ID,
+        side,
+        price,
+        quantity: qty,
+        orderType: order_type,
+        tif,
+        clientOrderId: FixedBytes::default(),
+        timestamp: NOW,
+        recvWindow: 60,
+        keyId: 0,
+        flags: 0,
+        signature: sk.sign(&msg).to_bytes().to_vec().into(),
+    }
+    .abi_encode()
+}
+
 /// Roles, one market, ALICE and BOB funded on their perp wallets, BOB resting an ask at `PRICE`
 /// (case 1: a successful perp transaction through the handler).
-fn world() -> PerpEvm {
+pub(crate) fn world() -> PerpEvm {
     let mut evm = chain();
     ok(&mut evm, ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
     ok(
@@ -418,50 +479,9 @@ fn perp_undo_a_fatal_after_any_write_is_discarded_by_the_handler() {
 #[test]
 fn perp_undo_a_signed_reject_keeps_only_its_sticky_burn() {
     let mut evm = world();
-    let sk = SigningKey::from_bytes(&[7u8; 32]);
-    ok(
-        &mut evm,
-        ALICE,
-        &registerApiKeyCall {
-            keyId: 0,
-            pubkey: FixedBytes(sk.verifying_key().to_bytes()),
-            expiry: 0,
-        }
-        .abi_encode(),
-    );
+    let sk = register_key(&mut evm, ALICE);
     // A FOK buy under BOB's ask: nothing crosses, so it is refused — after the burn.
-    let (price, qty, order_type, tif) = (PRICE - 1_000, 1u64, 0u8, 2u8);
-    let chain_id = evm.ctx.cfg().chain_id();
-    let mut msg = Vec::new();
-    msg.extend_from_slice(b"perpdex_v1_order");
-    msg.extend_from_slice(&chain_id.to_be_bytes());
-    msg.extend_from_slice(ALICE.as_slice());
-    msg.extend_from_slice(&MARKET_ID.to_be_bytes());
-    msg.push(0); // side: buy
-    msg.extend_from_slice(&price.to_be_bytes());
-    msg.extend_from_slice(&qty.to_be_bytes());
-    msg.extend_from_slice(&[order_type, tif]);
-    msg.extend_from_slice(&[0u8; 16]);
-    msg.extend_from_slice(&NOW.to_be_bytes());
-    msg.extend_from_slice(&60u64.to_be_bytes());
-    msg.extend_from_slice(&[0, 0]); // keyId, flags
-    assert_eq!(msg.len(), 105);
-    let input = placeOrderSignedCall {
-        account: ALICE,
-        marketId: MARKET_ID,
-        side: 0,
-        price,
-        quantity: qty,
-        orderType: order_type,
-        tif,
-        clientOrderId: FixedBytes::default(),
-        timestamp: NOW,
-        recvWindow: 60,
-        keyId: 0,
-        flags: 0,
-        signature: sk.sign(&msg).to_bytes().to_vec().into(),
-    }
-    .abi_encode();
+    let input = signed_place(&evm, &sk, ALICE, 0, PRICE - 1_000, 1, 0, 2);
 
     let before = print(&evm);
     // Relayed: anyone may send a signed order.
