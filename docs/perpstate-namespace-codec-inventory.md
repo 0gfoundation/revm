@@ -8,6 +8,11 @@ sources). Line numbers refer to that commit.
 `snlm` / `snlp`, the retired `snbk` — TS-1, TS-3b) and the funding-clock writers of `fund` /
 `pacc` / `idxh` (SIDE-1). Those cells name functions, not line numbers.
 
+**Updated 2026-12-02** (VERSION 41, emergency stop, `docs/perpdex-emergency-stop-spec.md`):
+`mkt` field 10 is the `u8` trading status (was `bool active`), and two new global rows, `gard`
+(the guardian address) and `gsts` (the global status and the withdrawal pause). Those cells name
+functions, not line numbers.
+
 **Purpose:** the typed store's `take_delta` must reproduce each namespace's canonical bytes AND
 delta key-set semantics EXACTLY (both feed the block commitment). This table is the ground truth
 for the Stage B cutover.
@@ -37,7 +42,7 @@ for the Stage B cutover.
 | bord | `user_buy_orders_key(u,mid)` :188 | `Vec<OrderEntry>` price DESC | msgpack array of fixarray(4): [bin8(32) id, uint price, uint amount, uint mf_bps]. **Empty vec = `0x90` (1B, NOT delete)** | save_buy_orders :755, mutate_buy_orders :812 | load_buy_orders :730, _ref :744 |
 | sord | `user_sell_orders_key` :193 | `Vec<OrderEntry>` price ASC | identical to bord | save_sell_orders :794, mutate_sell_orders :831 | load_sell_orders :770, _ref :783 |
 | (order) | `order_key(&[u8;32])` :210 = RAW order id | `Order` | fixarray(9): [bin8(20) owner, uint mid, side, price, qty, filled, otype, tif, status] | save_order :867; **delete_order :881 = store_blob(&[])** | load_order :851 → Option, load_order_ref :860 |
-| mkt | `market_key(mid)` :216 | `Market` | fixarray(15), field 10 = bool active | save_market :937, mutate_market :949, save_mark_price :1013 | load_market :921 → Option, _ref :930, load_mark_price :1004 |
+| mkt | `market_key(mid)` :216 | `Market` | fixarray(15), field 10 = uint `status` (VERSION 41: 0 normal / 1 reduce-only / 2 halted, a fixint; was `bool active`, so every market blob moved) | save_market :937, mutate_market :949, save_mark_price :1013 | load_market :921 → Option, _ref :930, load_mark_price :1004 |
 | mhot | `market_hot_key(mid)` :222 | `MarketHot` | fixarray(4): [bb, ba, last, oi] | mutate_market_hot :982 via save_best_bid/ask :1584/:1598, save_last_traded :1801, refresh_* :1609/:1621 | load_market_hot :972 (absent→zeros) + field accessors |
 | preg | `position_registry_key(mid)` :229 | `Vec<Address>` insertion order | **RAW: concatenated 20B addresses; empty = delete** | save_position_registry :689 via registry_add :701 / registry_remove :714 (**write ONLY on membership change**; driven only by save_position hook) | load_position_registry :681 (**raw load_blob + unpack every read, no cache tier**) |
 | bidp | `bid_prices_key(mid)` :236 | `Vec<u64>` ASC (best = .last()) | msgpack array of uints | save_bid_prices :1090, mutate :1133 (always writes), **insert_bid_price :1433 (writes ONLY on actual insert)**, remove_bid_price :1476 (always writes) | load_bid_prices :1072, _ref :1082 |
@@ -48,7 +53,9 @@ for the Stage B cutover.
 | akid | `api_key_ids_key(user)` :269 | `Vec<u8>` key_ids sorted ASC | **msgpack ARRAY of uints (NOT bin — no serde_bytes)**. **Empty after last delete = `0x90` (1B) — key NOT deleted** | save_api_key_ids :1684 (from save_api_key :1657 only when id newly added; from delete_api_key :1670 always) | load_api_key_ids :1673 |
 | orcl | `oracle_key()` :280 | `Address` | msgpack bin8(20), direct store_blob :1708 | save_oracle :1703 | load_oracle :1695 (raw; absent→ZERO) |
 | mkgr | `market_manager_key()` :289 | `Address` | same, direct :1724 | save_market_manager :1719 | load_market_manager :1711 |
-| idxp | `index_price_state_key(mid)` :294 | `IndexPriceState` | fixarray(2): [uint price, uint ts], direct :1746 | save :1740 | load :1729 (raw; absent→default) |
+| gard | `guardian_key()` (VERSION 41) | `Address` | same as orcl, direct store_blob | save_guardian (`setGuardianAddress`; always writes, zero = no guardian) | load_guardian (raw; absent→ZERO) |
+| gsts | `global_status_key()` (VERSION 41) | `GlobalTradingState` | fixarray(2): [uint global_status, bool withdrawals_paused], direct store_blob; **the default state (0, false) is written as &[] (delete)** | save_global_trading_state (`setGlobalStatus`, `setWithdrawalsPaused`; neither writes when the value is unchanged) | load_global_trading_state (raw; absent→default), `effective_trading_status` |
+| idxp | `index_price_state_key(mid)` :294 | `IndexPriceState` | fixarray(2): [uint price, uint ts], direct :1746; **VERSION 41: fixarray(3) [price, ts, uint mark_lag] only when `mark_lag` ≠ 0 (a halted push; skip-serialized when 0, so every normal-path blob is byte-identical)**. `idxh` checkpoints always store fixarray(2) (insert zeroes the lag) | save :1740 | load :1729 (raw; absent→default) |
 | idxh | `index_price_history_key(mid)` :299 | `IndexPriceHistory` | **fixarray(1) WRAPPING** [array of fixarray(2)] (single-field struct), direct :1768 | save :1762 (since SIDE-1, 2026-11-29, the window basis pushes through `push_retaining`: right after a `priceUpdateInterval` raise the list can briefly hold more than ⌈30/P⌉+2 checkpoints — no codec change) | load :1751 |
 | bswn | `price_basis_window_key(mid)` :304 | `PriceBasisWindow` | fixarray(6): [array16(30), array16(30), uint u8, uint u8, uint, uint], direct :1788 | save :1782 | load :1771 |
 | fund | `funding_state_key(mid)` :309 | `FundingState` | fixarray(3): [int rate(i64), uint next_ts, bin8(16) i128 BE], direct :1828 | save :1822 — the index push, and (SIDE-1, 2026-11-29) `updateMarket` when `fundingInterval` changes (`risk::market::funding_clock_change`: D3 resize, D4 off, D5 on) | load :1811 |
@@ -76,7 +83,7 @@ Excluded: `cmit` (on-trie sstore, finalize_block_commitment :259), erc20 (on-tri
    snlm (36B fixed) and snlp (8B header + 28B entries) — TS-1 replaced snbk (32B concat).
    bidl/askl already flow through `perp_store_struct` with the custom `ser_level` fn-ptr — the
    typed store arm reuses `pack_level`.
-4. **Bare-value msgpack**: mfee/tcnt/infd = variable-width uint; admn/orcl/mkgr = bin8(20) Address;
+4. **Bare-value msgpack**: mfee/tcnt/infd = variable-width uint; admn/orcl/mkgr/gard = bin8(20) Address;
    bidp/askp = bare `Vec<u64>`; akid = array-of-uints (adding serde_bytes would fork).
 5. **save_position side effect**: registry_add/remove on amount zero-crossing — the typed
    `set_position` path must keep this hook (single choke point for preg).
