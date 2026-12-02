@@ -608,7 +608,10 @@ pub(crate) fn charge_clearance_fee<H: PerpHost>(
 /// one, or an ISOLATED one whose position is not itself liquidatable (P3 review — one that is, is
 /// liquidated by the call like any isolated position, and the keeper calls again). A market whose
 /// mark is stale is skipped here too (Q10: a keeper cannot force a close at a price the oracle has
-/// stopped publishing); once it ticks again, this call closes it. Gas stays flat.
+/// stopped publishing); once it ticks again, this call closes it. So is a HALTED market's leg (the
+/// emergency stop: its mark and positions are frozen); once it resumes, this call closes it — after
+/// that market's first push, if the frozen mark is by then stale (its age runs from the push that
+/// computed it: halted pushes advance only the index). Gas stays flat.
 pub fn run_liquidate<H: PerpHost>(
     input_bytes: &[u8],
     caller: Address,
@@ -619,6 +622,13 @@ pub fn run_liquidate<H: PerpHost>(
 
     let market = storage::load_market_ref(context, args.marketId)?
         .ok_or_else(|| perp_err("liquidate: unknown market"))?;
+    // The emergency stop (spec §5.3): nothing is liquidated on a HALTED market — its mark is
+    // frozen, and so are its positions. Refused before anything else reads the user, so it also
+    // covers the cross-episode route below (a keeper resumes an episode from another market).
+    // Reduce-only liquidates as normal.
+    if storage::effective_trading_status(context, &market)?.is_halted() {
+        return Err(perp_err("liquidate: market halted"));
+    }
     let mark_price = storage::load_mark_price(context, args.marketId)?;
     if mark_price == 0 {
         // A market that never received an oracle price would make the
@@ -1269,16 +1279,35 @@ fn quarantine_candidate<H: PerpHost>(
 /// writing `0` over `0` would turn the cheap keeper poll into a per-call storage write. On the
 /// oracle path the saving is nominal — `save_mark_price` re-emits the `Market` blob every update
 /// anyway — but the rule belongs here rather than at one call site.
+///
+/// # A HALTED market runs nothing
+///
+/// On a market whose EFFECTIVE trading status (`status`, as the caller read it) is halted — its
+/// own `setMarketStatus` or the global `setGlobalStatus` — this returns `false` at once, writing
+/// nothing: no trailing peak, no band expiry, no conditional fire or activation, no liquidation
+/// (emergency stop, spec §5). Neither caller gets here with one (the oracle path takes
+/// `apply_halted_index_price_update` instead, the drain returns first); the guard keeps the rule
+/// in the one function every sweep goes through. Nothing is lost by it: none of these legs is
+/// latched, so the first tick or drain after the market resumes re-derives everything from its own
+/// mark, and the `deferred_work` bit is left as it is for that call to read.
 pub(super) fn run_deferred_sweeps<H: PerpHost>(
     context: &mut H,
     market_id: u64,
     market: &Market,
-    // `IndexPriceState.timestamp` of `mark_price` — the trailing structure's tick sequence.
+    // The window `mark_price` was computed at (`IndexPriceState::mark_ts`) — the trailing
+    // structure's tick sequence.
     seq: u64,
     mark_price: u64,
     // `mark_price` was published by THIS transaction (the oracle path), not re-read (the drain).
     fresh_mark: bool,
+    // `market`'s EFFECTIVE trading status (`storage::effective_trading_status`), as the caller
+    // read it.
+    status: crate::types::TradingStatus,
 ) -> Result<bool, PerpError> {
+    if status.is_halted() {
+        return Ok(false);
+    }
+
     // ── Trailing stops, step 1: fold the mark into the peaks — FIRST and NOT budgeted ─────────
     //
     // A peak the budget skipped would make a stop fire later than it should, and a skipped tick
@@ -1299,63 +1328,47 @@ pub(super) fn run_deferred_sweeps<H: PerpHost>(
     // Sharing one counter rather than giving triggers their own cap keeps the per-tick gas bound
     // a single number, so the argument for it does not have to be re-derived.
     let mut budget = MAX_SWEEP_ACTIONS_PER_UPDATE;
-    // ── A DEACTIVATED market converts no conditional order ───────────────────────────────────
-    //
-    // `updateMarket(active = false)` stops every new order, and a fired conditional IS a new order:
-    // `place_order_core` would refuse it write-clean ("market not active"), and `fire` treats a
-    // refusal as an OUTCOME — the order would be SPENT (`TriggerRejected`) although nothing traded,
-    // so a pause would quietly destroy every stop-loss the next ticks crossed. So the three legs
-    // that turn a conditional into something else — fixed fires, trailing fires, trailing
-    // activations — wait for reactivation. The peaks (`on_mark` above) keep following the
-    // published mark, so an activated trailing stop trails through the pause.
-    //
-    // A skipped leg reports NO deferral: its work is not budget-bound, a drain could do nothing
-    // with it, and a set bit would spin a keeper's `while (drain())` for the whole pause. Nothing
-    // is lost by that either — none of these legs is latched, so the first tick after
-    // reactivation re-derives everything from its own mark (and an activation then starts its
-    // peak at that mark), exactly as for work a budget left undrained.
-    let (trigger_deferred, trailing_deferred, activation_deferred) = if market.active {
-        let trigger_deferred =
-            crate::trading::algo::run_trigger_sweep(
-                context,
-                market_id,
-                market,
-                mark_price,
-                &mut budget,
-            )?;
-        // Trailing fires share the pot, after the fixed triggers (no price-priority merge between
-        // the two: it would only matter on overflow, which the drain finishes at the same mark). A
-        // SEPARATE call, because the fixed sweep returns early when the budget runs out.
-        let trailing_deferred =
-            crate::trading::algo::trailing::run_fire_sweep(
-                context,
-                market_id,
-                market,
-                mark_price,
-                &mut budget,
-            )?;
-        // Activations on their OWN cap: a crowd of crossing activation prices must not spend the
-        // budget stop-losses and liquidations need. AFTER the fire walk, and the order is
-        // load-bearing: a fire in this tick can END a position — as the taker, or as the maker
-        // another owner's fired order hits — that a pending trailing stop is bound to, and only
-        // fires-then-activations sees that at activation and spends the stop as `PositionClosed`
-        // instead of activating it on a position that no longer exists. (L4 — a new activation
-        // cannot fire on its own tick — covers only the other direction: nothing activated here
-        // could have fired in the walk above.) Pinned by `kill_t19_*` in the trailing spec suite.
-        let mut activation_cap =
-            crate::trading::algo::trailing::MAX_TRAILING_ACTIVATIONS_PER_UPDATE;
-        let activation_deferred = crate::trading::algo::trailing::run_activation_sweep(
+    // A HALTED market never gets here (the guard above), and that is what keeps every conditional
+    // it holds alive through the halt: a fired conditional IS a new order, `place_order_core` would
+    // refuse it write-clean ("market halted"), and `fire` treats a refusal as an OUTCOME — the
+    // order would be SPENT (`TriggerRejected`) although nothing traded.
+    let trigger_deferred =
+        crate::trading::algo::run_trigger_sweep(
             context,
             market_id,
             market,
-            seq,
             mark_price,
-            &mut activation_cap,
+            &mut budget,
         )?;
-        (trigger_deferred, trailing_deferred, activation_deferred)
-    } else {
-        (false, false, false)
-    };
+    // Trailing fires share the pot, after the fixed triggers (no price-priority merge between
+    // the two: it would only matter on overflow, which the drain finishes at the same mark). A
+    // SEPARATE call, because the fixed sweep returns early when the budget runs out.
+    let trailing_deferred =
+        crate::trading::algo::trailing::run_fire_sweep(
+            context,
+            market_id,
+            market,
+            mark_price,
+            &mut budget,
+        )?;
+    // Activations on their OWN cap: a crowd of crossing activation prices must not spend the
+    // budget stop-losses and liquidations need. AFTER the fire walk, and the order is
+    // load-bearing: a fire in this tick can END a position — as the taker, or as the maker
+    // another owner's fired order hits — that a pending trailing stop is bound to, and only
+    // fires-then-activations sees that at activation and spends the stop as `PositionClosed`
+    // instead of activating it on a position that no longer exists. (L4 — a new activation
+    // cannot fire on its own tick — covers only the other direction: nothing activated here
+    // could have fired in the walk above.) Pinned by `kill_t19_*` in the trailing spec suite.
+    let mut activation_cap =
+        crate::trading::algo::trailing::MAX_TRAILING_ACTIVATIONS_PER_UPDATE;
+    let activation_deferred = crate::trading::algo::trailing::run_activation_sweep(
+        context,
+        market_id,
+        market,
+        seq,
+        mark_price,
+        &mut activation_cap,
+    )?;
     let sweep_deferred =
         run_liquidation_sweep(context, market_id, market, mark_price, &mut budget, fresh_mark)?;
     let deferred = gc_deferred

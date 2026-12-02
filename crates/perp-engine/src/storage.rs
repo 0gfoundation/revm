@@ -12,10 +12,10 @@ use crate::PERP_DEX_ADDRESS;
 use crate::{
         errors::{perp_err, perp_invariant_err},
     types::{
-        AccountUpdateReason, ApiKey, FundingState, IndexModeState, IndexPriceHistory,
-        IndexPriceState, Market,
+        AccountUpdateReason, ApiKey, FundingState, GlobalTradingState, IndexModeState,
+        IndexPriceHistory, IndexPriceState, Market,
         MarketHot, Order, OrderEntry, PerpPosition, PremiumIndexAccumulator, PriceBasisEwma, PriceBasisWindow,
-        Side, UserAccount, UserFeeRates, MAX_USER_MARKETS,
+        Side, TradingStatus, UserAccount, UserFeeRates, MAX_USER_MARKETS,
     },
     PerpError,
 };
@@ -23,8 +23,8 @@ use crate::{
 use keys::{
     account_key, admin_key, api_key_ids_key, api_key_key, ask_level_key, ask_prices_key,
     bid_level_key, bid_prices_key, commitment_slot, cross_legs_key, funding_state_key,
-    index_mode_state_key, index_price_history_key, index_price_state_key, insurance_fund_key,
-    market_fee_total_key, max_maker_rebate_key,
+    global_status_key, guardian_key, index_mode_state_key, index_price_history_key,
+    index_price_state_key, insurance_fund_key, market_fee_total_key, max_maker_rebate_key,
     market_hot_key, market_key, market_manager_key, oracle_key, order_key, position_key,
     position_registry_key, premium_accumulator_key, price_basis_ewma_key, price_basis_window_key,
     algo_down_level_key, algo_down_prices_key, algo_up_level_key, algo_up_prices_key,
@@ -3308,6 +3308,64 @@ pub fn save_market_manager<H: PerpHost>(
 ) -> Result<(), PerpError> {
     let buf = encode(&manager)?;
     store_blob(context, market_manager_key(), &buf)
+}
+
+/// The guardian address (the emergency switches' second role); `Address::ZERO` when unset.
+pub fn load_guardian<H: PerpHost>(context: &mut H) -> Result<Address, PerpError> {
+    let buf = load_blob(context, guardian_key())?;
+    if buf.is_empty() {
+        return Ok(Address::ZERO);
+    }
+    decode(&buf)
+}
+
+/// Writes the guardian address (`Address::ZERO` revokes the role). Gated by the caller.
+pub fn save_guardian<H: PerpHost>(
+    context: &mut H,
+    guardian: Address,
+) -> Result<(), PerpError> {
+    let buf = encode(&guardian)?;
+    store_blob(context, guardian_key(), &buf)
+}
+
+// ── Global trading state (emergency stop) ─────────────────────────────────────
+
+/// The global trading state — the global status and the withdrawal pause. Byte tier, like the
+/// other parameterless globals. An absent key is the default: normal, withdrawals open.
+pub fn load_global_trading_state<H: PerpHost>(
+    context: &mut H,
+) -> Result<GlobalTradingState, PerpError> {
+    let buf = load_blob(context, global_status_key())?;
+    if buf.is_empty() {
+        return Ok(GlobalTradingState::default());
+    }
+    decode(&buf)
+}
+
+/// Writes the global trading state. The DEFAULT state is written as the empty value — the key
+/// becomes absent — so a switch flipped and flipped back leaves no blob behind and the absent key
+/// stays the one encoding of "normal, open". Validation (a status code of at most 2) is the
+/// callers'.
+pub fn save_global_trading_state<H: PerpHost>(
+    context: &mut H,
+    state: &GlobalTradingState,
+) -> Result<(), PerpError> {
+    if state.is_default() {
+        return store_blob(context, global_status_key(), &[]);
+    }
+    let buf = encode(state)?;
+    store_blob(context, global_status_key(), &buf)
+}
+
+/// **The trading status IN FORCE for `market`**: the stricter of its own status and the global
+/// one (`TradingStatus::effective`). One byte-tier read — the global blob — on top of the market the
+/// caller already holds.
+pub fn effective_trading_status<H: PerpHost>(
+    context: &mut H,
+    market: &Market,
+) -> Result<TradingStatus, PerpError> {
+    let global = load_global_trading_state(context)?;
+    Ok(TradingStatus::effective(market.status, global.global_status))
 }
 
 // ── Index price state ─────────────────────────────────────────────────────────

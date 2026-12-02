@@ -40,6 +40,11 @@ pub const ORACLE_FUTURE_TIMESTAMP_REJECT: &str =
 /// 3. Persist the index, mark and funding state.
 /// 4. Run the band expiry and the liquidation sweep.
 /// 5. Emit the single merged `MarkPriceUpdated` (index + mark + components + funding state).
+///
+/// On a market whose EFFECTIVE trading status is HALTED (the emergency stop, spec §5) the same
+/// checks run, and an accepted push records the INDEX only — the mark stays frozen, a running
+/// funding epoch is forfeited, no sweep runs, and `MarkPriceUpdated` carries the frozen mark: see
+/// [`apply_halted_index_price_update`]. A reduce-only market is updated as a normal one.
 pub fn run_update_index_price<H: PerpHost>(
     input_bytes: &[u8],
     caller: Address,
@@ -73,6 +78,12 @@ pub fn run_update_index_price<H: PerpHost>(
     if effective_timestamp <= prev_index_state.timestamp {
         return Ok(Bytes::new());
     }
+    // ── The emergency stop (spec §5.1) ───────────────────────────────────────
+    // Every check above is the one a normal market gets: a HALTED market's feed is authorised and
+    // validated exactly as before, and a stale window is still the silent no-op. What the status
+    // changes is what an accepted push DOES — on a halted market it records the index only (see
+    // `apply_halted_index_price_update`). Read here, once, and handed on to the sweeps.
+    let status = storage::effective_trading_status(context, &market)?;
 
     // ── Handover from the book-derived index ─────────────────────────────────
     // The external feed is authoritative again, but jumping straight to it would move the
@@ -108,6 +119,18 @@ pub fn run_update_index_price<H: PerpHost>(
     // never needs a seeding special case.
     mode.index_scaled = crate::math::scaled_from_index(index_price);
 
+    if status.is_halted() {
+        return apply_halted_index_price_update(
+            context,
+            args.marketId,
+            &market,
+            index_price,
+            effective_timestamp,
+            caller,
+            prev_index_state,
+            Some(&mode),
+        );
+    }
     apply_index_price_update(
         context,
         args.marketId,
@@ -117,6 +140,7 @@ pub fn run_update_index_price<H: PerpHost>(
         caller,
         prev_index_state,
         &mode,
+        status,
     )
 }
 
@@ -129,6 +153,14 @@ pub fn run_update_index_price<H: PerpHost>(
 /// derived from the elapsed time — a caller could submit several updates in ONE block with
 /// hand-rolled timestamps (each within that bound) and walk the EWMA toward convergence. The
 /// per-update cap bounds the step, not the number of steps.
+///
+/// On a market whose EFFECTIVE trading status is HALTED it is an `updateIndexPrice` that carries
+/// the index already stored (spec §4 puts both selectors in one row: "succeeds, records only the
+/// index"): the same window gating, then the stored index re-recorded at the new window, the
+/// funding epoch forfeited (rule D4) and the halted-form `MarkPriceUpdated` emitted — see
+/// [`apply_halted_index_price_update`]. It derives NO new index: its only input is the book, which
+/// the halt freezes (cancels could still move it). A market with no index yet is a silent success
+/// there, not the refusal a normal market gets.
 pub fn run_update_index_price_from_book<H: PerpHost>(
     input_bytes: &[u8],
     caller: Address,
@@ -147,6 +179,36 @@ pub fn run_update_index_price_from_book<H: PerpHost>(
     let prev_index_state = storage::load_index_price_state(context, args.marketId)?;
     if effective_timestamp <= prev_index_state.timestamp {
         return Ok(Bytes::new());
+    }
+    // ── The emergency stop (spec §4 row "updateIndexPrice(FromBook)", §5.1–§5.2) ─────────────
+    // On a market whose EFFECTIVE status is HALTED this push is the external feed's halted push
+    // with the STORED index: recorded unchanged at the new window, the funding epoch forfeited
+    // (D4), the frozen mark published. A halt seen only through this selector (a US-equity closed
+    // session) must forfeit the epoch too, or the first normal push after the resume would
+    // forward-fill the halted slots and settle an epoch across the halt (§5.2: no funding for
+    // halted time). No new index is DERIVED: the book is frozen (a cancel can still move it), so
+    // stepping the EWMA toward it would publish a price nobody traded at. The index-mode state is
+    // not touched (no EWMA step, no ramp change), so it is not rewritten. Same window gating as
+    // the external halted push (above); a market with no index yet has nothing to re-record —
+    // a silent success, so a feeder alternating the two selectors never reverts on a halt.
+    let status = storage::effective_trading_status(context, &market)?;
+    if status.is_halted() {
+        if prev_index_state.index_price == 0 {
+            return Ok(Bytes::new());
+        }
+        // Bounded like every recorded index: `updateMarket` may have lowered `maxPrice` below
+        // the stored index during the halt.
+        let index_price = prev_index_state.index_price.min(market.max_price);
+        return apply_halted_index_price_update(
+            context,
+            args.marketId,
+            &market,
+            index_price,
+            effective_timestamp,
+            caller,
+            prev_index_state,
+            None,
+        );
     }
     // A closed-session oracle needs the session to have been open once: with no prior index
     // there is nothing to walk away from, and the mark would derive from the book alone.
@@ -187,6 +249,7 @@ pub fn run_update_index_price_from_book<H: PerpHost>(
         caller,
         prev_index_state,
         &mode,
+        status,
     )
 }
 
@@ -206,6 +269,13 @@ pub fn run_update_index_price_from_book<H: PerpHost>(
 ///
 /// Everything above the first `storage::save_*` is read-only, which is what lets a caller
 /// validate-then-apply (#23).
+///
+/// Never reached on a market whose EFFECTIVE trading status is halted: both callers send that to
+/// [`apply_halted_index_price_update`]. `status` is the status they read, handed on to the sweeps
+/// so it is not read twice.
+///
+/// The stored `IndexPriceState` gets `mark_lag = 0`: this push (re)computes the mark, so the
+/// mark's window is the index's (`IndexPriceState::mark_ts`).
 #[allow(clippy::too_many_arguments)]
 fn apply_index_price_update<H: PerpHost>(
     context: &mut H,
@@ -216,7 +286,9 @@ fn apply_index_price_update<H: PerpHost>(
     updater: Address,
     prev_index_state: IndexPriceState,
     mode: &IndexModeState,
+    status: crate::types::TradingStatus,
 ) -> Result<Bytes, PerpError> {
+    debug_assert!(!status.is_halted(), "a halted market's push publishes no mark");
     // Enforced once, for both paths. NOT a debug_assert: the premium index at
     // `(mark - index) * FUNDING_RATE_ONE / index` below divides with a plain `/`, and the
     // release profile is `panic = "abort"` — a zero here would take the NODE down rather than
@@ -229,53 +301,15 @@ fn apply_index_price_update<H: PerpHost>(
 
     // ── 1. Compute mark price components ─────────────────────────────────────
     let mut funding = storage::load_funding_state(context, market_id)?;
-    // Price1: index adjusted by funding basis.
-    let price1 = compute_price1(index_price, &funding, &market, effective_timestamp);
-
-    // Price2: index plus the top-of-book basis. WHICH basis is per market — see
-    // `Market::basis_mode`. The USD-M markets stay on the window form and are not touched by
-    // the EWMA branch at all; the two mechanisms coexist rather than one replacing the other.
-    let mut legacy_history: Option<(crate::types::IndexPriceHistory, usize)> = None;
-    let mut ewma_basis: Option<crate::types::PriceBasisEwma> = None;
-    let ma_basis = if market.basis_mode == crate::types::BASIS_MODE_EWMA {
-        // Sampled HERE — at oracle cadence, against the index being published — rather than on
-        // every best-quote change against a historical index. Measuring contemporaneously is
-        // what keeps this a basis rather than a lagged mid, and this cadence means a quote has
-        // to survive an oracle tick before it can reach the mark at all.
-        let mut basis = storage::load_price_basis_ewma(context, market_id)?;
-        let hot = storage::load_market_hot(context, market_id)?;
-        let mid = crate::math::top_of_book_mid(hot.best_bid, hot.best_ask);
-        if mid != 0 {
-            if basis.last_sample_ts == 0 {
-                // Seed, rather than letting the first sample decay in from a basis of zero.
-                basis.basis_scaled = (mid as i128 - index_price as i128)
-                    .saturating_mul(crate::math::INDEX_SCALE as i128);
-            } else {
-                let dt = effective_timestamp.saturating_sub(basis.last_sample_ts);
-                basis.basis_scaled =
-                    crate::math::step_price_basis(basis.basis_scaled, dt, mid, index_price);
-            }
-            basis.last_sample_ts = effective_timestamp;
-        }
-        // Clamp price2's INPUT, never the mark's output: `contract_price` stays free, so the
-        // mark still follows real trades at the real price.
-        let b = crate::math::effective_basis(basis.basis_scaled, index_price);
-        ewma_basis = Some(basis);
-        b
-    } else {
-        let window = storage::load_price_basis_window(context, market_id)?;
-        let max_index_checkpoints = max_index_price_checkpoints(market.price_update_interval);
-        let mut index_history = storage::load_index_price_history(context, market_id)?;
-        // Retaining every checkpoint the window ending here reads, whatever the count the CURRENT
-        // interval allows (SIDE-1: right after a `priceUpdateInterval` raise that count is below
-        // what the finer old cadence left inside the window).
-        index_history.push_retaining(prev_index_state, max_index_checkpoints, effective_timestamp);
-        let b = window.moving_average_basis(&index_history, effective_timestamp)?;
-        legacy_history = Some((index_history, max_index_checkpoints));
-        b
-    };
-    let index_price_i64 = checked_u64_to_i64(index_price, "index price update: indexPrice")?;
-    let price2 = index_price_i64.saturating_add(ma_basis).max(1) as u64;
+    let MarkInputs { price1, price2, legacy_history, ewma_basis } = compute_mark_inputs(
+        context,
+        market_id,
+        &market,
+        index_price,
+        effective_timestamp,
+        &funding,
+        prev_index_state,
+    )?;
 
     // Contract price: latest traded price, falling back to index before any trade.
     let last_traded = storage::load_last_traded_price(context, market_id)?;
@@ -326,6 +360,15 @@ fn apply_index_price_update<H: PerpHost>(
 
         // Initialize epoch on first oracle update. The first observed PI is the
         // first theoretical sample slot for this funding epoch.
+        //
+        // This is ALSO where funding resumes after an emergency halt: the halted market's first
+        // accepted push — `updateIndexPrice` or `updateIndexPriceFromBook`, both take
+        // `apply_halted_index_price_update` — forfeited the running epoch (rule D4), so the first
+        // push after it resumes finds no epoch (`epoch_start_ts == 0`) and no boundary
+        // (`next_funding_ts == 0`) and starts a fresh one here — window + `fundingInterval`, as on
+        // a new market. The halted stretch is never sampled. (A halt no accepted push observed —
+        // lifted before the next one, or every push in it stale — forfeited nothing: the epoch
+        // simply continues, its missed slots forward-filled as across any oracle silence.)
         if acc.epoch_start_ts == 0 {
             acc.start_epoch(effective_timestamp, effective_timestamp, pi)?;
             if funding.next_funding_ts == 0 {
@@ -416,24 +459,16 @@ fn apply_index_price_update<H: PerpHost>(
     }
 
     // ── 3. Persist index price, mark price, funding state ─────────────────────
-    // The first write: every decision this update makes is above it.
-    storage::save_index_price_state(
-        context,
-        market_id,
-        &IndexPriceState {
-            index_price: index_price,
-            timestamp: effective_timestamp,
-        },
-    )?;
+    // The first write: every decision this update makes is above it. `mark_lag: 0` — the mark
+    // saved below is this window's, whatever lag a halted push before it left (resumed market).
+    let published = IndexPriceState {
+        index_price,
+        timestamp: effective_timestamp,
+        mark_lag: 0,
+    };
+    storage::save_index_price_state(context, market_id, &published)?;
     if let Some((mut index_history, max_index_checkpoints)) = legacy_history {
-        index_history.push_retaining(
-            IndexPriceState {
-                index_price: index_price,
-                timestamp: effective_timestamp,
-            },
-            max_index_checkpoints,
-            effective_timestamp,
-        );
+        index_history.push_retaining(published, max_index_checkpoints, effective_timestamp);
         storage::save_index_price_history(context, market_id, &index_history)?;
     }
     if let Some(basis) = &ewma_basis {
@@ -475,7 +510,15 @@ fn apply_index_price_update<H: PerpHost>(
     // what the close absorbs — while the BBO cache is still provably live, which is what lets the
     // removal use the cheap cancel-path variant and get its top-of-book invariant check for free.
     // Capped; see MAX_BAND_EXPIRIES_PER_UPDATE.
-    run_deferred_sweeps(context, market_id, &market, effective_timestamp, mark_price, true)?;
+    run_deferred_sweeps(
+        context,
+        market_id,
+        &market,
+        effective_timestamp,
+        mark_price,
+        true,
+        status,
+    )?;
 
     // ── 5. Emit events ────────────────────────────────────────────────────────
     // ONE price event per update. This used to be `IndexPriceUpdated` immediately followed by
@@ -522,6 +565,208 @@ fn apply_index_price_update<H: PerpHost>(
             .to_log_data(),
         });
     }
+
+    Ok(Bytes::new())
+}
+
+/// The two computed components of the mark's median, and what computing them leaves to persist.
+struct MarkInputs {
+    /// The index adjusted by the funding basis (`compute_price1`).
+    price1: u64,
+    /// The index plus the top-of-book basis of the market's `basis_mode`.
+    price2: u64,
+    /// Window basis: the index history with the previous checkpoint pushed, and its retention
+    /// bound — the caller pushes this update's own checkpoint before it saves.
+    legacy_history: Option<(crate::types::IndexPriceHistory, usize)>,
+    /// EWMA basis: the basis stepped to this window.
+    ewma_basis: Option<crate::types::PriceBasisEwma>,
+}
+
+/// Price1 and Price2 for an update publishing `index_price` at `effective_timestamp`, off `funding`
+/// as the caller holds it. READ-ONLY: what the basis leaves to persist is returned, so a caller
+/// decides what it writes ([`apply_index_price_update`] all of it; the halted path the index
+/// checkpoints only). The one refusal (an index past `i64`, unreachable under `maxPrice`) is before
+/// any write.
+#[allow(clippy::too_many_arguments)]
+fn compute_mark_inputs<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+    market: &Market,
+    index_price: u64,
+    effective_timestamp: u64,
+    funding: &FundingState,
+    prev_index_state: IndexPriceState,
+) -> Result<MarkInputs, PerpError> {
+    // Price1: index adjusted by funding basis.
+    let price1 = compute_price1(index_price, funding, market, effective_timestamp);
+
+    // Price2: index plus the top-of-book basis. WHICH basis is per market — see
+    // `Market::basis_mode`. The USD-M markets stay on the window form and are not touched by
+    // the EWMA branch at all; the two mechanisms coexist rather than one replacing the other.
+    let mut legacy_history: Option<(crate::types::IndexPriceHistory, usize)> = None;
+    let mut ewma_basis: Option<crate::types::PriceBasisEwma> = None;
+    let ma_basis = if market.basis_mode == crate::types::BASIS_MODE_EWMA {
+        // Sampled HERE — at oracle cadence, against the index being published — rather than on
+        // every best-quote change against a historical index. Measuring contemporaneously is
+        // what keeps this a basis rather than a lagged mid, and this cadence means a quote has
+        // to survive an oracle tick before it can reach the mark at all.
+        let mut basis = storage::load_price_basis_ewma(context, market_id)?;
+        let hot = storage::load_market_hot(context, market_id)?;
+        let mid = crate::math::top_of_book_mid(hot.best_bid, hot.best_ask);
+        if mid != 0 {
+            if basis.last_sample_ts == 0 {
+                // Seed, rather than letting the first sample decay in from a basis of zero.
+                basis.basis_scaled = (mid as i128 - index_price as i128)
+                    .saturating_mul(crate::math::INDEX_SCALE as i128);
+            } else {
+                let dt = effective_timestamp.saturating_sub(basis.last_sample_ts);
+                basis.basis_scaled =
+                    crate::math::step_price_basis(basis.basis_scaled, dt, mid, index_price);
+            }
+            basis.last_sample_ts = effective_timestamp;
+        }
+        // Clamp price2's INPUT, never the mark's output: `contract_price` stays free, so the
+        // mark still follows real trades at the real price.
+        let b = crate::math::effective_basis(basis.basis_scaled, index_price);
+        ewma_basis = Some(basis);
+        b
+    } else {
+        let window = storage::load_price_basis_window(context, market_id)?;
+        let max_index_checkpoints = max_index_price_checkpoints(market.price_update_interval);
+        let mut index_history = storage::load_index_price_history(context, market_id)?;
+        // Retaining every checkpoint the window ending here reads, whatever the count the CURRENT
+        // interval allows (SIDE-1: right after a `priceUpdateInterval` raise that count is below
+        // what the finer old cadence left inside the window).
+        index_history.push_retaining(prev_index_state, max_index_checkpoints, effective_timestamp);
+        let b = window.moving_average_basis(&index_history, effective_timestamp)?;
+        legacy_history = Some((index_history, max_index_checkpoints));
+        b
+    };
+    let index_price_i64 = checked_u64_to_i64(index_price, "index price update: indexPrice")?;
+    let price2 = index_price_i64.saturating_add(ma_basis).max(1) as u64;
+    Ok(MarkInputs { price1, price2, legacy_history, ewma_basis })
+}
+
+/// [`apply_index_price_update`] for a market whose EFFECTIVE trading status is HALTED — the
+/// emergency stop's price freeze (spec §5.1–§5.2, decisions D2/D4). The caller owns the same
+/// CONTRACT as for a normal market (authorisation, decoding, the floor and the staleness gate, all
+/// exactly as before). Two callers:
+/// * `updateIndexPrice` — the index bounded and derived as on a normal market (the handover ramp
+///   is in `mode`, `Some`, saved with the index);
+/// * `updateIndexPriceFromBook` — `index_price` is the STORED index, re-recorded unchanged at the
+///   new window (the frozen book derives nothing), and `mode` is `None`: the index-mode state does
+///   not change, so it is not rewritten.
+///
+/// What an accepted push DOES on a halted market:
+/// * records the INDEX side — `IndexPriceState` (so `getIndexPrice` follows the feed through the
+///   halt), the index-mode state when given, and on the window basis the index checkpoints that
+///   basis reads: index-only bookkeeping, kept so the first push after the market resumes
+///   measures its basis against the index the feed actually published during the halt. The
+///   state's `mark_lag` keeps the frozen MARK's window (`IndexPriceState::mark_ts`, unchanged by
+///   this push), so the mark ages through the halt while the index's timestamp advances — owner
+///   rule Q10's stale-mark test reads it, for a cross episode after the market resumes;
+/// * FORFEITS a running funding epoch, rule D4 ([`forfeit_funding_clock`]): `nextFundingTime := 0`,
+///   the accumulator deleted, the settled rate and the cumulative funding index kept. Only the
+///   first halted push finds a clock to clear; it is also the first push that observes the halt, so
+///   an epoch whose boundary passed during the halt (or in an oracle silence before it) is
+///   forfeited too, never settled at the frozen mark. The halted stretch accrues no funding, and
+///   the first push after the market resumes starts a fresh epoch (`apply_index_price_update`'s
+///   "initialize epoch" branch);
+/// * emits `MarkPriceUpdated` — the backend's only price stream — carrying the FROZEN mark (not a
+///   median), the new index, the last SETTLED rate (no epoch is running to predict), its
+///   `estimatedSettlePrice`, `nextFundingTime = 0`, and `price1`/`price2` computed as the normal
+///   path computes them, read-only: `price1` off the cleared clock is the index itself, and an EWMA
+///   basis is stepped to this window without being stored.
+///
+/// What it does NOT do: write the mark, sample the premium index, advance the EWMA basis (it
+/// samples the book, which the halt freezes), emit `FundingRateComputed`, or run any sweep —
+/// trailing peaks, the band expiry, conditional triggers, trailing activations, liquidations. The
+/// market's `deferred_work` bit stays as the last normal tick or drain left it, for the first
+/// drain or tick after the market resumes.
+///
+/// Everything above the first write is read-only (validate-then-apply).
+#[allow(clippy::too_many_arguments)]
+fn apply_halted_index_price_update<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+    market: &Market,
+    index_price: u64,
+    effective_timestamp: u64,
+    updater: Address,
+    prev_index_state: IndexPriceState,
+    mode: Option<&IndexModeState>,
+) -> Result<Bytes, PerpError> {
+    // The normal path's guard, for the same reason: the basis arithmetic below reads the index.
+    if index_price == 0 {
+        return Err(crate::errors::perp_invariant_err(
+            "index price update: index price must be > 0",
+        ));
+    }
+    // The frozen mark's window, carried over: this push moves the index's time, not the mark's.
+    // `effective_timestamp > prev.timestamp >= prev.mark_ts()` (the caller's staleness gate), so
+    // the lag is positive.
+    let mark_ts = prev_index_state.mark_ts();
+
+    // ── 1. The funding forfeit (D4), decided read-only ───────────────────────
+    let funding = storage::load_funding_state(context, market_id)?;
+    let acc = storage::load_premium_accumulator(context, market_id)?;
+    let clock = forfeit_funding_clock(&funding, &acc);
+    // The clock AFTER this push: what `price1` is computed off and what the event publishes.
+    let funding = clock.funding.clone().unwrap_or(funding);
+    debug_assert_eq!(funding.next_funding_ts, 0, "a halted market runs no funding epoch");
+
+    // ── 2. The median's components, as the normal path computes them ─────────
+    // The EWMA basis stepped here is published through `price2` and then dropped: not stored.
+    let MarkInputs { price1, price2, legacy_history, ewma_basis: _ } = compute_mark_inputs(
+        context,
+        market_id,
+        market,
+        index_price,
+        effective_timestamp,
+        &funding,
+        prev_index_state,
+    )?;
+
+    // ── 3. Persist the index side and the forfeit — NOT the mark ─────────────
+    // The first write: every decision this update makes is above it.
+    let published = IndexPriceState {
+        index_price,
+        timestamp: effective_timestamp,
+        mark_lag: effective_timestamp.saturating_sub(mark_ts),
+    };
+    storage::save_index_price_state(context, market_id, &published)?;
+    if let Some((mut index_history, max_index_checkpoints)) = legacy_history {
+        // A checkpoint is the index alone (`IndexPriceHistory` drops the lag).
+        index_history.push_retaining(published, max_index_checkpoints, effective_timestamp);
+        storage::save_index_price_history(context, market_id, &index_history)?;
+    }
+    if let Some(mode) = mode {
+        storage::save_index_mode_state(context, market_id, mode)?;
+    }
+    clock.apply(context, market_id)?;
+
+    // ── 4. The one price event, with the frozen mark ─────────────────────────
+    let mark_price = market.mark_price;
+    let settled_rate = funding.last_funding_rate;
+    context.log(Log {
+        address: PERP_DEX_ADDRESS,
+        data: IPerpDex::MarkPriceUpdated {
+            marketId: market_id,
+            markPrice: mark_price,
+            indexPrice: index_price,
+            fundingRate: settled_rate,
+            estimatedSettlePrice: crate::math::calc_estimated_settle_price(
+                mark_price,
+                settled_rate,
+            ),
+            nextFundingTime: funding.next_funding_ts,
+            price1,
+            price2,
+            priceWindowTs: effective_timestamp,
+            updater,
+        }
+        .to_log_data(),
+    });
 
     Ok(Bytes::new())
 }

@@ -95,7 +95,7 @@ fn fresh() -> TestCtx {
             max_quantity: 1_000_000,
             max_price: 1_000_000,
             price_update_interval: 15,
-            active: true,
+            status: 0,
             funding_interval: 0,
             interest_rate: 0,
             liquidation_fee_rate_bps: 0,

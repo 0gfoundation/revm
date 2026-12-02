@@ -80,7 +80,7 @@ fn setup_market_no_funding(ctx: &mut TestCtx) {
             max_quantity: 1_000_000,
             max_price: 1_000_000,
             price_update_interval: 15,
-            active: true,
+            status: 0,
             // Funding OFF: it is not what is under test here, and it would turn the identity
             // into an inequality. Each position settles against the index on its own touch and
             // rounds its own payment toward −∞ (`math::calc_funding_payment`), so the two sides
@@ -685,7 +685,7 @@ fn setup_funding_market(ctx: &mut TestCtx) {
             max_quantity: 1_000_000,
             max_price: 1_000_000,
             price_update_interval: 15,
-            active: true,
+            status: 0,
             funding_interval: 60,
             interest_rate: F_RATE,
             liquidation_fee_rate_bps: 0,

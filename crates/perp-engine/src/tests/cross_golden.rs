@@ -109,8 +109,16 @@ const fn px(dollars: u64) -> u64 {
 /// series (umi 4728248d..ae934895) reproduced the previous pin. Only the version byte moves it.
 /// `CrossSnapshot` UNCHANGED. Previous pin
 /// 0x60470df0b8c7f002d65d94138759b0bba11c791b1446a49ab64e8e2714504b3f (39, P4 review).
+///
+/// RE-PIN for the emergency stop + `BLOCK_COMMITMENT_VERSION` 40→41
+/// (`docs/perpdex-emergency-stop-spec.md`): `Market`'s `active: bool` is replaced, at the same
+/// position, by `status: u8` (a fixint 0 where `true` was), so every market blob moves; the
+/// scenario flips no switch, so neither new global key ("gsts", "gard") is written and no gate or
+/// freeze rule fires. VERIFIED: with `status` serialized as the old bool and the version byte at
+/// 40, the scenario reproduced the previous pin exactly. `CrossSnapshot` UNCHANGED. Previous pin
+/// 0xa2f30baea593d32ea366830b62f3ece182451573a66cd6a963b0e5c1124e88eb (40, T1).
 pub(crate) const CROSS_GOLDEN_COMMITMENT: B256 =
-    b256!("0xa2f30baea593d32ea366830b62f3ece182451573a66cd6a963b0e5c1124e88eb");
+    b256!("0x5c46e8419731558d77153649e600a44f1e78b7e2fcc43d7a7a7c1159c0a68693");
 
 /// The business end state, read back through the views (and the liquidation flag, which no view
 /// reports, from the account record). Pins cross margin's semantics independently of the hash.

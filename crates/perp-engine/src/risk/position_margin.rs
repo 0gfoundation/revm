@@ -192,6 +192,12 @@ pub fn run_remove_position_margin<H: PerpHost>(
     let amount = checked_u64_to_i64(args.amount, "removePositionMargin: amount")?;
     let market = storage::load_market_ref(context, args.marketId)?
         .ok_or_else(|| perp_err("removePositionMargin: unknown market"))?;
+    // The emergency stop (spec §4): a HALTED market's positions cannot be liquidated, so none of
+    // them may have margin drawn out from under it. Reduce-only allows it. (`addPositionMargin`
+    // is never refused by a status: adding only makes a position safer.)
+    if storage::effective_trading_status(context, &market)?.is_halted() {
+        return Err(perp_err("removePositionMargin: market halted"));
+    }
     let mark_price = storage::load_mark_price(context, args.marketId)?;
     if mark_price == 0 {
         return Err(perp_err("removePositionMargin: mark price unavailable"));

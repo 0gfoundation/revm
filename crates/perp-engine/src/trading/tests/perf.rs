@@ -557,7 +557,7 @@ fn perf_update_index_price_with_funding() {
             max_quantity: QTY * 1_000,
             max_price: PRICE * 1_000,
             price_update_interval: 15,
-            active: true,
+            status: 0,
             funding_interval: 3_600,
             interest_rate: 0,
             liquidation_fee_rate_bps: 0,

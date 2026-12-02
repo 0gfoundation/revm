@@ -560,6 +560,41 @@ pub(crate) fn refuse_unless_reducing_in_liquidation<H: PerpHost>(
     Ok(())
 }
 
+/// `placeOrder` on a market whose EFFECTIVE trading status is halted
+/// (`docs/perpdex-emergency-stop-spec.md` §4) — batch reason 17, `MarketHalted`.
+pub(crate) const MARKET_HALTED_REJECT: &str = "placeOrder: market halted";
+
+/// `placeOrder` WITHOUT the reduce-only flag on a market whose EFFECTIVE trading status is
+/// reduce-only (spec §4) — batch reason 36, `MarketReduceOnly`.
+pub(crate) const MARKET_REDUCE_ONLY_REJECT: &str =
+    "placeOrder: market is reduce-only; only reduce-only orders are accepted";
+
+/// The emergency stop's gate on a NEW ordinary order (spec §4), from the market's EFFECTIVE
+/// status (`TradingStatus::effective` — the stricter of its own and the global one):
+///
+/// * normal — every order;
+/// * reduce-only — only an order carrying the reduce-only flag ([`MARKET_REDUCE_ONLY_REJECT`]).
+///   The flag, not the order's effect: a plain order that would happen to reduce is refused too,
+///   exactly as a reduce-only market is documented. A fired conditional always carries it (`fire`
+///   places it reduce-only by construction), so a reduce-only market still converts its stops;
+/// * halted — nothing ([`MARKET_HALTED_REJECT`]), the flag included.
+///
+/// The ONE rule every ordinary placement applies — `placeOrder`, `placeOrderSigned` and both batch
+/// selectors through [`place_order_core`]'s validation. Orders already resting are not touched
+/// here: they stay in the book under either status (spec §4 — under reduce-only they keep
+/// matching). Pure (no read), pre-write.
+fn refuse_by_trading_status(
+    status: crate::types::TradingStatus,
+    reduce_only: bool,
+) -> Result<(), PerpError> {
+    match status {
+        crate::types::TradingStatus::Normal => Ok(()),
+        crate::types::TradingStatus::ReduceOnly if reduce_only => Ok(()),
+        crate::types::TradingStatus::ReduceOnly => Err(perp_err(MARKET_REDUCE_ONLY_REJECT)),
+        crate::types::TradingStatus::Halted => Err(perp_err(MARKET_HALTED_REJECT)),
+    }
+}
+
 fn validate_place_order<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -573,9 +608,12 @@ fn validate_place_order<H: PerpHost>(
     let OrderFlags { reduce_only, stp } = decode_order_flags(flags, "placeOrder")?;
     let market = storage::load_market(context, market_id)?
         .ok_or_else(|| perp_err("placeOrder: unknown market"))?;
-    if !market.active {
-        return Err(perp_err("placeOrder: market not active"));
-    }
+    // ── The trading status IN FORCE: the market's own or the global one, whichever is stricter ──
+    // See `refuse_by_trading_status`. Pre-write; on a signed entrypoint after the signature burn.
+    refuse_by_trading_status(
+        storage::effective_trading_status(context, &market)?,
+        reduce_only,
+    )?;
 
     let side = Side::from_u8(side_u8).ok_or_else(|| perp_err("placeOrder: invalid side"))?;
     let order_type = OrderType::from_u8(order_type_u8)

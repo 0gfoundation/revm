@@ -458,10 +458,12 @@ fn place_core<H: PerpHost>(
     storage::ensure_user_market_admission(context, account, market_id, "placeAlgoOrder")?;
 
     // A trailing stop with activation price 0 activates NOW, at the stored mark and its seq
-    // (`IndexPriceState.timestamp`, 0 before the first oracle tick). Its record carries that mark
-    // as the effective activation price, so `trigger_price` is never 0 for a conditional.
+    // (`IndexPriceState::mark_ts`, the mark's window — 0 before the first oracle tick; on a market
+    // resumed from a halt, before its first push, it trails the index's timestamp). Its record
+    // carries that mark as the effective activation price, so `trigger_price` is never 0 for a
+    // conditional.
     let activate_at = if trailing && v.trigger_price == 0 {
-        Some(storage::load_index_price_state(context, market_id)?.timestamp)
+        Some(storage::load_index_price_state(context, market_id)?.mark_ts())
     } else {
         None
     };
@@ -628,8 +630,12 @@ pub fn run_place_algo_order<H: PerpHost>(
         .map_err(|_| perp_err("placeAlgoOrder: invalid calldata"))?;
     let market = storage::load_market_ref(context, a.marketId)?
         .ok_or_else(|| perp_err("placeAlgoOrder: unknown market"))?;
-    if !market.active {
-        return Err(perp_err("placeAlgoOrder: market is not active"));
+    // The emergency stop (spec §4) refuses a conditional on a HALTED market only. A REDUCE-ONLY
+    // one admits it as it is: `validate` accepts only reduceOnly or closePosition conditionals,
+    // and `fire` places every one reduce-only — which is what the ordinary placement gate there
+    // (`refuse_by_trading_status`) lets through.
+    if storage::effective_trading_status(context, &market)?.is_halted() {
+        return Err(perp_err("placeAlgoOrder: market halted"));
     }
     let v = validate(
         a.algoType,
@@ -831,13 +837,13 @@ pub fn run_place_algo_order_signed<H: PerpHost>(
     // transaction. Burning only on success leaves a REJECTED signature replayable for the rest of
     // its recv window, which is reachable whenever the rejection was transient.
     //
-    // TS-3b: the market, its `active` flag and `validate` used to run BEFORE the burn, as refusals
-    // "permanent for this message" that could cost no write. None of them is: each reads the
-    // STORED market — `updateMarket` re-activates a paused one and moves the tick, step,
-    // `maxQuantity` and `maxPrice` `validate` checks against, and `addMarket` lists an unknown
-    // one. A signature refused on a paused market stayed live, and once the market was
-    // re-activated anyone could relay the byte-identical calldata and PLACE the order its owner
-    // had seen refused.
+    // TS-3b: the market, its trading status and `validate` used to run BEFORE the burn, as
+    // refusals "permanent for this message" that could cost no write. None of them is: each reads
+    // the STORED state — `setMarketStatus` / `setGlobalStatus` resume a halted market,
+    // `updateMarket` moves the tick, step, `maxQuantity` and `maxPrice` `validate` checks against,
+    // and `addMarket` lists an unknown one. A signature refused on a halted market stayed live,
+    // and once the market was resumed anyone could relay the byte-identical calldata and PLACE
+    // the order its owner had seen refused.
     storage::mark_signature_seen(context, &algo_id, a.timestamp)?;
     // On the BLOCK clock, like every other signed selector. Best-effort inside: an ordinary error
     // is dropped there; only a `Fatal` (a node / DB fault) propagates.
@@ -847,8 +853,9 @@ pub fn run_place_algo_order_signed<H: PerpHost>(
     // shell rolls the rest back, the burn survives, and a resubmission is `duplicate signature`.
     let market = storage::load_market_ref(context, a.marketId)?
         .ok_or_else(|| perp_err("placeAlgoOrderSigned: unknown market"))?;
-    if !market.active {
-        return Err(perp_err("placeAlgoOrderSigned: market is not active"));
+    // Halted only, as on `placeAlgoOrder` (a reduce-only market admits every conditional).
+    if storage::effective_trading_status(context, &market)?.is_halted() {
+        return Err(perp_err("placeAlgoOrderSigned: market halted"));
     }
     let v = validate(
         a.algoType,
@@ -1300,7 +1307,13 @@ fn fire<H: PerpHost>(
         });
         return Ok(false);
     }
-    debug_assert!(market.active, "trigger sweep ran on an inactive market");
+    // The market's OWN status only. The global half is the caller's: `run_deferred_sweeps` runs
+    // no leg at all on a market whose EFFECTIVE status is halted, and reading the global blob here
+    // would add a host read — a READ failpoint the fault sweeps count — to debug builds alone.
+    debug_assert!(
+        !crate::types::TradingStatus::from_stored(market.status).is_halted(),
+        "trigger sweep ran on a halted market"
+    );
 
     // From here it is an ORDINARY order. The ordinary path owns everything that follows: the
     // fill-time band, fees, and — for the `_MARKET` pair — EXPIRING whatever the band would not

@@ -81,7 +81,8 @@ pub fn run_add_market<H: PerpHost>(
         max_quantity: args.maxQuantity,
         max_price: args.maxPrice,
         price_update_interval: args.priceUpdateInterval,
-        active: true,
+        // A new market starts NORMAL (spec D6 / Q3), as an `active` one did.
+        status: crate::types::TRADING_STATUS_NORMAL,
         funding_interval: args.fundingInterval,
         interest_rate: args.interestRate,
         liquidation_fee_rate_bps: args.liquidationFeeRateBps,
@@ -146,7 +147,9 @@ pub fn run_add_market<H: PerpHost>(
 pub(crate) const UPDATE_MARKET_POSITION_LIMIT_REJECT: &str =
     "updateMarket: maxPrice too high for an open position (its value there exceeds i64::MAX)";
 
-/// `updateMarket(uint64 marketId, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, bool active, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps, uint32 priceBandBps)`
+/// `updateMarket(uint64 marketId, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps, uint32 priceBandBps)`
+///
+/// Leaves the market's trading status alone: that is `setMarketStatus`'s alone to write.
 pub fn run_update_market<H: PerpHost>(
     input_bytes: &[u8],
     caller: Address,
@@ -239,7 +242,6 @@ pub fn run_update_market<H: PerpHost>(
     market.max_quantity = args.maxQuantity;
     market.max_price = args.maxPrice;
     market.price_update_interval = args.priceUpdateInterval;
-    market.active = args.active;
     market.funding_interval = args.fundingInterval;
     market.interest_rate = args.interestRate;
     market.liquidation_fee_rate_bps = args.liquidationFeeRateBps;
@@ -250,12 +252,7 @@ pub fn run_update_market<H: PerpHost>(
     storage::save_market(context, &market)?;
     // After the Market, so `save_funding_state`'s index mirror reads the market just written (the
     // index does not move here, so the mirror is not rewritten).
-    if let Some(funding) = &clock.funding {
-        storage::save_funding_state(context, args.marketId, funding)?;
-    }
-    if clock.clear_accumulator {
-        storage::clear_premium_accumulator(context, args.marketId)?;
-    }
+    clock.apply(context, args.marketId)?;
 
     context.log(Log {
         address: PERP_DEX_ADDRESS,
@@ -267,7 +264,6 @@ pub fn run_update_market<H: PerpHost>(
             maxQuantity: args.maxQuantity,
             maxPrice: args.maxPrice,
             priceUpdateInterval: args.priceUpdateInterval,
-            active: args.active,
             fundingInterval: args.fundingInterval,
             interestRate: args.interestRate,
             liquidationFeeRateBps: args.liquidationFeeRateBps,
@@ -452,7 +448,9 @@ pub fn run_get_mark_price<H: PerpHost>(
     Ok(Bytes::from(getMarkPriceCall::abi_encode_returns(&price)))
 }
 
-/// `getMarket(uint64 marketId) returns (uint32 baseDecimals, uint32 priceDecimals, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, bool active)`
+/// `getMarket(uint64 marketId) returns (uint32 baseDecimals, uint32 priceDecimals, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, uint8 status, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps)`
+///
+/// `status` is the market's OWN trading status, not the effective one (`getTradingStatus`).
 pub fn run_get_market<H: PerpHost>(
     input_bytes: &[u8],
     context: &mut H,
@@ -473,7 +471,7 @@ pub fn run_get_market<H: PerpHost>(
             maxQuantity: market.max_quantity,
             maxPrice: market.max_price,
             priceUpdateInterval: market.price_update_interval,
-            active: market.active,
+            status: market.status,
             fundingInterval: market.funding_interval,
             interestRate: market.interest_rate,
             liquidationFeeRateBps: market.liquidation_fee_rate_bps,
@@ -610,13 +608,35 @@ fn validate_funding_config(
     Ok(())
 }
 
-/// What a `fundingInterval` change writes to the market's funding clock; the default is nothing.
+/// What a change to the market's funding clock writes — a `fundingInterval` change
+/// ([`funding_clock_change`]), or the forfeit of a HALTED market's first oracle push
+/// ([`forfeit_funding_clock`]); the default is nothing.
 #[derive(Default)]
-struct FundingClockChange {
+pub(super) struct FundingClockChange {
     /// The `FundingState` to store, when it moves.
-    funding: Option<FundingState>,
+    pub(super) funding: Option<FundingState>,
     /// Delete the premium accumulator (one is stored).
-    clear_accumulator: bool,
+    pub(super) clear_accumulator: bool,
+}
+
+impl FundingClockChange {
+    /// Persists the change: the `FundingState` through `storage::save_funding_state` (which keeps
+    /// the `Market`'s index mirror — the index never moves here, so the mirror is not rewritten),
+    /// then the accumulator's deletion. Writes nothing for the default. Infallible but for the
+    /// storage layer: every decision was made by the constructor, before the caller's first write.
+    pub(super) fn apply<H: PerpHost>(
+        &self,
+        context: &mut H,
+        market_id: u64,
+    ) -> Result<(), PerpError> {
+        if let Some(funding) = &self.funding {
+            storage::save_funding_state(context, market_id, funding)?;
+        }
+        if self.clear_accumulator {
+            storage::clear_premium_accumulator(context, market_id)?;
+        }
+        Ok(())
+    }
 }
 
 /// The funding clock after `updateMarket` moves `fundingInterval` from `old` to `new` (`old !=
@@ -657,23 +677,57 @@ fn funding_clock_change<H: PerpHost>(
 ) -> Result<FundingClockChange, PerpError> {
     let funding = storage::load_funding_state(context, market_id)?;
     let acc = storage::load_premium_accumulator(context, market_id)?;
-    let mut next = funding.clone();
-    let mut clear_accumulator = false;
     if old == 0 || new == 0 {
-        // D4 / D5: the clock starts over.
-        next.next_funding_ts = 0;
-        if new != 0 {
-            next.last_funding_rate = 0;
-        }
-        clear_accumulator = acc != PremiumIndexAccumulator::default();
-    } else if acc.epoch_start_ts != 0 {
+        // D4 / D5: the clock starts over (D5, switched ON, also zeroes the settled rate).
+        return Ok(restart_funding_clock(&funding, &acc, new != 0));
+    }
+    let mut next = funding.clone();
+    if acc.epoch_start_ts != 0 {
         // D3.
         next.next_funding_ts = acc
             .epoch_start_ts
             .checked_add(new)
             .ok_or_else(|| perp_overflow("updateMarket: next funding timestamp"))?;
     }
-    Ok(FundingClockChange { funding: (next != funding).then_some(next), clear_accumulator })
+    Ok(FundingClockChange { funding: (next != funding).then_some(next), clear_accumulator: false })
+}
+
+/// Rule D4 on its own: FORFEIT the running funding epoch exactly as switching funding OFF does
+/// ([`funding_clock_change`] with `new == 0`) — `nextFundingTime := 0` and the accumulator deleted,
+/// no `FundingRateComputed` and no index step; the settled rate and the cumulative funding index
+/// KEPT. Pure, on the market's `FundingState` and accumulator as the caller loaded them; writes
+/// only what moves (nothing on a clock already clear).
+///
+/// The emergency stop's funding freeze (spec §5.2): the first oracle push a HALTED market receives
+/// runs this (`index_price::apply_halted_index_price_update`), so the halted stretch accrues no
+/// funding and the epoch it interrupted is not charged; the first push after the market resumes
+/// finds no epoch running and starts a fresh one, as on a new market. A global and a per-market
+/// halt take this same path, one write per market at its next push — the switch itself touches no
+/// market.
+pub(super) fn forfeit_funding_clock(
+    funding: &FundingState,
+    acc: &PremiumIndexAccumulator,
+) -> FundingClockChange {
+    restart_funding_clock(funding, acc, false)
+}
+
+/// D4 / D5's shared core: the clock starts over — `nextFundingTime := 0` and the accumulator
+/// deleted (when one is stored); `zero_rate` (D5) also zeroes the settled rate, which D4 keeps. The
+/// cumulative funding index is never touched. Pure.
+fn restart_funding_clock(
+    funding: &FundingState,
+    acc: &PremiumIndexAccumulator,
+    zero_rate: bool,
+) -> FundingClockChange {
+    let mut next = funding.clone();
+    next.next_funding_ts = 0;
+    if zero_rate {
+        next.last_funding_rate = 0;
+    }
+    FundingClockChange {
+        funding: (next != *funding).then_some(next),
+        clear_accumulator: *acc != PremiumIndexAccumulator::default(),
+    }
 }
 
 /// `liquidationFeeRateBps <= MAX_LIQUIDATION_FEE_RATE_BPS` for `addMarket` / `updateMarket`

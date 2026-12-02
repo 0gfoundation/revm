@@ -41,7 +41,8 @@ use crate::interface::IPerpDex::{
     createSubAccountCall, depositCall, depositInsuranceFundCall, drainDeferredWorkCall,
     getAccountCall, getAccountMarginCall, getAdminCall, getAlgoOrderCall, getApiKeyCall,
     getApiKeysCall, getAveragePremiumIndexCall, getBookLevelCall, getBookPricesCall,
-    getFundingStateCall, getIndexModeCall, getIndexPriceCall, getInsuranceFundCall,
+    getFundingStateCall, getGuardianAddressCall, getIndexModeCall, getIndexPriceCall,
+    getInsuranceFundCall, getTradingStatusCall,
     getMarginTiersCall, getMarkPriceCall, getMarketCall, getMarketFeeTotalCall,
     getMarketManagerAddressCall, getMasterCall, getOpenAlgoOrdersCall, getOpenOrdersCall,
     getOracleAddressCall, getOrderCall, getPositionCall, getPositionRiskCall,
@@ -51,7 +52,8 @@ use crate::interface::IPerpDex::{
     placeOrderCall, placeOrderSignedCall, registerApiKeyCall, removePositionMarginCall,
     revokeApiKeyCall, setBasisModeCall, setLeverageCall, setLeverageSignedCall, setMarginTypeCall,
     setMarginTypeSignedCall,
-    setMarginTiersCall, setMarketManagerAddressCall, setOracleAddressCall,
+    setGlobalStatusCall, setGuardianAddressCall, setMarginTiersCall, setMarketManagerAddressCall,
+    setMarketStatusCall, setOracleAddressCall, setWithdrawalsPausedCall,
     setUserFeeRatesCall, transferAdminCall, transferFromPerpCall, transferFromPerpSignedCall,
     transferToPerpCall, transferToPerpSignedCall, updateIndexPriceCall,
     updateIndexPriceFromBookCall, updateMarketCall, withdrawCall, withdrawInsuranceFundCall,
@@ -106,7 +108,7 @@ fn setup_market(ctx: &mut TestCtx) {
             max_quantity: 1_000_000,
             max_price: 1_000_000,
             price_update_interval: 15,
-            active: true,
+            status: 0,
             funding_interval: 0,
             interest_rate: 0,
             liquidation_fee_rate_bps: 0,
@@ -1050,6 +1052,11 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         ("setMaxMakerRebate", setMaxMakerRebateCall::SELECTOR, Deny),
         ("setMarketManagerAddress", setMarketManagerAddressCall::SELECTOR, Deny),
         ("setOracleAddress", setOracleAddressCall::SELECTOR, Deny),
+        ("setGuardianAddress", setGuardianAddressCall::SELECTOR, Deny),
+        // Emergency stop: role-gated switches, never through the wrapper.
+        ("setMarketStatus", setMarketStatusCall::SELECTOR, Deny),
+        ("setGlobalStatus", setGlobalStatusCall::SELECTOR, Deny),
+        ("setWithdrawalsPaused", setWithdrawalsPausedCall::SELECTOR, Deny),
         ("addMarket", addMarketCall::SELECTOR, Deny),
         ("updateMarket", updateMarketCall::SELECTOR, Deny),
         ("setMarginTiers", setMarginTiersCall::SELECTOR, Deny),
@@ -1071,6 +1078,8 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         ("getMaster", getMasterCall::SELECTOR, Deny),
         ("getMarketManagerAddress", getMarketManagerAddressCall::SELECTOR, Deny),
         ("getOracleAddress", getOracleAddressCall::SELECTOR, Deny),
+        ("getGuardianAddress", getGuardianAddressCall::SELECTOR, Deny),
+        ("getTradingStatus", getTradingStatusCall::SELECTOR, Deny),
         ("getMarkPrice", getMarkPriceCall::SELECTOR, Deny),
         ("getMarket", getMarketCall::SELECTOR, Deny),
         ("getMarginTiers", getMarginTiersCall::SELECTOR, Deny),
@@ -1110,7 +1119,9 @@ fn the_as_sub_account_whitelist_matches_the_spec_for_every_selector_in_the_table
         "the shell's selector table and the spec classification differ — classify the new \
          selector here (default DENY) before it ships"
     );
-    assert_eq!(table.len(), 74);
+    // 74 + the emergency stop's six (setGuardianAddress, getGuardianAddress, setMarketStatus,
+    // setGlobalStatus, setWithdrawalsPaused, getTradingStatus), all DENY.
+    assert_eq!(table.len(), 80);
     assert_eq!(table.iter().filter(|r| matches!(r.2, Wrap::Allow { .. })).count(), 15);
     // `internalTransfer` is not key-signable (spec §5): no signed twin exists.
     assert!(!names.iter().any(|n| n.starts_with("internalTransfer") && n.ends_with("Signed")));

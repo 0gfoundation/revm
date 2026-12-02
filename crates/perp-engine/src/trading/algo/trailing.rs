@@ -31,7 +31,9 @@
 //! # The structure, per (market, side)
 //!
 //! ```text
-//! seq      = IndexPriceState.timestamp of the stored mark (0 before the first oracle tick)
+//! seq      = the window the stored mark was computed at, `IndexPriceState::mark_ts` (0 before
+//!            the first oracle tick; the index's `timestamp` except while a halted market's
+//!            pushes advance the index alone)
 //! STACK    trls(page) — entries e[i] = (seq_i, peak_i), i in [base, len), 64 per page
 //!            I1  seq strictly increases with i; peak strictly WORSENS with i
 //!                (SELL: strictly decreases, BUY: strictly increases)
@@ -83,9 +85,11 @@
 //!    position-free crossings cannot eat the stop-loss and liquidation budget.
 //! 6. liquidations.
 //!
-//! On a DEACTIVATED market legs 3–5 are skipped (a fired order would be refused, and so spent):
-//! nothing fires or activates until the first tick after reactivation, which re-derives both from
-//! its own mark. Leg 1 still runs, so an activated stop trails the published mark through a pause.
+//! On a market whose EFFECTIVE trading status is HALTED (the emergency stop) NO leg runs: its
+//! oracle push records the index only and keeps the mark frozen, and `run_deferred_sweeps` returns
+//! before leg 1 (a fired order would be refused, and so spent). Nothing fires, activates or trails
+//! until the first tick after the market resumes, which re-derives all of it from its own mark. A
+//! reduce-only market runs every leg as normal.
 //!
 //! # Per-tick work bound (excluding `fire()` itself)
 //!

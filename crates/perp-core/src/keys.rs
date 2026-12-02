@@ -68,6 +68,8 @@ const PFX_API_KEY: [u8; 4] = *b"apik"; // per-user per-slot ed25519 key
 const PFX_API_KEY_IDS: [u8; 4] = *b"akid"; // per-user list of registered key_ids
 const PFX_ORACLE: [u8; 4] = *b"orcl"; // authorized oracle address (updateIndexPrice role)
 const PFX_MARKET_MANAGER: [u8; 4] = *b"mkgr"; // authorized market manager address (addMarket/updateMarket role)
+const PFX_GUARDIAN: [u8; 4] = *b"gard"; // authorized guardian address (the emergency-stop switches)
+const PFX_GLOBAL_STATUS: [u8; 4] = *b"gsts"; // global trading status + withdrawal pause (GlobalTradingState)
 const PFX_INDEX_PRICE: [u8; 4] = *b"idxp"; // per-market IndexPriceState
 const PFX_INDEX_HISTORY: [u8; 4] = *b"idxh"; // per-market IndexPriceHistory
 const PFX_INDEX_MODE: [u8; 4] = *b"idxm"; // per-market IndexModeState (book-EWMA accumulator + handover ramp)
@@ -470,7 +472,30 @@ pub fn market_manager_key() -> B256 {
     MARKET_MANAGER_KEY
 }
 
-/// Per-market IndexPriceState (index_price + timestamp).
+// ── Emergency stop (guardian role + global trading state) ──────────────────────
+
+/// Authorized guardian address (Address; zero = not set). The guardian may flip the emergency
+/// switches (`setMarketStatus`, `setGlobalStatus`, `setWithdrawalsPaused`) and nothing else.
+pub const GUARDIAN_KEY: B256 = packed_const(PFX_GUARDIAN);
+
+/// See [`GUARDIAN_KEY`].
+#[inline]
+pub fn guardian_key() -> B256 {
+    GUARDIAN_KEY
+}
+
+/// The global trading state (`types::GlobalTradingState`: global status + withdrawal pause). An
+/// absent key is the default — normal, withdrawals open.
+pub const GLOBAL_STATUS_KEY: B256 = packed_const(PFX_GLOBAL_STATUS);
+
+/// See [`GLOBAL_STATUS_KEY`].
+#[inline]
+pub fn global_status_key() -> B256 {
+    GLOBAL_STATUS_KEY
+}
+
+/// Per-market IndexPriceState (index_price + timestamp, plus `mark_lag` — how far the frozen
+/// mark's window trails `timestamp` — serialized only when non-zero, i.e. after a halted push).
 #[inline]
 pub fn index_price_state_key(market_id: u64) -> B256 {
     pack_market(PFX_INDEX_PRICE, market_id)
@@ -626,6 +651,8 @@ mod const_key_tests {
             PFX_API_KEY_IDS,
             PFX_ORACLE,
             PFX_MARKET_MANAGER,
+            PFX_GUARDIAN,
+            PFX_GLOBAL_STATUS,
             PFX_INDEX_PRICE,
             PFX_INDEX_HISTORY,
             PFX_INDEX_MODE,
@@ -719,6 +746,12 @@ mod const_key_tests {
         let mut wrebate = [0u8; 32];
         wrebate[..4].copy_from_slice(b"mrbt");
         assert_eq!(max_maker_rebate_key(), B256::new(wrebate));
+        let mut wgard = [0u8; 32];
+        wgard[..4].copy_from_slice(b"gard");
+        assert_eq!(guardian_key(), B256::new(wgard));
+        let mut wgsts = [0u8; 32];
+        wgsts[..4].copy_from_slice(b"gsts");
+        assert_eq!(global_status_key(), B256::new(wgsts));
 
         // seen log: meta = "snlm" ++ 28 zero; page = "snlp" ++ page(8 BE) ++ 20 zero
         let mut wsnlm = [0u8; 32];

@@ -1173,7 +1173,7 @@ fn t13_the_accept_boundary_is_the_get_position_risk_cap_on_random_states() {
                 max_quantity: 1_000_000,
                 max_price: u64::MAX / 4,
                 price_update_interval: 15,
-                active: true,
+                status: 0,
                 funding_interval: 0,
                 interest_rate: 0,
                 liquidation_fee_rate_bps: 0,

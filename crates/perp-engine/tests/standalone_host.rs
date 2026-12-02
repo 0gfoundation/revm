@@ -27,7 +27,7 @@ fn market() -> Market {
         max_quantity: 100_000_000,
         max_price: 1_000_000_000,
         price_update_interval: 15,
-        active: true,
+        status: 0,
         funding_interval: 0,
         interest_rate: 0,
         liquidation_fee_rate_bps: 0,
@@ -97,7 +97,7 @@ fn place_match_cancel_and_block_commitment() {
 
     // Next block: cold read through the committed store still sees the market.
     let m = storage::load_market(&mut host, MARKET_ID).unwrap().expect("market survives");
-    assert!(m.active);
+    assert_eq!(m.status, perp_engine::types::TRADING_STATUS_NORMAL);
 
     // Determinism: an identical run produces the identical commitment.
     let mut h2 = InMemoryHost::new(1_700_000_000);

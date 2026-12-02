@@ -36,7 +36,7 @@ fn market(ctx: &mut TestCtx, base_decimals: u32, max_quantity: u64, mark: u64) {
             max_quantity,
             max_price: S4_PRICE,
             price_update_interval: 15,
-            active: true,
+            status: 0,
             funding_interval: 0,
             interest_rate: 0,
             liquidation_fee_rate_bps: 0,

@@ -1,4 +1,5 @@
-//! Admin roles: the admin's ownership, the market-manager role and the oracle address.
+//! Admin roles: the admin's ownership, the market-manager role, the oracle address and the
+//! guardian address.
 
 use super::*;
 
@@ -148,5 +149,46 @@ pub fn run_get_oracle_address<H: PerpHost>(
     let oracle = storage::load_oracle(context)?;
     Ok(Bytes::from(getOracleAddressCall::abi_encode_returns(
         &oracle,
+    )))
+}
+
+// ── Guardian address ──────────────────────────────────────────────────────────
+
+/// `setGuardianAddress(address guardian)` — admin only. Zero revokes. Mirrors
+/// [`run_set_oracle_address`]: always written, always logged.
+pub fn run_set_guardian_address<H: PerpHost>(
+    input_bytes: &[u8],
+    caller: Address,
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    let args = setGuardianAddressCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("setGuardianAddress: invalid calldata"))?;
+
+    require_admin(caller, context)?;
+
+    let previous = storage::load_guardian(context)?;
+    storage::save_guardian(context, args.guardian)?;
+
+    context.log(Log {
+        address: PERP_DEX_ADDRESS,
+        data: IPerpDex::GuardianUpdated {
+            previousGuardian: previous,
+            newGuardian: args.guardian,
+        }
+        .to_log_data(),
+    });
+    Ok(Bytes::new())
+}
+
+/// `getGuardianAddress() returns (address guardian)`
+pub fn run_get_guardian_address<H: PerpHost>(
+    input_bytes: &[u8],
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    getGuardianAddressCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("getGuardianAddress: invalid calldata"))?;
+    let guardian = storage::load_guardian(context)?;
+    Ok(Bytes::from(getGuardianAddressCall::abi_encode_returns(
+        &guardian,
     )))
 }

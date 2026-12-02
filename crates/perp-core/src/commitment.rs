@@ -621,7 +621,48 @@ use primitives::{B256, U256};
 // which now write the replay guard's keys. No reason text, gas or ABI change. No golden and no
 // fixture sends such a refusal — VERIFIED: both pins (0xc2120e52…b4c9, 0xa2f30bae…88eb),
 // BusinessSnapshot, CrossSnapshot and the 9-fixture export are unchanged. No re-pin.
-pub const BLOCK_COMMITMENT_VERSION: u8 = 40;
+// ── 41 ───────────────────────────────────────────────────────────────────────────────────
+// Emergency stop (`docs/perpdex-emergency-stop-spec.md`, owner decisions 2026-12-02).
+//   * LAYOUT: `Market` "active" (`bool`) is replaced, at the same position, by "status" (`u8`: 0
+//     normal, 1 reduce-only, 2 halted; `types::TradingStatus`), so EVERY stored market blob changes
+//     (msgpack `true` 0xc3 → fixint 0x00). Two NEW global keys: "gsts" (`types::GlobalTradingState`
+//     — the global status and the withdrawal pause; absent = normal / open, and a return to that
+//     default is written as a delete) and "gard" (the guardian address, like "orcl").
+//   * EXECUTION, the switches: `updateMarket` no longer takes `active` and no longer writes the
+//     status; `setMarketStatus` writes it, `setGlobalStatus` / `setWithdrawalsPaused` write "gsts"
+//     (each of the three writes nothing when it sets the value already stored), and
+//     `setGuardianAddress` writes "gard" (always, like `setOracleAddress`). Every rule reads the
+//     EFFECTIVE status, the stricter of the market's own and the global one.
+//   * EXECUTION, the gates (refusals before any write; the signed forms after their burn):
+//     reduce-only refuses a new order without the reduce-only flag (batch reason 36); halted
+//     refuses every new order (reason 17, was "not active"), new conditionals,
+//     `removePositionMargin`, `setLeverage(+Signed)`, `setMarginType(+Signed)` and `liquidate`;
+//     the withdrawal pause refuses `withdraw`.
+//   * EXECUTION, the halted market is FROZEN: an accepted `updateIndexPrice` writes the index side
+//     only ("idxp", "idxm", and the window basis's "idxh") — no mark, no premium sample, no sweep —
+//     and its first push forfeits the running funding epoch (SIDE-1 rule D4: "fund" next 0, "pacc"
+//     deleted); an accepted `updateIndexPriceFromBook` is the same push with the STORED index
+//     (review fix A: it wrote nothing, so a halt seen only through it never forfeited the epoch) —
+//     "idxp" (and "idxh"), the forfeit, NOT "idxm"; with no index yet it writes nothing;
+//     `drainDeferredWork` writes nothing; a cross liquidation episode skips its legs there.
+//   * LAYOUT (review fix B): "idxp" (`types::IndexPriceState`) gains a LAST field, `mark_lag` — how
+//     far the stored mark's window trails the index's `timestamp` — serialized only when non-zero
+//     (the `PerpPosition::liq_quarantined` rule). Only a halted push writes one; every other push
+//     writes 0, byte-identical to the 2-element layout, and an "idxh" checkpoint never carries it.
+//     EXECUTION: the mark's age is `mark_ts() = timestamp − mark_lag`, read by the cross episode's
+//     stale-mark test (Q10 — a resumed market's frozen mark is no longer judged fresh by the index
+//     its halted pushes advanced), the drain's trailing seq and a trailing stop's immediate
+//     activation; `getIndexPrice` keeps the index's `timestamp`.
+//   Neither fix moves a value either golden or the fixtures write (none halts a market) —
+//   VERIFIED: both 41 pins (0x8092bd80…f9fa, 0x5c46e841…8693), BusinessSnapshot, CrossSnapshot
+//   and the fixture exports are unchanged. No re-pin.
+// A market that is not halted, under no switch, behaves exactly as an active one did: the write
+// set of every call on it is unchanged. VERIFIED: with `status` serialized as the old bool and
+// this byte at 40, both goldens reproduced their 40 pins (0xc2120e52…b4c9, 0xa2f30bae…88eb)
+// exactly. Only the market blobs' status byte and this byte move them: isolated pin re-pinned
+// 0xc2120e52…b4c9 → 0x8092bd80…f9fa, CROSS pin 0xa2f30bae…88eb → 0x5c46e841…8693.
+// BusinessSnapshot and CrossSnapshot UNCHANGED. CHAIN change: a coordinated wipe on deploy.
+pub const BLOCK_COMMITMENT_VERSION: u8 = 41;
 
 /// Computes the per-BLOCK off-trie commitment over the block's NET delta (catalog #16d).
 ///

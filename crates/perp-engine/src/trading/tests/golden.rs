@@ -512,6 +512,15 @@ const NEW_ADMIN: Address = address!("6666666666666666666666666666666666666666");
 /// message). `BusinessSnapshot` UNCHANGED; the cross golden does not move (no signed call).
 /// Prior value 0x82701ef4f641dbe74a0636b49750311bc079985e3bf281b4733ff99c5f8e54e9 (40, T1).
 ///
+/// RE-PIN for the emergency stop + `BLOCK_COMMITMENT_VERSION` 40→41
+/// (`docs/perpdex-emergency-stop-spec.md`): `Market`'s `active: bool` is replaced, at the same
+/// position, by `status: u8`, so every market blob the scenario writes carries a fixint 0 (normal)
+/// where it carried `true` (0xc3). The scenario never flips a switch, so it writes neither new
+/// global key ("gsts", "gard"), and every market stays normal, so no gate or freeze rule fires.
+/// VERIFIED: with `status` serialized as the old bool (`status == 0`) and the version byte at 40,
+/// the scenario reproduced the previous pin exactly. `BusinessSnapshot` UNCHANGED. Prior value
+/// 0xc2120e52a7176e3376944b492d561fa43b557dc405acbba3344df1d5e856b4c9 (40, TS-1).
+///
 /// Prior values 0x7deaa0263925b95e203cf08b43fbf93b34f7af725d19933d6e72510cd6c86637 (39, P1
 /// margin type), 0xafd826451ed6c8e356b03def92beb67c4e2431333141b39bfc21aeef4f057b48 (39, P0
 /// maintenance-rate column), 0x37a18141947ba3bb4fe923fe0e05a07d4dc0a8d1987096250991ed7d0f3f79de (38,
@@ -531,7 +540,7 @@ const NEW_ADMIN: Address = address!("6666666666666666666666666666666666666666");
 /// 0xe533ca6b378b7819b0f45def0fe712a6c8449805cb09888d0466cfd8b33e0e20,
 /// 0xd1c1019a950f855852ea7ee35373c88a48cba0679de161c5e5f0ae5787c1c765.
 pub(crate) const GOLDEN_COMMITMENT: B256 =
-    b256!("0xc2120e52a7176e3376944b492d561fa43b557dc405acbba3344df1d5e856b4c9");
+    b256!("0x8092bd80d755a12136a3737629ffbf2411f98ef8051b6f857942402a3f57f9fa");
 
 /// Business end-state read back through view calls after the scenario.
 /// Pins semantics independently of the commitment hash construction.
@@ -1082,7 +1091,6 @@ fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
             maxQuantity: QTY * 2_000,
             maxPrice: PRICE * 10,
             priceUpdateInterval: 15,
-            active: true,
             fundingInterval: 3_600,
             interestRate: 100,
             liquidationFeeRateBps: 50,

@@ -101,7 +101,7 @@ fn setup_market(ctx: &mut TestCtx) {
             max_quantity: 1_000_000,
             max_price: 1_000_000,
             price_update_interval: 15,
-            active: true,
+            status: 0,
             funding_interval: 0,
             interest_rate: 0,
             liquidation_fee_rate_bps: 0,
@@ -3257,6 +3257,7 @@ fn mid_window_closes_interval_with_current_index_price() {
         &IndexPriceState {
             index_price: ENTRY_PRICE,
             timestamp: 0,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -3341,6 +3342,7 @@ fn mid_window_uses_index_checkpoints_across_full_basis_window() {
         &IndexPriceState {
             index_price: ENTRY_PRICE,
             timestamp: 0,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -3398,6 +3400,7 @@ fn mid_window_uses_ring_order_after_wrap() {
         IndexPriceState {
             index_price: ENTRY_PRICE,
             timestamp: 0,
+            ..Default::default()
         },
         10,
     );
@@ -3777,7 +3780,6 @@ fn update_market_preserves_the_tier_table() {
             maxQuantity: 1_000_000,
             maxPrice: 1_000_000,
             priceUpdateInterval: 30,
-            active: false,
             fundingInterval: 0,
             interestRate: 0,
             liquidationFeeRateBps: 7,
@@ -3909,7 +3911,6 @@ fn update_market_input() -> Vec<u8> {
         maxQuantity: 1_000_000,
         maxPrice: 1_000_000,
         priceUpdateInterval: 15,
-        active: true,
         fundingInterval: 0,
         interestRate: 0,
         liquidationFeeRateBps: 0,
@@ -6006,7 +6007,6 @@ fn update_market_cannot_zero_the_mark_price() {
             maxQuantity: 1_000_000,
             maxPrice: 1_000_000,
             priceUpdateInterval: 15,
-            active: true,
             fundingInterval: 0,
             interestRate: 0,
             liquidationFeeRateBps: 0,

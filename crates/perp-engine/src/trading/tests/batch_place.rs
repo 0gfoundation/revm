@@ -19,8 +19,10 @@ use ed25519_dalek::{Signer, SigningKey};
 const ZERO_ID: [u8; 32] = [0u8; 32];
 /// A market id that was never registered.
 const NO_MARKET: u64 = 999;
-/// Registered but `active: false`.
-const INACTIVE_MARKET: u64 = 2;
+/// Registered but HALTED (its own trading status).
+const HALTED_MARKET: u64 = 2;
+/// Registered but REDUCE-ONLY (its own trading status).
+const REDUCE_ONLY_MARKET: u64 = 3;
 
 // ── helpers ────────────────────────────────────────────────────────────
 
@@ -91,11 +93,18 @@ fn direct_id(user: Address, base_nonce: u64, ids_consumed_before: u64) -> [u8; 3
     derive_order_id(user, base_nonce + ids_consumed_before)
 }
 
-fn register_inactive_market(ctx: &mut TestCtx) {
-    let mut m = storage::load_market(ctx, MARKET_ID).unwrap().unwrap();
-    m.market_id = INACTIVE_MARKET;
-    m.active = false;
-    storage::save_market(ctx, &m).unwrap();
+/// Copies of the default market under [`HALTED_MARKET`] and [`REDUCE_ONLY_MARKET`], each with that
+/// trading status of its own.
+fn register_status_markets(ctx: &mut TestCtx) {
+    for (id, status) in [
+        (HALTED_MARKET, crate::types::TRADING_STATUS_HALTED),
+        (REDUCE_ONLY_MARKET, crate::types::TRADING_STATUS_REDUCE_ONLY),
+    ] {
+        let mut m = storage::load_market(ctx, MARKET_ID).unwrap().unwrap();
+        m.market_id = id;
+        m.status = status;
+        storage::save_market(ctx, &m).unwrap();
+    }
 }
 
 fn order_placed_ids(ctx: &mut TestCtx) -> Vec<[u8; 32]> {
@@ -351,20 +360,25 @@ fn all_rejected_batch_writes_nothing_at_all() {
 fn every_place_reject_maps_to_its_code_and_is_write_clean() {
     let mut ctx = make_ctx();
     setup(&mut ctx);
-    register_inactive_market(&mut ctx);
+    register_status_markets(&mut ctx);
     // A resting ask at PRICE gives the PostOnly-cross and FOK-unfillable cases something real.
     place(&mut ctx, BOB, 1, PRICE, QTY, 0, 0);
     let _ = JournalTr::take_logs(ctx.journal_mut());
     let writes_before = JournalTr::perp_write_count(ctx.journal_mut());
 
-    let cases: [(PlaceItem, PerpBatchReason); 14] = [
+    let cases: [(PlaceItem, PerpBatchReason); 15] = [
         (
             item_in(NO_MARKET, 0, PRICE, QTY, 0, 0),
             PerpBatchReason::PlaceUnknownMarket,
         ),
         (
-            item_in(INACTIVE_MARKET, 0, PRICE, QTY, 0, 0),
-            PerpBatchReason::MarketNotActive,
+            item_in(HALTED_MARKET, 0, PRICE, QTY, 0, 0),
+            PerpBatchReason::MarketHalted,
+        ),
+        (
+            // No reduce-only flag on a reduce-only market.
+            item_in(REDUCE_ONLY_MARKET, 0, PRICE, QTY, 0, 0),
+            PerpBatchReason::MarketReduceOnly,
         ),
         (
             item_in(MARKET_ID, 7, PRICE, QTY, 0, 0),

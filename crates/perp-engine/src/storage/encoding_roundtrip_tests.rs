@@ -138,7 +138,7 @@ fn market_all_fields_incl_defaulted() {
             max_quantity: u64::MAX,
             max_price: u64::MAX,
             price_update_interval: 15,
-            active: true,
+            status: 0,
             funding_interval: 3600,
             interest_rate: i64::MIN,
             liquidation_fee_rate_bps: u32::MAX,

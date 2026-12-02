@@ -36,7 +36,6 @@ fn update_market(ctx: &mut TestCtx, max_price: u64) -> Result<Bytes, PerpError> 
             maxQuantity: 1_000_000,
             maxPrice: max_price,
             priceUpdateInterval: 15,
-            active: true,
             fundingInterval: 0,
             interestRate: 0,
             liquidationFeeRateBps: 0,

@@ -41,7 +41,6 @@ fn update_input(funding_interval: u64, interest_rate: i64, fee_bps: u32) -> Vec<
         maxQuantity: 1_000_000,
         maxPrice: 1_000_000,
         priceUpdateInterval: 15,
-        active: true,
         fundingInterval: funding_interval,
         interestRate: interest_rate,
         liquidationFeeRateBps: fee_bps,

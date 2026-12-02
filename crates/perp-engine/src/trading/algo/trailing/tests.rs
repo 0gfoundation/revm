@@ -59,7 +59,7 @@ fn base_market(mark: u64) -> Market {
         max_quantity: 1_000_000,
         max_price: 10_000_000_000,
         price_update_interval: 15,
-        active: true,
+        status: 0,
         funding_interval: 0,
         interest_rate: 0,
         liquidation_fee_rate_bps: 0,
@@ -81,8 +81,8 @@ fn new_host(mark: u64) -> InMemoryHost {
     let mut h = InMemoryHost::new(1);
     storage::save_admin(&mut h, ADMIN).unwrap();
     storage::save_market(&mut h, &base_market(mark)).unwrap();
-    storage::save_index_price_state(&mut h, MKT, &IndexPriceState { index_price: mark, timestamp: 0 })
-        .unwrap();
+    let state = IndexPriceState { index_price: mark, timestamp: 0, ..Default::default() };
+    storage::save_index_price_state(&mut h, MKT, &state).unwrap();
     h
 }
 
@@ -186,8 +186,8 @@ fn open_algo_orders(h: &mut InMemoryHost, u: Address) -> BTreeSet<Id> {
 
 /// Store a mark at `seq` exactly as the oracle path does (index state, then the mark).
 fn set_mark(h: &mut InMemoryHost, seq: u64, mark: u64) {
-    storage::save_index_price_state(h, MKT, &IndexPriceState { index_price: mark, timestamp: seq })
-        .unwrap();
+    let state = IndexPriceState { index_price: mark, timestamp: seq, ..Default::default() };
+    storage::save_index_price_state(h, MKT, &state).unwrap();
     storage::save_mark_price(h, MKT, mark).unwrap();
 }
 

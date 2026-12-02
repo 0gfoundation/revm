@@ -2660,7 +2660,7 @@ mod tests {
             max_quantity: 1_000_000_000,
             max_price: 1_000_000_000,
             price_update_interval: 5,
-            active: true,
+            status: 0,
             funding_interval: 28_800,
             interest_rate: 100,
             liquidation_fee_rate_bps: 50,

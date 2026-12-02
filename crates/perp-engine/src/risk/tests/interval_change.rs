@@ -29,7 +29,6 @@ fn update_input(p: u64, f: u64, interest: i64) -> Vec<u8> {
         maxQuantity: 1_000_000,
         maxPrice: 1_000_000,
         priceUpdateInterval: p,
-        active: true,
         fundingInterval: f,
         interestRate: interest,
         liquidationFeeRateBps: 0,
@@ -960,7 +959,11 @@ impl Twin {
                 self.m.p
             );
             self.reached.price2_checked += 1;
-            self.history.push(crate::types::IndexPriceState { index_price: index, timestamp: e });
+            self.history.push(crate::types::IndexPriceState {
+                index_price: index,
+                timestamp: e,
+                ..Default::default()
+            });
         }
         let want = self.m.push(e, event.markPrice, index);
         assert_eq!(settled(&computed).map(|s| (s.0, s.1, s.2)), want, "{what}: settlement");

@@ -213,7 +213,8 @@ impl IndexPriceHistory {
     }
 
     /// Inserts `state` in timestamp order (replacing the price of a checkpoint at the same
-    /// timestamp); `false`, and nothing done, for a zero price.
+    /// timestamp); `false`, and nothing done, for a zero price. A checkpoint is the index alone:
+    /// `mark_lag` is dropped (zeroed, so it is not serialized).
     fn insert(&mut self, state: IndexPriceState) -> bool {
         if state.index_price == 0 {
             return false;
@@ -225,7 +226,7 @@ impl IndexPriceHistory {
         {
             existing.index_price = state.index_price;
         } else {
-            self.checkpoints.push(state);
+            self.checkpoints.push(IndexPriceState { mark_lag: 0, ..state });
         }
         self.checkpoints
             .sort_unstable_by_key(|state| state.timestamp);
@@ -467,7 +468,44 @@ pub struct PriceBasisEwma {
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 pub struct IndexPriceState {
     pub index_price: u64,
+    /// The (floored) window of the last accepted push — the INDEX's time, what `getIndexPrice`
+    /// returns as `lastTimestamp` and the staleness gate compares against.
     pub timestamp: u64,
+    /// How many seconds the stored MARK's window trails [`Self::timestamp`] — see
+    /// [`Self::mark_ts`]. `0` whenever the push that wrote `timestamp` also (re)computed the mark:
+    /// every push on a normal or reduce-only market, from either selector. Only a push on a HALTED
+    /// market (the emergency stop) records the index without the mark, and sets it to `timestamp −`
+    /// the mark's window, so the mark keeps its own age through the halt (owner rule Q10's
+    /// stale-mark test reads it).
+    ///
+    /// # Serialized LAST, and only when non-zero
+    ///
+    /// `skip_serializing_if` drops the element at `0` and rmp-serde writes the positional array
+    /// header from the NON-skipped field count: a state written by a normal push encodes
+    /// byte-identically to the 2-element layout before the field existed (fixarray header `0x92`),
+    /// and a 2-element blob decodes to `0`. A halted push's state appends a third element under
+    /// `0x93`. Only sound for the LAST field (see `PerpPosition::liq_quarantined`, the same rule).
+    /// [`IndexPriceHistory`] checkpoints never carry it (`insert` zeroes it): they are index
+    /// history, and stay byte-identical whatever the mark did.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub mark_lag: u64,
+}
+
+impl IndexPriceState {
+    /// The window the stored MARK was computed at: `timestamp − mark_lag`. Equal to `timestamp`
+    /// except after a push on a halted market, which advances the index's time while the mark
+    /// stays frozen (`0` while no push has computed a mark yet). The mark's age is
+    /// `block time − mark_ts()`.
+    #[inline]
+    pub fn mark_ts(&self) -> u64 {
+        self.timestamp.saturating_sub(self.mark_lag)
+    }
+}
+
+/// `skip_serializing_if` predicate of [`IndexPriceState::mark_lag`].
+#[inline]
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// Per-market state for the two non-default index paths: the book-derived EWMA used while
@@ -951,7 +989,7 @@ mod index_history_retention_tests {
     use super::*;
 
     fn checkpoint(timestamp: u64) -> IndexPriceState {
-        IndexPriceState { index_price: 10_000, timestamp }
+        IndexPriceState { index_price: 10_000, timestamp, ..Default::default() }
     }
 
     fn timestamps(h: &IndexPriceHistory) -> Vec<u64> {
@@ -990,7 +1028,11 @@ mod index_history_retention_tests {
         kept.push_retaining(checkpoint(1_020), 3, 1_050);
         assert_eq!(timestamps(&kept), [1_000, 1_005, 1_020]);
         // A zero price is ignored, as by `push`.
-        kept.push_retaining(IndexPriceState { index_price: 0, timestamp: 1_050 }, 3, 1_050);
+        kept.push_retaining(
+            IndexPriceState { index_price: 0, timestamp: 1_050, ..Default::default() },
+            3,
+            1_050,
+        );
         assert_eq!(timestamps(&kept), [1_000, 1_005, 1_020]);
     }
 
@@ -1014,7 +1056,11 @@ mod index_history_retention_tests {
             let mut window = p * (1 + rnd() % 1_000_000);
             for _ in 0..1 + rnd() % 40 {
                 window += p * (1 + rnd() % 4);
-                let state = IndexPriceState { index_price: 1 + rnd() % 20_000, timestamp: window };
+                let state = IndexPriceState {
+                    index_price: 1 + rnd() % 20_000,
+                    timestamp: window,
+                    ..Default::default()
+                };
                 if let Some(prev) = prev.clone() {
                     plain.push(prev.clone(), keep);
                     kept.push_retaining(prev, keep, window);
@@ -1025,5 +1071,54 @@ mod index_history_retention_tests {
                 prev = Some(state);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod mark_lag_codec_tests {
+    use super::*;
+    use crate::codec::{decode, encode};
+
+    /// `IndexPriceState::mark_lag` (the emergency stop's mark age) costs a normal push NOTHING: at
+    /// `0` the state encodes byte-identically to the 2-element layout before the field existed,
+    /// and that layout decodes back to `0`. A halted push's lag appends a third element and round
+    /// trips. A history checkpoint never carries it, so the index history is byte-identical
+    /// whatever the mark did.
+    #[test]
+    fn mark_lag_is_serialized_only_when_set_and_never_into_the_history() {
+        #[derive(Serialize)]
+        struct Legacy {
+            index_price: u64,
+            timestamp: u64,
+        }
+        let normal =
+            IndexPriceState { index_price: 6_500_000, timestamp: 1_700_000_010, mark_lag: 0 };
+        let legacy = encode(&Legacy { index_price: 6_500_000, timestamp: 1_700_000_010 }).unwrap();
+        assert_eq!(encode(&normal).unwrap(), legacy, "a normal push's state: the 2-element layout");
+        assert_eq!(legacy[0], 0x92);
+        let back: IndexPriceState = decode(&legacy).unwrap();
+        assert_eq!(
+            (back.index_price, back.timestamp, back.mark_lag),
+            (6_500_000, 1_700_000_010, 0)
+        );
+        assert_eq!(back.mark_ts(), 1_700_000_010);
+
+        let halted = IndexPriceState { mark_lag: 45, ..normal.clone() };
+        let bytes = encode(&halted).unwrap();
+        assert_eq!(bytes[0], 0x93, "a halted push's state appends the lag");
+        let back: IndexPriceState = decode(&bytes).unwrap();
+        assert_eq!(
+            (back.timestamp, back.mark_lag, back.mark_ts()),
+            (1_700_000_010, 45, 1_699_999_965)
+        );
+        // A mark never computed (a halted push on a fresh market): its window is 0.
+        let fresh = IndexPriceState { index_price: 1, timestamp: 30, mark_lag: 30 };
+        assert_eq!(fresh.mark_ts(), 0);
+
+        let (mut plain, mut lagged) = (IndexPriceHistory::default(), IndexPriceHistory::default());
+        plain.push_retaining(normal.clone(), 4, normal.timestamp);
+        lagged.push_retaining(halted, 4, normal.timestamp);
+        assert_eq!(lagged.checkpoints[0].mark_lag, 0, "a checkpoint is the index alone");
+        assert_eq!(encode(&lagged).unwrap(), encode(&plain).unwrap());
     }
 }

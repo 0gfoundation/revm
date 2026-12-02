@@ -688,8 +688,13 @@ pub struct Market {
     /// Oracle index price update cadence in seconds.
     #[serde(default)]
     pub price_update_interval: u64,
-    /// Whether the market accepts new orders.
-    pub active: bool,
+    /// The market's OWN trading status, a [`crate::types::TradingStatus`] code: 0 normal,
+    /// 1 reduce-only, 2 halted — what `getMarket` reports. The status IN FORCE is the stricter of
+    /// this and the global status (`TradingStatus::effective`). Written only by `addMarket` (0) and
+    /// `setMarketStatus` (validated to 0..=2); `updateMarket` leaves it alone. It took the place of
+    /// the former `active: bool` at the same position (positional msgpack), whose `false` is now
+    /// halted.
+    pub status: u8,
     /// Seconds between funding epochs (e.g. 28 800 for 8 h). 0 = funding disabled.
     #[serde(default)]
     pub funding_interval: u64,
@@ -1130,7 +1135,7 @@ mod tests {
             max_quantity: 1_000,
             max_price: 1_000,
             price_update_interval: 5,
-            active: true,
+            status: 0,
             funding_interval: 0,
             interest_rate: 0,
             liquidation_fee_rate_bps: 0,

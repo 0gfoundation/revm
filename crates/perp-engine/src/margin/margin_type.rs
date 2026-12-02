@@ -193,9 +193,10 @@ pub fn run_set_margin_type<H: PerpHost>(
 /// * BEFORE: decode, refusal 0 (an invalid type code — a calldata check, before the key is even
 ///   loaded), key / recvWindow / expiry / signature, the duplicate check.
 /// * AFTER, inside the shared core, in exactly the direct path's order and with its strings:
-///   refusal 1 (unknown market), `-4046`, `-4047`, `-4048`, `-2023`, the gate. Refusal 1 used to
-///   run before the burn as "permanent for this message" (markets are never deleted), but
-///   `addMarket` can LIST the market later, so it spends the signature like the rest. The gate is
+///   refusal 1 (unknown market), 1b (`market halted`, the emergency stop: a halt can lift),
+///   `-4046`, `-4047`, `-4048`, `-2023`, the gate. Refusal 1 used to run before the burn as
+///   "permanent for this message" (markets are never deleted), but `addMarket` can LIST the
+///   market later, so it spends the signature like the rest. The gate is
 ///   constant for a given build (it lifted at the P3 flip) and it is the LAST check of the shared
 ///   core, so keeping it there keeps the two paths' refusal precedence identical; a signature
 ///   burned on it is one the owner signed for a mode the build does not offer.
@@ -259,8 +260,13 @@ fn set_margin_type_core<H: PerpHost>(
     requested: MarginType,
 ) -> Result<Bytes, PerpError> {
     // 1. The market. (On the signed path after the burn: `addMarket` can list it later.)
-    if storage::load_market_ref(context, market_id)?.is_none() {
-        return Err(perp_err("setMarginType: unknown market"));
+    let market = storage::load_market_ref(context, market_id)?
+        .ok_or_else(|| perp_err("setMarginType: unknown market"))?;
+    // 1b. The emergency stop (spec §4): refused on a HALTED market — a halted market allows only
+    //     cancels and margin top-ups. Reduce-only allows it. (After the burn too: the halt can
+    //     lift.)
+    if storage::effective_trading_status(context, &market)?.is_halted() {
+        return Err(perp_err("setMarginType: market halted"));
     }
     let mut pos = storage::load_position(context, account, market_id)?;
 

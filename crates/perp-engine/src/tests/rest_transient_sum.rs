@@ -130,7 +130,7 @@ fn world_of(v: &Vehicle) -> InMemoryHost {
             max_quantity: v.max_quantity,
             max_price: v.max_price,
             price_update_interval: 15,
-            active: true,
+            status: 0,
             funding_interval: 0,
             interest_rate: 0,
             liquidation_fee_rate_bps: 0,

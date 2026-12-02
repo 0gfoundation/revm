@@ -810,6 +810,9 @@ pub fn run_get_funding_state<H: PerpHost>(
 /// The fast path — `Market.deferred_work == 0` — is one market read and a return, which is what
 /// makes a per-block keeper poll affordable. It is NOT gated on a timestamp: being able to run more
 /// often than `priceUpdateInterval` is the entire point.
+///
+/// On a market whose EFFECTIVE trading status is HALTED it returns `false` and does nothing, the
+/// bit set or not (emergency stop).
 pub fn run_drain_deferred_work<H: PerpHost>(
     input_bytes: &[u8],
     context: &mut H,
@@ -825,6 +828,17 @@ pub fn run_drain_deferred_work<H: PerpHost>(
             &false,
         )));
     }
+    // The emergency stop (spec §4, §5): on a market whose EFFECTIVE status is HALTED the sweeps do
+    // not run, so there is nothing to drain — `false`, nothing run and nothing written, so a
+    // keeper's `while (drain())` ends at once instead of spinning through the halt. The bit stays
+    // as the last tick left it: the first drain or tick after the market resumes does the work.
+    // After the fast path, so a clean market's poll still costs one market read.
+    let status = storage::effective_trading_status(context, &market)?;
+    if status.is_halted() {
+        return Ok(Bytes::from(drainDeferredWorkCall::abi_encode_returns(
+            &false,
+        )));
+    }
 
     // `market.mark_price` is the mark the last oracle tick stored and nothing since has moved it,
     // so the band centre and the maintenance check are the ones the interrupted sweep was using.
@@ -833,8 +847,11 @@ pub fn run_drain_deferred_work<H: PerpHost>(
     let mark_price = market.mark_price;
     // The seq that mark was written at: the trailing step re-runs at the same `(seq, mark)` and so
     // changes nothing (it is idempotent there), which is the whole of what the drain needs from it.
-    let seq = storage::load_index_price_state(context, args.marketId)?.timestamp;
-    let more = run_deferred_sweeps(context, args.marketId, &market, seq, mark_price, false)?;
+    // The MARK's window (`mark_ts`), not the index's: on a market resumed from a halt, before its
+    // first push, halted pushes have moved the index's timestamp past the frozen mark's window.
+    let seq = storage::load_index_price_state(context, args.marketId)?.mark_ts();
+    let more =
+        run_deferred_sweeps(context, args.marketId, &market, seq, mark_price, false, status)?;
 
     Ok(Bytes::from(drainDeferredWorkCall::abi_encode_returns(&more)))
 }

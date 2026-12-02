@@ -270,7 +270,6 @@ fn update_intervals(
         maxQuantity: 1_000_000,
         maxPrice: 1_000_000,
         priceUpdateInterval: price_update_interval,
-        active: true,
         fundingInterval: funding_interval,
         interestRate: 0,
         liquidationFeeRateBps: 0,

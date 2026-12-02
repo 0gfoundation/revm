@@ -925,7 +925,13 @@ fn reason_code_table_is_pinned() {
     // `execute_*` / `rest_in_book` / `finalize_compute`; a rename must fail HERE.
     for (msg, want) in [
         ("unknown market", PerpBatchReason::PlaceUnknownMarket),
-        ("market not active", PerpBatchReason::MarketNotActive),
+        ("market halted", PerpBatchReason::MarketHalted),
+        (
+            "market is reduce-only; only reduce-only orders are accepted",
+            PerpBatchReason::MarketReduceOnly,
+        ),
+        // The pre-emergency-stop text is gone: it must not keep a code by accident.
+        ("market not active", PerpBatchReason::Other),
         ("invalid side", PerpBatchReason::InvalidSide),
         ("invalid orderType", PerpBatchReason::InvalidOrderType),
         ("invalid tif", PerpBatchReason::InvalidTif),
@@ -1002,6 +1008,9 @@ fn reason_code_table_is_pinned() {
         (crate::trading::ISOLATED_SILO_CASH_REJECT, PerpBatchReason::InsufficientMargin),
         (crate::trading::CROSS_MAINTENANCE_REJECT, PerpBatchReason::OpenIntoInsolvency),
         (crate::trading::IN_LIQUIDATION_REJECT, PerpBatchReason::UserInLiquidation),
+        // The emergency stop's two placement refusals, by their engine constants.
+        (crate::trading::MARKET_HALTED_REJECT, PerpBatchReason::MarketHalted),
+        (crate::trading::MARKET_REDUCE_ONLY_REJECT, PerpBatchReason::MarketReduceOnly),
     ] {
         assert_eq!(reason_code(&perp_err(msg)), want, "{msg}");
     }
@@ -1083,7 +1092,7 @@ fn reason_code_table_is_pinned() {
             PerpBatchReason::NotCancellable as u8,
             PerpBatchReason::UnknownMarket as u8,
             PerpBatchReason::PlaceUnknownMarket as u8,
-            PerpBatchReason::MarketNotActive as u8,
+            PerpBatchReason::MarketHalted as u8,
             PerpBatchReason::InvalidSide as u8,
             PerpBatchReason::InvalidOrderType as u8,
             PerpBatchReason::InvalidTif as u8,
@@ -1101,13 +1110,15 @@ fn reason_code_table_is_pinned() {
             PerpBatchReason::TifNotAllowedForOrderType as u8,
             PerpBatchReason::MaxOpenOrders as u8,
             PerpBatchReason::InvalidStpMode as u8,
+            PerpBatchReason::UserInLiquidation as u8,
+            PerpBatchReason::MarketReduceOnly as u8,
             PerpBatchReason::ArithmeticGuard as u8,
             PerpBatchReason::Invariant as u8,
             PerpBatchReason::Other as u8,
         ],
         [
             0, 1, 2, 3, 4, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
-            33, 34, 253, 254, 255
+            33, 34, 35, 36, 253, 254, 255
         ]
     );
 }

@@ -14,13 +14,16 @@ use crate::{
     risk::funding::apply_funding_settlement,
     interface::IPerpDex::{
         self, addMarketCall, addPositionMarginCall, depositInsuranceFundCall, getAdminCall,
-        getIndexModeCall, getIndexModeReturn, getIndexPriceCall,
+        getGuardianAddressCall, getIndexModeCall, getIndexModeReturn, getIndexPriceCall,
         getIndexPriceReturn, getInsuranceFundCall,
         getMarginTiersCall, getMarginTiersReturn, getMarkPriceCall, getMarketCall,
         getMarketManagerAddressCall, getMarketReturn, getOracleAddressCall, getPositionCall,
-        getPositionReturn, getSymbolConfigCall, getSymbolConfigReturn, initAdminCall,
+        getPositionReturn, getSymbolConfigCall, getSymbolConfigReturn, getTradingStatusCall,
+        getTradingStatusReturn, initAdminCall,
         liquidateCall, removePositionMarginCall, setLeverageCall, setLeverageSignedCall,
-        setBasisModeCall, setMarginTiersCall, setMarketManagerAddressCall, setOracleAddressCall, transferAdminCall,
+        setBasisModeCall, setGlobalStatusCall, setGuardianAddressCall, setMarginTiersCall,
+        setMarketManagerAddressCall, setMarketStatusCall, setOracleAddressCall,
+        setWithdrawalsPausedCall, transferAdminCall,
         updateIndexPriceCall, updateIndexPriceFromBookCall, updateMarketCall,
         withdrawInsuranceFundCall,
     },
@@ -54,6 +57,7 @@ mod leverage;
 mod liquidation;
 mod market;
 mod position_margin;
+mod trading_status;
 
 // One file per section. The globs keep every `crate::risk::X` path resolving; the
 // `pub(super)` items they carry are what the sibling sections and `risk::tests` (through
@@ -68,6 +72,7 @@ pub use leverage::*;
 pub use liquidation::*;
 pub use market::*;
 pub use position_margin::*;
+pub use trading_status::*;
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
@@ -230,6 +235,53 @@ fn require_admin_or_market_manager<H: PerpHost>(
     }
     Err(perp_err(
         "not authorised: caller is not admin or market manager",
+    ))
+}
+
+/// The emergency switches' gate: the admin, or the guardian when one is set. Shaped like
+/// [`require_admin_or_oracle`].
+fn require_admin_or_guardian<H: PerpHost>(
+    caller: Address,
+    context: &mut H,
+) -> Result<(), PerpError> {
+    let admin = storage::load_admin(context)?;
+    if admin == Address::ZERO {
+        return Err(perp_err("not authorised: admin not initialised"));
+    }
+    if caller == admin {
+        return Ok(());
+    }
+    let guardian = storage::load_guardian(context)?;
+    if guardian != Address::ZERO && caller == guardian {
+        return Ok(());
+    }
+    Err(perp_err("not authorised: caller is not admin or guardian"))
+}
+
+/// `setMarketStatus`'s gate: the admin, the guardian or the market manager (spec D5 — the
+/// manager could already stop a market through the former `active` flag of `updateMarket`, and
+/// keeps that power).
+fn require_admin_or_guardian_or_market_manager<H: PerpHost>(
+    caller: Address,
+    context: &mut H,
+) -> Result<(), PerpError> {
+    let admin = storage::load_admin(context)?;
+    if admin == Address::ZERO {
+        return Err(perp_err("not authorised: admin not initialised"));
+    }
+    if caller == admin {
+        return Ok(());
+    }
+    let guardian = storage::load_guardian(context)?;
+    if guardian != Address::ZERO && caller == guardian {
+        return Ok(());
+    }
+    let manager = storage::load_market_manager(context)?;
+    if manager != Address::ZERO && caller == manager {
+        return Ok(());
+    }
+    Err(perp_err(
+        "not authorised: caller is not admin, guardian or market manager",
     ))
 }
 

@@ -8,7 +8,7 @@
 //!   a later block of its second is `duplicate signature`; the same order with another
 //!   clientOrderId (another amount, the next second) is accepted (TS-3); recvWindow 0 is valid in
 //!   every block of its own second and expired in the next; every signed selector; a signed
-//!   conditional refused on the PAUSED market is spent (TS-3b); the markers fill five pages of the
+//!   conditional refused on the HALTED market is spent (TS-3b); the markers fill five pages of the
 //!   seen log (TS-1). One signed pair in each later clock bucket (242-246) runs the GC while the
 //!   burst is still live, and byte-identical resends at the last valid second of the oldest and the
 //!   youngest burst signatures are still duplicates; a resend whose marker is held but whose recv
@@ -125,9 +125,8 @@ fn algo(m: u64, side: u8, kind: u8, trigger: u64, price: u64, qty: u64) -> Vec<u
     .abi_encode()
 }
 
-/// `updateMarket` with every parameter as `addMarket` set it below, except the interval and the
-/// active flag.
-fn update_market(m: u64, interval: u64, active: bool) -> Vec<u8> {
+/// `updateMarket` with every parameter as `addMarket` set it below, except the interval.
+fn update_market(m: u64, interval: u64) -> Vec<u8> {
     let funded = m == FUND || m == SIDE;
     updateMarketCall {
         marketId: m,
@@ -137,13 +136,17 @@ fn update_market(m: u64, interval: u64, active: bool) -> Vec<u8> {
         maxQuantity: 1_000_000,
         maxPrice: 100_000_000,
         priceUpdateInterval: interval,
-        active,
         fundingInterval: if funded { 60 } else { 0 },
         interestRate: if m == FUND { 100 } else { 0 },
         liquidationFeeRateBps: if m == LIQ { 100 } else { 0 },
         priceBandBps: 1_000_000,
     }
     .abi_encode()
+}
+
+/// `setMarketStatus(m, status)` — the halt and the resume of the TS-3b scene.
+fn set_market_status(m: u64, status: u8) -> Vec<u8> {
+    I::setMarketStatusCall { marketId: m, status }.abi_encode()
 }
 
 fn rows<E: SolEvent>(logs: &[Log]) -> Vec<E> {
@@ -709,7 +712,7 @@ pub(super) fn scenario() -> Recorder {
     r.ok(X, &l3.input);
     b241.push(l3.hash);
     r.next_block(T0 + 20);
-    r.ok(ADMIN, &update_market(SIDE, 10, true));
+    r.ok(ADMIN, &update_market(SIDE, 10));
     r.refused(X, &l10.input, "setLeverageSigned: duplicate signature (already submitted)");
     r.next_block(T0 + 20);
     let l = tick(r, SIDE, 9_995, T0 + 20); // floor(3620 / 10) * 10 = 3620: a new window
@@ -727,18 +730,18 @@ pub(super) fn scenario() -> Recorder {
     r.ok(X, &cross.input);
     b241.push(cross.hash);
 
-    // ── 3622: TS-3b — a signed conditional refused on the PAUSED market is spent; then the
+    // ── 3622: TS-3b — a signed conditional refused on the HALTED market is spent; then the
     // conditional orders; 3623: batches ──
     r.next_block(T0 + 22);
-    r.ok(ADMIN, &update_market(SIG, 15, false));
+    r.ok(ADMIN, &set_market_status(SIG, crate::types::TRADING_STATUS_HALTED));
     let a0 = key.stop(px(95), 9, T0 + 22);
-    r.refused(X, &a0.input, "placeAlgoOrderSigned: market is not active");
+    r.refused(X, &a0.input, "placeAlgoOrderSigned: market halted");
     assert_eq!(seen(r, &[a0.hash]), 1, "TS-3b: the refusal spent the signature");
     b241.push(a0.hash);
     r.next_block(T0 + 22);
-    r.ok(ADMIN, &update_market(SIG, 15, true));
+    r.ok(ADMIN, &set_market_status(SIG, crate::types::TRADING_STATUS_NORMAL));
     let dup_algo = "placeAlgoOrderSigned: duplicate signature (already submitted)";
-    r.refused(X, &a0.input, dup_algo); // re-activated: still spent
+    r.refused(X, &a0.input, dup_algo); // resumed: still spent
     let a1 = key.stop(px(95), 1, T0 + 22);
     r.ok(X, &a1.input);
     b241.push(a1.hash);
@@ -808,7 +811,7 @@ pub(super) fn scenario() -> Recorder {
     r.checkpoint(
         "the bucket-241 burst (3615-3630): duplicates refused, clientOrderId / amount / next \
          second accepted, recvWindow 0, every signed selector, a signed conditional spent on the \
-         paused market; the mid sampler's first change of 3601; SIDE's interval 15 -> 10 in \
+         halted market; the mid sampler's first change of 3601; SIDE's interval 15 -> 10 in \
          second 3620",
     );
 

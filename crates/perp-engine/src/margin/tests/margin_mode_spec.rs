@@ -197,7 +197,7 @@ fn the_market(id: u64, base_decimals: u32, max: u64) -> Market {
         max_quantity: max,
         max_price: max,
         price_update_interval: INTERVAL,
-        active: true,
+        status: 0,
         funding_interval: 0,
         interest_rate: 0,
         liquidation_fee_rate_bps: 0,

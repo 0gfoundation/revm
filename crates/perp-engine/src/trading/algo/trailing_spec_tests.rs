@@ -194,7 +194,7 @@ fn the_market(tick: u64, step: u64, min_qty: u64) -> Market {
         max_quantity: 1_000_000,
         max_price: 1_000_000,
         price_update_interval: INTERVAL,
-        active: true,
+        status: 0,
         funding_interval: 0,
         interest_rate: 0,
         liquidation_fee_rate_bps: 0,
@@ -3337,94 +3337,163 @@ fn fix_a_mark_dependent_signed_refusal_burns_the_signature() {
     refused_after_the_burn(&mut ctx, &bad, &format!("placeAlgoOrderSigned: {E_CALLBACK}"));
 }
 
-/// TS-3b, the reproduced replay: a signed conditional refused because its market is PAUSED is
-/// spent like any other refused signature. `market is not active` reads the stored market and
-/// `updateMarket` lifts it, so it is not permanent for the message. Before the fix it was checked
-/// BEFORE the burn: the refusal wrote nothing, the marker stayed absent, and once the market was
-/// re-activated the byte-identical calldata — relayed by anyone, inside its recv window — PLACED
-/// the order its owner had seen refused.
+/// TS-3b, the reproduced replay: a signed conditional refused because its market is HALTED is
+/// spent like any other refused signature. `market halted` reads the stored status and
+/// `setMarketStatus` lifts it, so it is not permanent for the message. Before the fix it was
+/// checked BEFORE the burn: the refusal wrote nothing, the marker stayed absent, and once the
+/// market was resumed the byte-identical calldata — relayed by anyone, inside its recv window —
+/// PLACED the order its owner had seen refused.
 #[test]
-fn fix_a_signed_algo_refused_on_a_paused_market_stays_spent_after_reactivation() {
+fn fix_a_signed_algo_refused_on_a_halted_market_stays_spent_after_the_resume() {
     let mut ctx = trail_fixture();
     register_alice_key(&mut ctx);
     let (input, sig) = signed_algo(&mut ctx, STOP_MARKET, SELL, 9_500, 0, 1, RO, 7);
 
-    update_market_active(&mut ctx, false);
-    refused_after_the_burn(&mut ctx, &input, "placeAlgoOrderSigned: market is not active");
+    set_halted(&mut ctx, false, true);
+    refused_after_the_burn(&mut ctx, &input, "placeAlgoOrderSigned: market halted");
     assert!(storage::is_signature_seen(&mut ctx, &keccak256(&sig).0).unwrap(), "seen() == 1");
 
-    update_market_active(&mut ctx, true);
+    set_halted(&mut ctx, false, false);
     rejected(&mut ctx, DAVE, &input, E_DUP_SIG);
     assert!(open_algos(&mut ctx, ALICE).is_empty(), "the refused order was never placed");
 }
 
-fn update_market_active(ctx: &mut TestCtx, active: bool) {
-    use crate::interface::IPerpDex::updateMarketCall;
-    ok(
-        ctx,
-        ADMIN,
-        &updateMarketCall {
-            marketId: MARKET_ID,
-            tickSize: 1,
-            stepSize: 1,
-            minQuantity: 1,
-            maxQuantity: 1_000_000,
-            maxPrice: 1_000_000,
-            priceUpdateInterval: INTERVAL,
-            active,
-            fundingInterval: 0,
-            interestRate: 0,
-            liquidationFeeRateBps: 0,
-            priceBandBps: 0,
-        }
-        .abi_encode(),
-    );
+/// Halts (`halted`) or resumes the fixture market — through its OWN status (`setMarketStatus`) or,
+/// with `global`, through the global one (`setGlobalStatus`). The engine reads the stricter of the
+/// two, so either halts it.
+fn set_halted(ctx: &mut TestCtx, global: bool, halted: bool) {
+    use crate::interface::IPerpDex::{setGlobalStatusCall, setMarketStatusCall};
+    use crate::types::{TRADING_STATUS_HALTED, TRADING_STATUS_NORMAL};
+    let status = if halted { TRADING_STATUS_HALTED } else { TRADING_STATUS_NORMAL };
+    let input = if global {
+        setGlobalStatusCall { status }.abi_encode()
+    } else {
+        setMarketStatusCall { marketId: MARKET_ID, status }.abi_encode()
+    };
+    ok(ctx, ADMIN, &input);
 }
 
-/// A DEACTIVATED market converts no conditional order. The oracle sweep used to run its trigger
-/// legs whatever `Market.active` said: in a debug build the first crossing panicked on `fire`'s
-/// `debug_assert!(market.active)`; in a release build `place_order_core` refused the fired order
-/// ("market not active") and `fire` SPENT it as `TriggerRejected` (10) — a pause destroyed every
-/// stop the next ticks crossed, though nothing traded. (Kept `#[ignore]`d as
+/// A HALTED market converts no conditional order. The oracle sweep used to run its trigger legs
+/// whatever `Market.active` (now the trading status) said: in a debug build the first crossing
+/// panicked on `fire`'s `debug_assert!(market.active)`; in a release build `place_order_core`
+/// refused the fired order ("market not active") and `fire` SPENT it as `TriggerRejected` (10) — a
+/// pause destroyed every stop the next ticks crossed, though nothing traded. (Kept `#[ignore]`d as
 /// `bug_an_oracle_tick_on_a_deactivated_market_does_not_panic` until this fix.)
 ///
+/// The emergency stop then froze a halted market's MARK (spec D4): an oracle push records the index
+/// only and runs no sweep, so the scene below reads differently from the pause it was written for —
+/// the index crosses every conditional, the mark crosses none, and the activated trailer no longer
+/// trails through the halt (it used to follow the published mark to 10_200). That a sweep left
+/// pending across the halt does not run on it either is pinned in
+/// `risk::tests::trading_status_freeze`.
+///
 /// ALICE (long 10) holds a reduce-only STOP_MARKET SELL 1 at 9_900, a SELL trailer activated now
-/// (b 100) and a pending one activating at 10_100; BOB bids 2 @ 9_900. Paused, the ticks go to
-/// 10_200 and then 9_900: that crosses the fixed stop, the activated trailer's stop (H 10_200 →
-/// ⌊10_098⌋) and the pending one's activation — and nothing fires, activates or is cancelled, no
-/// deferred work is flagged, and the activated trailer still trails (peak 10_200). Reactivated, the
-/// next tick at 9_900 fires the fixed stop and then the trailer into BOB's bid; the pending one is
-/// re-tested at 9_900 (below 10_100) and keeps waiting.
+/// at the stored $100 mark (b 100: stop 9_900) and a pending one activating at 10_100; BOB bids 2
+/// @ 9_900. Halted, the feed goes to 10_200 and then 9_900: the index is recorded, the mark stays
+/// at 10_000, and nothing fires, activates or is cancelled, no deferred work is flagged, the drain
+/// does nothing, and the trailer's peak stays 10_000. Resumed, the next tick at 9_900 fires the
+/// fixed stop and then the trailer (stop 9_900) into BOB's bid; the pending one is re-tested at
+/// 9_900 (below 10_100) and keeps waiting.
 #[test]
-fn fix_a_deactivated_market_fires_and_activates_nothing_until_reactivated() {
+fn fix_a_halted_market_fires_and_activates_nothing_until_it_resumes() {
+    a_halted_market_fires_and_activates_nothing_until_resumed(false);
+}
+
+/// The same scene halted by the GLOBAL status: the freeze is keyed on the effective status, so a
+/// global halt spends no conditional either.
+#[test]
+fn a_global_halt_fires_and_activates_nothing_until_resumed() {
+    a_halted_market_fires_and_activates_nothing_until_resumed(true);
+}
+
+/// One oracle tick at `index`, one interval after the last, on a HALTED market: accepted, the index
+/// recorded — and the mark left where it was (the emergency stop's freeze).
+fn halted_tick(ctx: &mut TestCtx, index: u64) -> Call {
+    let frozen = storage::load_mark_price(ctx, MARKET_ID).unwrap();
+    let ts = current_ts(ctx) + INTERVAL;
+    if U256::from(ts) > ctx.block.timestamp {
+        ctx.block.timestamp = U256::from(ts);
+    }
+    let c = ok(
+        ctx,
+        ADMIN,
+        &updateIndexPriceCall { marketId: MARKET_ID, indexPrice: index, timestamp: ts }.abi_encode(),
+    );
+    let state = storage::load_index_price_state(ctx, MARKET_ID).unwrap();
+    assert_eq!((state.index_price, state.timestamp), (index, ts), "the index was not recorded");
+    assert_eq!(storage::load_mark_price(ctx, MARKET_ID).unwrap(), frozen, "the mark moved");
+    c
+}
+
+fn a_halted_market_fires_and_activates_nothing_until_resumed(global: bool) {
     let mut ctx = trail_fixture();
     let stop = place_algo(&mut ctx, ALICE, &ro_stop_call(SELL, 9_900, 1)).0;
     let act = trail(&mut ctx, ALICE, SELL, 0, 100, 1);
     let pend = trail(&mut ctx, ALICE, SELL, 10_100, 100, 1);
     rest(&mut ctx, BOB, BUY, 9_900, 2);
-    update_market_active(&mut ctx, false);
+    assert_eq!(trail_state(&mut ctx, act), (true, MARK, 9_900));
+    set_halted(&mut ctx, global, true);
 
-    for mark in [10_200, 9_900] {
-        let c = tick(&mut ctx, mark);
-        assert_eq!(algo_event_count(&c.logs), 0, "paused at {mark}");
+    for index in [10_200, 9_900] {
+        let c = halted_tick(&mut ctx, index);
+        assert_eq!(algo_event_count(&c.logs), 0, "halted at index {index}");
         assert!(placed(&c.logs).is_empty() && trades(&c.logs).is_empty());
-        assert!(!deferred(&mut ctx), "a skipped leg is not deferred work");
+        assert!(!deferred(&mut ctx), "a halted tick flags no deferred work");
     }
     let (more, c) = drain(&mut ctx);
     assert!(!more && algo_event_count(&c.logs) == 0);
     assert_eq!(open_algos(&mut ctx, ALICE), vec![stop, act, pend]);
-    assert_eq!(trail_state(&mut ctx, act), (true, 10_200, 10_098), "the peak follows the mark");
+    assert_eq!(trail_state(&mut ctx, act), (true, MARK, 9_900), "the peak does not move");
     assert_eq!(trail_state(&mut ctx, pend), (false, 0, 0));
     assert_eq!(amount(&mut ctx, ALICE), 10);
 
-    update_market_active(&mut ctx, true);
+    set_halted(&mut ctx, global, false);
     let c = tick(&mut ctx, 9_900);
-    assert_eq!(triggered(&c.logs), vec![(stop, 9_900, 9_900), (act, 10_098, 9_900)]);
+    assert_eq!(triggered(&c.logs), vec![(stop, 9_900, 9_900), (act, 9_900, 9_900)]);
     assert!(algo_cancels(&c.logs).is_empty() && activations(&c.logs).is_empty());
     assert_eq!(trades(&c.logs), vec![(ALICE, BOB, 9_900, 1), (ALICE, BOB, 9_900, 1)]);
     assert_eq!(amount(&mut ctx, ALICE), 8);
     assert_eq!(open_algos(&mut ctx, ALICE), vec![pend]);
     assert_eq!(trail_state(&mut ctx, pend), (false, 0, 0));
+}
+
+/// **A halt holds a budget overflow until the market resumes** (emergency stop, spec §4–§5). 60
+/// trailers cross on one tick at 9_900: the tick fires the first 50 (the shared budget) and sets
+/// the deferred-work flag — and the market is then HALTED (its own status, or the global one).
+/// Every stop left is still crossed by the stored mark, so this is exactly the work a drain would
+/// do, and it does none of it: `false`, no log, NO perp write, so a keeper's `while (drain())`
+/// ends at once. A halted tick (the index at 9_000) fires nothing either and leaves the flag as
+/// it was. Resumed, ONE drain fires the other 10 at the stored mark and clears the flag.
+#[test]
+fn a_halt_holds_a_budget_overflow_until_the_market_resumes() {
+    for global in [false, true] {
+        let mut ctx = fresh();
+        let ids = crowd(&mut ctx, 60, 0);
+        let c = tick(&mut ctx, 9_900);
+        let want: Vec<(Id, u64, u64)> = ids.iter().map(|id| (*id, 9_900, 9_900)).collect();
+        assert_eq!(triggered(&c.logs), want[..BUDGET].to_vec());
+        assert!(deferred(&mut ctx));
+        set_halted(&mut ctx, global, true);
+
+        let writes = ctx.perp_write_count();
+        let (more, c) = drain(&mut ctx);
+        assert!(!more && c.logs.is_empty(), "[global {global}] the halted drain does nothing");
+        assert_eq!(ctx.perp_write_count(), writes, "[global {global}] the halted drain wrote");
+        assert!(deferred(&mut ctx), "[global {global}] the flag waits for the resume");
+
+        let c = halted_tick(&mut ctx, 9_000);
+        assert!(triggered(&c.logs).is_empty() && trades(&c.logs).is_empty(), "[global {global}]");
+        assert!(deferred(&mut ctx), "[global {global}] a halted tick leaves the flag alone");
+        for id in &ids[BUDGET..] {
+            assert_eq!(trail_state(&mut ctx, *id), (true, MARK, 9_900), "[global {global}]");
+        }
+
+        set_halted(&mut ctx, global, false);
+        let (more, c) = drain(&mut ctx);
+        assert!(!more, "[global {global}]");
+        assert_eq!(triggered(&c.logs), want[BUDGET..].to_vec(), "[global {global}] stored mark");
+        assert!(!deferred(&mut ctx), "[global {global}]");
+    }
 }
 
 // ═════════════════════════════════════════════════════════════════════════════════════════════

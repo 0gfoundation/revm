@@ -41,9 +41,10 @@
 //!    account's silos and in the end the insurance fund, Q8), either held at `maxPrice` (owner
 //!    decision 2026-11-19: a mark above a just-lowered `maxPrice` fills at `maxPrice`, a long's
 //!    gap there staying in the wallet the same way), fee, stop check again. A market
-//!    whose mark is `0` (J4) or older than `STALE_MULT` price intervals (Q10) is skipped — and
+//!    whose mark is `0` (J4) or older than `STALE_MULT` price intervals (Q10), or which is HALTED
+//!    (the emergency stop: its own status or the global one — [`leg_is_halted`]), is skipped — and
 //!    while any leg is skipped so, no deficit sets an ADL price: the rest goes at the mark. One
-//!    step per market.
+//!    step per market. Step 3's cancels reach a halted market too: a cancel is never refused.
 //! 5. END: the flag is cleared (`CrossLiquidationEnded`) as soon as the account is healthy again or
 //!    holds no cross position; otherwise it stays set until a later tick finishes the job. A last
 //!    cross position closed by any OTHER route while the flag is set — the user's own reduce-only
@@ -225,6 +226,10 @@ pub(crate) fn liquidate_cross_account<H: PerpHost>(
     let mut legs = Vec::new();
     let _same = cross_health(context, user, Some(&mut legs))?;
     debug_assert_eq!(_same, health, "cross_health is a pure read");
+    // The global trading status, read ONCE for the whole episode (nothing here writes it): with
+    // each market's own status it decides which legs are HALTED (`leg_is_halted`). Below the
+    // healthy return, so a healthy candidate — almost every sweep candidate — never pays for it.
+    let global_status = storage::load_global_trading_state(context)?.global_status;
 
     // ── (b) FLAG — Binance's "liquidation mode", on the transition only ──
     if !flagged {
@@ -260,7 +265,7 @@ pub(crate) fn liquidate_cross_account<H: PerpHost>(
             continue;
         }
         if *budget == 0 {
-            record_continuation(context, user, &order, caller, deferred)?;
+            record_continuation(context, user, &order, caller, global_status, deferred)?;
             return Ok(CrossLiquidationOutcome::Liquidated { ended: false });
         }
         // J4: an index entry naming no market is corrupt state, left out rather than failed on.
@@ -282,7 +287,7 @@ pub(crate) fn liquidate_cross_account<H: PerpHost>(
     // Whether the deficit may set an ADL price at all: only while every cross leg is priced at a
     // mark this call trusts (see `close_market`). Decided once — no mark but this transaction's own
     // moves within it, and the block clock does not.
-    let priced = every_cross_leg_is_priced(context, &health, &legs, caller)?;
+    let priced = every_cross_leg_is_priced(context, &health, &legs, caller, global_status)?;
     let mut continuation: Option<u64> = None;
     for (i, &k) in order.iter().enumerate() {
         let pos = storage::load_position_ref(context, user, k)?;
@@ -297,12 +302,23 @@ pub(crate) fn liquidate_cross_account<H: PerpHost>(
         if market.mark_price == 0 {
             continue;
         }
+        // The emergency stop (spec §5.3): a HALTED market's positions are frozen with its mark —
+        // never closed, charged a fee or ADL'd from another market's episode. Skipped exactly like
+        // a stale leg (Q10) — it also makes `priced` false — and ahead of the staleness test: the
+        // freeze holds however recently the mark was computed. Its own sweep does not run while it
+        // is halted; once it resumes, its frozen mark is judged by its OWN age (`mark_is_stale`
+        // reads the mark's window, not the index's, which halted pushes keep advancing) until its
+        // first push recomputes it, and that push (or any later tick) resumes the episode, as for
+        // a stale leg.
+        if leg_is_halted(&market, global_status) {
+            continue;
+        }
         // Q10: a stale mark is not a price to liquidate at.
         if caller.fresh_market != Some(k) && mark_is_stale(context, &market)? {
             continue;
         }
         if *budget == 0 {
-            record_continuation(context, user, &order[i..], caller, deferred)?;
+            record_continuation(context, user, &order[i..], caller, global_status, deferred)?;
             return Ok(CrossLiquidationOutcome::Liquidated { ended: false });
         }
         let Some(step) =
@@ -652,9 +668,11 @@ fn mm_share(e: i128, mm_k: i128, cross_mm: i128) -> i128 {
 
 /// Every cross position of `user` is priced at a mark the episode trusts: a leg the detection's
 /// health check evaluated (`legs`; one it could not — a leg naming no market, or one whose
-/// arithmetic faulted, J4 — is counted in `health.faulted_legs` instead), with a mark that is
-/// neither `0` (J4) nor stale (Q10, judged as the close loop judges it — the market whose tick runs
-/// the episode is fresh). The legs the close loop would skip are exactly the ones that fail it.
+/// arithmetic faulted, J4 — is counted in `health.faulted_legs` instead), in a market that is not
+/// HALTED ([`leg_is_halted`], `global_status` the global status the episode read), with a mark that
+/// is neither `0` (J4) nor stale (Q10, judged as the close loop judges it — the market whose tick
+/// runs the episode is fresh). The legs the close loop would skip are exactly the ones that fail
+/// it.
 ///
 /// The account's cross legs ARE its non-zero positions CROSSED in force (`types::CrossLegs`), so
 /// the evaluated legs and the faulted count cover every one of them without a position walk.
@@ -664,6 +682,7 @@ fn every_cross_leg_is_priced<H: PerpHost>(
     health: &CrossHealth,
     legs: &[CrossHealthLeg],
     caller: EpisodeCaller,
+    global_status: u8,
 ) -> Result<bool, PerpError> {
     if health.faulted_legs != 0 {
         return Ok(false);
@@ -674,12 +693,22 @@ fn every_cross_leg_is_priced<H: PerpHost>(
             return Ok(false);
         };
         if market.mark_price == 0
+            || leg_is_halted(&market, global_status)
             || (caller.fresh_market != Some(k) && mark_is_stale(context, &market)?)
         {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// The emergency stop (spec §5.3): `market` is HALTED in force — the stricter of its own status
+/// and `global_status` (`TradingStatus::effective`, total) — so an episode neither closes nor
+/// charges its leg, and no deficit sets an ADL price while the account holds one. Its mark is
+/// frozen, and so are its positions; its orders are still cancelled (step 3). Pure: the episode
+/// reads the global status once.
+fn leg_is_halted(market: &Market, global_status: u8) -> bool {
+    crate::types::TradingStatus::effective(market.status, global_status).is_halted()
 }
 
 /// Settle `user`'s pending funding in `market` into the cross wallet, persisted and published the
@@ -794,17 +823,26 @@ fn end_episode<H: PerpHost>(
 }
 
 /// Record the continuation of an unfinished episode on the first market of `candidates` (a suffix
-/// of the episode order) that still holds a cross position. Nothing to record when none does.
+/// of the episode order) that still holds a cross position and is not HALTED (its drain does
+/// nothing while halted, so a continuation there would wait out the halt although the episode had
+/// other markets to close in). Nothing to record when none qualifies.
 fn record_continuation<H: PerpHost>(
     context: &mut H,
     user: Address,
     candidates: &[u64],
     caller: EpisodeCaller,
+    global_status: u8,
     deferred: &mut bool,
 ) -> Result<(), PerpError> {
     for &k in candidates {
         let pos = storage::load_position_ref(context, user, k)?;
         if pos.amount != 0 && is_crossed(&pos) {
+            // J4: a market that does not exist is not halted; `mark_deferred` skips it as before.
+            let halted = storage::load_market_ref(context, k)?
+                .is_some_and(|m| leg_is_halted(&m, global_status));
+            if halted {
+                continue;
+            }
             return mark_deferred(context, k, caller, deferred);
         }
     }
@@ -833,13 +871,23 @@ fn mark_deferred<H: PerpHost>(
 }
 
 /// Q10: `market`'s stored mark is older than `STALE_MULT × price_update_interval`, judged by the
-/// index timestamp it was published at against the block time. A timestamp ahead of the block —
-/// at most `MAX_ORACLE_FUTURE_SKEW_SECS` ahead (Q2), an oracle that stamps its own clock — is
-/// fresh.
+/// window the MARK was computed at (`IndexPriceState::mark_ts`) against the block time. A window
+/// ahead of the block — at most `MAX_ORACLE_FUTURE_SKEW_SECS` ahead (Q2), an oracle that stamps
+/// its own clock — is fresh.
+///
+/// The mark's window, NOT the index's `timestamp`: on a normal market the two are one (every push
+/// recomputes the mark), but a push on a HALTED market records the index and leaves the mark
+/// frozen, so the index's time runs on while the mark ages (`mark_lag`). While halted the leg is
+/// skipped before this test ([`leg_is_halted`]); once the market resumes (to normal or
+/// reduce-only), its frozen mark is judged by its own age until that market's first push
+/// recomputes it — an hours-old mark is stale here, its leg is skipped (and makes `priced` false,
+/// so no deficit sets an ADL price off it) whichever market's sweep, drain or `liquidate()` runs
+/// the episode, and the resumed market's own first push finishes it. Same blob, same single read
+/// per leg as before.
 fn mark_is_stale<H: PerpHost>(context: &mut H, market: &Market) -> Result<bool, PerpError> {
-    let published = storage::load_index_price_state(context, market.market_id)?.timestamp;
+    let marked = storage::load_index_price_state(context, market.market_id)?.mark_ts();
     let max_age = STALE_MULT.saturating_mul(market.price_update_interval);
-    Ok(context.timestamp().saturating_sub(published) > max_age)
+    Ok(context.timestamp().saturating_sub(marked) > max_age)
 }
 
 /// Book orders or untriggered conditional orders of `user` in `market_id`.

@@ -95,6 +95,13 @@ pub fn run_withdraw<H: PerpHost>(
 ) -> Result<Bytes, PerpError> {
     let args = withdrawCall::abi_decode_validate(input_bytes)
         .map_err(|_| perp_err("withdraw: invalid calldata"))?;
+    // The emergency stop's withdrawal pause (spec §4): the ONE thing it stops is money leaving the
+    // exchange, which is this call. Moves that keep the money inside (`transferFromPerp`,
+    // `internalTransfer`) are not paused, and no trading status stops a withdrawal. First after
+    // the decode: a paused exchange answers every withdrawal the same way.
+    if storage::load_global_trading_state(context)?.withdrawals_paused {
+        return Err(perp_err("withdraw: withdrawals are paused"));
+    }
     let amount = args.amount;
 
     if amount.is_zero() {

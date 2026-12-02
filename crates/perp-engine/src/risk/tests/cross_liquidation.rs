@@ -111,7 +111,7 @@ fn market(id: u64) -> Market {
         max_quantity: 1_000_000,
         max_price: 100_000_000,
         price_update_interval: 15,
-        active: true,
+        status: 0,
         funding_interval: 0,
         interest_rate: 0,
         liquidation_fee_rate_bps: 0,
@@ -1267,7 +1267,7 @@ fn a_stopped_oracle_holds_the_market_until_it_publishes_again() {
     storage::save_index_price_state(
         &mut ctx,
         M2,
-        &IndexPriceState { index_price: px(90), timestamp: 10_000 },
+        &IndexPriceState { index_price: px(90), timestamp: 10_000, ..Default::default() },
     )
     .unwrap();
     let logs = ok(&mut ctx, KEEPER, &liquidate(ALICE, M2));
@@ -2768,7 +2768,7 @@ fn a_randomised_run_with_deep_negative_wallets_and_an_empty_fund_never_panics() 
                 stale_skips += cross_positions
                     .iter()
                     .filter(|&&k| {
-                        let ts = storage::load_index_price_state(&mut ctx, k).unwrap().timestamp;
+                        let ts = storage::load_index_price_state(&mut ctx, k).unwrap().mark_ts();
                         now.saturating_sub(ts) > crate::risk::cross_liquidation::STALE_MULT * 15
                     })
                     .count() as u32;

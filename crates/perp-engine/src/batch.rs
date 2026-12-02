@@ -288,8 +288,12 @@ pub enum PerpBatchReason {
     UnknownMarket = 4,
     /// `placeOrder: unknown market`
     PlaceUnknownMarket = 16,
-    /// `placeOrder: market not active`
-    MarketNotActive = 17,
+    /// `placeOrder: market halted` (`trading::MARKET_HALTED_REJECT`) — the market's EFFECTIVE
+    /// trading status (its own or the global one, whichever is stricter) is halted.
+    ///
+    /// ⚠️ RENAMED (emergency stop): `MarketNotActive`, for `placeOrder: market not active` — the
+    /// former `updateMarket(active = false)`. Same code, same cause; only the text moved.
+    MarketHalted = 17,
     /// `placeOrder: invalid side`
     InvalidSide = 18,
     /// `placeOrder: invalid orderType`
@@ -341,6 +345,12 @@ pub enum PerpBatchReason {
     /// ⚠️ ABI CHANGE (cross P2): a new reason value a status decoder must learn. Set by cross
     /// liquidation (P3), reachable since the cross flip.
     UserInLiquidation = 35,
+    /// `placeOrder: market is reduce-only; only reduce-only orders are accepted`
+    /// (`trading::MARKET_REDUCE_ONLY_REJECT`) — the market's EFFECTIVE trading status is
+    /// reduce-only and the item does not carry the reduce-only flag.
+    ///
+    /// ⚠️ ABI CHANGE (emergency stop): a new reason value a status decoder must learn.
+    MarketReduceOnly = 36,
     /// An arithmetic overflow: `arithmetic overflow (<site>)` (`perp_core::error::perp_overflow`,
     /// matched by its prefix before any other text test, so a site name can never bleed into another
     /// code). The legacy structural texts (`… overflow` / `… underflow` / `exceeds i64…`) are kept
@@ -409,7 +419,14 @@ pub fn reason_code(err: &PerpError) -> PerpBatchReason {
 fn place_reason(rest: &str) -> PerpBatchReason {
     match rest {
         "unknown market" => PerpBatchReason::PlaceUnknownMarket,
-        "market not active" => PerpBatchReason::MarketNotActive,
+        r if Some(r) == crate::trading::MARKET_HALTED_REJECT.strip_prefix("placeOrder: ") => {
+            PerpBatchReason::MarketHalted
+        }
+        r if Some(r)
+            == crate::trading::MARKET_REDUCE_ONLY_REJECT.strip_prefix("placeOrder: ") =>
+        {
+            PerpBatchReason::MarketReduceOnly
+        }
         "invalid side" => PerpBatchReason::InvalidSide,
         "invalid orderType" => PerpBatchReason::InvalidOrderType,
         "invalid tif" => PerpBatchReason::InvalidTif,

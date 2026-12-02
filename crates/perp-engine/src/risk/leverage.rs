@@ -106,6 +106,12 @@ fn set_leverage_core<H: PerpHost>(
 ) -> Result<Bytes, PerpError> {
     let market = storage::load_market_ref(context, market_id)?
         .ok_or_else(|| perp_err("setLeverage: unknown market"))?;
+    // The emergency stop (spec §4): refused on a HALTED market — a higher leverage releases margin,
+    // the same reason `removePositionMargin` is refused there. Reduce-only allows it. On the signed
+    // path this runs after the burn (the halt can lift), like every refusal of this core.
+    if storage::effective_trading_status(context, &market)?.is_halted() {
+        return Err(perp_err("setLeverage: market halted"));
+    }
 
     let mut pos = storage::load_position(context, account, market_id)?;
 

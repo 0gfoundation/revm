@@ -128,7 +128,7 @@ fn probe_encoded_sizes() {
         max_quantity: 10_000_000_000,
         max_price: 100_000_000,
         price_update_interval: 1,
-        active: true,
+        status: 0,
         funding_interval: 28_800,
         interest_rate: 100,
         liquidation_fee_rate_bps: 50,
@@ -180,6 +180,7 @@ fn probe_encoded_sizes() {
             IndexPriceState {
                 index_price: 65_000_00 + i,
                 timestamp: 1_750_000_000 + i,
+                ..Default::default()
             },
             32,
         );

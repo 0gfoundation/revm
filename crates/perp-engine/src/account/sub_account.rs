@@ -106,8 +106,9 @@ pub const AS_SUB_ACCOUNT_OVERHEAD_GAS: u64 = 5_000;
 /// * every `*Signed` selector — they authenticate an explicit `account` argument by signature and
 ///   ignore `caller` entirely; wrapping them would add nothing but a second, weaker auth story. A
 ///   sub's API key already signs for the sub directly.
-/// * every admin / role / oracle / market-manager / market-config / insurance-fund selector — a
-///   role is held by an address, and a sub must never be able to inherit or exercise one.
+/// * every admin / role / oracle / market-manager / guardian / market-config / emergency-switch /
+///   insurance-fund selector — a role is held by an address, and a sub must never be able to
+///   inherit or exercise one.
 /// * `liquidate`, `drainDeferredWork`, `updateIndexPriceFromBook` — permissionless or role-gated
 ///   protocol work that is not per-user; the master can call the permissionless ones directly.
 /// * every view — pointless: views take the account as an argument and work on a sub unchanged.

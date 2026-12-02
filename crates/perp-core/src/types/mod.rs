@@ -4,6 +4,7 @@ pub mod fee;
 pub mod oracle;
 pub mod order;
 pub mod position;
+pub mod status;
 
 pub use account::{
     derive_sub_account, AccountTotals, AccountUpdateReason, ApiKey, UserAccount,
@@ -25,4 +26,8 @@ pub use position::{
     MarginTier, MarginTiers, MarginType, Market, MarketHot, PerpPosition, SideAggregates,
     BASIS_MODE_EWMA, BASIS_MODE_WINDOW, CROSS_MARGIN_ENABLED, DEFAULT_MAX_LEVERAGE,
     MAX_LEVERAGE_HARD_CAP, MAX_MARGIN_TIERS, MMR_PPM_ONE,
+};
+pub use status::{
+    GlobalTradingState, TradingStatus, TRADING_STATUS_HALTED, TRADING_STATUS_NORMAL,
+    TRADING_STATUS_REDUCE_ONLY,
 };

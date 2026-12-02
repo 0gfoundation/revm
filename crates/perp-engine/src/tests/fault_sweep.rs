@@ -1790,7 +1790,6 @@ fn market_interval_selectors_swept(sweeping: Sweeping) -> Stats {
             maxQuantity: market.max_quantity,
             maxPrice: market.max_price,
             priceUpdateInterval: p,
-            active: true,
             fundingInterval: f,
             interestRate: 100,
             liquidationFeeRateBps: market.liquidation_fee_rate_bps,

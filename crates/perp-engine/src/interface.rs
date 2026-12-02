@@ -29,6 +29,25 @@ sol! {
         // position is liquidated (its silo floored, the excess to the insurance fund — see
         // `FundingSettled`); a maker-side arithmetic fault cancels only that maker (reason 2); the
         // `interestRate`, `liquidationFeeRateBps` and `transferFromPerp` spot bounds (see each).
+        //
+        // ⚠️ ABI CHANGE (emergency stop, `docs/perpdex-emergency-stop-spec.md`): a market's
+        // `bool active` is replaced by a TRADING STATUS (`uint8`: 0 normal, 1 reduce-only,
+        // 2 halted; the `TRADING_STATUS_*` constants after this block), plus a GLOBAL status and a
+        // withdrawal pause, flipped by the admin, a new GUARDIAN role and (per market) the market
+        // manager — see "Emergency stop" below. NEW: `setGuardianAddress`, `getGuardianAddress`,
+        // `setMarketStatus`, `setGlobalStatus`, `setWithdrawalsPaused`, `getTradingStatus`, and
+        // the events `GuardianUpdated`, `MarketStatusChanged`, `GlobalStatusChanged`,
+        // `WithdrawalsPausedChanged`. `updateMarket` LOSES its `bool active` parameter, so its
+        // selector moved; `MarketUpdated` loses `active`, so its topic0 moved. `getMarket` keeps
+        // its selector but returns `uint8 status` (the market's OWN status) where it returned
+        // `bool active`: an old decoder reads 0 (normal) as `active = false` and 1 / 2 as
+        // `active = true` — exactly inverted — with no error, so a backend must upgrade with the
+        // chain. On a HALTED market `MarkPriceUpdated` keeps firing on every accepted push but
+        // carries the FROZEN mark (not a median), the last settled rate and
+        // `nextFundingTime = 0` — see that event. Reason texts: `placeOrder: market not active`
+        // is now `placeOrder: market halted` (batch reason 17, renamed `MarketHalted`), and
+        // `placeAlgoOrder(Signed): market is not active` is now `placeAlgoOrder(Signed): market
+        // halted`; every new text, and the new batch reason 36, is listed under "Emergency stop".
 
         // ── Admin ─────────────────────────────────────────────────────────────
         /// Initialise the admin address. Can only be called once (when no admin is set).
@@ -42,6 +61,8 @@ sol! {
         /// Deposit USDC into the user's spot balance inside the DEX.
         function deposit(uint256 amount) external;
         /// Withdraw USDC from the user's spot balance back to their wallet.
+        /// Refused while withdrawals are paused (`setWithdrawalsPaused`, "Emergency stop"):
+        /// `withdraw: withdrawals are paused`, nothing written. No trading status refuses it.
         function withdraw(uint256 amount) external;
         /// Move USDC from spot balance into the perp trading wallet.
         function transferToPerp(uint64 amount) external;
@@ -794,12 +815,10 @@ sol! {
         /// changed state, or, in the oracle's liquidation sweep, as a skipped and quarantined
         /// candidate (`SweepItemSkipped`). Both are fixed for the market's lifetime.
         function addMarket(uint64 marketId, uint32 baseDecimals, uint32 priceDecimals, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps, uint64 initialMarkPrice, uint32 priceBandBps) external;
-        /// Update mutable market parameters (tick/step/quantity/price limits, active flag, and funding config).
-        /// `active = false` refuses every new order; conditional orders then neither fire nor
-        /// activate (an activated trailing stop keeps tracking the published mark) and nothing is
-        /// spent — the first oracle tick after reactivation re-tests them all at its own mark, as
-        /// for any untriggered conditional (NOT latched). Oracle ticks, funding, the band GC and
-        /// liquidations keep running while inactive.
+        /// Update mutable market parameters (tick/step/quantity/price limits and funding config).
+        /// The market's trading status is NOT a parameter here and is left as it is: it is set by
+        /// `setMarketStatus` (⚠️ ABI CHANGE, emergency stop: the `bool active` parameter is gone,
+        /// so this selector moved).
         /// baseDecimals and priceDecimals cannot be changed after creation (the bounds `addMarket`
         /// lists are re-checked on the stored pair, which only a market stored before them can fail).
         /// `liquidationFeeRateBps`: a rate on the NOTIONAL closed (⚠️ ABI CHANGE, cross P3 — see
@@ -886,12 +905,17 @@ sol! {
         /// * A call that keeps F writes the market alone. One that changes it decides the clock
         ///   before writing anything; it can revert `arithmetic overflow (updateMarket: next funding
         ///   timestamp)` (not on a real clock), nothing written.
-        function updateMarket(uint64 marketId, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, bool active, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps, uint32 priceBandBps) external;
+        function updateMarket(uint64 marketId, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps, uint32 priceBandBps) external;
         /// Read the current mark price for a market.
         function getMarkPrice(uint64 marketId) external view returns (uint64 price);
         /// Read the configuration of a registered market. Reverts if the market does not exist.
         /// `liquidationFeeRateBps`: a rate on the NOTIONAL closed (⚠️ ABI CHANGE, cross P3 — see
         /// `addMarket`).
+        /// `status`: the market's OWN trading status (0 normal, 1 reduce-only, 2 halted), not the
+        /// one in force — that also depends on the global status (`getTradingStatus`). ⚠️ ABI
+        /// CHANGE (emergency stop): it replaced `bool active` at the same position, and the
+        /// selector did not change, so an old decoder silently reads 0 (normal) as
+        /// `active = false` and 1 / 2 as `active = true`.
         function getMarket(uint64 marketId) external view returns (
             uint32 baseDecimals,
             uint32 priceDecimals,
@@ -901,7 +925,7 @@ sol! {
             uint64 maxQuantity,
             uint64 maxPrice,
             uint64 priceUpdateInterval,
-            bool   active,
+            uint8  status,
             uint64 fundingInterval,
             int64  interestRate,
             uint32 liquidationFeeRateBps
@@ -974,6 +998,11 @@ sol! {
         /// pushes a position under maintenance between oracle ticks. That is safe only because this
         /// is ADDITIVE: the sweeps still run inside every `updateIndexPrice`, so anything this
         /// misses waits for the next tick exactly as it does today.
+        ///
+        /// Emergency stop: on a market whose EFFECTIVE trading status is halted it returns `false`
+        /// and does nothing — no sweep, no write, no event — whatever the flag says, so a keeper's
+        /// loop ends at once and need not know about the halt. The flag stays as it was; the first
+        /// drain or tick after the market resumes does the work.
         function drainDeferredWork(uint64 marketId) external returns (bool moreRemaining);
 
         // ── Conditional (algo) orders — stop-loss / take-profit ─────────────────────────────────
@@ -1174,6 +1203,11 @@ sol! {
         ///   which leaves "triggered but cannot afford to open" as a case its own docs do not
         ///   describe; a reduce-only conditional has a zero open-order requirement before AND after
         ///   trigger, so the case cannot arise here.
+        ///
+        /// Trading status ("Emergency stop"): refused on a market whose EFFECTIVE status is halted
+        /// (`placeAlgoOrder: market halted`, nothing written). A reduce-only market accepts it —
+        /// every conditional is reduce-only or closePosition, and the order its trigger places is
+        /// reduce-only, which a reduce-only market accepts.
         function placeAlgoOrder(
             uint8 algoType,
             uint64 marketId,
@@ -1239,14 +1273,14 @@ sol! {
         /// so a trader signs locally and anyone may relay and pay the gas.
         /// A signature is single-use and is spent by SUBMISSION, not by success: once the key,
         /// recvWindow, expiry, signature and duplicate checks pass it is spent, whatever happens
-        /// next. Every refusal `placeAlgoOrder` can give — an unknown or paused market, an invalid
+        /// next. Every refusal `placeAlgoOrder` can give — an unknown or halted market, an invalid
         /// parameter, `order would immediately trigger`, the position binding, the order caps —
         /// comes AFTER the burn (each reads the stored market, the mark or the owner's state, all
         /// of which can change under the same message), and resending the same signature is then
         /// `duplicate signature`.
-        /// ⚠️ BEHAVIOUR CHANGE (TS-3b): the market, its active flag and the parameter checks used
-        /// to come before the burn, so a signature refused on a paused market stayed live and could
-        /// be relayed, and placed, once the market was re-activated.
+        /// ⚠️ BEHAVIOUR CHANGE (TS-3b): the market, its trading status and the parameter checks
+        /// used to come before the burn, so a signature refused on a halted market stayed live and
+        /// could be relayed, and placed, once the market was resumed.
         /// ONE SIGNATURE PER PAYLOAD PER SECOND (the replay rule, stated on `placeOrderSigned`):
         /// the same conditional order signed twice within one second is the same signature, and
         /// the second reverts "duplicate signature". To place an identical one again within that
@@ -1438,6 +1472,9 @@ sol! {
         /// position`, Binance's `-4161`); CROSSED may move it either way — raising always, lowering
         /// only while the available balance covers the extra initial margin
         /// (`setLeverage: -2028 Leverage is smaller than permitted: insufficient margin balance.`).
+        /// Refused on a market whose EFFECTIVE trading status is halted (`setLeverage: market
+        /// halted`, "Emergency stop"), also on `setLeverageSigned` — after its signature is spent;
+        /// allowed under reduce-only.
         function setLeverage(uint64 marketId, uint64 leverage) external;
         /// Set leverage for `account`, authenticated by ed25519 signature.
         /// Message: "perpdex_v1_leverage"(19) || chainId(8) || account(20) || marketId(8) || leverage(8)
@@ -1547,6 +1584,8 @@ sol! {
         ///   5. the account is being liquidated — `-2023 User in liquidation mode now.` (its
         ///      liquidation flag, set and cleared by cross liquidation, P3 — between
         ///      `CrossLiquidationStarted` and `CrossLiquidationEnded`).
+        /// Between 1 and 2 (1b): a market whose EFFECTIVE trading status is halted —
+        /// `setMarginType: market halted` ("Emergency stop"); a reduce-only market allows the call.
         /// "In force" in 2 is the EFFECTIVE type `getSymbolConfig` reports: CROSSED for a market
         /// the caller never switched (Binance's default, since the cross flip — P3), so the first
         /// call a new user makes to go isolated is `setMarginType(marketId, 1)`, and
@@ -1564,10 +1603,11 @@ sol! {
         ///          || marginType(1) || timestamp(8) || recvWindow(8) || keyId(1)
         /// Refused BEFORE the signature is spent: undecodable calldata, refusal 0, an unregistered
         /// api key, recvWindow / expiry / signature failures, an already-spent signature. Every
-        /// other refusal — 1 (unknown market), 2–5 and the gate, in the same order and with the
-        /// same strings as `setMarginType` — comes AFTER the burn: each reads stored state that can
-        /// change under the same message (`addMarket` lists a market, the owner's last order or
-        /// position goes away), and a refused signature must not stay replayable until it does.
+        /// other refusal — 1 (unknown market), 1b (market halted), 2–5 and the gate, in the same
+        /// order and with the same strings as `setMarginType` — comes AFTER the burn: each reads
+        /// stored state that can change under the same message (`addMarket` lists a market, a
+        /// halt is lifted, the owner's last order or position goes away), and a refused signature
+        /// must not stay replayable until it does.
         /// ⚠️ BEHAVIOUR CHANGE (TS-3b): refusal 1 used to come before the burn.
         /// A signature is single-use and is spent by SUBMISSION, not by success: once this call has
         /// passed the key, recvWindow, expiry, signature and duplicate checks, resubmitting the
@@ -1709,6 +1749,19 @@ sol! {
         /// what the liquidation wants): so a reduce-only GTC placed while flagged rests and fills
         /// like any other.
         ///
+        /// Trading status ("Emergency stop"), from the market's EFFECTIVE status, before any write
+        /// and on every placement entrypoint (`placeOrder`, `placeOrderSigned` — after its
+        /// signature is spent — batch items, and through `asSubAccount`):
+        ///   * halted: every order is refused, the reduce-only one included — `placeOrder: market
+        ///     halted` (batch reason 17);
+        ///   * reduce-only: an order WITHOUT the reduce-only flag (bit 0) is refused —
+        ///     `placeOrder: market is reduce-only; only reduce-only orders are accepted` (batch
+        ///     reason 36). The flag decides, not the order's effect: a plain order that would only
+        ///     reduce is refused too.
+        /// Orders already resting are left alone by either status.
+        /// ⚠️ ABI CHANGE (emergency stop): the halted text was `placeOrder: market not active`
+        /// (batch reason 17, then `MarketNotActive`); reason 36 is new.
+        ///
         /// Margin refusals. ISOLATED: `placeOrder: insufficient perp wallet for margin` (batch
         /// reason 29) and `placeOrder: open would breach maintenance margin` (K9, 30).
         /// ⚠️ ABI CHANGE (cross P2) — on a position CROSSED in force (or an account holding one),
@@ -1796,7 +1849,8 @@ sol! {
         /// Place up to MAX_BATCH_PLACE (64) orders in one call, on behalf of the caller.
         ///
         /// Items run in strict calldata order. A per-item reject decided BEFORE the item writes
-        /// (unknown/inactive market, bad side/orderType/tif, an illegal
+        /// (unknown market, a halted market (reason 17), a non-reduce-only item on a reduce-only
+        /// market (reason 36), bad side/orderType/tif, an illegal
         /// (orderType, tif) pair, qty or price
         /// out of range, the open-order cap (counting the items before it that rested), the
         /// reduce-only cap (likewise; reason 255 — see `placeOrder` flags bit 0), PostOnly
@@ -2179,6 +2233,8 @@ sol! {
         /// carries the final row. A call that would leave the silo out of that range is refused
         /// before any write with `arithmetic overflow (funding: position margin)` (the landing out
         /// of range too) or `arithmetic overflow (addPositionMargin: margin)` (past int64 max).
+        /// No trading status refuses it ("Emergency stop"): adding margin only makes a position
+        /// safer, so it is allowed on a halted market too.
         function addPositionMargin(uint64 marketId, uint64 amount) external;
         /// Remove isolated margin from an open position back to the caller's perp wallet.
         ///
@@ -2215,6 +2271,9 @@ sol! {
         /// is not an int64); the call's own group right after carries the final row. A call that
         /// would leave the silo past int64 is refused before any write with `arithmetic overflow
         /// (funding: position margin)`.
+        /// Refused on a market whose EFFECTIVE trading status is halted, before anything else is
+        /// read (`removePositionMargin: market halted`, "Emergency stop"): a halted market's
+        /// positions cannot be liquidated, so no margin may leave them. Allowed under reduce-only.
         function removePositionMargin(uint64 marketId, uint64 amount) external;
 
         // ── Liquidation ───────────────────────────────────────────────────
@@ -2276,6 +2335,20 @@ sol! {
         /// quarantine, so `getPositionRisk` still reports the position below maintenance. A FLAGGED
         /// account whose position in `marketId` is the quarantined isolated one still has its
         /// episode run through it.
+        ///
+        /// Emergency stop: refused, with no write, when `marketId`'s EFFECTIVE trading status is
+        /// halted — `liquidate: market halted`, ahead of every other check after the market lookup,
+        /// so a FLAGGED account's episode cannot be resumed through a halted market either (resume
+        /// it through another). A reduce-only market liquidates as normal. An episode run through
+        /// another market SKIPS the account's legs in halted markets — not closed, charged or
+        /// ADL'd — as it skips a stale one (while any leg is skipped no deficit sets an ADL price),
+        /// and still cancels its orders there; the halted market's own first tick after it resumes
+        /// (or a call like this one, once that tick has made its mark fresh) finishes the episode.
+        /// A resumed market's frozen mark is judged by its OWN age — the window it was computed
+        /// at, which halted pushes do not advance — so until that market's first push a cross
+        /// episode run through ANY market (this call included) skips its leg as stale once the
+        /// mark is older than 3 price intervals; an ISOLATED position there is liquidated by this
+        /// call at the mark in force, as between any two ticks (see "Emergency stop", on resume).
         function liquidate(address user, uint64 marketId) external;
 
         // ── Insurance Fund ────────────────────────────────────────────────
@@ -2305,6 +2378,142 @@ sol! {
         function setOracleAddress(address oracle) external;
         /// Query the current oracle address (zero if not set).
         function getOracleAddress() external view returns (address oracle);
+
+        /// Set the guardian address. Admin only. Zero address revokes the role (no guardian).
+        /// Emits `GuardianUpdated` (also when the address is unchanged, like `setOracleAddress`).
+        /// The guardian may call exactly the emergency switches — `setMarketStatus`,
+        /// `setGlobalStatus` and `setWithdrawalsPaused`, in either direction (stricter, or back to
+        /// normal) — and no other admin selector. It may be a contract (a multisig): see the
+        /// caller gate on contract callers.
+        function setGuardianAddress(address guardian) external;
+        /// Query the current guardian address (zero if not set).
+        function getGuardianAddress() external view returns (address guardian);
+
+        // ── Emergency stop ─────────────────────────────────────────────────
+        // Trading status codes, for a market and for the whole exchange alike: 0 = normal,
+        // 1 = reduce-only, 2 = halted (`TRADING_STATUS_*` after this block). The status IN FORCE
+        // for a market — its EFFECTIVE status — is the stricter (larger) of its own status and the
+        // global status, so a market halted on its own stays halted when the global status returns
+        // to normal. The withdrawal pause is a separate, global switch. Every setter below is
+        // idempotent: setting the value already stored succeeds and writes and emits NOTHING, so a
+        // second press in an emergency never reverts. A new market starts normal.
+        //
+        // What each status allows — "the market" is the one a call names, and its status is the
+        // EFFECTIVE one:
+        //   * new orders (`placeOrder`, `placeOrderSigned`, both batch selectors, item by item):
+        //     reduce-only accepts only an order carrying the reduce-only flag (`placeOrder: market
+        //     is reduce-only; only reduce-only orders are accepted`, batch reason 36); halted
+        //     accepts none (`placeOrder: market halted`, batch reason 17);
+        //   * conditionals (`placeAlgoOrder(+Signed)`): accepted under reduce-only (every
+        //     conditional is reduce-only or closePosition); refused when halted
+        //     (`placeAlgoOrder: market halted` / `placeAlgoOrderSigned: market halted`). A halted
+        //     market's conditional orders neither fire nor activate (its mark is frozen and no
+        //     sweep runs, so an activated trailing stop's peak does not move either) and nothing is
+        //     spent — the first oracle tick after it resumes re-tests them all at its own mark, as
+        //     for any untriggered conditional (NOT latched);
+        //   * cancels of every form (orders and conditionals; direct, signed, batch): never
+        //     refused;
+        //   * `removePositionMargin`, `setLeverage(+Signed)`, `setMarginType(+Signed)`: refused
+        //     when halted (`<selector>: market halted`, the signed forms with the direct form's
+        //     text, after the signature is spent), allowed under reduce-only;
+        //     `addPositionMargin` is never refused;
+        //   * `liquidate(user, marketId)`: refused when halted (`liquidate: market halted`);
+        //   * orders already resting stay in the book under either status (under reduce-only they
+        //     still match; on a halted market nothing can take them).
+        // A HALTED market is FROZEN — its price, its funding and its liquidations:
+        //   * `updateIndexPrice` is authorised and validated exactly as before (the same refusals,
+        //     the same stale-window no-op) and an accepted push records the INDEX only:
+        //     `getIndexPrice` follows the feed, the MARK stays where the halt found it (the oracle
+        //     feeds no premium sample and runs no sweep — no trailing peaks, band expiry,
+        //     conditional fires or activations, liquidations), and `MarkPriceUpdated` is still
+        //     emitted, carrying the frozen mark (see that event). The feeder needs no change;
+        //   * funding: the first push a halted market receives — `updateIndexPrice` or
+        //     `updateIndexPriceFromBook` alike — FORFEITS the running epoch, exactly
+        //     as switching funding off does (`updateMarket`, SIDE-1 rule D4) — `nextFundingTime`
+        //     0, the premium accumulator cleared, no `FundingRateComputed`; the settled rate and
+        //     the cumulative funding index are kept, so funding accrued BEFORE the halt still
+        //     settles. No funding accrues during the halt, and the forfeited part-epoch is never
+        //     charged. The first push after the market resumes starts a fresh epoch (as on a new
+        //     market). A halt no push observes (lifted before the next push) forfeits nothing;
+        //   * `updateIndexPriceFromBook` is the same halted push with the index ALREADY STORED
+        //     (its input, the book, is frozen, so it derives no new index): the index re-recorded
+        //     at the new window, the epoch forfeited, `MarkPriceUpdated` with the frozen mark — so
+        //     a halt fed only by book pushes (a US-equity closed session) freezes funding too. A
+        //     market with no index yet: success, nothing written (no `market has no index price
+        //     yet` refusal while halted); `drainDeferredWork` returns false and does nothing — a
+        //     `deferred_work` bit set before the halt waits for the first drain or tick after it;
+        //   * no position in it is liquidated, closed or ADL'd: its sweep does not run, `liquidate`
+        //     through it is refused, and a cross episode started elsewhere skips its legs (see
+        //     `liquidate`);
+        //   * on resume (to normal or reduce-only), the first push moves the mark to the market
+        //     price in one step, and every sweep runs against it — expect liquidations there.
+        //     UNTIL that push the market's mark is still the frozen one: an ISOLATED `liquidate`
+        //     and `drainDeferredWork` on it act on that mark (as on any market between two
+        //     ticks), while a cross episode — started through any market, the resumed one included
+        //     — skips the resumed market's leg as stale once its mark is older than 3 price
+        //     intervals: the mark's age counts from the push that computed it, not from the
+        //     halted pushes, which advance the index only (`getIndexPrice.lastTimestamp` is the
+        //     index's). Suggested operation: have the feeder push in the same block as the resume
+        //     (or resume just before its next scheduled push), and go halted → reduce-only for a
+        //     while → normal, announced in advance.
+        // While halted, cross accounts are still valued at the frozen mark: their equity may back
+        // orders and transfers elsewhere (each still net of the halted positions' requirements). A
+        // reduce-only market's oracle, funding, sweeps and liquidations run exactly as a normal
+        // market's.
+        // A signed call refused by a status has SPENT its signature, like every refusal that can
+        // lift later: resubmitting it is `duplicate signature`; sign again once the market resumes.
+        // The withdrawal pause refuses `withdraw` alone (`withdraw: withdrawals are paused`): money
+        // moved inside the exchange (`transferToPerp`, `transferFromPerp`, `internalTransfer`) is
+        // not paused, and no trading status refuses a withdrawal. Unaffected by every switch:
+        // `deposit`, the transfers, `createSubAccount`, `registerApiKey` / `revokeApiKey`, and
+        // every admin and view selector — the switches themselves included, so any holder can
+        // always lift one. `asSubAccount` applies the rules of the call it wraps.
+        //
+        // Every status refusal (reason strings are not ABI, but a backend maps them):
+        //   `placeOrder: market halted`              placeOrder, placeOrderSigned (after the burn),
+        //                                            asSubAccount; batch items: reason 17
+        //                                            (`MarketHalted`)
+        //   `placeOrder: market is reduce-only; only reduce-only orders are accepted`
+        //                                            the same selectors; batch items: reason 36
+        //                                            (`MarketReduceOnly`)
+        //   `placeAlgoOrder: market halted`          placeAlgoOrder
+        //   `placeAlgoOrderSigned: market halted`    placeAlgoOrderSigned (after the burn)
+        //   `removePositionMargin: market halted`    removePositionMargin
+        //   `setLeverage: market halted`             setLeverage, setLeverageSigned (after the
+        //                                            burn)
+        //   `setMarginType: market halted`           setMarginType, setMarginTypeSigned (after the
+        //                                            burn)
+        //   `liquidate: market halted`               liquidate
+        //   `withdraw: withdrawals are paused`       withdraw
+        // and the switches' own: `not authorised: caller is not admin` (`setGuardianAddress`),
+        // `not authorised: caller is not admin, guardian or market manager` (`setMarketStatus`),
+        // `not authorised: caller is not admin or guardian` (`setGlobalStatus`,
+        // `setWithdrawalsPaused`), `setMarketStatus: invalid status` / `setGlobalStatus: invalid
+        // status` (a code above 2), `setMarketStatus: unknown market`, `getTradingStatus: unknown
+        // market`, and `<selector>: invalid calldata` for each of the six.
+
+        /// Set one market's OWN trading status (0 normal, 1 reduce-only, 2 halted). Admin, guardian
+        /// or market manager. Reverts, nothing written, checked in this order: `not authorised:
+        /// caller is not admin, guardian or market manager`, `setMarketStatus: invalid status`
+        /// (above 2), `setMarketStatus: unknown market`. Setting the status the market already has
+        /// is a success with no write and no event; otherwise emits `MarketStatusChanged`. Moving
+        /// the market's own status does not move its EFFECTIVE status while the global one is
+        /// stricter (`getTradingStatus`).
+        function setMarketStatus(uint64 marketId, uint8 status) external;
+        /// Set the GLOBAL trading status (0 normal, 1 reduce-only, 2 halted), applied to every
+        /// market on top of its own. Admin or guardian (`not authorised: caller is not admin or
+        /// guardian`). Reverts `setGlobalStatus: invalid status` (above 2), nothing written. The
+        /// same value again is a success with no write and no event; otherwise emits
+        /// `GlobalStatusChanged`.
+        function setGlobalStatus(uint8 status) external;
+        /// Pause (`true`) or resume (`false`) withdrawals. Admin or guardian (`not authorised:
+        /// caller is not admin or guardian`). The same value again is a success with no write and
+        /// no event; otherwise emits `WithdrawalsPausedChanged`.
+        function setWithdrawalsPaused(bool paused) external;
+        /// Read a market's trading status: its OWN status (also `getMarket.status`), the global
+        /// status, the EFFECTIVE status (`max` of the two — the stricter, the one every rule
+        /// reads) and whether withdrawals are paused. Reverts `getTradingStatus: unknown market`.
+        function getTradingStatus(uint64 marketId) external view returns (uint8 marketStatus, uint8 globalStatus, uint8 effectiveStatus, bool withdrawalsPaused);
 
         /// Push a new index price and recompute the mark price using:
         ///   Mark Price = Median(Price1, Price2, ContractPrice)
@@ -2340,6 +2549,12 @@ sol! {
         /// way, then starts the next epoch with its own premium. The k-th slot of an epoch weighs k
         /// (`FundingRateComputed`).
         ///
+        /// On a market whose EFFECTIVE trading status is HALTED ("Emergency stop") the checks above
+        /// are unchanged and an accepted push records the INDEX only: `getIndexPrice` returns it,
+        /// the mark is NOT recomputed (it stays frozen), no premium is sampled, no sweep runs, the
+        /// first such push forfeits the running funding epoch, and `MarkPriceUpdated` carries the
+        /// frozen mark. A reduce-only market is updated exactly as a normal one.
+        ///
         /// Callable by admin or the configured oracle address.
         function updateIndexPrice(uint64 marketId, uint64 indexPrice, uint64 timestamp) external;
 
@@ -2362,10 +2577,19 @@ sol! {
         /// When the external feed returns, `updateIndexPrice` blends linearly from the last
         /// book-derived value to the external price over 300 seconds rather than jumping.
         ///
+        /// On a market whose EFFECTIVE trading status is HALTED ("Emergency stop") it is
+        /// `updateIndexPrice`'s halted push with the index ALREADY STORED: after the same
+        /// stale-window no-op, the stored index is re-recorded unchanged at the new window (no EWMA
+        /// step — the book it reads is frozen), the first such push forfeits the running funding
+        /// epoch, and `MarkPriceUpdated` carries the frozen mark. A market with no index yet is a
+        /// success with no write and no event, not the `market has no index price yet` refusal.
+        ///
         /// Callable by admin or the configured oracle address.
         function updateIndexPriceFromBook(uint64 marketId) external;
 
-        /// Query the latest oracle index price and its timestamp for a market.
+        /// Query the latest oracle index price and its timestamp for a market. `lastTimestamp` is
+        /// the INDEX's (floored) window — a push on a HALTED market advances it while the mark
+        /// stays frozen ("Emergency stop"), so it is not the mark's age.
         function getIndexPrice(uint64 marketId) external view returns (uint64 indexPrice, uint64 lastTimestamp);
 
         /// Query the index-price mode for a market: whether the last accepted update came from
@@ -2377,8 +2601,10 @@ sol! {
         /// interestRate is in getMarket.
         ///
         /// `nextFundingTime` 0 means no epoch is running: funding is off, or no `updateIndexPrice`
-        /// has been accepted since it was switched on (SIDE-1, see `updateMarket`). `fundingRate`
-        /// is the last SETTLED rate: kept while funding is off, zeroed when it is switched on.
+        /// has been accepted since it was switched on (SIDE-1, see `updateMarket`) — or since the
+        /// market resumed from a halt, whose first push forfeited the epoch ("Emergency stop").
+        /// `fundingRate` is the last SETTLED rate: kept while funding is off or the market is
+        /// halted, zeroed when funding is switched on.
         ///
         /// ⚠️ RETURN NAMES CHANGED (metadata only — the selector is unchanged, return names are not
         /// hashed, so a name-bound decoder sees a field vanish rather than a wrong value):
@@ -3351,7 +3577,9 @@ sol! {
         // Feeds: market metadata updates for indexer
         // `liquidationFeeRateBps`: a rate on the NOTIONAL closed (⚠️ ABI CHANGE, cross P3 — see
         // `addMarket`).
-        event MarketUpdated(uint64 indexed marketId, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, bool active, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps, uint32 priceBandBps);
+        // ⚠️ ABI CHANGE (emergency stop): `bool active` removed, so the TOPIC0 MOVED. A market's
+        // trading status changes through `MarketStatusChanged`, never here.
+        event MarketUpdated(uint64 indexed marketId, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps, uint32 priceBandBps);
         // Feeds: /premiumIndex (mark + index price history), /fundingRate (markPrice field),
         //        and the `@markPrice` websocket stream — this is its ONLY streaming source, and
         //        EVERY instance of it is uniformly valid: there is no seeding/creation special case
@@ -3379,8 +3607,15 @@ sol! {
         //
         // * `markPrice`       — the tick-snapped median result. `getMarkPrice(marketId)` after this
         //                       call returns this exact value.
-        // * `indexPrice`      — the oracle input for this update. Always a real oracle price:
-        //                       `updateIndexPrice` rejects 0, and this event only fires from there.
+        //                       ⚠️ EXCEPT on a HALTED market ("Emergency stop"): the push records
+        //                       the index only, and this is the FROZEN mark — the one stored when
+        //                       the halt began, unchanged, and NOT the median of `price1`, `price2`
+        //                       and the contract price. `getMarkPrice` still returns it. The first
+        //                       push after the market resumes publishes a median again.
+        // * `indexPrice`      — the oracle input for this update (on a HALTED market's
+        //                       `updateIndexPriceFromBook`, the stored index re-published). Never
+        //                       0: `updateIndexPrice` rejects 0, and `updateIndexPriceFromBook`
+        //                       refuses (halted: skips, silently) a market with no index yet.
         // * `fundingRate`     — the PREDICTED rate: what the CURRENT epoch would settle at if it
         //                       ended now, `calc_funding_rate(average premium index so far,
         //                       interestRate)` in FUNDING_RATE_ONE (1e6) units. Recomputed on every
@@ -3409,7 +3644,9 @@ sol! {
         //                       settled before funding was switched off, kept — with an
         //                       `estimatedSettlePrice` off it — until it is switched on again,
         //                       which zeroes it (SIDE-1, `updateMarket`). Such a market charges no
-        //                       funding whatever this field says.
+        //                       funding whatever this field says. A HALTED market ("Emergency
+        //                       stop") runs no epoch either, so it publishes the last SETTLED rate
+        //                       the same way (with `estimatedSettlePrice` off the frozen mark).
         // * `estimatedSettlePrice`
         //                     — the `@markPrice` stream's `P`: `mark / (1 + fundingRate)`, the mark
         //                       with one funding period's predicted premium discounted out
@@ -3423,13 +3660,18 @@ sol! {
         //                       event, so a consumer can verify ours or compute its own.
         // * `nextFundingTime` — `FundingState.next_funding_ts` AFTER this call, i.e.
         //                       `getFundingState().nextFundingTime`: 0 while funding is off (SIDE-1:
-        //                       switching it off clears the clock), and a multiple of
-        //                       `priceUpdateInterval` except for the epoch running when
+        //                       switching it off clears the clock) and on every push to a HALTED
+        //                       market (its first one forfeits the running epoch), and a multiple
+        //                       of `priceUpdateInterval` except for the epoch running when
         //                       `updateMarket` changed the interval.
         // * `price1`/`price2` — the two intermediate components of the median, diagnostic only.
         //                       `price2` is `index + MA30s(mid − index)`, i.e. a moving average of
         //                       the BASIS, NOT of the mark. It is therefore **not** the `@markPrice`
         //                       stream's `ap` field; do not wire it there.
+        //                       On a HALTED market both are still computed as above — read-only,
+        //                       the median simply not taken: `price1` is the index itself (no
+        //                       funding epoch runs), and an EWMA basis (`setBasisMode` 1) is
+        //                       stepped for `price2` without being stored.
         // * `priceWindowTs`   — ⚠️ **NOT A DELIVERY TIME.** The oracle-supplied timestamp FLOORED to
         //                       `priceUpdateInterval`; it identifies WHICH price window this update
         //                       belongs to and is the value stored in `IndexPriceState.timestamp`
@@ -3549,6 +3791,23 @@ sol! {
         // Feeds: role address changes
         event MarketManagerUpdated(address indexed previousManager, address indexed newManager);
         event OracleAddressUpdated(address indexed previousOracle, address indexed newOracle);
+        // Emitted by EVERY `setGuardianAddress`, the address unchanged included (like the two
+        // above); `newGuardian` zero means no guardian.
+        event GuardianUpdated(address indexed previousGuardian, address indexed newGuardian);
+
+        // Feeds: the emergency switches (see "Emergency stop"). Emitted only on a CHANGE — setting
+        // the value already stored emits nothing. `by` is the caller that flipped the switch: the
+        // admin, the guardian or (`MarketStatusChanged` only) the market manager. Status codes:
+        // 0 normal, 1 reduce-only, 2 halted.
+        // `MarketStatusChanged`: the market's OWN status moved `previousStatus` → `newStatus`. The
+        // status in force is the stricter of it and the global one, so this need not change it —
+        // read `getTradingStatus`.
+        event MarketStatusChanged(uint64 indexed marketId, uint8 previousStatus, uint8 newStatus, address indexed by);
+        // `GlobalStatusChanged`: the global status moved, for every market at once (each keeps
+        // its own status; the stricter of the two is in force).
+        event GlobalStatusChanged(uint8 previousStatus, uint8 newStatus, address indexed by);
+        // `WithdrawalsPausedChanged`: `paused` is the NEW value (`withdraw` refused while true).
+        event WithdrawalsPausedChanged(bool paused, address indexed by);
 
         // (`IndexPriceUpdated` used to live here. It was merged into `MarkPriceUpdated` above —
         //  index price, mark price, price1, price2 and the floored window timestamp are all fields
@@ -3571,3 +3830,16 @@ sol! {
         event FundingRateComputed(uint64 indexed marketId, int64 fundingRate, int128 avgPremiumIndex, uint64 sampleCount, uint64 timestamp);
     }
 }
+
+// Trading-status codes (emergency stop): a market's own status (`getMarket.status`,
+// `setMarketStatus`), the global status (`setGlobalStatus`) and the effective one
+// (`getTradingStatus`). Plain `u8`s on purpose — this file must compile with nothing but
+// `alloy_sol_types::sol` (the backend includes it verbatim by `#[path]`). The engine's own
+// definitions (`perp_core::types::TradingStatus`) are pinned equal to these by a test.
+
+/// Trading status 0: normal.
+pub const TRADING_STATUS_NORMAL: u8 = 0;
+/// Trading status 1: reduce-only.
+pub const TRADING_STATUS_REDUCE_ONLY: u8 = 1;
+/// Trading status 2: halted.
+pub const TRADING_STATUS_HALTED: u8 = 2;

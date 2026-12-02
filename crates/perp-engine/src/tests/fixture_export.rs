@@ -51,7 +51,7 @@
 //! * `same_second` — several blocks per `block.timestamp` second, as 0G seals them: the one
 //!   scenario that opts into same-second blocks (`Recorder::allow_same_second`; the others keep
 //!   strictly increasing timestamps). The signed-call replay guard across them — duplicates, the
-//!   recv window, every signed selector, a signature spent on a paused market (TS-3b), a burst over
+//!   recv window, every signed selector, a signature spent on a halted market (TS-3b), a burst over
 //!   several seen-log pages, the GC in every later bucket and the burst's collection — the mid
 //!   sampler's first change of a second, a funding boundary and an early rollover inside one
 //!   second, trigger fires and a trailing peak across same-second windows, two liquidations in
@@ -164,7 +164,9 @@ call_table!(
     getPositionCall, getPositionRiskCall, getAccountMarginCall, addPositionMarginCall,
     removePositionMarginCall, liquidateCall, depositInsuranceFundCall, withdrawInsuranceFundCall,
     getInsuranceFundCall, setMarketManagerAddressCall, getMarketManagerAddressCall,
-    setOracleAddressCall, getOracleAddressCall, updateIndexPriceCall,
+    setOracleAddressCall, getOracleAddressCall, setGuardianAddressCall, getGuardianAddressCall,
+    setMarketStatusCall, setGlobalStatusCall, setWithdrawalsPausedCall, getTradingStatusCall,
+    updateIndexPriceCall,
     updateIndexPriceFromBookCall, getIndexPriceCall, getIndexModeCall, getFundingStateCall,
     registerApiKeyCall, revokeApiKeyCall, getApiKeyCall, getApiKeysCall, placeOrderSignedCall,
     cancelOrderSignedCall, batchCancelOrdersSignedCall, batchPlaceOrdersSignedCall,
@@ -187,7 +189,8 @@ event_table!(
     PositionChanged, PositionMarginAdjusted, LeverageChanged, MarginTypeChanged, Liquidation,
     CrossLiquidationStarted, CrossLiquidationEnded, SweepItemSkipped, Adl, MarketAdded,
     MarginTiersUpdated, MarketUpdated, MarkPriceUpdated, FundingSettled, InsuranceFundChanged,
-    InsuranceFundDepleted, MarketManagerUpdated, OracleAddressUpdated, FundingRateComputed,
+    InsuranceFundDepleted, MarketManagerUpdated, OracleAddressUpdated, GuardianUpdated,
+    MarketStatusChanged, GlobalStatusChanged, WithdrawalsPausedChanged, FundingRateComputed,
 );
 
 fn call_name(sel: [u8; 4]) -> &'static str {
@@ -1228,7 +1231,6 @@ mod isolated_golden {
             maxQuantity: QTY * 2_000,
             maxPrice: PRICE * 10,
             priceUpdateInterval: 15,
-            active: true,
             fundingInterval: 3_600,
             interestRate: 100,
             liquidationFeeRateBps: 50,
@@ -3467,7 +3469,6 @@ mod cross_adl_window {
             maxQuantity: 1_000_000,
             maxPrice: max_price,
             priceUpdateInterval: 15,
-            active: true,
             fundingInterval: 0,
             interestRate: 0,
             liquidationFeeRateBps: fee_bps,
@@ -4129,7 +4130,7 @@ pub(super) fn fixture_export_same_second() {
     // resends, the resends at the last valid second of the burst's oldest and youngest signatures
     // and of the bucket-243 pair, the collection's own first order (TS-1); the recv window: a
     // recvWindow-0 order a second late and K1 twice (its marker held, then collected); the
-    // refusals after a burn: a cancel of an order already gone and the paused market (TS-3b).
+    // refusals after a burn: a cancel of an order already gone and the halted market (TS-3b).
     let mut reverts: BTreeMap<&str, usize> = BTreeMap::new();
     for c in &r.calls {
         if let Some(why) = c.revert.as_deref() {
@@ -4157,7 +4158,7 @@ pub(super) fn fixture_export_same_second() {
         ("placeOrderSigned: timestamp expired (outside recvWindow)", 3),
         ("placeOrderSigned: timestamp is in the future", 1),
         ("cancelOrder: order not found", 1),
-        ("placeAlgoOrderSigned: market is not active", 1),
+        ("placeAlgoOrderSigned: market halted", 1),
         ("placeAlgoOrder: order would immediately trigger", 1),
     ]);
     assert_eq!(reverts, want, "same_second: the refusals");
@@ -4168,7 +4169,7 @@ pub(super) fn fixture_export_same_second() {
         "Several blocks per block.timestamp second (0G's shape). SIG 60: a burst of signed calls \
          in the seen-signature bucket of 3615 (duplicates refused, another clientOrderId / amount \
          / the next second accepted, recvWindow 0, every signed selector, a signed conditional \
-         spent on the paused market (TS-3b), five seen-log pages); one signed pair in each clock \
+         spent on the halted market (TS-3b), five seen-log pages); one signed pair in each clock \
          bucket 242-246, resends of the oldest and youngest burst signatures at their last valid \
          second (duplicates) and of the oldest after it (timestamp expired, its marker held); the \
          burst collected by the signed calls of second 3705 on, whose own markers stay. MID 61: \
