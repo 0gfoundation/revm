@@ -6706,3 +6706,28 @@ mod maker_side_faults;
 /// `IM` / `ooIM`, and the widened `getPosition` / `getPositionRisk` (wire-identical in range).
 #[cfg(test)]
 mod extreme_rows;
+
+/// Emergency stop, foundation: the guardian role, `setMarketStatus` / `setGlobalStatus` /
+/// `setWithdrawalsPaused` / `getTradingStatus` — roles, validation, idempotence, events, the
+/// effective-status composition and the storage defaults.
+#[cfg(test)]
+mod trading_status;
+
+/// Emergency stop, gates: what each EFFECTIVE trading status lets every gated selector do (spec
+/// §4) — placement (direct, signed, batch), conditionals, cancels, margin, leverage, margin type,
+/// `liquidate` — and the withdrawal pause; signed refusals spend their signature.
+#[cfg(test)]
+mod trading_status_gates;
+
+/// Emergency stop, the frozen market: a HALTED market's oracle push records the index only (the
+/// mark frozen, the funding epoch forfeited, no sweep), the book-derived index and the drain do
+/// nothing, and a reduce-only market runs all of it as normal (spec §5).
+#[cfg(test)]
+mod trading_status_freeze;
+
+/// Emergency stop, the spec's rule table (spec §9): EVERY selector of the shell × every effective
+/// status (normal, reduce-only, halted — by the market's own status and by the global one) × the
+/// withdrawal pause, allowed or refused with the exact text; the role matrix of the four setters;
+/// and the composition of a market's own status with the global one, through behaviour.
+#[cfg(test)]
+mod trading_status_spec;

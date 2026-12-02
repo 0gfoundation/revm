@@ -1258,6 +1258,18 @@ mod reads {
         assert_eq!((s.calls, s.swept), (9, 9));
     }
 
+    /// The emergency stop's selectors and halted paths ([`super::emergency_stop_selectors`]) —
+    /// the global status blob, the guardian, the halted pushes from both selectors with their
+    /// forfeits on both bases, and a cross episode past a halted leg — every read of every call
+    /// failed in turn.
+    #[test]
+    fn emergency_stop_selectors() {
+        let s = super::emergency_stop_selectors_swept(Sweeping::start_reads(1));
+        report("reads emergency stop selectors", &s);
+        assert_read_covered("emergency stop selectors", &s);
+        assert_eq!((s.calls, s.swept), (13, 13));
+    }
+
     /// The strided fixture scenarios with EVERY call read-swept (release CI, under
     /// `PERP_FAULT_SWEEP_FULL=1`, like `full::*`).
     mod full {
@@ -1857,4 +1869,186 @@ fn market_interval_selectors_swept(sweeping: Sweeping) -> Stats {
     assert_eq!(clock(&mut h), (0, e0 + 210, 3, e0 + 150), "t0 + 150 forward-filled, t0 + 160");
 
     sweeping.finish()
+}
+
+// ── The emergency stop's writes ──────────────────────────────────────────────────────────────
+
+/// The emergency stop's selectors and the HALTED paths they open — none of which a golden or a
+/// fixture reaches — each swept in full on the standalone host: `setGuardianAddress`;
+/// `setGlobalStatus(2)`; a first HALTED `updateIndexPrice` on a funding-ON market with a running
+/// epoch and a non-empty accumulator (the D4 forfeit writes the funding state and deletes the
+/// accumulator, beside the index, its window-basis history and the index-mode state), a second
+/// halted push (the index side alone) and a halted `updateIndexPriceFromBook` (the stored index
+/// re-recorded, the mode state not rewritten); `setWithdrawalsPaused` both ways;
+/// `setGlobalStatus(0)` (the global blob DELETED); `setMarketStatus` both ways, between them a
+/// first halted push on the EWMA basis (the forfeit again, no history write, the basis stepped but
+/// not stored); and a cross episode started by market 1's tick that SKIPS halted market 2's leg
+/// (market 2's own status thrown first). A `Reject` after any of their writes must revert the
+/// whole call exactly, a `Fatal` discard exactly, and the episode's faults be absorbed as the
+/// candidate's exact skip.
+#[test]
+fn emergency_stop_selectors() {
+    let s = emergency_stop_selectors_swept(Sweeping::start(1));
+    report("emergency stop selectors", &s);
+    assert_covered("emergency stop selectors", &s);
+    assert_eq!((s.calls, s.swept), (13, 13));
+    assert!(s.fatal_in_item.liquidation > 0, "no fault landed inside the episode: {s:?}");
+}
+
+/// The scenario of [`emergency_stop_selectors`] under `sweeping` (the write or the READ
+/// failpoint); returns its totals. The fixture — funding on market 1, a second market, ALICE's
+/// cross longs in both, the first prices — is set up before the first swept call (not swept: the
+/// fixtures sweep plain pushes and placements), and so is each normal push between the halts.
+fn emergency_stop_selectors_swept(sweeping: Sweeping) -> Stats {
+    use super::undo_backstop::{world, ADMIN, ALICE, BOB, GAS, MARKET_ID, PRICE};
+    use crate::storage;
+    use crate::types::{PremiumIndexAccumulator, BASIS_MODE_EWMA};
+    use IPerpDex::*;
+
+    const GUARDIAN: Address = Address::repeat_byte(0x9a);
+    const M2: u64 = 2;
+    const HALTED: u8 = crate::types::TRADING_STATUS_HALTED;
+
+    let mut h = world();
+    let market = storage::load_market_ref(&mut h, MARKET_ID).unwrap().unwrap();
+    let mut second = (*market).clone();
+    second.market_id = M2;
+    storage::save_market(&mut h, &second).unwrap();
+    h.commit_tx();
+    h.end_block();
+
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    // One transaction (swept on copies first when `sweep`), its own block; returns its writes.
+    let send = |h: &mut InMemoryHost, caller: Address, input: &[u8], sweep: bool| -> u64 {
+        if sweep {
+            maybe_sweep(h, caller, input, GAS);
+        }
+        let writes = h.perp_write_count();
+        let out = run_perp_dex_call(input, GAS, caller, U256::ZERO, false, h)
+            .unwrap_or_else(|e| panic!("hard failure {e:?}"));
+        assert!(!out.reverted, "reverted: {}", revert_reason(&out));
+        let writes = h.perp_write_count() - writes;
+        h.commit_tx();
+        h.end_block();
+        writes
+    };
+    // An oracle push on `m` one price interval later (the clock moves with it).
+    let push = |h: &mut InMemoryHost, m: u64, price: u64, sweep: bool| -> u64 {
+        h.now += 15;
+        let input =
+            updateIndexPriceCall { marketId: m, indexPrice: price, timestamp: h.now }.abi_encode();
+        send(h, ADMIN, &input, sweep)
+    };
+    let order = |m: u64, side: u8, qty: u64| {
+        placeOrderCall {
+            marketId: m,
+            side,
+            price: PRICE,
+            quantity: qty,
+            orderType: 0,
+            tif: 0,
+            clientOrderId: Default::default(),
+            flags: 0,
+        }
+        .abi_encode()
+    };
+    let clock = |h: &mut InMemoryHost| {
+        let f = storage::load_funding_state(h, MARKET_ID).unwrap();
+        let a = storage::load_premium_accumulator(h, MARKET_ID).unwrap();
+        (f.next_funding_ts, a == PremiumIndexAccumulator::default())
+    };
+    let set_market = |m: u64, status: u8| setMarketStatusCall { marketId: m, status }.abi_encode();
+    let set_global = |status: u8| setGlobalStatusCall { status }.abi_encode();
+
+    // ── Not swept: funding on market 1 (60 s epochs), both markets priced, ALICE long 3 in each
+    // (CROSSED, the default) against BOB, whose other order (the bid) is cancelled so no book is
+    // left to absorb a liquidation close; a second push of market 1 (two samples in its epoch).
+    let funding_on = updateMarketCall {
+        marketId: MARKET_ID,
+        tickSize: market.tick_size,
+        stepSize: market.step_size,
+        minQuantity: market.min_quantity,
+        maxQuantity: market.max_quantity,
+        maxPrice: market.max_price,
+        priceUpdateInterval: market.price_update_interval,
+        fundingInterval: 60,
+        interestRate: 0,
+        liquidationFeeRateBps: market.liquidation_fee_rate_bps,
+        priceBandBps: market.price_band_bps,
+    }
+    .abi_encode();
+    send(&mut h, ADMIN, &funding_on, false);
+    push(&mut h, MARKET_ID, PRICE, false);
+    push(&mut h, M2, PRICE, false);
+    send(&mut h, ALICE, &order(MARKET_ID, 0, 3), false);
+    let bid = storage::load_buy_orders(&mut h, BOB, MARKET_ID).unwrap()[0].order_id;
+    let cancel = cancelOrderCall { orderId: bid.into(), marketId: MARKET_ID }.abi_encode();
+    send(&mut h, BOB, &cancel, false);
+    send(&mut h, BOB, &order(M2, 1, 3), false);
+    send(&mut h, ALICE, &order(M2, 0, 3), false);
+    for m in [MARKET_ID, M2] {
+        assert_eq!(storage::load_position(&mut h, ALICE, m).unwrap().amount, 3, "market {m}");
+    }
+    push(&mut h, MARKET_ID, PRICE, false);
+    let (next, empty) = clock(&mut h);
+    assert!(next != 0 && !empty, "an epoch runs with samples");
+
+    // ── The switches, and the GLOBAL halt on the window basis ──
+    let guardian = setGuardianAddressCall { guardian: GUARDIAN }.abi_encode();
+    assert_eq!(send(&mut h, ADMIN, &guardian, true), 1);
+    assert_eq!(send(&mut h, GUARDIAN, &set_global(HALTED), true), 1);
+    // The first halted push: the index, its history, the mode, the forfeit (funding + the
+    // accumulator deleted).
+    assert_eq!(push(&mut h, MARKET_ID, PRICE + 1_000, true), 5);
+    assert_eq!(clock(&mut h), (0, true), "the epoch forfeited");
+    let s = storage::load_index_price_state(&mut h, MARKET_ID).unwrap();
+    assert_eq!((s.index_price, s.mark_lag), (PRICE + 1_000, 15), "the index moved, the mark not");
+    // A second one: the index side alone.
+    assert_eq!(push(&mut h, MARKET_ID, PRICE + 2_000, true), 3);
+    // The book selector: the STORED index re-recorded (its history), the mode not rewritten.
+    h.now += 15;
+    let from_book = updateIndexPriceFromBookCall { marketId: MARKET_ID }.abi_encode();
+    assert_eq!(send(&mut h, ADMIN, &from_book, true), 2);
+    let s = storage::load_index_price_state(&mut h, MARKET_ID).unwrap();
+    assert_eq!((s.index_price, s.mark_lag), (PRICE + 2_000, 45));
+    let pause = |paused: bool| setWithdrawalsPausedCall { paused }.abi_encode();
+    assert_eq!(send(&mut h, GUARDIAN, &pause(true), true), 1);
+    assert_eq!(send(&mut h, GUARDIAN, &pause(false), true), 1);
+    assert_eq!(send(&mut h, GUARDIAN, &set_global(0), true), 1);
+    assert!(
+        storage::load_blob(&mut h, perp_core::keys::global_status_key()).unwrap().is_empty(),
+        "the global blob is deleted"
+    );
+
+    // ── Market 1's OWN halt on the EWMA basis (a fresh epoch running again first, not swept) ──
+    push(&mut h, MARKET_ID, PRICE, false);
+    assert!(!clock(&mut h).1, "a fresh epoch with its first sample");
+    let ewma = setBasisModeCall { marketId: MARKET_ID, mode: BASIS_MODE_EWMA }.abi_encode();
+    send(&mut h, ADMIN, &ewma, false);
+    assert_eq!(send(&mut h, GUARDIAN, &set_market(MARKET_ID, HALTED), true), 1);
+    // The index, the mode, the forfeit — no history (EWMA basis), the basis not stored.
+    assert_eq!(push(&mut h, MARKET_ID, PRICE, true), 4);
+    assert_eq!(clock(&mut h), (0, true), "the epoch forfeited");
+    assert_eq!(send(&mut h, ADMIN, &set_market(MARKET_ID, 0), true), 1);
+
+    // ── A cross episode that skips a HALTED leg ──
+    // Not swept: both markets priced again (market 2's mark fresh, so ONLY its halt — not the
+    // stale-mark guard — can skip its leg below), ALICE's wallet cut to $0.005 (healthy at $500
+    // marks).
+    push(&mut h, MARKET_ID, PRICE, false);
+    push(&mut h, M2, PRICE, false);
+    storage::mutate_account(&mut h, ALICE, |a| a.perp_wallet_balance = 5_000).unwrap();
+    h.commit_tx();
+    h.end_block();
+    send(&mut h, GUARDIAN, &set_market(M2, HALTED), true);
+    let m2 = storage::load_index_price_state(&mut h, M2).unwrap();
+    assert!(h.now + 15 - m2.mark_ts() < 45, "market 2's mark is fresh at the episode: not stale");
+    // Market 1 halves: ALICE is below cross maintenance; the episode closes market 1 (ADL against
+    // BOB, at the mark — market 2's leg is unpriced) and skips halted market 2.
+    push(&mut h, MARKET_ID, PRICE / 2, true);
+    let s = sweeping.finish();
+    assert_eq!(storage::load_position(&mut h, ALICE, MARKET_ID).unwrap().amount, 0);
+    assert_eq!(storage::load_position(&mut h, ALICE, M2).unwrap().amount, 3, "the halted leg");
+    assert!(storage::load_account(&mut h, ALICE).unwrap().in_liquidation(), "the episode waits");
+    s
 }
