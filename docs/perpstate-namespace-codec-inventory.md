@@ -13,6 +13,29 @@ sources). Line numbers refer to that commit.
 (the guardian address) and `gsts` (the global status and the withdrawal pause). Those cells name
 functions, not line numbers.
 
+**Updated 2026-12-04** (custody vault round, `docs/perpdex-vault-custody-spec.md`, stage S1 — the
+round's VERSION bump to 42 lands with its later stages): a new global row, `valt` (the current
+custody vault); the engine no longer reads or writes any ERC-20 storage, so `erc20` leaves the
+Excluded line. The round's other new rows (`pvlt`, `padm`, `pifw`) and the `infd` re-encode land
+with their stages. Those cells name functions, not line numbers.
+
+**Updated 2026-12-04** (custody vault round, stage S2 — the vault change and the two-step admin):
+two new global rows, `pvlt` (the pending vault change, 72-hour timelock) and `padm` (the nominated
+admin); `admn` itself is unchanged (key and encoding — a genesis writes it). Both are ordinary
+(non-sticky) writes, and both delete their key (write `&[]`) for "none". Still to land: `pifw` and
+the `infd` re-encode.
+
+**Updated 2026-12-04** (custody vault round, stages S3+S4 — the signed insurance fund and the
+72-hour fund withdrawal): `infd` is re-encoded as a SIGNED compact `i128` (`encode_compact_i128`:
+a plain msgpack int while it fits an `i64` — byte-identical to the former unsigned compact form on
+`[0, i64::MAX]` — and a 16-byte `bin` beyond; it may be negative), and a new global row, `pifw`
+(the pending insurance-fund withdrawal), an ordinary (non-sticky) write that deletes its key for
+"none". With it the round's new rows are complete.
+
+**Updated 2026-12-04** (custody vault round, stage S5): the round ships as `BLOCK_COMMITMENT_VERSION`
+42 (one bump for `valt` / `pvlt` / `padm` / `pifw`, the `infd` re-encode and the round's execution
+changes; both goldens re-pinned). No row changed in this stage.
+
 **Purpose:** the typed store's `take_delta` must reproduce each namespace's canonical bytes AND
 delta key-set semantics EXACTLY (both feed the block commitment). This table is the ground truth
 for the Stage B cutover.
@@ -34,7 +57,7 @@ for the Stage B cutover.
 
 | ns | key fn | value type | codec | writers | readers |
 |---|---|---|---|---|---|
-| admn | `admin_key()` :158 | `Address` | msgpack bin8(20) | save_admin :460 (save_cached) | load_admin :456 (cached; absent→ZERO) |
+| admn | `admin_key()` :158 | `Address` | msgpack bin8(20) | save_admin :460 (save_cached; written by `initAdmin` and, since the vault round, `acceptAdmin` — `transferAdmin` only nominates, into `padm`) | load_admin :456 (cached; absent→ZERO) |
 | acct | `account_key(user)` :171 | `UserAccount` | fixarray(5): [bin(usdc decimal-string), int pwb(i64), uint mf, uint tf, uint nonce] | save_account :487, mutate_account :502, save_user_fee_rates :534, save_user_nonce :911 | load_account :469, load_account_ref :479, load_user_fee_rates :523, load_user_nonce :904 |
 | mfee | `market_fee_total_key(mid)` :177 | `u64` | msgpack uint (VARIABLE width 1–9B, not 8B BE) | add_market_fee_total :552 (**encode+store_blob direct :564; NO-OP when amount==0**) | load_market_fee_total :545 (cached) |
 | tcnt | `trade_count_key(mid)` :165 | `u64` | msgpack uint (save_cached deferred) | next_trade_id :893 (ALWAYS writes; returns pre-increment) | (internal) |
@@ -54,19 +77,24 @@ for the Stage B cutover.
 | orcl | `oracle_key()` :280 | `Address` | msgpack bin8(20), direct store_blob :1708 | save_oracle :1703 | load_oracle :1695 (raw; absent→ZERO) |
 | mkgr | `market_manager_key()` :289 | `Address` | same, direct :1724 | save_market_manager :1719 | load_market_manager :1711 |
 | gard | `guardian_key()` (VERSION 41) | `Address` | same as orcl, direct store_blob | save_guardian (`setGuardianAddress`; always writes, zero = no guardian) | load_guardian (raw; absent→ZERO) |
+| valt | `vault_key()` (VERSION 42, vault round) | `Address` | same as orcl, direct store_blob — **ordinary (non-sticky) writes only**: a reverting vault transaction must undo it | save_vault (`initVault`, once, while absent; `executeVaultChange`) | load_vault (raw; absent→ZERO = no vault yet: `vaultDeposit` / `vaultWithdraw` refuse every caller, `internalTransfer`'s vault-recipient check compares against it) |
+| pvlt | `pending_vault_key()` (VERSION 42, vault round) | `PendingVaultChange` | fixarray(2): [bin8(20) new_vault (`as_bin::address_bin`), uint executable_at], direct store_blob — **ordinary (non-sticky) writes only**; **"none pending" is written as &[] (delete)** | save_pending_vault_change (`proposeVaultChange` writes; `cancelVaultChange`, `executeVaultChange` and `setWithdrawalsPaused(true)`'s auto-cancel delete; an empty cancel writes nothing) | load_pending_vault_change (raw; absent→None; an expired change still reads back — expiry is the caller's comparison) |
+| padm | `pending_admin_key()` (VERSION 42, vault round) | `Address` | same as orcl, direct store_blob — **ordinary (non-sticky) writes only**; **zero (no nomination) is written as &[] (delete)** | save_pending_admin (`transferAdmin`: always writes, zero = cancel; `acceptAdmin` deletes) | load_pending_admin (raw; absent→ZERO; `acceptAdmin` checks it is non-zero BEFORE comparing the caller) |
 | gsts | `global_status_key()` (VERSION 41) | `GlobalTradingState` | fixarray(2): [uint global_status, bool withdrawals_paused], direct store_blob; **the default state (0, false) is written as &[] (delete)** | save_global_trading_state (`setGlobalStatus`, `setWithdrawalsPaused`; neither writes when the value is unchanged) | load_global_trading_state (raw; absent→default), `effective_trading_status` |
 | idxp | `index_price_state_key(mid)` :294 | `IndexPriceState` | fixarray(2): [uint price, uint ts], direct :1746; **VERSION 41: fixarray(3) [price, ts, uint mark_lag] only when `mark_lag` ≠ 0 (a halted push; skip-serialized when 0, so every normal-path blob is byte-identical)**. `idxh` checkpoints always store fixarray(2) (insert zeroes the lag) | save :1740 | load :1729 (raw; absent→default) |
 | idxh | `index_price_history_key(mid)` :299 | `IndexPriceHistory` | **fixarray(1) WRAPPING** [array of fixarray(2)] (single-field struct), direct :1768 | save :1762 (since SIDE-1, 2026-11-29, the window basis pushes through `push_retaining`: right after a `priceUpdateInterval` raise the list can briefly hold more than ⌈30/P⌉+2 checkpoints — no codec change) | load :1751 |
 | bswn | `price_basis_window_key(mid)` :304 | `PriceBasisWindow` | fixarray(6): [array16(30), array16(30), uint u8, uint u8, uint, uint], direct :1788 | save :1782 | load :1771 |
 | fund | `funding_state_key(mid)` :309 | `FundingState` | fixarray(3): [int rate(i64), uint next_ts, bin8(16) i128 BE], direct :1828 | save :1822 — the index push, and (SIDE-1, 2026-11-29) `updateMarket` when `fundingInterval` changes (`risk::market::funding_clock_change`: D3 resize, D4 off, D5 on) | load :1811 |
 | pacc | `premium_accumulator_key(mid)` :314 | `PremiumIndexAccumulator` | fixarray(5): [bin8(16) i128 BE, uint, uint, int i64, uint], direct :1949 | save :1943; `clear_premium_accumulator` (SIDE-1, 2026-11-29): an empty-value DELETE by `updateMarket` when funding is switched off or on (D4/D5) | load :1932 (absent → default, "no epoch running") |
-| infd | `insurance_fund_key()` :325 | **`u64`** (unsigned) | msgpack uint, direct :1846 | save :1841, absorb :1853 (load→min→save) | load :1833 (raw; absent→0) |
+| infd | `insurance_fund_key()` | **`i128`** (VERSION 42; SIGNED — negative = the uncovered shortfall, O15) | compact i128 (`encode_compact_i128`: msgpack int within `i64`, `bin16` beyond), direct store_blob | save_insurance_fund; absorb_from_insurance_fund (load → `b − d`, saturating → save: the whole deficit, never capped); clear_negative_wallet (`saturating_sub_unsigned`) | load_insurance_fund (raw; `decode::<i128>` reads both forms; absent→0) |
+| pifw | `pending_if_withdrawal_key()` (VERSION 42, vault round) | `PendingIfWithdrawal` | fixarray(2): [uint amount, uint executable_at], direct store_blob — **ordinary (non-sticky) writes only**; **"none pending" is written as &[] (delete)** | save_pending_if_withdrawal (`proposeInsuranceFundWithdrawal` writes; `cancelInsuranceFundWithdrawal` and `executeInsuranceFundWithdrawal` delete; an empty cancel writes nothing) | load_pending_if_withdrawal (raw; absent→None; an expired withdrawal still reads back — expiry is the caller's comparison) |
 | seen | `seen_sig_key(&h)` = "seen"++keccak(sig)[..28] (packed, not hashed) | presence marker | **RAW single byte `[0x01]`**; delete = &[] | **STICKY only** (`store_blob_sticky`, survives the call's rollback): `storage::seen_log::mark_signature_seen` — the burn, by every signed selector right after its duplicate check (TS-3b, 2026-11-29); `gc_seen_buckets` deletes a collected page's markers by the key REBUILT from the page's 28-byte suffix (`seen_sig_key_from_suffix`) | is_signature_seen (!is_empty) |
 | snlm | `seen_log_meta_key()` = "snlm"++28 zero (TS-1, 2026-11-29) | seen-log meta | **RAW 36 B, BE: head(8) ‖ next(8) ‖ tail_bucket(8) ‖ head_ready(8) ‖ head_pos(4)**; head == next (the empty log) = &[] (delete) | STICKY only: mark_signature_seen (on a roll: a full tail or a new 15 s block-clock bucket), gc_seen_buckets (once, last, when anything moved) | `seen_log::load_meta` (absent → the empty log) |
 | snlp | `seen_log_page_key(page)` = "snlp"++page(8 BE)++20 zero (TS-1) | seen-log page | **RAW: max_sig_ts(8 BE) ‖ suffix(28) × n, 1 ≤ n ≤ 32**, mark order; a collected page = &[] (delete) | STICKY only: mark_signature_seen (append to the open tail, or a fresh page), gc_seen_buckets (delete) | mark (the open tail), gc (the head page) |
 | snbk | — | — | **RETIRED (TS-1, VERSION 40)**: the per-15 s signature bucket, a raw 32-byte-concat list of full seen keys; `keys::prefixes_distinct` fails if the prefix is ever reused | — | — |
 
-Excluded: `cmit` (on-trie sstore, finalize_block_commitment :259), erc20 (on-trie sload/sstore).
+Excluded: `cmit` (on-trie sstore, finalize_block_commitment :259). (`erc20` — the engine's on-trie
+USDC sload/sstore — is gone: the custody vault holds and moves the tokens.)
 
 ## Traps the typed store MUST honor
 
@@ -83,7 +111,8 @@ Excluded: `cmit` (on-trie sstore, finalize_block_commitment :259), erc20 (on-tri
    snlm (36B fixed) and snlp (8B header + 28B entries) — TS-1 replaced snbk (32B concat).
    bidl/askl already flow through `perp_store_struct` with the custom `ser_level` fn-ptr — the
    typed store arm reuses `pack_level`.
-4. **Bare-value msgpack**: mfee/tcnt/infd = variable-width uint; admn/orcl/mkgr/gard = bin8(20) Address;
+4. **Bare-value msgpack**: mfee/tcnt = variable-width uint; infd = variable-width int (compact
+   i128, may be negative); admn/orcl/mkgr/gard/valt/padm = bin8(20) Address;
    bidp/askp = bare `Vec<u64>`; akid = array-of-uints (adding serde_bytes would fork).
 5. **save_position side effect**: registry_add/remove on amount zero-crossing — the typed
    `set_position` path must keep this hook (single choke point for preg).
