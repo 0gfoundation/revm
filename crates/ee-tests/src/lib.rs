@@ -138,3 +138,6 @@ mod perp_undo_tests;
 
 #[cfg(test)]
 mod perp_contract_caller_tests;
+
+#[cfg(test)]
+mod perp_vault_tests;
