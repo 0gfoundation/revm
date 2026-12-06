@@ -1243,6 +1243,37 @@ mod reads {
         assert_eq!((s.calls, s.swept), (13, 13));
     }
 
+    /// The custody-vault selectors ([`super::vault_custody_selectors`]) — `initVault`'s code-kind
+    /// read among them — every read of every call failed in turn.
+    #[test]
+    fn vault_custody_selectors() {
+        let s = super::vault_custody_selectors_swept(Sweeping::start_reads(1));
+        report("reads vault custody selectors", &s);
+        assert_read_covered("vault custody selectors", &s);
+        assert_eq!((s.calls, s.swept), (7, 7));
+    }
+
+    /// The vault-change and two-step-admin selectors ([`super::vault_change_selectors`]) — the
+    /// proposal's and the execution's code-kind reads, the pause's pending-change read among them —
+    /// every read of every call failed in turn.
+    #[test]
+    fn vault_change_selectors() {
+        let s = super::vault_change_selectors_swept(Sweeping::start_reads(1));
+        report("reads vault change selectors", &s);
+        assert_read_covered("vault change selectors", &s);
+        assert_eq!((s.calls, s.swept), (16, 16));
+    }
+
+    /// The insurance-fund selectors ([`super::insurance_fund_selectors`]) — the fund, the pending
+    /// withdrawal and the admin's account reads — every read of every call failed in turn.
+    #[test]
+    fn insurance_fund_selectors() {
+        let s = super::insurance_fund_selectors_swept(Sweeping::start_reads(1));
+        report("reads insurance fund selectors", &s);
+        assert_read_covered("insurance fund selectors", &s);
+        assert_eq!((s.calls, s.swept), (INSURANCE_FUND_CALLS, INSURANCE_FUND_CALLS));
+    }
+
     /// The strided fixture scenarios with EVERY call read-swept (release CI, under
     /// `PERP_FAULT_SWEEP_FULL=1`, like `full::*`).
     mod full {
@@ -1842,6 +1873,245 @@ fn market_interval_selectors_swept(sweeping: Sweeping) -> Stats {
     assert_eq!(clock(&mut h), (0, e0 + 210, 3, e0 + 150), "t0 + 150 forward-filled, t0 + 160");
 
     sweeping.finish()
+}
+
+// ── The custody vault's writes ───────────────────────────────────────────────────────────────
+
+/// The custody-vault selectors, each swept in full on the standalone host (no golden or fixture
+/// call reaches `initVault`'s refusal-free path twice, nor `internalTransfer`'s vault read):
+/// `initVault` (the one `valt` write, after the admin gate and the code-kind read), the getter,
+/// `vaultDeposit` to two accounts, `vaultWithdraw`, an `internalTransfer` (it reads the vault to
+/// refuse it as recipient), and a `vaultWithdraw` refused write-free by the withdrawal pause. A
+/// `Reject` after any write must revert the whole call exactly, a `Fatal` discard exactly.
+#[test]
+fn vault_custody_selectors() {
+    let s = vault_custody_selectors_swept(Sweeping::start(1));
+    report("vault custody selectors", &s);
+    assert_covered("vault custody selectors", &s);
+    assert_eq!((s.calls, s.swept), (7, 7));
+}
+
+/// The scenario of [`vault_custody_selectors`] under `sweeping` (the write or the READ failpoint);
+/// returns its totals. The world (a market, ALICE and BOB funded, BOB's two orders resting, the
+/// test vault's code deployed but NO vault set) is built before the first swept call.
+fn vault_custody_selectors_swept(sweeping: Sweeping) -> Stats {
+    use super::test_vault::{vault_deposit_input, vault_withdraw_input, TEST_VAULT};
+    use super::undo_backstop::{world_before_vault, ADMIN, ALICE, BOB, GAS};
+    use crate::storage;
+    use IPerpDex::*;
+
+    let mut h = world_before_vault();
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    // One transaction (swept on copies first), its own block; returns its writes, or `None` for a
+    // refusal (`expect` its reason).
+    let send = |h: &mut InMemoryHost, caller: Address, input: &[u8], expect: Option<&str>| {
+        maybe_sweep(h, caller, input, GAS);
+        let writes = h.perp_write_count();
+        let out = run_perp_dex_call(input, GAS, caller, U256::ZERO, false, h)
+            .unwrap_or_else(|e| panic!("hard failure {e:?}"));
+        match expect {
+            None => assert!(!out.reverted, "reverted: {}", revert_reason(&out)),
+            Some(want) => assert_eq!(revert_reason(&out), want),
+        }
+        let writes = h.perp_write_count() - writes;
+        h.commit_tx();
+        h.end_block();
+        writes
+    };
+
+    assert_eq!(send(&mut h, ADMIN, &initVaultCall { vault: TEST_VAULT }.abi_encode(), None), 1);
+    assert_eq!(storage::load_vault(&mut h).unwrap(), TEST_VAULT);
+    assert_eq!(send(&mut h, ALICE, &getVaultAddressCall {}.abi_encode(), None), 0);
+    send(&mut h, TEST_VAULT, &vault_deposit_input(ALICE, 7_000_000u64), None);
+    send(&mut h, TEST_VAULT, &vault_deposit_input(BOB, 3_000_000u64), None);
+    send(&mut h, TEST_VAULT, &vault_withdraw_input(ALICE, 2_000_000u64), None);
+    let transfer = internalTransferCall { to: BOB, fromWallet: 0, toWallet: 0, amount: 1_000_000 };
+    send(&mut h, ALICE, &transfer.abi_encode(), None);
+    // The pause refuses the withdrawal write-free (the pause itself is set unswept).
+    storage::save_global_trading_state(
+        &mut h,
+        &crate::types::GlobalTradingState { withdrawals_paused: true, ..Default::default() },
+    )
+    .unwrap();
+    h.commit_tx();
+    h.end_block();
+    let paused = Some("vaultWithdraw: withdrawals are paused");
+    assert_eq!(send(&mut h, TEST_VAULT, &vault_withdraw_input(ALICE, 1u64), paused), 0);
+    let s = sweeping.finish();
+    let spot: U256 = storage::load_account(&mut h, ALICE).unwrap().usdc_balance.clone().into();
+    // `world_before_vault` deposited nothing: 7 − 2 (withdrawn) − 1 (transferred).
+    assert_eq!(spot, U256::from(4_000_000u64));
+    s
+}
+
+// ── The vault change and the two-step admin ──────────────────────────────────────────────────
+
+/// The vault-change and two-step-admin selectors — none of which a golden or a fixture reaches
+/// past the admin handover — each swept in full on the standalone host: a proposal (the `pvlt`
+/// write after the code-kind read), the getter, a REPLACING proposal (the old change read and
+/// cancelled), a cancel and an empty cancel (no write), the withdrawal pause cancelling a pending
+/// change (two writes: `gsts` and `pvlt`), an execution refused write-free while paused, the
+/// resume, a fresh proposal, an execution refused write-free before its 72 hours, the execution
+/// itself (the code-kind read, then `valt` and `pvlt`), and the handover (`transferAdmin`,
+/// `getPendingAdmin`, `acceptAdmin`: `padm`, then `admn` and `padm`). A `Reject` after any write
+/// must revert the whole call exactly, a `Fatal` discard exactly.
+#[test]
+fn vault_change_selectors() {
+    let s = vault_change_selectors_swept(Sweeping::start(1));
+    report("vault change selectors", &s);
+    assert_covered("vault change selectors", &s);
+    assert_eq!((s.calls, s.swept), (16, 16));
+}
+
+/// The scenario of [`vault_change_selectors`] under `sweeping` (the write or the READ failpoint);
+/// returns its totals. The world (a market, ALICE and BOB funded, BOB's two orders resting, the
+/// test vault's and the two candidate vaults' code deployed, NO vault set) is built before the
+/// first swept call.
+fn vault_change_selectors_swept(sweeping: Sweeping) -> Stats {
+    use super::test_vault::{TEST_VAULT, TEST_VAULT_CODE};
+    use super::undo_backstop::{world_before_vault, ADMIN, GAS};
+    use crate::{storage, types::ADMIN_DELAY_SECS};
+    use IPerpDex::*;
+
+    const NEW_VAULT: Address = primitives::address!("5afe00000000000000000000000000000000beef");
+    const OTHER_VAULT: Address = primitives::address!("5afe00000000000000000000000000000000f00d");
+    const NEW_ADMIN: Address = primitives::address!("6666666666666666666666666666666666666666");
+
+    let mut h = world_before_vault();
+    h.set_code(NEW_VAULT, TEST_VAULT_CODE.to_vec());
+    h.set_code(OTHER_VAULT, TEST_VAULT_CODE.to_vec());
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    // One transaction (swept on copies first), its own block; returns its writes, or `None` for a
+    // refusal (`expect` its reason).
+    let send = |h: &mut InMemoryHost, caller: Address, input: &[u8], expect: Option<&str>| {
+        maybe_sweep(h, caller, input, GAS);
+        let writes = h.perp_write_count();
+        let out = run_perp_dex_call(input, GAS, caller, U256::ZERO, false, h)
+            .unwrap_or_else(|e| panic!("hard failure {e:?}"));
+        match expect {
+            None => assert!(!out.reverted, "reverted: {}", revert_reason(&out)),
+            Some(want) => assert_eq!(revert_reason(&out), want),
+        }
+        let writes = h.perp_write_count() - writes;
+        h.commit_tx();
+        h.end_block();
+        writes
+    };
+    let propose = |v: Address| proposeVaultChangeCall { newVault: v }.abi_encode();
+    let pause = |paused: bool| setWithdrawalsPausedCall { paused }.abi_encode();
+    let execute = executeVaultChangeCall {}.abi_encode();
+
+    assert_eq!(send(&mut h, ADMIN, &initVaultCall { vault: TEST_VAULT }.abi_encode(), None), 1);
+    assert_eq!(send(&mut h, ADMIN, &propose(NEW_VAULT), None), 1);
+    assert_eq!(send(&mut h, ADMIN, &getPendingVaultChangeCall {}.abi_encode(), None), 0);
+    assert_eq!(send(&mut h, ADMIN, &propose(OTHER_VAULT), None), 1);
+    assert_eq!(send(&mut h, ADMIN, &cancelVaultChangeCall {}.abi_encode(), None), 1);
+    assert_eq!(send(&mut h, ADMIN, &cancelVaultChangeCall {}.abi_encode(), None), 0);
+    assert_eq!(send(&mut h, ADMIN, &propose(NEW_VAULT), None), 1);
+    assert_eq!(send(&mut h, ADMIN, &pause(true), None), 2);
+    assert_eq!(storage::load_pending_vault_change(&mut h).unwrap(), None);
+    let paused = Some("executeVaultChange: withdrawals are paused");
+    assert_eq!(send(&mut h, TEST_VAULT, &execute, paused), 0);
+    assert_eq!(send(&mut h, ADMIN, &pause(false), None), 1);
+    assert_eq!(send(&mut h, ADMIN, &propose(NEW_VAULT), None), 1);
+    let early = Some("executeVaultChange: the 72-hour delay has not passed");
+    assert_eq!(send(&mut h, TEST_VAULT, &execute, early), 0);
+    h.now += ADMIN_DELAY_SECS;
+    assert_eq!(send(&mut h, TEST_VAULT, &execute, None), 2);
+    assert_eq!(storage::load_vault(&mut h).unwrap(), NEW_VAULT);
+    let nominate = transferAdminCall { newAdmin: NEW_ADMIN }.abi_encode();
+    assert_eq!(send(&mut h, ADMIN, &nominate, None), 1);
+    assert_eq!(send(&mut h, ADMIN, &getPendingAdminCall {}.abi_encode(), None), 0);
+    assert_eq!(send(&mut h, NEW_ADMIN, &acceptAdminCall {}.abi_encode(), None), 2);
+    let s = sweeping.finish();
+    assert_eq!(storage::load_admin(&mut h).unwrap(), NEW_ADMIN);
+    assert_eq!(storage::load_pending_admin(&mut h).unwrap(), Address::ZERO);
+    assert_eq!(storage::load_pending_vault_change(&mut h).unwrap(), None);
+    s
+}
+
+// ── The insurance fund: the signed fund and the 72-hour withdrawal ─────────────────────────────
+
+/// The swept calls of [`insurance_fund_selectors`].
+const INSURANCE_FUND_CALLS: u64 = 12;
+
+/// The insurance-fund selectors (vault spec §8 "故障扫描", v0.4) — none of which a golden or a
+/// fixture reaches with a NEGATIVE fund or a matured withdrawal — each swept in full on the
+/// standalone host: `depositInsuranceFund` into a fund below zero (it fills the hole: the admin's
+/// account and `infd`), a fresh proposal (`pifw`), the getter, a REPLACING proposal (the old one
+/// read and cancelled), a cancel and an empty cancel (no write), a fresh proposal, an execution
+/// refused write-free before its 72 hours, the execution itself (`infd`, `pifw` and the admin's
+/// account), a proposal past the fund refused write-free, the getter on nothing pending, and a
+/// deposit on a positive fund. A `Reject` after any write must revert the whole call exactly, a
+/// `Fatal` discard exactly.
+#[test]
+fn insurance_fund_selectors() {
+    let s = insurance_fund_selectors_swept(Sweeping::start(1));
+    report("insurance fund selectors", &s);
+    assert_covered("insurance fund selectors", &s);
+    assert_eq!((s.calls, s.swept), (INSURANCE_FUND_CALLS, INSURANCE_FUND_CALLS));
+}
+
+/// The scenario of [`insurance_fund_selectors`] under `sweeping` (the write or the READ
+/// failpoint); returns its totals. The world (a market, ALICE and BOB funded, BOB's two orders
+/// resting, the test vault set, the admin's perp wallet funded and the fund at −$5) is built
+/// before the first swept call.
+fn insurance_fund_selectors_swept(sweeping: Sweeping) -> Stats {
+    use super::undo_backstop::{world, ADMIN, GAS};
+    use crate::{storage, types::ADMIN_DELAY_SECS};
+    use IPerpDex::*;
+
+    let mut h = world();
+    storage::mutate_account(&mut h, ADMIN, |a| a.perp_wallet_balance = 100_000_000).unwrap();
+    storage::save_insurance_fund(&mut h, -5_000_000).unwrap();
+    h.commit_tx();
+    h.end_block();
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    // One transaction (swept on copies first), its own block; returns its writes (`expect`: the
+    // refusal's reason).
+    let send = |h: &mut InMemoryHost, input: &[u8], expect: Option<&str>| {
+        maybe_sweep(h, ADMIN, input, GAS);
+        let writes = h.perp_write_count();
+        let out = run_perp_dex_call(input, GAS, ADMIN, U256::ZERO, false, h)
+            .unwrap_or_else(|e| panic!("hard failure {e:?}"));
+        match expect {
+            None => assert!(!out.reverted, "reverted: {}", revert_reason(&out)),
+            Some(want) => assert_eq!(revert_reason(&out), want),
+        }
+        let writes = h.perp_write_count() - writes;
+        h.commit_tx();
+        h.end_block();
+        writes
+    };
+    let deposit = |amount| depositInsuranceFundCall { amount }.abi_encode();
+    let propose = |amount| proposeInsuranceFundWithdrawalCall { amount }.abi_encode();
+    let cancel = cancelInsuranceFundWithdrawalCall {}.abi_encode();
+    let execute = executeInsuranceFundWithdrawalCall {}.abi_encode();
+    let pending = getPendingInsuranceFundWithdrawalCall {}.abi_encode();
+
+    assert_eq!(send(&mut h, &deposit(10_000_000), None), 2);
+    assert_eq!(storage::load_insurance_fund(&mut h).unwrap(), 5_000_000, "the hole filled first");
+    assert_eq!(send(&mut h, &propose(1_000_000), None), 1);
+    assert_eq!(send(&mut h, &pending, None), 0);
+    assert_eq!(send(&mut h, &propose(2_000_000), None), 1);
+    assert_eq!(send(&mut h, &cancel, None), 1);
+    assert_eq!(send(&mut h, &cancel, None), 0);
+    assert_eq!(send(&mut h, &propose(3_000_000), None), 1);
+    let early = Some("executeInsuranceFundWithdrawal: the 72-hour delay has not passed");
+    assert_eq!(send(&mut h, &execute, early), 0);
+    h.now += ADMIN_DELAY_SECS;
+    assert_eq!(send(&mut h, &execute, None), 3);
+    assert_eq!(storage::load_insurance_fund(&mut h).unwrap(), 2_000_000);
+    let past = Some("proposeInsuranceFundWithdrawal: amount exceeds fund balance");
+    assert_eq!(send(&mut h, &propose(2_000_001), past), 0);
+    assert_eq!(send(&mut h, &pending, None), 0);
+    assert_eq!(send(&mut h, &deposit(1_000_000), None), 2);
+    let s = sweeping.finish();
+    assert_eq!(storage::load_insurance_fund(&mut h).unwrap(), 3_000_000);
+    assert_eq!(storage::load_pending_if_withdrawal(&mut h).unwrap(), None);
+    let admin = storage::load_account(&mut h, ADMIN).unwrap().perp_wallet_balance;
+    assert_eq!(admin, 100_000_000 - 10_000_000 + 3_000_000 - 1_000_000);
+    s
 }
 
 // ── The emergency stop's writes ──────────────────────────────────────────────────────────────
