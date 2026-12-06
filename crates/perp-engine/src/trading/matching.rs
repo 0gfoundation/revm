@@ -928,7 +928,7 @@ impl MatchOutcome {
     /// plus `finalize_apply`'s two residuals: the wallet-cover check (an unreachable invariant — the
     /// compute phase simulated the same cancel loop) and `credit_fee_recipient`'s "fee recipient not
     /// initialised", which needs an UNSET admin and is therefore unreachable on any live chain (a
-    /// market cannot be added without a non-zero admin, and neither `initAdmin` nor `transferAdmin`
+    /// market cannot be added without a non-zero admin, and neither `initAdmin` nor `acceptAdmin`
     /// can set one back to zero). Nothing a user can provoke rejects after this line, so
     /// "emitted ⟺ accepted" holds with no exception.
     pub(super) fn apply<H: PerpHost>(

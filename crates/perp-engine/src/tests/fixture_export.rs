@@ -88,10 +88,13 @@
 //!
 //! # What stands in for the chain
 //!
-//! * ERC-20 USDC is the host's external balance map. The precompile writes the token's balance
-//!   slot directly, so a deposit or withdraw emits no `Transfer` log on chain either. Genesis
-//!   balances (`genesis.erc20Balances`) stand for a MockUSDC mint before block 1, and the
-//!   `balanceOf` reads are answered from the same map, encoded as the token returns them.
+//! * The custody vault is a fixed test address, `chain.vault` (spec Q21): the scenarios set it with
+//!   the admin's `initVault` and every deposit / withdrawal is a call FROM it — `vaultDeposit` /
+//!   `vaultWithdraw`, as the PerpDexVault contract makes them after moving the tokens. The engine
+//!   holds no token, so the fixture carries no ERC-20 state: `genesis` is empty and no `balanceOf`
+//!   is read. The external USDC (the vault's token transfers, the users' wallets) is the harness's
+//!   to model; the scenarios keep a private per-actor wallet (`Recorder::mint`) only to size their
+//!   deposits, and it is not exported.
 //! * `gas` is the precompile's charge (`PerpOutput.gas_used`). A receipt's `gasUsed` adds the
 //!   intrinsic 21_000 and the calldata cost on top. Every call runs with a 30M gas limit.
 //! * There are no transaction hashes, nonces or native balances. `perpCommitment` per block is the
@@ -110,7 +113,7 @@ use crate::interface::IPerpDex as I;
 use crate::interface::IPerpDex::{
     addMarketCall, addPositionMarginCall, asSubAccountCall, batchCancelOrdersCall,
     batchPlaceOrdersCall, cancelOrderCall, cancelOrderSignedCall, createSubAccountCall,
-    depositCall, depositInsuranceFundCall, drainDeferredWorkCall, getAccountCall,
+    depositInsuranceFundCall, drainDeferredWorkCall, getAccountCall,
     getAccountMarginCall, getAdminCall, getAlgoOrderCall, getApiKeysCall, getBookLevelCall,
     getBookPricesCall, getFundingStateCall, getIndexPriceCall, getInsuranceFundCall,
     getMarginTiersCall, getMarkPriceCall, getMarketCall, getMarketFeeTotalCall, getMasterCall,
@@ -121,9 +124,14 @@ use crate::interface::IPerpDex::{
     revokeApiKeyCall, setLeverageCall, setLeverageSignedCall, setMarginTiersCall,
     setMarginTypeCall, setMarketManagerAddressCall, setMaxMakerRebateCall, setOracleAddressCall,
     setUserFeeRatesCall, transferAdminCall, transferFromPerpCall, transferToPerpCall,
-    updateIndexPriceCall, updateMarketCall, withdrawCall, withdrawInsuranceFundCall, PlaceItem,
+    updateIndexPriceCall, updateMarketCall, PlaceItem, getVaultAddressCall, initVaultCall,
+    acceptAdminCall, cancelInsuranceFundWithdrawalCall, executeInsuranceFundWithdrawalCall,
+    getPendingInsuranceFundWithdrawalCall, proposeInsuranceFundWithdrawalCall,
 };
-use crate::{run_perp_dex_call, PERP_DEX_ADDRESS, USDC_ADDRESS};
+use crate::tests::test_vault::{
+    set_test_vault_code, vault_deposit_input, vault_withdraw_input, TEST_VAULT,
+};
+use crate::{run_perp_dex_call, PERP_DEX_ADDRESS};
 
 /// Gas limit of every recorded call and read.
 const GAS: u64 = 30_000_000;
@@ -150,7 +158,10 @@ macro_rules! call_table {
 }
 
 call_table!(
-    initAdminCall, transferAdminCall, getAdminCall, depositCall, withdrawCall, transferToPerpCall,
+    initAdminCall, transferAdminCall, acceptAdminCall, getPendingAdminCall, getAdminCall,
+    vaultDepositCall, vaultWithdrawCall, initVaultCall, getVaultAddressCall,
+    proposeVaultChangeCall, cancelVaultChangeCall, executeVaultChangeCall,
+    getPendingVaultChangeCall, transferToPerpCall,
     transferFromPerpCall, transferToPerpSignedCall, transferFromPerpSignedCall, getAccountCall,
     setUserFeeRatesCall, getUserFeeRatesCall, getMarketFeeTotalCall, setMaxMakerRebateCall,
     getMaxMakerRebateCall, createSubAccountCall, asSubAccountCall, internalTransferCall,
@@ -162,7 +173,9 @@ call_table!(
     setMarginTypeSignedCall, placeOrderCall, cancelOrderCall, batchCancelOrdersCall,
     batchPlaceOrdersCall, getOrderCall, getOpenOrdersCall, getBookPricesCall, getBookLevelCall,
     getPositionCall, getPositionRiskCall, getAccountMarginCall, addPositionMarginCall,
-    removePositionMarginCall, liquidateCall, depositInsuranceFundCall, withdrawInsuranceFundCall,
+    removePositionMarginCall, liquidateCall, depositInsuranceFundCall,
+    proposeInsuranceFundWithdrawalCall, cancelInsuranceFundWithdrawalCall,
+    executeInsuranceFundWithdrawalCall, getPendingInsuranceFundWithdrawalCall,
     getInsuranceFundCall, setMarketManagerAddressCall, getMarketManagerAddressCall,
     setOracleAddressCall, getOracleAddressCall, setGuardianAddressCall, getGuardianAddressCall,
     setMarketStatusCall, setGlobalStatusCall, setWithdrawalsPausedCall, getTradingStatusCall,
@@ -182,14 +195,16 @@ macro_rules! event_table {
 }
 
 event_table!(
-    AdminInitialized, AdminTransferred, ApiKeyRegistered, ApiKeyRevoked, Deposit, Withdraw,
+    AdminInitialized, AdminTransferStarted, AdminTransferred, ApiKeyRegistered, ApiKeyRevoked,
+    Deposit, Withdraw, VaultChanged, VaultChangeProposed, VaultChangeCancelled,
     TransferToPerp, TransferFromPerp, SubAccountCreated, InternalTransfer, AccountBalanceChanged,
     UserFeeRatesUpdated, MaxMakerRebateUpdated, OrderPlaced, AlgoOrderPlaced, AlgoOrderTriggered,
     AlgoOrderActivated, AlgoOrderCancelled, OrderRested, OrderCancelled, OrderExpired, Trade,
     PositionChanged, PositionMarginAdjusted, LeverageChanged, MarginTypeChanged, Liquidation,
     CrossLiquidationStarted, CrossLiquidationEnded, SweepItemSkipped, Adl, MarketAdded,
     MarginTiersUpdated, MarketUpdated, MarkPriceUpdated, FundingSettled, InsuranceFundChanged,
-    InsuranceFundDepleted, MarketManagerUpdated, OracleAddressUpdated, GuardianUpdated,
+    InsuranceFundDepleted, InsuranceFundWithdrawalProposed, InsuranceFundWithdrawalCancelled,
+    InsuranceFundWithdrawalExecuted, MarketManagerUpdated, OracleAddressUpdated, GuardianUpdated,
     MarketStatusChanged, GlobalStatusChanged, WithdrawalsPausedChanged, FundingRateComputed,
 );
 
@@ -319,7 +334,9 @@ struct Recorder {
     checkpoints: Vec<Checkpoint>,
     actors: Vec<(Address, String)>,
     markets: Vec<u64>,
-    genesis: Vec<(Address, U256)>,
+    /// Each actor's EXTERNAL USDC wallet, off-engine and not exported (the harness models the
+    /// token): only what sizes the scenarios' deposits. See [`Recorder::mint`].
+    wallets: BTreeMap<Address, u64>,
     /// Return data of the last recorded call.
     last_ret: Vec<u8>,
     /// While set, a call may skip a system-loop item or need the shell's rollback (an engine fault
@@ -334,8 +351,11 @@ struct Recorder {
 
 impl Recorder {
     fn new(now: u64, chain_id: u64) -> Recorder {
+        let mut h = InMemoryHost::new(now).with_chain_id(chain_id);
+        // The vault is a contract on chain: `initVault` checks its code.
+        set_test_vault_code(&mut h);
         Recorder {
-            h: InMemoryHost::new(now).with_chain_id(chain_id),
+            h,
             block: 1,
             open_calls: 0,
             log_index: 0,
@@ -345,7 +365,7 @@ impl Recorder {
             checkpoints: Vec::new(),
             actors: Vec::new(),
             markets: Vec::new(),
-            genesis: Vec::new(),
+            wallets: BTreeMap::new(),
             last_ret: Vec::new(),
             faults: false,
             same_second: false,
@@ -364,19 +384,51 @@ impl Recorder {
         }
     }
 
-    /// A genesis ERC-20 balance (a MockUSDC mint before block 1).
+    /// Funds `a`'s EXTERNAL USDC wallet before block 1 — off-engine and not exported: the engine
+    /// holds no token any more (the custody vault does), so this only sizes the scenario's
+    /// deposits, which draw on it ([`Self::deposit`]) as the vault's `transferFrom` would.
     fn mint(&mut self, a: Address, amount: u64) {
-        assert!(self.calls.is_empty(), "ERC-20 balances are minted at genesis only");
-        let held = self.h.external_balance(USDC_ADDRESS, a).unwrap();
-        let v = held + U256::from(amount);
-        self.h.set_external_balance(USDC_ADDRESS, a, v).unwrap();
-        // Genesis is its own transaction: nothing after it can roll the mint back (a sweep's
-        // `discard_tx` on the first call's trial must stop here).
-        self.h.commit_tx();
-        match self.genesis.iter_mut().find(|(x, _)| *x == a) {
-            Some(e) => e.1 = v,
-            None => self.genesis.push((a, v)),
-        }
+        assert!(self.calls.is_empty(), "wallets are funded before block 1 only");
+        *self.wallets.entry(a).or_insert(0) += amount;
+    }
+
+    /// `a`'s external USDC wallet ([`Self::mint`]).
+    fn wallet(&self, a: Address) -> u64 {
+        self.wallets.get(&a).copied().unwrap_or(0)
+    }
+
+    /// The vault takes `amount` from `a`'s wallet and credits `a` (`vaultDeposit` from the test
+    /// vault), recorded whichever way the engine call goes; the wallet moves only on success.
+    fn try_deposit(&mut self, a: Address, amount: u64) -> Result<Vec<Log>, String> {
+        let held = self.wallet(a);
+        assert!(held >= amount, "{a}: the vault's transferFrom would fail ({held} < {amount})");
+        let logs = self.send(TEST_VAULT, &vault_deposit_input(a, amount))?;
+        self.wallets.insert(a, held - amount);
+        Ok(logs)
+    }
+
+    /// [`Self::try_deposit`] that must succeed.
+    #[track_caller]
+    fn deposit(&mut self, a: Address, amount: u64) -> Vec<Log> {
+        self.try_deposit(a, amount).unwrap_or_else(|e| panic!("unexpected revert: {e}"))
+    }
+
+    /// The vault debits `a` and pays `amount` to `a`'s wallet (`vaultWithdraw` from the test vault).
+    fn try_withdraw(&mut self, a: Address, amount: u64) -> Result<Vec<Log>, String> {
+        let logs = self.send(TEST_VAULT, &vault_withdraw_input(a, amount))?;
+        *self.wallets.entry(a).or_insert(0) += amount;
+        Ok(logs)
+    }
+
+    /// [`Self::try_withdraw`] that must succeed.
+    #[track_caller]
+    fn withdraw(&mut self, a: Address, amount: u64) -> Vec<Log> {
+        self.try_withdraw(a, amount).unwrap_or_else(|e| panic!("unexpected revert: {e}"))
+    }
+
+    /// The admin sets the test custody vault (`initVault`), right after `initAdmin`.
+    fn init_vault(&mut self, admin: Address) {
+        self.ok(admin, &initVaultCall { vault: TEST_VAULT }.abi_encode());
     }
 
     /// One transaction to 0x…1003, recorded whichever way it goes.
@@ -535,7 +587,6 @@ impl Recorder {
         let mut copy = InMemoryHost::new(self.h.now).with_chain_id(self.h.chain_id);
         copy.live = self.h.live.clone();
         copy.overlay = self.h.overlay.clone();
-        copy.balances = self.h.balances.clone();
         copy.committed = std::mem::take(&mut self.h.committed);
         let r = f(&mut copy);
         self.h.committed = std::mem::take(&mut copy.committed);
@@ -598,26 +649,12 @@ fn snapshot_reads(h: &mut InMemoryHost, actors: &[Address], markets: &[u64]) -> 
         });
         decoded
     }
-    fn erc20(h: &mut InMemoryHost, out: &mut Vec<ReadRec>, owner: Address) {
-        let mut input = vec![0x70, 0xa0, 0x82, 0x31];
-        input.extend_from_slice(&[0u8; 12]);
-        input.extend_from_slice(owner.as_slice());
-        let v = h.external_balance(USDC_ADDRESS, owner).unwrap();
-        out.push(ReadRec {
-            to: USDC_ADDRESS,
-            name: "balanceOf",
-            args: jarr(&[haddr(owner)]),
-            input,
-            ret: v.to_be_bytes::<32>().to_vec(),
-            reverted: false,
-        });
-    }
     let num = |v: u64| v.to_string();
 
     perp(h, &mut out, getAdminCall {}, &[]);
     perp(h, &mut out, getInsuranceFundCall {}, &[]);
     perp(h, &mut out, getMaxMakerRebateCall {}, &[]);
-    erc20(h, &mut out, PERP_DEX_ADDRESS);
+    perp(h, &mut out, getVaultAddressCall {}, &[]);
     for &m in markets {
         let a = [num(m)];
         perp(h, &mut out, getMarketCall { marketId: m }, &a);
@@ -655,7 +692,6 @@ fn snapshot_reads(h: &mut InMemoryHost, actors: &[Address], markets: &[u64]) -> 
         perp(h, &mut out, getMasterCall { account: u }, &a);
         perp(h, &mut out, getSubAccountsCall { master: u }, &a);
         perp(h, &mut out, getApiKeysCall { user: u }, &a);
-        erc20(h, &mut out, u);
     }
     for &u in actors {
         for &m in markets {
@@ -763,19 +799,13 @@ fn to_json(r: &Recorder, scenario: &str, description: &str, seed: Option<u64>) -
     );
     let _ = writeln!(
         o,
-        "\"chain\":{{\"chainId\":{},\"perpDex\":{},\"usdc\":{}}},",
+        "\"chain\":{{\"chainId\":{},\"perpDex\":{},\"vault\":{}}},",
         r.h.chain_id,
         js(&haddr(PERP_DEX_ADDRESS)),
-        js(&haddr(USDC_ADDRESS)),
+        js(&haddr(TEST_VAULT)),
     );
-    let genesis: Vec<String> = r
-        .genesis
-        .iter()
-        .map(|(a, v)| {
-            format!("{{\"address\":{},\"balance\":{}}}", js(&haddr(*a)), js(&v.to_string()))
-        })
-        .collect();
-    let _ = writeln!(o, "\"genesis\":{{\"erc20Balances\":[{}]}},", genesis.join(","));
+    // No engine-side genesis any more: the ERC-20 balances (`erc20Balances`) left with the token.
+    let _ = writeln!(o, "\"genesis\":{{}},");
     let actors: Vec<String> = r
         .actors
         .iter()
@@ -1201,6 +1231,7 @@ mod isolated_golden {
 
         // Phase 0 — roles.
         r.ok(ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
+        r.init_vault(ADMIN);
         r.refused(ALICE, &initAdminCall { admin: ALICE }.abi_encode(), "already initialised");
         r.ok(ADMIN, &setOracleAddressCall { oracle: ORACLE }.abi_encode());
         r.ok(ADMIN, &setMarketManagerAddressCall { manager: MANAGER }.abi_encode());
@@ -1218,7 +1249,7 @@ mod isolated_golden {
             priceUpdateInterval: 15,
             fundingInterval: 3_600,
             interestRate: 100,
-            liquidationFeeRateBps: 50,
+            liquidationFeeRateBps: 5_000,
             initialMarkPrice: PRICE,
             priceBandBps: 1_000_000,
         };
@@ -1233,7 +1264,7 @@ mod isolated_golden {
             priceUpdateInterval: 15,
             fundingInterval: 3_600,
             interestRate: 100,
-            liquidationFeeRateBps: 50,
+            liquidationFeeRateBps: 5_000,
             priceBandBps: 1_000_000,
         };
         r.ok(ADMIN, &update.abi_encode());
@@ -1249,10 +1280,10 @@ mod isolated_golden {
 
         // Phase 3 — money in.
         for user in [ALICE, BOB] {
-            r.ok(user, &depositCall { amount: U256::from(1_500_000_000u64) }.abi_encode());
+            r.deposit(user, 1_500_000_000u64);
             r.ok(user, &transferToPerpCall { amount: 1_000_000_000 }.abi_encode());
         }
-        r.ok(ADMIN, &depositCall { amount: U256::from(200_000_000u64) }.abi_encode());
+        r.deposit(ADMIN, 200_000_000u64);
         r.ok(ADMIN, &transferToPerpCall { amount: 100_000_000 }.abi_encode());
 
         // Phase 3b — every trader ISOLATED on the flat market.
@@ -1309,10 +1340,14 @@ mod isolated_golden {
         let remove = removePositionMarginCall { marketId: MARKET_ID, amount: 250_000 };
         r.ok(ALICE, &remove.abi_encode());
 
-        // Phase 9 — insurance fund, crash, liquidation.
+        // Phase 9 — insurance fund, crash, liquidation. The withdrawal is only PROPOSED (the
+        // golden's Q37: it stays pending, its `pifw` in the commitment); the 72-hour execution is
+        // `cross_adl_window`'s S10.
         r.ok(ADMIN, &depositInsuranceFundCall { amount: 50_000_000 }.abi_encode());
-        r.ok(ADMIN, &withdrawInsuranceFundCall { amount: 1_000_000 }.abi_encode());
-        r.refused(BOB, &withdrawInsuranceFundCall { amount: 1 }.abi_encode(), "not admin");
+        let propose = proposeInsuranceFundWithdrawalCall { amount: 1_000_000 };
+        r.ok(ADMIN, &propose.abi_encode());
+        let propose = proposeInsuranceFundWithdrawalCall { amount: 1 };
+        r.refused(BOB, &propose.abi_encode(), "not admin");
         r.ok(ALICE, &place(0, PRICE - 30 * TICK, QTY, 0, 0));
         r.ok(ALICE, &place(1, PRICE, QTY, 0, 0));
         r.ok(BOB, &place(0, PRICE - 20 * TICK, 3 * QTY, 0, 0));
@@ -1321,7 +1356,7 @@ mod isolated_golden {
         r.refused(CAROL, &liq.abi_encode(), "liquidate: no open position");
 
         // Phase 9b — CAROL funds up and closes BOB's residual short through the head bid.
-        r.ok(CAROL, &depositCall { amount: U256::from(10_000_000u64) }.abi_encode());
+        r.deposit(CAROL, 10_000_000u64);
         r.ok(CAROL, &transferToPerpCall { amount: 5_000_000 }.abi_encode());
         r.ok(BOB, &place(0, PRICE - 20 * TICK, QTY, 0, 0));
         r.ok(BOB, &place(0, PRICE - 20 * TICK, QTY, 0, 0));
@@ -1349,13 +1384,15 @@ mod isolated_golden {
 
         // Phase 10 — solvent exit, key revoked, admin handed over.
         r.ok(BOB, &transferFromPerpCall { amount: 500_000_000 }.abi_encode());
-        r.ok(BOB, &withdrawCall { amount: U256::from(500_000_000u64) }.abi_encode());
+        r.withdraw(BOB, 500_000_000u64);
         r.ok(ALICE, &revokeApiKeyCall { keyId: 0 }.abi_encode());
-        let zero = transferAdminCall { newAdmin: Address::ZERO };
-        r.refused(ADMIN, &zero.abi_encode(), "cannot be zero address");
+        // The two-step handover (vault round), the golden's call for call.
         let bob = transferAdminCall { newAdmin: BOB };
         r.refused(BOB, &bob.abi_encode(), "caller is not admin");
+        r.refused(NEW_ADMIN, &acceptAdminCall {}.abi_encode(), "no admin transfer pending");
         r.ok(ADMIN, &transferAdminCall { newAdmin: NEW_ADMIN }.abi_encode());
+        r.refused(BOB, &acceptAdminCall {}.abi_encode(), "caller is not the pending admin");
+        r.ok(NEW_ADMIN, &acceptAdminCall {}.abi_encode());
         r
     }
 }
@@ -1380,7 +1417,8 @@ pub(super) fn fixture_export_isolated_golden() {
          roles, one market (8/9 decimals), fee rates, signed place / cancel / leverage, FOK and \
          PostOnly refusals, market / limit / IOC / PostOnly orders, cancels, isolated margin in \
          and out, a funding epoch, the insurance fund, an auto-liquidation with cancel-all and a \
-         residual, an untriggered reduce-only stop, withdraw, transferAdmin.",
+         residual, an untriggered reduce-only stop, withdraw, the two-step admin handover \
+         (transferAdmin + acceptAdmin).",
         None,
     );
 }
@@ -1475,6 +1513,7 @@ mod cross_golden {
 
         // Phase 0 (t = 900) — roles, the three markets, fee rates.
         r.ok(ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
+        r.init_vault(ADMIN);
         r.ok(ADMIN, &setOracleAddressCall { oracle: ORACLE }.abi_encode());
         for m in MARKETS {
             let add = addMarketCall {
@@ -1489,7 +1528,7 @@ mod cross_golden {
                 priceUpdateInterval: 15,
                 fundingInterval: if m == M1 { 3_600 } else { 0 },
                 interestRate: 100,
-                liquidationFeeRateBps: 125,
+                liquidationFeeRateBps: 5_000,
                 initialMarkPrice: px(100),
                 priceBandBps: 1_000_000,
             };
@@ -1510,7 +1549,7 @@ mod cross_golden {
             (ADMIN, 2_000),
         ] {
             let spot = if user == ALICE { 1_000 } else { dollars };
-            r.ok(user, &depositCall { amount: U256::from(spot * USD) }.abi_encode());
+            r.deposit(user, spot * USD);
             r.ok(user, &transferToPerpCall { amount: dollars * USD }.abi_encode());
         }
         r.ok(ADMIN, &depositInsuranceFundCall { amount: 1_000 * USD }.abi_encode());
@@ -1705,7 +1744,7 @@ mod random_trace {
             mark0: 10_000_000,
             funding_interval: 3_600,
             interest: 100,
-            fee_bps: 125,
+            fee_bps: 5_000,
             band_bps: 1_000_000,
             tiers: &[(0, 20), (50_000, 10), (250_000, 5)],
         },
@@ -1719,7 +1758,7 @@ mod random_trace {
             mark0: 300_000,
             funding_interval: 3_600,
             interest: -50,
-            fee_bps: 50,
+            fee_bps: 5_000,
             band_bps: 1_000,
             tiers: &[(0, 10)],
         },
@@ -1891,6 +1930,7 @@ mod random_trace {
             // Block 1 — roles, markets and their tiers, the fee schedule, the insurance fund, the
             // first ticks.
             g.r.ok(ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
+            g.r.init_vault(ADMIN);
             g.r.ok(ADMIN, &setOracleAddressCall { oracle: ORACLE }.abi_encode());
             for s in ks.iter().map(|&k| SPECS[k]) {
                 let add = addMarketCall {
@@ -1927,7 +1967,7 @@ mod random_trace {
                 let rates = setUserFeeRatesCall { user: *t, makerFeePpm: maker, takerFeePpm: 500 };
                 g.r.ok(ADMIN, &rates.abi_encode());
             }
-            g.r.ok(ADMIN, &depositCall { amount: U256::from(3_000_000 * USD) }.abi_encode());
+            g.r.deposit(ADMIN, 3_000_000 * USD);
             g.r.ok(ADMIN, &transferToPerpCall { amount: 2_000_000 * USD }.abi_encode());
             g.r.ok(ADMIN, &depositInsuranceFundCall { amount: 1_000_000 * USD }.abi_encode());
             for &k in ks {
@@ -1937,18 +1977,18 @@ mod random_trace {
             // Block 2 — money in.
             g.r.next_block(T0 + 3);
             for lp in LPS {
-                g.r.ok(lp, &depositCall { amount: U256::from(1_000_000_000 * USD) }.abi_encode());
+                g.r.deposit(lp, 1_000_000_000 * USD);
                 g.r.ok(lp, &transferToPerpCall { amount: 1_000_000_000 * USD }.abi_encode());
             }
             for t in traders.clone() {
                 let held = g.erc20(t);
                 let spot = held / 10 * (7 + g.rng.below(3));
-                g.r.ok(t, &depositCall { amount: U256::from(spot) }.abi_encode());
+                g.r.deposit(t, spot);
                 let perp = spot / 10 * (6 + g.rng.below(4));
                 g.r.ok(t, &transferToPerpCall { amount: perp }.abi_encode());
             }
             for (x, _, dollars) in SCENE_ACTORS {
-                g.r.ok(x, &depositCall { amount: U256::from(dollars * USD) }.abi_encode());
+                g.r.deposit(x, dollars * USD);
                 g.r.ok(x, &transferToPerpCall { amount: dollars * USD }.abi_encode());
             }
 
@@ -2060,8 +2100,9 @@ mod random_trace {
             self.call(u, input).ok().map(|_| self.r.last_ret[..32].try_into().unwrap())
         }
 
+        /// `u`'s external USDC wallet (the scenario's own record, [`Recorder::wallet`]).
         fn erc20(&mut self, u: Address) -> u64 {
-            self.r.h.external_balance(USDC_ADDRESS, u).unwrap().saturating_to()
+            self.r.wallet(u)
         }
 
         /// `u`'s spot (deposited, not in the perp wallet) balance.
@@ -2294,16 +2335,14 @@ mod random_trace {
                 1 if !is_sub => {
                     let spot: u64 = self.spot(u);
                     if spot > 0 {
-                        let amount = U256::from(spot / 2 + 1);
-                        let _ = self.r.send(u, &withdrawCall { amount }.abi_encode());
+                        let _ = self.r.try_withdraw(u, spot / 2 + 1);
                     }
                 }
                 2 if !is_sub => {
                     let held = self.erc20(u);
                     if held > 0 {
                         let amount = held / 4 + 1;
-                        let dep = depositCall { amount: U256::from(amount) };
-                        let _ = self.r.send(u, &dep.abi_encode());
+                        let _ = self.r.try_deposit(u, amount);
                         let _ = self.r.send(u, &transferToPerpCall { amount }.abi_encode());
                     }
                 }
@@ -2604,7 +2643,7 @@ mod random_trace {
             if x > 0 {
                 let amount = (x / 4).max(1);
                 self.r.ok(u, &transferFromPerpCall { amount }.abi_encode());
-                self.r.ok(u, &withdrawCall { amount: U256::from(amount) }.abi_encode());
+                self.r.withdraw(u, amount);
             }
         }
 
@@ -2748,9 +2787,10 @@ pub(super) fn fixture_export_mixed_random() {
     assert_eq!(q8, vec![0], "mixed_random: X3's negative wallet cleared to 0 (Q8)");
     let description = format!(
         "Seeded random trace, MIXED margin types. Three markets shaped like the devnet's BTC / \
-         ETH / SOL, all on 3 / 2 decimals: id 2 (20x / 10x / 5x tiers, 1.25% clearance fee, \
-         hourly funding), id 4 (10x, a 10% price band, 0.5% fee, hourly negative-rate funding), \
-         id 6 (3x, no funding, no fee). Two liquidity providers (LP1 ISOLATED, LP2 CROSSED), six \
+         ETH / SOL, all on 3 / 2 decimals: id 2 (20x / 10x / 5x tiers, the testnet clearance fee \
+         5000 bps of what the close left, hourly funding), id 4 (10x, a 10% price band, the same \
+         5000 bps fee, hourly negative-rate funding), id 6 (3x, no funding, no fee). Two \
+         liquidity providers (LP1 ISOLATED, LP2 CROSSED), six \
          traders CROSSED by default with a third of their markets ISOLATED and switching both \
          ways, two sub-accounts trading through asSubAccount, maker-rebate and positive maker \
          rates. {ROUTES} Scenes: X3's fat-finger close leaves its CROSSED wallet negative with \
@@ -2792,8 +2832,9 @@ pub(super) fn fixture_export_isolated_random_m2() {
     assert_isolated_only(&r, "isolated_random_m2");
     let description = format!(
         "isolated_random on ONE market, id 2 (the BTC-shaped one: 3 / 2 decimals, 20x / 10x / 5x \
-         tiers, 1.25% clearance fee, hourly funding), which is what the harness's single-market \
-         runs (MARKET_ID = 2) model end to end. Every trading actor ISOLATED. {ROUTES} Scenes, \
+         tiers, the testnet 5000 bps clearance fee, hourly funding), which is what the harness's \
+         single-market runs (MARKET_ID = 2) model end to end. Every trading actor ISOLATED. \
+         {ROUTES} Scenes, \
          all on market 2: X3's fat-finger close into bad debt, funding epochs at 1/3 and 2/3, a \
          crash liquidating X1 and X4, a spike liquidating X2 with ADL."
     );
@@ -2895,10 +2936,10 @@ mod cross_scenes {
     /// `E = −$2,600`. A spike to $116 takes the loser to `E = −$1,400` and the winner up to
     /// `−$200`: the sweep closes the loser at its MM-share bankruptcy price ($106.66 — inside the
     /// 20% band, so not clamped; no book), ADL-ing the winner — fallback tier, under water — whose
-    /// fill the fund covers back up to `−$200`; the loser's clearance fee is capped at its last
-    /// dollar of equity — the bankruptcy price's rounding dust (a short rounds DOWN: 150 × $106.66
-    /// = $15,999 against a $16,000 target), which a bankrupt account pays — and the winner, flat
-    /// with a negative wallet, is cleared by the fund at the end of the call.
+    /// fill the fund covers back up to `−$200`; the loser's clearance fee is half its last dollar of
+    /// equity (O17 at the testnet 5000 bps) — the bankruptcy price's rounding dust (a short rounds
+    /// DOWN: 150 × $106.66 = $15,999 against a $16,000 target), which a bankrupt account pays —
+    /// and the winner, flat with a negative wallet, is cleared by the fund at the end of the call.
     fn adl_scene(r: &mut Recorder, m: u64, loser: Address, winner: Address, t: u64) {
         r.next_block(t);
         // The loser rests first, so it is ahead of the winner in the market's registry.
@@ -2941,6 +2982,7 @@ mod cross_scenes {
             r.mint(u, 1_000 * USD);
         }
         r.ok(ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
+        r.init_vault(ADMIN);
         r.ok(ADMIN, &setOracleAddressCall { oracle: ORACLE }.abi_encode());
         for m in MARKETS {
             let band = if m == M20 || m == M23 { 2_000 } else { 1_000_000 };
@@ -2956,7 +2998,7 @@ mod cross_scenes {
                 priceUpdateInterval: 15,
                 fundingInterval: 0,
                 interestRate: 0,
-                liquidationFeeRateBps: 125,
+                liquidationFeeRateBps: 5_000,
                 initialMarkPrice: px(100),
                 priceBandBps: band,
             };
@@ -2972,13 +3014,13 @@ mod cross_scenes {
             };
             r.ok(ADMIN, &tiers.abi_encode());
         }
-        r.ok(ADMIN, &depositCall { amount: U256::from(1_000_000 * USD) }.abi_encode());
+        r.deposit(ADMIN, 1_000_000 * USD);
         r.ok(ADMIN, &transferToPerpCall { amount: 500_000 * USD }.abi_encode());
         r.ok(ADMIN, &depositInsuranceFundCall { amount: 100_000 * USD }.abi_encode());
-        r.ok(LP, &depositCall { amount: U256::from(5_000_000 * USD) }.abi_encode());
+        r.deposit(LP, 5_000_000 * USD);
         r.ok(LP, &transferToPerpCall { amount: 5_000_000 * USD }.abi_encode());
         for u in TRADERS {
-            r.ok(u, &depositCall { amount: U256::from(1_000 * USD) }.abi_encode());
+            r.deposit(u, 1_000 * USD);
             r.ok(u, &transferToPerpCall { amount: 1_000 * USD }.abi_encode());
         }
         for m in MARKETS {
@@ -3054,7 +3096,7 @@ pub(super) fn fixture_export_cross_scenes() {
          id in a level's FIFO (an owner cancel of the second order at a price) under a \
          checkpoint; twice, a CROSSED loser ADL-ed at its band-clamped bankruptcy price against \
          an under-water CROSSED winner (fallback tier, the fund covering the fill), with the \
-         loser's clearance fee capped at its last dollar and the winner's negative wallet \
+         loser's clearance fee half its last dollar and the winner's negative wallet \
          cleared (Q8) in the same call - first with the loser's address below the winner's, \
          then above; a CROSSED maker refused on the wallet the fund cleared to 0; a maker \
          refused at its leverage tier.",
@@ -3192,6 +3234,7 @@ mod cross_episodes {
             r.mint(u, 2_000 * USD);
         }
         r.ok(ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
+        r.init_vault(ADMIN);
         r.ok(ADMIN, &setOracleAddressCall { oracle: ORACLE }.abi_encode());
         for m in MARKETS {
             let funded = m <= M26;
@@ -3207,7 +3250,7 @@ mod cross_episodes {
                 priceUpdateInterval: 15,
                 fundingInterval: if funded { 60 } else { 0 },
                 interestRate: if funded { 300 } else { 0 },
-                liquidationFeeRateBps: 100,
+                liquidationFeeRateBps: 5_000,
                 initialMarkPrice: px(100),
                 priceBandBps: 1_000_000,
             };
@@ -3221,13 +3264,13 @@ mod cross_episodes {
             };
             r.ok(ADMIN, &tiers.abi_encode());
         }
-        r.ok(ADMIN, &depositCall { amount: U256::from(1_000_000 * USD) }.abi_encode());
+        r.deposit(ADMIN, 1_000_000 * USD);
         r.ok(ADMIN, &transferToPerpCall { amount: 500_000 * USD }.abi_encode());
         r.ok(ADMIN, &depositInsuranceFundCall { amount: 100_000 * USD }.abi_encode());
-        r.ok(LP, &depositCall { amount: U256::from(5_000_000 * USD) }.abi_encode());
+        r.deposit(LP, 5_000_000 * USD);
         r.ok(LP, &transferToPerpCall { amount: 5_000_000 * USD }.abi_encode());
         for u in TRADERS {
-            r.ok(u, &depositCall { amount: U256::from(2_000 * USD) }.abi_encode());
+            r.deposit(u, 2_000 * USD);
             r.ok(u, &transferToPerpCall { amount: 2_000 * USD }.abi_encode());
         }
         for m in MARKETS {
@@ -3363,16 +3406,25 @@ pub(super) fn fixture_export_cross_episodes() {
 ///   ISOLATED holder of a higher address — order only, no cover;
 /// * S8: `E` −$50 with a leg unpriced (MS, never ticked: stale) — the mark held at $70, the stale
 ///   leg left open and the account still flagged;
-/// * S9: a 1.25% clearance fee on a long held at $95: $12.50;
-/// * S10: S2 with $20 left in the fund: `InsuranceFundDepleted(MW, 30)`.
+/// * S9: the testnet clearance fee (5000 bps: 50% of what the close left, O17) on a long held at
+///   $95: $25;
+/// * S10: S2 with $20 left in the fund, taken down there by the 72-hour insurance-fund withdrawal
+///   (proposed, refused at eta − 1, executed at eta — the one real execution any fixture replays):
+///   the $50 deficit takes the fund to −$30, `InsuranceFundChanged(−50, −30)` and
+///   `InsuranceFundDepleted(MW, 30)` (O15);
+/// * S11: the negative fund refuses a withdrawal proposal, a deposit fills it first, a replacing
+///   proposal cancels the pending one first, the guardian cancels, an empty cancel is silent.
 mod cross_adl_window {
     use super::*;
+    use crate::interface::IPerpDex::setGuardianAddressCall;
 
     const ADMIN: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     const ORACLE: Address = address!("0000000000000000000000000000000000000c1e");
     /// ISOLATED 3x on ML: the other side of every realized loss.
     const LP: Address = address!("7777777777777777777777777777777777777777");
     const KEEPER: Address = address!("9999999999999999999999999999999999999999");
+    /// S11: the guardian that cancels a pending insurance-fund withdrawal.
+    const GUARDIAN: Address = address!("9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a");
     const A1: Address = address!("1100000000000000000000000000000000000001");
     const B1: Address = address!("2100000000000000000000000000000000000001");
     const A2: Address = address!("1100000000000000000000000000000000000002");
@@ -3565,6 +3617,7 @@ mod cross_adl_window {
             (B10, "s10_winner"),
             (ADMIN, "admin"),
             (KEEPER, "keeper"),
+            (GUARDIAN, "s11_guardian"),
         ] {
             r.actor(u, label);
         }
@@ -3577,6 +3630,7 @@ mod cross_adl_window {
             }
         }
         r.ok(ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
+        r.init_vault(ADMIN);
         r.ok(ADMIN, &setOracleAddressCall { oracle: ORACLE }.abi_encode());
         for m in MARKETS {
             let add = addMarketCall {
@@ -3597,10 +3651,10 @@ mod cross_adl_window {
             };
             r.ok(ADMIN, &add.abi_encode());
         }
-        r.ok(ADMIN, &depositCall { amount: U256::from(1_000_000 * USD) }.abi_encode());
+        r.deposit(ADMIN, 1_000_000 * USD);
         r.ok(ADMIN, &transferToPerpCall { amount: 500_000 * USD }.abi_encode());
         r.ok(ADMIN, &depositInsuranceFundCall { amount: 1_000 * USD }.abi_encode());
-        r.ok(LP, &depositCall { amount: U256::from(5_000_000 * USD) }.abi_encode());
+        r.deposit(LP, 5_000_000 * USD);
         r.ok(LP, &transferToPerpCall { amount: 5_000_000 * USD }.abi_encode());
         r.ok(LP, &setMarginTypeCall { marketId: ML, marginType: ISOLATED }.abi_encode());
         r.ok(LP, &setLeverageCall { marketId: ML, leverage: 3 }.abi_encode());
@@ -3613,7 +3667,7 @@ mod cross_adl_window {
                 A8 => 1_500,
                 _ => 1_000,
             };
-            r.ok(u, &depositCall { amount: U256::from(amt * USD) }.abi_encode());
+            r.deposit(u, amt * USD);
             r.ok(u, &transferToPerpCall { amount: amt * USD }.abi_encode());
             for m in MARKETS {
                 r.ok(u, &setLeverageCall { marketId: m, leverage: 3 }.abi_encode());
@@ -3628,7 +3682,7 @@ mod cross_adl_window {
         let a = one_on_one(r, T0 + 30, A2, B2, BUY, px(85), 0);
         assert_eq!(a, [(B2, MW, 10, px(85))]);
         assert_eq!(w_e(r, A2).0, 0, "−$50 cleared by the fund");
-        assert_eq!(r.view(&getInsuranceFundCall {}), u128::from(950 * USD));
+        assert_eq!(r.view(&getInsuranceFundCall {}), i128::from(950 * USD));
         // S3: a short loser held at $95 in its favour.
         let a = one_on_one(r, T0 + 45, A3, B3, SELL, px(95), 0);
         assert_eq!(a, [(B3, MW, 10, px(95))]);
@@ -3644,7 +3698,7 @@ mod cross_adl_window {
         set_max(r, MAXP, 0);
         assert_eq!(a, [(C4, MW, 5, px(60)), (B4, MW, 5, px(60))]);
         assert_eq!(w_e(r, A4).0, 500 * i128::from(USD));
-        assert_eq!(r.view(&getInsuranceFundCall {}), u128::from(950 * USD - 33_333_334));
+        assert_eq!(r.view(&getInsuranceFundCall {}), i128::from(950 * USD - 33_333_334));
         r.checkpoint("S1-S4: long and short losers held at maxPrice; a fallback long winner");
 
         // S5: the gap of a capped long priced into the next leg.
@@ -3708,19 +3762,62 @@ mod cross_adl_window {
         assert_eq!(r.view(&getPositionCall { user: A8, marketId: MS }).amount, 10);
         r.checkpoint("S5-S8: the next leg, CROSSED winners, a stale leg");
 
-        // S9: a 1.25% clearance fee on a long held at $95.
-        let a = one_on_one(r, T0 + 135, A9, B9, BUY, px(95), 125);
+        // S9: the testnet clearance fee (5000 bps — 50% of what the close left, O17) on a long
+        // held at $95: the close leaves `E` $50, the account is closed out, so it pays $25.
+        let a = one_on_one(r, T0 + 135, A9, B9, BUY, px(95), 5_000);
         assert_eq!(a, [(B9, MW, 10, px(95))]);
-        assert_eq!(w_e(r, A9).0, 37_500_000);
-        // S10: S2 with $20 in the fund.
+        assert_eq!(w_e(r, A9).0, 25 * i128::from(USD));
+        // S10: S2 with $20 in the fund — taken down there by the 72-hour withdrawal (O16): proposed,
+        // refused one second early, executed at its first executable second (the one real
+        // execution a fixture replays), then S2 again. The $50 deficit takes the fund to −$30
+        // (O15): `InsuranceFundChanged(−50, −30)` and `InsuranceFundDepleted(MW, 30)`.
         r.next_block(T0 + 149);
         let f = r.view(&getInsuranceFundCall {});
-        let amount = u64::try_from(f - u128::from(20 * USD)).unwrap();
-        r.ok(ADMIN, &withdrawInsuranceFundCall { amount }.abi_encode());
-        let a = one_on_one(r, T0 + 150, A10, B10, BUY, px(85), 0);
+        let amount = u64::try_from(f - i128::from(20 * USD)).unwrap();
+        r.ok(ADMIN, &proposeInsuranceFundWithdrawalCall { amount }.abi_encode());
+        let eta = T0 + 149 + crate::types::ADMIN_DELAY_SECS;
+        let p = r.view(&getPendingInsuranceFundWithdrawalCall {});
+        assert_eq!((p.amount, p.executableAt), (amount, eta));
+        r.next_block(eta - 1);
+        let execute = executeInsuranceFundWithdrawalCall {}.abi_encode();
+        r.refused(ADMIN, &execute, "the 72-hour delay has not passed");
+        r.next_block(eta);
+        r.ok(ADMIN, &execute);
+        assert_eq!(r.view(&getInsuranceFundCall {}), i128::from(20 * USD));
+        let a = one_on_one(r, eta + 15, A10, B10, BUY, px(85), 0);
         assert_eq!(a, [(B10, MW, 10, px(85))]);
         assert_eq!(w_e(r, A10).0, 0);
-        assert_eq!(r.view(&getInsuranceFundCall {}), 0);
+        assert_eq!(r.view(&getInsuranceFundCall {}), -30 * i128::from(USD));
+        r.checkpoint("S9-S10: the clearance fee; the 72-hour withdrawal; the fund below zero");
+
+        // S11: the signed fund's after-life (O15 / O16). A negative fund refuses a withdrawal
+        // proposal; a deposit fills the hole first; a proposal replaced restarts the clock with
+        // its `InsuranceFundWithdrawalCancelled` first; the guardian cancels it; an empty cancel
+        // is a silent success.
+        r.next_block(eta + 30);
+        let propose = |amount| proposeInsuranceFundWithdrawalCall { amount }.abi_encode();
+        r.refused(ADMIN, &propose(1), "fund balance is not positive");
+        r.ok(ADMIN, &depositInsuranceFundCall { amount: 50 * USD }.abi_encode());
+        assert_eq!(r.view(&getInsuranceFundCall {}), 20 * i128::from(USD));
+        r.ok(ADMIN, &setGuardianAddressCall { guardian: GUARDIAN }.abi_encode());
+        r.refused(ADMIN, &propose(21 * USD), "amount exceeds fund balance");
+        r.ok(ADMIN, &propose(10 * USD));
+        r.next_block(eta + 45);
+        let logs = r.ok(ADMIN, &propose(5 * USD));
+        let names: Vec<_> = logs.iter().map(|l| event_name(&l.data.topics()[0])).collect();
+        assert_eq!(
+            names,
+            ["InsuranceFundWithdrawalCancelled", "InsuranceFundWithdrawalProposed"],
+            "a replacing proposal cancels the old one first"
+        );
+        let p = r.view(&getPendingInsuranceFundWithdrawalCall {});
+        let eta2 = eta + 45 + crate::types::ADMIN_DELAY_SECS;
+        assert_eq!((p.amount, p.executableAt), (5 * USD, eta2));
+        let cancel = cancelInsuranceFundWithdrawalCall {}.abi_encode();
+        r.refused(KEEPER, &cancel, "not authorised: caller is not admin or guardian");
+        r.ok(GUARDIAN, &cancel);
+        assert!(r.ok(GUARDIAN, &cancel).is_empty(), "an empty cancel writes and logs nothing");
+        assert_eq!(r.view(&getPendingInsuranceFundWithdrawalCall {}).amount, 0);
         r.checkpoint("end");
         rec
     }
@@ -3749,8 +3846,11 @@ pub(super) fn fixture_export_cross_adl_window() {
          (Q8), a short loser at $95, a short loser at $60 against a clean 1x and a fallback 3x \
          long winner, a capped long's gap priced into its next leg, a CROSSED long winner held to \
          min(E, 0) and covered by the fund, a CROSSED short winner served last, E < 0 with a \
-         stale leg (the mark held at $70), a 1.25% clearance fee, and the fund running out \
-         (InsuranceFundDepleted).",
+         stale leg (the mark held at $70), the testnet clearance fee (5000 bps of what the close \
+         left), the 72-hour insurance-fund withdrawal executed (proposed, refused at eta - 1, \
+         executed at eta), the SIGNED fund going below zero (InsuranceFundChanged to -$30, \
+         InsuranceFundDepleted), and then a refused proposal on the negative fund, a deposit \
+         filling it, a replacing proposal and a guardian cancel.",
         None,
     );
 }
@@ -3902,6 +4002,7 @@ mod engine_faults {
             r.mint(u, 10_000 * USD);
         }
         r.ok(ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
+        r.init_vault(ADMIN);
         r.ok(ADMIN, &setOracleAddressCall { oracle: ORACLE }.abi_encode());
         let add = addMarketCall {
             marketId: M,
@@ -3929,13 +4030,13 @@ mod engine_faults {
             notionalCap: 0,
         };
         r.ok(ADMIN, &tiers.abi_encode());
-        r.ok(ADMIN, &depositCall { amount: U256::from(500_000 * USD) }.abi_encode());
+        r.deposit(ADMIN, 500_000 * USD);
         r.ok(ADMIN, &transferToPerpCall { amount: 100_000 * USD }.abi_encode());
         r.ok(ADMIN, &depositInsuranceFundCall { amount: 100_000 * USD }.abi_encode());
-        r.ok(LP, &depositCall { amount: U256::from(5_000_000 * USD) }.abi_encode());
+        r.deposit(LP, 5_000_000 * USD);
         r.ok(LP, &transferToPerpCall { amount: 5_000_000 * USD }.abi_encode());
         for u in [MK, A, P, S, X, B] {
-            r.ok(u, &depositCall { amount: U256::from(10_000 * USD) }.abi_encode());
+            r.deposit(u, 10_000 * USD);
             r.ok(u, &transferToPerpCall { amount: 10_000 * USD }.abi_encode());
             r.ok(u, &setMarginTypeCall { marketId: M, marginType: ISOLATED }.abi_encode());
         }

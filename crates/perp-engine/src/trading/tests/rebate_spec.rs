@@ -53,7 +53,7 @@ use crate::interface::IPerpDex::{
     UserFeeRatesUpdated,
 };
 use crate::types::{AccountUpdateReason, MarginTiers, Market, PerpPosition};
-use crate::{run_perp_dex_call, storage, PERP_DEX_ADDRESS, USDC_ADDRESS};
+use crate::{run_perp_dex_call, storage, PERP_DEX_ADDRESS};
 
 // ── Fixture ──────────────────────────────────────────────────────────────────────────────────
 
@@ -97,7 +97,7 @@ fn make_ctx() -> TestCtx {
     // switches it (`margin_type::test_gate::isolated_by_default`), under the real gate.
     crate::margin::margin_type::test_gate::isolated_by_default();
     let mut ctx: TestCtx = Context::new(db, SpecId::CANCUN);
-    for addr in [USDC_ADDRESS, PERP_DEX_ADDRESS, ALICE, BOB, CAROL, DAVE, ERIN, ADMIN] {
+    for addr in [PERP_DEX_ADDRESS, ALICE, BOB, CAROL, DAVE, ERIN, ADMIN] {
         JournalTr::load_account(ctx.journal_mut(), addr).unwrap();
     }
     ctx
@@ -231,7 +231,7 @@ struct Row {
 struct Snap {
     rows: Vec<(Address, Row)>,
     fee_total: u64,
-    insurance: u128,
+    insurance: i128,
 }
 
 impl Snap {
@@ -244,7 +244,7 @@ impl Snap {
             .iter()
             .map(|(_, r)| r.wallet as i128 + r.margin as i128 + r.vq as i128)
             .sum::<i128>()
-            + i128::try_from(self.insurance).unwrap()
+            + self.insurance
     }
 }
 

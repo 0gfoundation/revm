@@ -399,25 +399,25 @@ fn c3_a_partial_close_and_a_flip_carry_the_slices_trunc0_share_of_the_debt() {
 ///
 /// Two rows, the fund the only difference:
 /// * fund 80M: it covers the 30M — `InsuranceFundChanged(−30M, 50M)`, no depletion;
-/// * fund 10M: it covers only 10M — `InsuranceFundChanged(−10M, 0)` and then
-///   `InsuranceFundDepleted(MARKET_ID, 20M)`, the 20M socialised. This is the depletion path
-///   the retired funding test used to pin; funding can no longer reach it, a close can.
+/// * fund 10M: it still takes all 30M and goes below zero (O15) — `InsuranceFundChanged(−30M,
+///   −20M)` and then `InsuranceFundDepleted(MARKET_ID, 20M)`, the 20M its balance did not cover
+///   (Q22). This is the depletion path the retired funding test used to pin; funding can no
+///   longer reach it, a close can.
 ///
 /// The contrast is the point: under the clamp this replaced, FUNDING drew 50M from the fund
 /// on the spot and the close then paid the user its 20M profit. Now the profit nets against the
 /// debt and the fund pays only the 30M nobody can — and the event comes from the close.
 ///
 /// Value over `[ALICE, MAKER, ADMIN]` + fund moves by exactly −250M — ALICE's funding, which has
-/// no receiver here (the fund's payment of the shortfall is internal) — plus, in the depletion
-/// row, the 20M write-off: socialised debt is value nobody paid, so the measured sum RISES by it.
+/// no receiver here (the fund's payment of the shortfall is internal) — in BOTH rows: nothing is
+/// socialised any more, the signed fund carries the 20M it could not cover.
 #[test]
 fn c4_an_insolvent_close_routes_only_the_shortfall_to_the_fund_through_bad_debt() {
-    for (fund, absorbed, depleted) in
-        [(80_000_000u64, 30_000_000i64, 0u64), (10_000_000, 10_000_000, 20_000_000)]
-    {
+    for (fund, depleted) in [(80_000_000i128, 0u64), (10_000_000, 20_000_000)] {
+        let absorbed = 30_000_000i64;
         let mut ctx = make_ctx();
         setup_market(&mut ctx);
-        storage::save_insurance_fund(&mut ctx, u128::from(fund)).unwrap();
+        storage::save_insurance_fund(&mut ctx, fund).unwrap();
         save_position(&mut ctx, QTY, -ENTRY_VALUE);
         set_funding_index(&mut ctx, INDEX_250M);
         storage::save_mark_price(&mut ctx, MARKET_ID, 10_200).unwrap();
@@ -432,10 +432,10 @@ fn c4_an_insolvent_close_routes_only_the_shortfall_to_the_fund_through_bad_debt(
         assert_eq!((funding[0].user, funding[0].amount), (ALICE, -250_000_000));
         let trade = decode_events::<Trade>(&logs);
         assert_eq!(trade[0].takerRealizedPnl, 20_000_000);
-        let new_fund = fund - absorbed as u64;
+        let new_fund = fund - i128::from(absorbed);
         let changed = decode_events::<InsuranceFundChanged>(&logs);
         assert_eq!(changed.len(), 1, "fund {fund}: one fund movement — the close's");
-        assert_eq!((changed[0].delta, changed[0].newBalance), (-absorbed, u128::from(new_fund)));
+        assert_eq!((changed[0].delta, changed[0].newBalance), (-absorbed, new_fund));
         let depletion: Vec<(u64, u64)> = decode_events::<InsuranceFundDepleted>(&logs)
             .into_iter()
             .map(|d| (d.marketId, d.badDebt))
@@ -446,7 +446,7 @@ fn c4_an_insolvent_close_routes_only_the_shortfall_to_the_fund_through_bad_debt(
             assert_eq!(
                 depletion,
                 vec![(MARKET_ID, depleted)],
-                "fund {fund}: the uncovered rest, socialised"
+                "fund {fund}: the part the fund's balance did not cover"
             );
         }
         // The stream: the taker's funding group (its row carrying the −50M debt) is published at
@@ -477,15 +477,15 @@ fn c4_an_insolvent_close_routes_only_the_shortfall_to_the_fund_through_bad_debt(
             .collect();
         assert_eq!(rows, vec![-50_000_000, 0], "the debt, then the flat close");
 
-        assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), u128::from(new_fund));
+        assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), new_fund);
         assert_eq!(signed_wallet(&mut ctx, ALICE), USER_WALLET as i64, "wallet untouched");
         let alice = position(&mut ctx, ALICE);
         assert_eq!((alice.amount, alice.margin), (0, 0));
         assert_eq!(assert_sigma_margin_consistent(&mut ctx, ALICE), 0);
         assert_eq!(
             conservation_sum(&mut ctx, &users) - value_before,
-            -250_000_000 + depleted as i128,
-            "fund {fund}: ALICE's unreceived funding, plus any socialised write-off"
+            -250_000_000,
+            "fund {fund}: ALICE's unreceived funding — nothing socialised"
         );
     }
 }
@@ -541,26 +541,28 @@ fn c4_a_partial_insolvent_close_draws_nothing_from_a_remainder_that_is_itself_in
 // ── C5: liquidation through the book ─────────────────────────────────────────────────────
 
 /// **C5 — liquidating a debt-laden long through the book: the full fill releases the debt
-/// (margin EXACTLY 0) and the clearance fee is the notional one.**
+/// (margin EXACTLY 0) and the clearance fee is a share of the close credit.**
 ///
 /// C1's state at `k*`: long 10 @ $100, silo 200M, 292.5M of funding pending → −92.5M once
 /// settled, at a $130 mark (equity 207.5M < MM). MAKER bids all 10 at $130; the clearance rate
-/// is 5%. The close: taker fee waived, realized +300M, credit `−92.5M + 300M = 207.5M`.
+/// is the testnet 5000 bps (O17). The close: taker fee waived, realized +300M, credit
+/// `−92.5M + 300M = 207.5M`.
 ///
 /// * The flat position holds margin 0, so `execute_liquidation_market_order`'s
 ///   `debug_assert_eq!(pos.margin, 0)` does not fire — and its write-off branch, which would
 ///   have ZEROED the debt, is not taken.
-/// * The clearance fee is 5% of the $1,300 NOTIONAL closed = 65M (cross P3, Q3), under its J5
-///   cap (the 207.5M close credit). It used to be 0 here: on the old base — the silo margin the
-///   close consumed, `margin.max(0) = 0` for a debt-laden silo — every funding-driven
-///   liquidation of a profitable long was fee-free (a long with `U ≥ MM` can only BE liquidated
-///   once its margin is negative), a quirk of the base rather than a rule.
+/// * The clearance fee is half the 207.5M close credit = 103.75M (O17; J5's base). Under the
+///   cross-P3 rule it was 5% of the $1,300 notional closed, 65M; before that it was 0 here: on
+///   the old base — the silo margin the close consumed, `margin.max(0) = 0` for a debt-laden
+///   silo — every funding-driven liquidation of a profitable long was fee-free (a long with
+///   `U ≥ MM` can only BE liquidated once its margin is negative), a quirk of the base rather
+///   than a rule.
 #[test]
 fn c5_a_book_liquidation_releases_the_debt_and_charges_the_notional_clearance_fee() {
     let mut ctx = make_ctx();
     setup_market(&mut ctx);
     let mut m = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
-    m.liquidation_fee_rate_bps = 500;
+    m.liquidation_fee_rate_bps = 5_000;
     storage::save_market(&mut ctx, &m).unwrap();
     storage::save_insurance_fund(&mut ctx, 10_000_000).unwrap();
     save_position(&mut ctx, QTY, -ENTRY_VALUE);
@@ -591,13 +593,13 @@ fn c5_a_book_liquidation_releases_the_debt_and_charges_the_notional_clearance_fe
     );
     assert_eq!(
         signed_wallet(&mut ctx, ALICE),
-        USER_WALLET as i64 + 207_500_000 - 65_000_000
+        USER_WALLET as i64 + 207_500_000 - 103_750_000
     );
     let liq = decode_events::<Liquidation>(&logs);
     assert_eq!(liq.len(), 1);
-    assert_eq!(liq[0].reward, 65_000_000, "5% of the $1,300 notional closed");
+    assert_eq!(liq[0].reward, 103_750_000, "half the 207.5M close credit");
     assert_eq!(decode_events::<InsuranceFundChanged>(&logs).len(), 1);
-    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), 10_000_000 + 65_000_000);
+    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), 10_000_000 + 103_750_000);
     assert_eq!(assert_sigma_margin_consistent(&mut ctx, ALICE), 0);
     assert_eq!(
         conservation_sum(&mut ctx, &users) - value_before,

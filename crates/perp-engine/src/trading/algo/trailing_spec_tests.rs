@@ -70,7 +70,7 @@ use crate::interface::IPerpDex::{
     AlgoOrderPlaced, AlgoOrderTriggered, Liquidation, OrderCancelled, OrderPlaced, Trade,
 };
 use crate::types::{AccountUpdateReason, MarginTiers, Market, PerpPosition};
-use crate::{run_perp_dex_call, storage, PERP_DEX_ADDRESS, USDC_ADDRESS};
+use crate::{run_perp_dex_call, storage, PERP_DEX_ADDRESS};
 
 // ── Fixture ──────────────────────────────────────────────────────────────────────────────────
 
@@ -177,7 +177,7 @@ fn make_ctx() -> TestCtx {
     // switches it (`margin_type::test_gate::isolated_by_default`), under the real gate.
     crate::margin::margin_type::test_gate::isolated_by_default();
     let mut ctx: TestCtx = Context::new(db, SpecId::CANCUN);
-    for addr in [USDC_ADDRESS, PERP_DEX_ADDRESS, ADMIN, Address::ZERO] {
+    for addr in [PERP_DEX_ADDRESS, ADMIN, Address::ZERO] {
         JournalTr::load_account(ctx.journal_mut(), addr).unwrap();
     }
     ctx
@@ -295,7 +295,7 @@ fn revert_reason(out: &PerpOutput) -> String {
 /// fund. A fill moves `calc_value` between two vQuotes and nothing here charges a fee, so no call
 /// may move it by a single unit.
 fn value(ctx: &mut TestCtx) -> i128 {
-    let mut v = storage::load_insurance_fund(ctx).unwrap() as i128;
+    let mut v = storage::load_insurance_fund(ctx).unwrap();
     for u in users() {
         let a = storage::load_account(ctx, u).unwrap();
         let p = storage::load_position(ctx, u, MARKET_ID).unwrap();
@@ -2282,16 +2282,8 @@ impl PerpHost for Counting {
     fn chain_id(&self) -> u64 {
         self.inner.chain_id()
     }
-    fn external_balance(&mut self, token: Address, owner: Address) -> Result<U256, crate::PerpError> {
-        self.inner.external_balance(token, owner)
-    }
-    fn set_external_balance(
-        &mut self,
-        token: Address,
-        owner: Address,
-        value: U256,
-    ) -> Result<(), crate::PerpError> {
-        self.inner.set_external_balance(token, owner, value)
+    fn code_kind(&mut self, addr: Address) -> Result<crate::host::CodeKind, crate::PerpError> {
+        self.inner.code_kind(addr)
     }
     fn checkpoint(&mut self) -> Self::Checkpoint {
         self.inner.checkpoint()

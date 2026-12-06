@@ -19,7 +19,7 @@
 //! price-independent sum `Σ spot + Σ W + Σ margin + Σ vQuote + Σ pending funding + IF` over every
 //! account (the fee recipient included) never moves, and `Σ amount == 0` in every market. With
 //! `Σ amount == 0` the mark-to-market term `Σ trunc(amount · mark)` is exactly 0 on this grid, so
-//! this IS the identity `erc20(USDC, PERP_DEX) == Σ claims` with the deposits held fixed. A negative
+//! this IS the identity `vault custody == Σ claims` with the deposits held fixed. A negative
 //! `W` enters it as a negative claim, which is what keeps it closing.
 //!
 //! Every test here runs on the real gate (cross margin is live since the P3 flip): a position
@@ -39,7 +39,7 @@ use crate::{
     },
     run_perp_dex_call, storage,
     types::{AccountUpdateReason, FundingState, MarginTiers, MarginType, Market, UserAccount},
-    PerpOutput, PERP_DEX_ADDRESS, USDC_ADDRESS,
+    PerpOutput, PERP_DEX_ADDRESS,
 };
 
 // ── Fixture ───────────────────────────────────────────────────────────────────
@@ -115,7 +115,7 @@ fn market(id: u64) -> Market {
 
 fn make_ctx() -> TestCtx {
     let mut ctx: TestCtx = Context::new(InMemoryDB::default(), SpecId::CANCUN);
-    for a in [USDC_ADDRESS, PERP_DEX_ADDRESS, ALICE, BOB, CAROL, ADMIN] {
+    for a in [PERP_DEX_ADDRESS, ALICE, BOB, CAROL, ADMIN] {
         JournalTr::load_account(ctx.journal_mut(), a).unwrap();
     }
     storage::save_admin(&mut ctx, ADMIN).unwrap();
@@ -1063,15 +1063,8 @@ fn a_negative_cross_wallet_and_cross_profit_never_leave_through_the_money_out_ga
 /// negative cross wallet, liquidations, ADL fills on a cross winner.
 #[test]
 fn a_randomised_mixed_sequence_keeps_custody_after_every_step() {
-    let mut ctx = make_ctx();
-    for m in MARKETS {
-        let mut mk = storage::load_market(&mut ctx, m).unwrap().unwrap();
-        mk.liquidation_fee_rate_bps = 50; // a live clearance fee: wallet → fund, inside the identity
-        mk.price_band_bps = 1_000;
-        storage::save_market(&mut ctx, &mk).unwrap();
-    }
-    storage::save_insurance_fund(&mut ctx, u128::try_from(10_000_000 * USD).unwrap()).unwrap();
-
+    // At 0.5% of what a close leaves, the rate the floors were tuned at.
+    //
     // Re-seeded twice in cross P3 (was `…_0021`, then `…_009B`): first when the clearance fee moved
     // to the notional basis (Q3), then when the sweep began liquidating cross accounts — each
     // changes every later random decision, and the earlier seeds then never took ALICE's cross
@@ -1086,7 +1079,71 @@ fn a_randomised_mixed_sequence_keeps_custody_after_every_step() {
     // stale to a cross episode (Q10) — every later random decision moves. Under the moving clock 29
     // seeds of `…_0000..=…_07CF` take ALICE's cross wallet negative at all and 7 clear every floor;
     // this one clears them with the widest margin.
-    let mut seed: u64 = 0xC205_5AFE_2B1D_03AC;
+    let c = randomised_mixed_sequence(50, 0xC205_5AFE_2B1D_03AC);
+    // Coverage floors, at most about half of what this seed reaches (88 / 92 / 9 / 5 / 94), so a
+    // change that quietly stops the run from reaching a path fails here instead of passing
+    // vacuously.
+    c.assert_floors(25, 30, 4, 2, 40);
+}
+
+/// [`a_randomised_mixed_sequence_keeps_custody_after_every_step`] at the TESTNET rate (vault spec
+/// Q36: 5000 bps, half of what a close leaves) — the fee's size changes every later wallet, so the
+/// run takes its own seed and floors.
+#[test]
+fn a_randomised_mixed_sequence_at_the_testnet_fee_rate_keeps_custody_after_every_step() {
+    // The 50-bps seed never takes ALICE's cross wallet negative at this rate. Of the 3000 seeds
+    // `…_0000..=…_0BB7`, all ran free of any failure but the floors, 95 take her wallet negative
+    // at all and 23 clear the 50-bps run's floors; this one clears them with the widest margin.
+    let c = randomised_mixed_sequence(5_000, 0xC205_5AFE_2B1D_034F);
+    // At most about half of what this seed reaches (62 / 88 / 16 / 12 / 107).
+    c.assert_floors(30, 44, 8, 6, 53);
+}
+
+/// What [`randomised_mixed_sequence`] reached — the paths the run is about.
+struct MixedCoverage {
+    cross_fills: u32,
+    negative_cross_wallets: u32,
+    liqs: u32,
+    cross_adl: u32,
+    withdrawals: u32,
+}
+
+impl MixedCoverage {
+    fn assert_floors(
+        &self,
+        cross_fills: u32,
+        negative: u32,
+        liqs: u32,
+        adl: u32,
+        withdrawals: u32,
+    ) {
+        assert!(self.cross_fills >= cross_fills, "cross fills {}", self.cross_fills);
+        assert!(
+            self.negative_cross_wallets >= negative,
+            "the cross wallet went negative on too few steps ({})",
+            self.negative_cross_wallets
+        );
+        assert!(self.liqs >= liqs, "liquidations {}", self.liqs);
+        assert!(self.cross_adl >= adl, "ADL fills on a cross winner {}", self.cross_adl);
+        assert!(self.withdrawals >= withdrawals, "withdrawals {}", self.withdrawals);
+    }
+}
+
+/// The run of [`a_randomised_mixed_sequence_keeps_custody_after_every_step`] at a clearance-fee
+/// rate of `fee_bps` on both markets, from `seed`.
+fn randomised_mixed_sequence(fee_bps: u32, seed: u64) -> MixedCoverage {
+    let mut ctx = make_ctx();
+    for m in MARKETS {
+        let mut mk = storage::load_market(&mut ctx, m).unwrap().unwrap();
+        // A live clearance fee, a share of what a close leaves (O17): wallet → fund, inside the
+        // identity.
+        mk.liquidation_fee_rate_bps = fee_bps;
+        mk.price_band_bps = 1_000;
+        storage::save_market(&mut ctx, &mk).unwrap();
+    }
+    storage::save_insurance_fund(&mut ctx, i128::from(10_000_000 * USD)).unwrap();
+
+    let mut seed = seed;
     let mut rng = move || {
         seed ^= seed << 13;
         seed ^= seed >> 7;
@@ -1240,18 +1297,11 @@ fn a_randomised_mixed_sequence_keeps_custody_after_every_step() {
         }
     }
     eprintln!(
-        "coverage: cross fills {cross_fills}, steps with ALICE's cross wallet negative \
-         {negative_cross_wallets}, liquidations {liqs}, cross ADL fills {cross_adl}, withdrawals \
-         {withdrawals}"
+        "coverage at {fee_bps} bps: cross fills {cross_fills}, steps with ALICE's cross wallet \
+         negative {negative_cross_wallets}, liquidations {liqs}, cross ADL fills {cross_adl}, \
+         withdrawals {withdrawals}"
     );
-    // Coverage floors, at most about half of what this seed reaches (88 / 92 / 9 / 5 / 94), so a
-    // change that quietly stops the run from reaching a path fails here instead of passing
-    // vacuously.
-    assert!(cross_fills >= 25, "cross fills {cross_fills}");
-    assert!(negative_cross_wallets >= 30, "the cross wallet went negative on too few steps");
-    assert!(liqs >= 4, "liquidations {liqs}");
-    assert!(cross_adl >= 2, "ADL fills on a cross winner {cross_adl}");
-    assert!(withdrawals >= 40, "withdrawals {withdrawals}");
+    MixedCoverage { cross_fills, negative_cross_wallets, liqs, cross_adl, withdrawals }
 }
 
 // ── Gated off: byte identity ─────────────────────────────────────────────────────

@@ -26,7 +26,7 @@ use crate::perp_dex::{
         run_batch_cancel_orders, run_batch_place_orders, run_cancel_order, run_place_order,
     },
     types::{AccountUpdateReason, MarginTiers, Market, OrderEntry},
-    PERP_DEX_ADDRESS, USDC_ADDRESS,
+    PERP_DEX_ADDRESS,
 };
 
 /// The full in-memory CTX the precompile runs against (no node / consensus / disk), identical in
@@ -61,7 +61,7 @@ pub const POST_ONLY: u8 = 3;
 fn make_ctx() -> BenchCtx {
     let db = InMemoryDB::default();
     let mut ctx: BenchCtx = Context::new(db, SpecId::CANCUN);
-    for addr in [USDC_ADDRESS, PERP_DEX_ADDRESS, ADMIN] {
+    for addr in [PERP_DEX_ADDRESS, ADMIN] {
         JournalTr::load_account(ctx.journal_mut(), addr).unwrap();
     }
     ctx
@@ -902,7 +902,7 @@ pub type CanonCtx = Context<BlockEnv, TxEnv, CfgEnv, CanonPerpDb, Journal<CanonP
 
 fn make_ctx_canon() -> CanonCtx {
     let mut ctx: CanonCtx = Context::new(CanonPerpDb::default(), SpecId::CANCUN);
-    for addr in [USDC_ADDRESS, PERP_DEX_ADDRESS, ADMIN] {
+    for addr in [PERP_DEX_ADDRESS, ADMIN] {
         JournalTr::load_account(ctx.journal_mut(), addr).unwrap();
     }
     ctx

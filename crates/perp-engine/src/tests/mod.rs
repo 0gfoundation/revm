@@ -7,6 +7,11 @@
 #[cfg(test)]
 mod cross_accounting_spec;
 
+/// The shared TEST custody vault (spec Q21): every suite funds accounts through `vaultDeposit`
+/// from one fixed vault address.
+#[cfg(test)]
+pub(crate) mod test_vault;
+
 /// The cross golden scenario (cross P3, R8): the commitment pin and business snapshot of cross
 /// margin as it ships, beside the isolated `trading::tests::golden`.
 #[cfg(test)]

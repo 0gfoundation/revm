@@ -30,9 +30,10 @@
 //!    on it), then the other cross markets by `MM_k` descending, ties by market id ascending
 //!    (deviation D2 — Binance publishes no order). Per market: settle its funding into the cross
 //!    wallet; a LIMIT IOC for the whole `|amount_k|` at the MM-share bankruptcy price clamped into
-//!    the band (Q4, Q5); the clearance fee on the notional closed, capped at `max(0, E_after)`
-//!    (Q3); STOP once `E ≥ Σ MM` (Q6 — a partial liquidation); STOP too, at this market, when the
-//!    IOC ended on the distinct-maker cap (`trading::MAX_LIQUIDATION_MAKER_ACCOUNTS`): the book
+//!    the band (Q4, Q5); the clearance fee — the phase's maintenance-margin share of what the
+//!    close left, capped at the same fraction of the headroom above maintenance (O17, Q33 / Q34,
+//!    [`clearance_fee_of_phase`]); STOP once `E ≥ Σ MM` (Q6 — a partial liquidation); STOP too,
+//!    at this market, when the IOC ended on the distinct-maker cap (`trading::MAX_LIQUIDATION_MAKER_ACCOUNTS`): the book
 //!    still holds in-band liquidity, so the rest is NOT ADL'd and the episode does not move on —
 //!    the market's `deferred_work` is set and the next pass resumes here, against the book (the cap
 //!    bounds a pass's gas, it must not decide which position is liquidated); otherwise hand the
@@ -453,8 +454,9 @@ fn close_market<H: PerpHost>(
     let close = execute_liquidation_market_order(context, user, market, side, qty, Some(limit))?;
     let book_capped = close.maker_cap_deferred;
     let mut leftover = false;
-    let (mut health, mut reward) =
-        charge_fee_and_check(context, user, market, qty - close.remaining)?;
+    // The IOC phase's fee (Q33): `h0` is the health check above, taken before anything moved.
+    let (mut health, legs, mut reward) =
+        charge_fee_and_check(context, user, market, qty - close.remaining, &health, &legs)?;
 
     // ── (e) the unfilled rest → ADL, unless the IOC already restored the account (Q6), or it
     // stopped on the distinct-maker cap having filled something (the book still has in-band
@@ -508,8 +510,15 @@ fn close_market<H: PerpHost>(
         };
         run_adl(context, user, market, mark, adl_budget, Some(price))?;
         let after = storage::load_position_ref(context, user, k)?.amount.unsigned_abs();
-        let (h, fee) =
-            charge_fee_and_check(context, user, market, close.remaining.saturating_sub(after))?;
+        // The ADL phase's fee (Q33): its `h0` is the IOC phase's post-fee health check.
+        let (h, _, fee) = charge_fee_and_check(
+            context,
+            user,
+            market,
+            close.remaining.saturating_sub(after),
+            &health,
+            &legs,
+        )?;
         health = h;
         reward = reward.saturating_add(fee);
         leftover = after > 0 && *adl_budget == 0;
@@ -545,47 +554,117 @@ fn clamp_into_band(price: u64, market: &Market) -> u64 {
     (price as u128).max(lower).min(upper).min(u64::MAX as u128) as u64
 }
 
-/// The clearance fee on `closed` (Q3: the notional closed × the market's rate, capped at
-/// `max(0, E_after)`), then the health check the stop condition reads, fee included ("after
-/// deducting realized losses and the Liquidation Clearance Fee").
+/// One close PHASE's clearance fee (the IOC, or the ADL that follows it), charged, then the
+/// health check the stop condition reads, fee included ("after deducting realized losses and the
+/// Liquidation Clearance Fee"), with its legs — the next phase's `h0`.
 ///
-/// ⚠️ A bankrupt account pays (almost) nothing — up to ROUNDING DUST, not exactly 0. Closed at its
-/// MM-share bankruptcy price ([`mm_share_bankruptcy_price`], rounded in the account's favour),
-/// market `k` moves `E` by `−share_k + ov_k`, `ov_k` being that price's overshoot over its target
-/// notional. For a leg of `q` contracts `0 ≤ ov_k ≤ calc_value(1, q)` (one more on a short), and
-/// `ov_k ≤ calc_value(1, q) − 1` wherever `pd + bd ≤ 6`, as on every devnet market (the bound is
-/// `perp_core::math::calc_bankruptcy_price`'s). The share truncates toward zero, so
-/// `E_after ≤ ov_k` — with equality on the last bankrupt leg, whose share is all of `E` — and the
-/// fee is at most `min(due, ov_k)`: the dust goes to the insurance fund, not to the account (on the
-/// last leg its wallet ends at `ov_k − fee`, 0 whenever the due covers it). A short split across
-/// `n` ADL fills where `pd + bd > 6` adds up to `n − 1` quote units, an IOC that filled part of the
-/// leg at its limit up to one. The devnet gate's case — long 0.01 BTC, `E = −26_359_001`: fee 99
-/// of 3_163_005 due — is pinned by `risk::tests::cross_liquidation`'s
+/// `h0` / `h0_legs` are the health check BEFORE the phase; `closed` is what the phase closed. The
+/// post-close check `h1` is taken here, with legs, and the fee is [`clearance_fee_of_phase`]`(h0,
+/// h1)` (O17, Q33 / Q34 — see there). When it is 0 nothing is written and `h1` is returned as it
+/// is; otherwise the fee left the wallet, so `E` fell by exactly it and `Σ MM` did not move — but
+/// re-price rather than patch: the health is never adjusted by a delta (R13).
+///
+/// ⚠️ A bankrupt account pays (almost) nothing — up to a share of ROUNDING DUST, not exactly 0.
+/// Closed at its MM-share bankruptcy price ([`mm_share_bankruptcy_price`], rounded in the
+/// account's favour), market `k` moves `E` by `−share_k + ov_k`, `ov_k` being that price's
+/// overshoot over its target notional. For a leg of `q` contracts `0 ≤ ov_k ≤ calc_value(1, q)`
+/// (one more on a short), and `ov_k ≤ calc_value(1, q) − 1` wherever `pd + bd ≤ 6`, as on every
+/// devnet market (the bound is `perp_core::math::calc_bankruptcy_price`'s). The share truncates
+/// toward zero, so `E_after ≤ ov_k` — with equality on the last bankrupt leg, whose share is all of
+/// `E` — and a phase that leaves the account closed out pays `⌊ov_k × bps / 10_000⌋` of it (the
+/// rest stays in the wallet). The devnet gate's case — long 0.01 BTC, `E = −26_359_001`: `E_after =
+/// 99`, fee 49 at 5000 bps — is pinned by `risk::tests::cross_liquidation`'s
 /// `a_bankrupt_cross_account_pays_its_bankruptcy_price_rounding_dust_as_the_clearance_fee`. A close
 /// the band clamps, one ADL'd at the mark because a leg is unpriced, or a long's ADL held at a
 /// `maxPrice` below the mark deep enough to take its equity under zero, leaves `E_after < 0` and
-/// pays 0; an IOC fill BETTER than its limit is no dust — a real surplus, charged up to the due.
+/// pays 0; an IOC fill BETTER than its limit is no dust — a real surplus, charged its share.
 fn charge_fee_and_check<H: PerpHost>(
     context: &mut H,
     user: Address,
     market: &Market,
     closed: u64,
-) -> Result<(CrossHealth, u64), PerpError> {
-    let health = cross_health(context, user, None)?;
-    let fee = crate::risk::charge_clearance_fee(
-        context,
-        user,
-        market,
-        market.mark_price,
-        closed,
-        health.e.max(0),
-    )?;
+    h0: &CrossHealth,
+    h0_legs: &[CrossHealthLeg],
+) -> Result<(CrossHealth, Vec<CrossHealthLeg>, u64), PerpError> {
+    let mut legs = Vec::new();
+    let h1 = cross_health(context, user, Some(&mut legs))?;
+    let fee = if closed == 0 {
+        0
+    } else {
+        clearance_fee_of_phase(market, h0, h0_legs, &h1, &legs)
+    };
+    let fee = crate::risk::charge_clearance_fee(context, user, closed, fee)?;
     if fee == 0 {
-        return Ok((health, 0));
+        return Ok((h1, legs, 0));
     }
-    // The fee left the wallet, so `E` fell by exactly it and `Σ MM` did not move — but re-price
-    // rather than patch: the health is never adjusted by a delta (R13).
-    Ok((cross_health(context, user, None)?, fee))
+    legs.clear();
+    let health = cross_health(context, user, Some(&mut legs))?;
+    Ok((health, legs, fee))
+}
+
+/// The clearance fee of one cross close phase in `market` (O17,
+/// `docs/perpdex-vault-custody-spec.md` §13.2, Q33 + Q34): `min(due, ⌊headroom × bps / 10_000⌋)`,
+/// where, with `h0` the health check before the phase and `h1` the one after its close (before
+/// the fee),
+///
+/// * `ΔMM = MM_k(h0) − MM_k(h1)` — the maintenance margin the phase took off market `k` (`0` in
+///   `h1` once the leg is closed; never negative, MM being monotone in the notional at a fixed
+///   mark), and `ΣMM_before = h0.cross_mm`;
+/// * `due = ⌊max(0, h1.e) × ΔMM × bps / (ΣMM_before × 10_000)⌋` — the phase's share, by
+///   maintenance margin, of the equity left — or `⌊max(0, h1.e) × bps / 10_000⌋` when
+///   `ΣMM_before = 0` (legs so small their MM floors to 0: not dead code, and the division guard);
+///   formed in `U256` and floored ONCE;
+/// * `headroom = max(0, h1.e − h1.cross_mm)`, or `0` while `h1` is still below maintenance.
+///
+/// Why the cap (Q34): uncapped, the fee itself would take a just-restored account back under
+/// maintenance and the episode would close (or ADL) more than it would at rate 0; capped at
+/// `bps / 10_000` of the headroom, a phase that does not restore the account pays 0 and one that
+/// does leaves it at least `(1 − bps / 10_000)` of its headroom — so WITHIN an episode the fee
+/// never changes what is closed (P1), and the account keeps a buffer above maintenance. A full
+/// close-out pays only in its last phase (`ΣMM_after = 0`, share 1, headroom `E_final`): exactly
+/// `⌊E_final × bps / 10_000⌋` for ANY number of legs (P2). The price of the rule being stateless
+/// (P4): a close split over passes pays no more (usually less) than one pass, and a partial
+/// liquidation followed by a later close-out pays more than half of the first remainder in total.
+///
+/// `0` when `h1` holds a FAULTED leg (§13.2, v0.4): a leg `cross_health` could not evaluate is
+/// left out of `E` and `Σ MM`, so a leg that vanished to a fault (not a close) would count as all
+/// of `ΔMM`, and an account whose remaining legs all faulted would read as closed out and pay on
+/// an `E` that leaves them out. A faulted leg in `h0` is still faulted in `h1` (same markets, same
+/// marks), so the one check covers both. Pure and TOTAL; the result is at most `max(0, h1.e)`
+/// (P3) for `bps ≤ 10_000` and is clamped to `i64::MAX` by the charger.
+pub(crate) fn clearance_fee_of_phase(
+    market: &Market,
+    h0: &CrossHealth,
+    h0_legs: &[CrossHealthLeg],
+    h1: &CrossHealth,
+    h1_legs: &[CrossHealthLeg],
+) -> i128 {
+    use alloy_primitives::U256;
+    let bps = market.liquidation_fee_rate_bps;
+    if bps == 0 || h1.faulted_legs != 0 || h1.e <= 0 {
+        return 0;
+    }
+    let mm_of = |legs: &[CrossHealthLeg]| {
+        legs.iter().find(|l| l.market_id == market.market_id).map_or(0, |l| l.mm.max(0))
+    };
+    let delta_mm = (mm_of(h0_legs) - mm_of(h1_legs)).max(0);
+    let e_after = h1.e.unsigned_abs();
+    let due = if h0.cross_mm > 0 {
+        // `E · ΔMM · bps` fits `U256` on every reachable state (each term far under `2^100`), but
+        // not for every `i128` input, so it is CHECKED: a product past `U256` (a corrupt leg set)
+        // leaves the due unbounded and the headroom cap below decides (TOTAL).
+        let num = U256::from(e_after)
+            .checked_mul(U256::from(delta_mm.unsigned_abs()))
+            .and_then(|p| p.checked_mul(U256::from(bps)));
+        let den = U256::from(h0.cross_mm.unsigned_abs()) * U256::from(10_000u32);
+        num.map_or(i128::MAX, |n| {
+            i128::try_from(u128::try_from(n / den).unwrap_or(u128::MAX)).unwrap_or(i128::MAX)
+        })
+    } else {
+        crate::risk::share_bps(h1.e, bps)
+    };
+    let headroom = if h1.below_cross_maintenance() { 0 } else { (h1.e - h1.cross_mm).max(0) };
+    due.min(crate::risk::share_bps(headroom, bps))
 }
 
 /// The MM-share bankruptcy price of `pos` (cross report §3.2, owner decision Q5, deviation D4):
@@ -984,6 +1063,192 @@ mod mm_share_tests {
             if let Some(want) = want {
                 assert_eq!(mm_share(e, mm_k, cross_mm), want, "{e} · {mm_k} / {cross_mm}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod phase_fee_tests {
+    use super::{clearance_fee_of_phase, CrossHealth, CrossHealthLeg};
+    use crate::types::{MarginTiers, Market};
+
+    const K: u64 = 1;
+    const M: i128 = 1_000_000;
+
+    fn market(bps: u32) -> Market {
+        Market {
+            market_id: K,
+            base_decimals: 0,
+            price_decimals: 2,
+            tick_size: 1,
+            step_size: 1,
+            min_quantity: 1,
+            max_quantity: 1_000_000,
+            max_price: 1_000_000,
+            price_update_interval: 15,
+            status: 0,
+            funding_interval: 0,
+            interest_rate: 0,
+            liquidation_fee_rate_bps: bps,
+            price_band_bps: 0,
+            mark_price: 0,
+            tiers: MarginTiers::default(),
+            basis_mode: 0,
+            deferred_work: 0,
+            cumulative_funding_index: 0,
+        }
+    }
+
+    /// A health check of `E = e`, `Σ MM = cross_mm`, with market `K`'s leg at `mm_k` (`None`: no
+    /// leg — closed). `has_cross` follows `cross_mm > 0` or a leg being present.
+    fn health(e: i128, cross_mm: i128, mm_k: Option<i128>) -> (CrossHealth, Vec<CrossHealthLeg>) {
+        let legs: Vec<_> = mm_k
+            .map(|mm| CrossHealthLeg { market_id: K, upnl: 0, mm, pending_funding: 0 })
+            .into_iter()
+            .collect();
+        let h = CrossHealth {
+            w: e,
+            e,
+            cross_mm,
+            has_cross: cross_mm > 0 || !legs.is_empty(),
+            faulted_legs: 0,
+        };
+        (h, legs)
+    }
+
+    fn fee(bps: u32, h0: (i128, i128, Option<i128>), h1: (i128, i128, Option<i128>)) -> i128 {
+        let (a, al) = health(h0.0, h0.1, h0.2);
+        let (b, bl) = health(h1.0, h1.1, h1.2);
+        clearance_fee_of_phase(&market(bps), &a, &al, &b, &bl)
+    }
+
+    /// **Vault spec §13.4, every row, on the pure formula** (bps 5000; `1 USD = 1e6`). The share
+    /// `due` and the half-headroom cap, and which of them binds.
+    #[test]
+    fn the_spec_examples() {
+        // Single leg closed out, the book takes it: `E_after` $100 → $50; $5 → $2.50.
+        let leg = (0, 133_333_333, Some(133_333_333));
+        assert_eq!(fee(5_000, leg, (100 * M, 0, None)), 50 * M);
+        assert_eq!(fee(5_000, leg, (5 * M, 0, None)), 2_500_000);
+        // IOC 4/10: due 19_999_999, headroom 20M → 10M.
+        let h0 = (100 * M, 133_333_333, Some(133_333_333));
+        assert_eq!(fee(5_000, h0, (100 * M, 80 * M, Some(80 * M))), 10 * M);
+        // At the 10_000 bps bound the cap is the WHOLE headroom (the due, 39_999_999, is above).
+        assert_eq!(fee(10_000, h0, (100 * M, 80 * M, Some(80 * M))), 20 * M);
+        // IOC 3/10: due 15M, headroom 6_666_667 → 3_333_333.
+        assert_eq!(fee(5_000, h0, (100 * M, 93_333_333, Some(93_333_333))), 3_333_333);
+        // The cross golden: due 19_879_999, headroom 29.4M → 14.7M.
+        let h0 = (99_400_000, 116_666_666, Some(116_666_666));
+        assert_eq!(fee(5_000, h0, (99_400_000, 70 * M, Some(70 * M))), 14_700_000);
+        assert_eq!(fee(10_000, h0, (99_400_000, 70 * M, Some(70 * M))), 29_400_000);
+        // The spec's partial: E $385, Σ MM $460 → $322: due 57.75M, headroom 63M → 31.5M.
+        let h0 = (400 * M, 460 * M, Some(460 * M));
+        assert_eq!(fee(5_000, h0, (385 * M, 322 * M, Some(322 * M))), 31_500_000);
+        // Two legs: the IOC phase still below (0), the ADL phase due 91_168_831, headroom 20M.
+        let ioc = fee(5_000, (600 * M, 950 * M, Some(450 * M)), (520 * M, 770 * M, Some(270 * M)));
+        assert_eq!(ioc, 0);
+        let adl = fee(5_000, (520 * M, 770 * M, Some(270 * M)), (520 * M, 500 * M, None));
+        assert_eq!(adl, 10 * M);
+        let due = fee(10_000, (520 * M, 770 * M, Some(270 * M)), (520 * M, 0, None));
+        assert_eq!(due / 2, 91_168_831, "the due, half of what 10_000 bps on a closed-out E gives");
+        // Bankrupt rounding dust: E_after 99, closed out → 49.
+        assert_eq!(fee(5_000, (-26_359_001, 105_433_500, Some(105_433_500)), (99, 0, None)), 49);
+    }
+
+    /// **P3 and the zero cases.** Never more than `max(0, E_after)` at the 10_000 bps bound; 0 at
+    /// `E_after ≤ 0`, at rate 0, while still below maintenance, and with nothing taken off the
+    /// market (`ΔMM = 0`).
+    #[test]
+    fn the_fee_is_zero_where_nothing_is_left_and_never_more_than_what_is() {
+        for e in [-5 * M, 0] {
+            assert_eq!(fee(5_000, (e, 100 * M, Some(100 * M)), (e, 0, None)), 0);
+        }
+        assert_eq!(fee(0, (90 * M, 100 * M, Some(100 * M)), (90 * M, 0, None)), 0);
+        assert_eq!(fee(5_000, (90 * M, 100 * M, Some(60 * M)), (90 * M, 95 * M, Some(55 * M))), 0);
+        assert_eq!(fee(5_000, (90 * M, 100 * M, Some(60 * M)), (90 * M, 80 * M, Some(60 * M))), 0);
+        for e in [1, 7, 100 * M, i128::from(i64::MAX)] {
+            let f = fee(10_000, (e, 100 * M, Some(100 * M)), (e, 0, None));
+            assert_eq!(f, e, "a closed-out phase at 10_000 bps takes all of E_after");
+            assert!(fee(5_000, (e, 100 * M, Some(100 * M)), (e, 0, None)) <= e);
+        }
+        // TOTAL past `U256`: a corrupt `i128::MAX` leg set does not panic, and the headroom cap
+        // still bounds the fee by `E_after`.
+        let max = i128::MAX;
+        assert_eq!(fee(10_000, (max, max, Some(max)), (max, 0, None)), max);
+        assert_eq!(fee(5_000, (max, max, Some(max)), (max, 0, None)), max / 2);
+    }
+
+    /// **`Σ MM_before = 0` is not dead code** (§13.2): a leg whose maintenance floors to 0 can sit
+    /// below `E < 0 = Σ MM`, and its close can leave `E_after ≥ 0` — then the whole of `E_after`
+    /// is the share: `⌊E_after × bps / 10_000⌋`. It is also the division guard.
+    #[test]
+    fn a_zero_sigma_mm_before_charges_the_whole_equity_left() {
+        assert_eq!(fee(5_000, (-1, 0, Some(0)), (7, 0, None)), 3);
+        assert_eq!(fee(5_000, (-1, 0, Some(0)), (2 * M, 0, None)), M);
+        assert_eq!(fee(5_000, (-1, 0, Some(0)), (0, 0, None)), 0);
+    }
+
+    /// **A FAULTED leg in `h1` charges nothing** (§13.2, v0.4): a leg the health check could not
+    /// evaluate is out of `E` and `Σ MM`, so a leg vanished to a fault would read as all of `ΔMM`,
+    /// and an account whose other legs all faulted would read as closed out.
+    #[test]
+    fn a_faulted_leg_after_the_close_charges_nothing() {
+        let (h0, l0) = health(100 * M, 133_333_333, Some(133_333_333));
+        let (mut h1, l1) = health(100 * M, 0, None);
+        assert_eq!(clearance_fee_of_phase(&market(5_000), &h0, &l0, &h1, &l1), 50 * M);
+        h1.faulted_legs = 1;
+        h1.has_cross = false;
+        assert_eq!(clearance_fee_of_phase(&market(5_000), &h0, &l0, &h1, &l1), 0);
+    }
+
+    /// **A close split into two phases pays no more than one** (§13.5, P4): the first phase of a
+    /// split that does not restore the account pays 0, the second's share `ΔMM₂ / ΣMM_mid` is at
+    /// most the one-shot `(ΔMM₁ + ΔMM₂) / ΣMM_before`, and the headroom cap is the same.
+    #[test]
+    fn a_close_split_in_two_pays_no_more_than_one() {
+        let mut s: u64 = 0x5eed_f00d_0000_0017;
+        let mut next = |n: i128| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            i128::from(s) % n
+        };
+        for _ in 0..20_000 {
+            let other = next(500) * M; // the account's other legs' MM, kept
+            let mm = 1 + next(1_000) * M; // this leg's MM before
+            let mm_mid = next(mm); // after the first part
+            let mm_end = next(mm_mid + 1); // after the second
+            let before = other + mm;
+            let e = next(2 * before) - before / 4;
+            let bps = [1, 125, 5_000, 10_000][next(4) as usize] as u32;
+            let one = fee(bps, (e, before, Some(mm)), (e, other + mm_end, Some(mm_end)));
+            let first = fee(bps, (e, before, Some(mm)), (e, other + mm_mid, Some(mm_mid)));
+            // A first part that restored the account ends the episode (Q6): nothing to compare.
+            if e >= other + mm_mid {
+                continue;
+            }
+            assert_eq!(first, 0, "a phase that does not restore the account pays nothing");
+            let mid = (e, other + mm_mid, Some(mm_mid));
+            let second = fee(bps, mid, (e, other + mm_end, Some(mm_end)));
+            assert!(first + second <= one, "split {first} + {second} > one-shot {one}");
+        }
+    }
+
+    /// **P2 — `n` equal legs closed out in `n` phases pay exactly `⌊E_final × bps / 10_000⌋`.**
+    /// Every phase but the last leaves the account below maintenance (it pays 0); the last has
+    /// `ΔMM = Σ MM_before` and the whole `E` as headroom. The former literal formula paid
+    /// `1 − C(2n, n) / 4ⁿ` (62.5% at n = 2, 86% at n = 16).
+    #[test]
+    fn n_equal_legs_closed_out_pay_half_of_the_equity_left_once() {
+        for n in [1i128, 2, 3, 8, 16] {
+            let (leg, e) = (100 * M, 37 * M);
+            let mut total = 0;
+            for k in (1..=n).rev() {
+                let h0 = (e - total, k * leg, Some(leg));
+                let h1 = (e - total, (k - 1) * leg, None);
+                total += fee(5_000, h0, h1);
+            }
+            assert_eq!(total, e / 2, "n = {n}");
         }
     }
 }

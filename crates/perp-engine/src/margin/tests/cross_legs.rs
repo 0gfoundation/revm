@@ -29,7 +29,7 @@ use crate::{
         derive_sub_account, AccountUpdateReason, CrossLegState, FundingState, MarginTiers, Market,
         UserAccount,
     },
-    PerpOutput, PERP_DEX_ADDRESS, USDC_ADDRESS,
+    PerpOutput, PERP_DEX_ADDRESS,
 };
 
 // ── Fixture ───────────────────────────────────────────────────────────────────
@@ -91,7 +91,7 @@ fn market(id: u64) -> Market {
 /// ISOLATED everywhere.
 fn make_ctx() -> TestCtx {
     let mut ctx: TestCtx = Context::new(InMemoryDB::default(), SpecId::CANCUN);
-    for a in [USDC_ADDRESS, PERP_DEX_ADDRESS].into_iter().chain(USERS) {
+    for a in [PERP_DEX_ADDRESS].into_iter().chain(USERS) {
         JournalTr::load_account(ctx.journal_mut(), a).unwrap();
     }
     storage::save_admin(&mut ctx, ADMIN).unwrap();
@@ -525,7 +525,7 @@ fn a_multi_loser_adl_tick_is_the_same_with_and_without_the_memo() {
     for m in MARKETS {
         storage::save_market(&mut world, &market(m)).unwrap();
     }
-    storage::save_insurance_fund(&mut world, u128::try_from(1_000_000_000 * USD).unwrap()).unwrap();
+    storage::save_insurance_fund(&mut world, i128::from(1_000_000_000 * USD)).unwrap();
     wallet(&mut world, BOB, WALLET);
     for m in MARKETS {
         run(&mut world, BOB, &setMarginTypeCall { marketId: m, marginType: ISOLATED }.abi_encode());
@@ -554,7 +554,6 @@ fn a_multi_loser_adl_tick_is_the_same_with_and_without_the_memo() {
     let outcome = |bypass: bool| {
         let mut h = InMemoryHost::new(world.now);
         h.committed = world.committed.clone();
-        h.balances = world.balances.clone();
         h.logs.clear();
         memo_stats::bypass(bypass);
         memo_stats::take();

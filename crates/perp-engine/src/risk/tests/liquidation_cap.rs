@@ -203,7 +203,8 @@ fn wallet_of(ctx: &mut TestCtx, user: Address) -> i64 {
 }
 
 /// **The sweep stops at the cap, the drain finishes against the book, and here the totals are the
-/// one-shot liquidation's.** 133 single-lot bids for a long of 133, fee 125 bps.
+/// one-shot liquidation's.** 133 single-lot bids for a long of 133, the testnet fee (5000 bps of
+/// the close credit, O17).
 ///
 /// "Here": both passes fill at $90, above the bankruptcy price of the rest's own pro-rata silo
 /// share. That equality is not general — a later pass that fills the rest below that share's
@@ -215,15 +216,16 @@ fn wallet_of(ctx: &mut TestCtx, user: Address) -> i64 {
 /// At $90: equity `2_660_000_000 − 1_330_000_000 = 1_330_000_000` < MM `133·90e6/6 =
 /// 1_995_000_000`. The tick's pass fills 128 makers and stops on the cap with 5 live bids left:
 /// no ADL, the rest (5) stays open, `deferred_work` set. Close credit `2_560_000_000 −
-/// 1_280_000_000`, fee `11_520_000_000 · 125 / 1e4 = 144_000_000`. The drain's pass closes the 5
-/// on the book (fee `450_000_000 · 125 / 1e4 = 5_625_000`). Wallet `1_180_375_000` and IF
-/// `149_625_000` are what the one-shot liquidation before Q6 ended with (128 book + 5 ADL).
+/// 1_280_000_000 = 1_280_000_000`, fee half of it, `640_000_000`. The drain's pass closes the 5
+/// on the book (credit `50_000_000`, fee `25_000_000`). Wallet `665_000_000` and IF `665_000_000`
+/// are what one uncapped pass ends with — half of the `1_330_000_000` close credit each (the
+/// rounds' fees add up exactly here: both credits are even).
 #[test]
 fn a_maker_capped_isolated_liquidation_finishes_against_the_book_on_the_drain() {
     let mut ctx = make_ctx();
     maker_capped_fixture(&mut ctx, 133, 133);
     let mut market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
-    market.liquidation_fee_rate_bps = 125;
+    market.liquidation_fee_rate_bps = 5_000;
     storage::save_market(&mut ctx, &market).unwrap();
     assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), 0);
 
@@ -234,26 +236,27 @@ fn a_maker_capped_isolated_liquidation_finishes_against_the_book_on_the_drain() 
         (5, -500_000_000, 100_000_000),
         "128 closed on the book, the capped rest of 5 left open"
     );
-    assert_eq!(wallet_of(&mut ctx, ALICE), 1_136_000_000);
+    assert_eq!(wallet_of(&mut ctx, ALICE), 640_000_000);
     assert_eq!(decode_events::<Trade>(&logs).len(), MAX_LIQUIDATION_MAKER_ACCOUNTS);
     assert!(adl_fills(&logs).is_empty(), "the capped rest must not be ADL'd: {:?}", adl_fills(&logs));
     assert_eq!(bids_at_ninety(&mut ctx), 5, "the book still holds the rest's liquidity");
     assert_eq!(position(&mut ctx, WHALE).amount, -133, "the ADL counterparty is untouched");
     assert_eq!(deferred_work(&mut ctx), 1, "the drain must see the capped rest");
-    assert_eq!(liquidation_rows(&logs), [(133, 144_000_000)]);
-    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), 144_000_000);
+    assert_eq!(liquidation_rows(&logs), [(133, 640_000_000)]);
+    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), 640_000_000);
 
     let (more, logs) = drain(&mut ctx);
     assert!(!more, "the drain finished the rest");
     assert_eq!(position(&mut ctx, ALICE).amount, 0);
-    assert_eq!(wallet_of(&mut ctx, ALICE), 1_180_375_000);
+    assert_eq!(wallet_of(&mut ctx, ALICE), 665_000_000);
     assert_eq!(decode_events::<Trade>(&logs).len(), 5);
     assert!(adl_fills(&logs).is_empty());
     assert_eq!(bids_at_ninety(&mut ctx), 0);
     assert_eq!(position(&mut ctx, WHALE).amount, -133);
     assert_eq!(deferred_work(&mut ctx), 0);
-    assert_eq!(liquidation_rows(&logs), [(5, 5_625_000)], "one row per pass, fee on what it closed");
-    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), 149_625_000);
+    let rows = liquidation_rows(&logs);
+    assert_eq!(rows, [(5, 25_000_000)], "one row per pass, fee on what it closed");
+    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), 665_000_000);
 
     let (more, _) = drain(&mut ctx);
     assert!(!more, "nothing left: a no-op drain");

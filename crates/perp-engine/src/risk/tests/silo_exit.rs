@@ -19,8 +19,8 @@
 
 use super::*;
 use crate::interface::IPerpDex::{
-    AccountBalanceChanged, FundingSettled, InsuranceFundChanged, InsuranceFundDepleted,
-    PositionChanged, PositionMarginAdjusted, Trade,
+    AccountBalanceChanged, FundingSettled, InsuranceFundChanged, PositionChanged,
+    PositionMarginAdjusted, Trade,
 };
 use crate::risk::funding::SILO_FLOOR;
 
@@ -77,7 +77,7 @@ fn set_max_quantity(ctx: &mut TestCtx, q: u64) {
 }
 
 /// What a refused call must leave bit-identical, and that it logged nothing.
-fn untouched(ctx: &mut TestCtx) -> (PerpPosition, UserAccount, u128, u64) {
+fn untouched(ctx: &mut TestCtx) -> (PerpPosition, UserAccount, i128, u64) {
     (
         position(ctx, ALICE),
         storage::load_account(ctx, ALICE).unwrap(),
@@ -86,13 +86,15 @@ fn untouched(ctx: &mut TestCtx) -> (PerpPosition, UserAccount, u128, u64) {
     )
 }
 
-/// The insurance fund's whole absorption over `logs`: `Σ −delta` of its debits plus `Σ badDebt`.
+/// The insurance fund's whole absorption over `logs`: `Σ −delta` of its debits.
 fn fund_absorption(logs: &[primitives::Log]) -> u128 {
+    // Every absorption is published IN FULL by `InsuranceFundChanged` (O15: the signed fund takes
+    // it all, going below zero by what it cannot cover); `InsuranceFundDepleted` only reports the
+    // part of it the fund's positive balance did not cover, so it is not added again.
     decode_events::<InsuranceFundChanged>(logs)
         .iter()
         .filter(|e| e.delta < 0)
         .map(|e| u128::from(e.delta.unsigned_abs()))
-        .chain(decode_events::<InsuranceFundDepleted>(logs).iter().map(|e| u128::from(e.badDebt)))
         .sum()
 }
 
@@ -142,9 +144,17 @@ fn a_quarantined_position_whose_funding_debt_passed_i64_can_be_closed_by_its_own
     // The taker's funding group follows the maker's fill rows (the walk queues it at finalize).
     let rows = super::funding_liquidation_rows(&first);
     let at = rows.iter().position(|r| *r == "FundingSettled").unwrap();
+    // The floor's excess, absorbed in full by the (empty) fund — `InsuranceFundChanged`, then
+    // `InsuranceFundDepleted` for what took it below zero (O15 / Q22) — then the group.
     assert_eq!(
-        rows[at..at + 4],
-        ["FundingSettled", "InsuranceFundDepleted", "AccountBalanceChanged", "PositionChanged"],
+        rows[at..at + 5],
+        [
+            "FundingSettled",
+            "InsuranceFundChanged",
+            "InsuranceFundDepleted",
+            "AccountBalanceChanged",
+            "PositionChanged"
+        ],
         "the payment, the floor's excess, then the group at the floor"
     );
     let alice_row = decode_events::<PositionChanged>(&first).into_iter().find(|p| p.user == ALICE);

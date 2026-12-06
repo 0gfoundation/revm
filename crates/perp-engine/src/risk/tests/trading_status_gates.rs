@@ -16,7 +16,7 @@
 //! liquidate                                          yes      yes                    no
 //! ```
 //!
-//! The withdrawal pause refuses `withdraw` and nothing else; no trading status refuses `withdraw`.
+//! The withdrawal pause refuses `vaultWithdraw` and nothing else; no trading status refuses it.
 //! A signed call refused by a status has spent its signature (the burn precedes every refusal that
 //! can lift): a resubmission is `duplicate signature`.
 //!
@@ -30,12 +30,15 @@ use crate::batch::{PerpBatchReason, BATCH_STATUS_RECORD_LEN};
 use crate::interface::IPerpDex::{
     asSubAccountCall, batchCancelOrdersCall, batchCancelOrdersSignedCall, batchPlaceOrdersCall,
     batchPlaceOrdersSignedCall, cancelAlgoOrderCall, cancelAlgoOrderSignedCall, cancelOrderCall,
-    cancelOrderSignedCall, createSubAccountCall, depositCall, getMarketCall, getPositionCall,
+    cancelOrderSignedCall, createSubAccountCall, getMarketCall, getPositionCall,
     getTradingStatusCall, internalTransferCall, placeAlgoOrderCall, placeAlgoOrderSignedCall,
     placeOrderSignedCall, registerApiKeyCall, revokeApiKeyCall, setGlobalStatusCall,
     setGuardianAddressCall, setMarginTypeCall, setMarginTypeSignedCall, setMarketStatusCall,
     setLeverageSignedCall, setWithdrawalsPausedCall, transferFromPerpCall, transferToPerpCall,
-    withdrawCall, PlaceItem,
+    PlaceItem,
+};
+use crate::tests::test_vault::{
+    install_test_vault, vault_deposit_input, vault_withdraw_input, TEST_VAULT,
 };
 use crate::types::{AlgoOrderType, ApiKey, MarginType, Side};
 use ed25519_dalek::{Signer, SigningKey};
@@ -69,7 +72,7 @@ const LEVERAGE_HALTED: &str = "setLeverage: market halted";
 const MARGIN_TYPE_HALTED: &str = "setMarginType: market halted";
 const LIQUIDATE_HALTED: &str = "liquidate: market halted";
 const LIQUIDATE_HEALTHY: &str = "liquidate: position is above maintenance margin";
-const WITHDRAW_PAUSED: &str = "withdraw: withdrawals are paused";
+const WITHDRAW_PAUSED: &str = "vaultWithdraw: withdrawals are paused";
 const DUP_ORDER: &str = "placeOrderSigned: duplicate signature (already submitted)";
 
 /// Every `(market status, global status)` pair; the gates must read `max` of the two.
@@ -1000,24 +1003,24 @@ fn liquidate_is_refused_on_a_halted_market_and_runs_under_reduce_only() {
 
 // ── the withdrawal pause, and what no switch touches ─────────────────────────────────────────
 
-/// Credits `amount` of ERC-20 USDC to `user` outside the engine (their on-chain balance).
-fn mint_usdc(ctx: &mut TestCtx, user: Address, amount: u64) {
-    let had = storage::load_erc20_balance(ctx, USDC_ADDRESS, user).unwrap();
-    storage::save_erc20_balance(ctx, USDC_ADDRESS, user, had + U256::from(amount)).unwrap();
-}
-
+/// `vaultWithdraw(ALICE, amount)`, as the test vault sends it.
 fn withdraw_input(amount: u64) -> Vec<u8> {
-    withdrawCall { amount: U256::from(amount) }.abi_encode()
+    vault_withdraw_input(ALICE, amount)
 }
 
-/// The pause refuses `withdraw` — write-clean, the ERC-20 balances unmoved — and nothing else:
-/// deposits, both transfers, `internalTransfer` and trading run while it is on. No trading status
-/// refuses a withdrawal: under a global halt with the pause off, it goes through.
+/// `vaultDeposit(ALICE, amount)`, as the test vault sends it.
+fn deposit_input(amount: u64) -> Vec<u8> {
+    vault_deposit_input(ALICE, amount)
+}
+
+/// The pause refuses `vaultWithdraw` — write-clean, ALICE's spot balance unmoved — and nothing
+/// else: vault deposits, both transfers, `internalTransfer` and trading run while it is on. No
+/// trading status refuses a withdrawal: under a global halt with the pause off, it goes through.
 #[test]
 fn the_withdrawal_pause_refuses_withdraw_and_nothing_else() {
     let (mut ctx, _) = gates_fixture();
-    mint_usdc(&mut ctx, ALICE, 10_000_000);
-    ok(&mut ctx, ALICE, &depositCall { amount: U256::from(5_000_000u64) }.abi_encode());
+    install_test_vault(&mut ctx);
+    ok(&mut ctx, TEST_VAULT, &deposit_input(5_000_000));
     let sub = createSubAccountCall::abi_decode_returns(&ok(
         &mut ctx,
         ALICE,
@@ -1026,19 +1029,16 @@ fn the_withdrawal_pause_refuses_withdraw_and_nothing_else() {
     .unwrap();
 
     ok(&mut ctx, GUARDIAN, &setWithdrawalsPausedCall { paused: true }.abi_encode());
-    let erc20 = |ctx: &mut TestCtx| {
-        (
-            storage::load_erc20_balance(ctx, USDC_ADDRESS, ALICE).unwrap(),
-            storage::load_erc20_balance(ctx, USDC_ADDRESS, PERP_DEX_ADDRESS).unwrap(),
-        )
+    let spot = |ctx: &mut TestCtx| -> U256 {
+        storage::load_account(ctx, ALICE).unwrap().usdc_balance.clone().into()
     };
-    let before = erc20(&mut ctx);
-    refused(&mut ctx, ALICE, &withdraw_input(1_000_000), WITHDRAW_PAUSED, "paused");
+    let before = spot(&mut ctx);
+    refused(&mut ctx, TEST_VAULT, &withdraw_input(1_000_000), WITHDRAW_PAUSED, "paused");
     // Even an amount the spot balance does not hold: the pause answers first.
-    refused(&mut ctx, ALICE, &withdraw_input(u64::MAX), WITHDRAW_PAUSED, "paused, overdrawn");
-    assert_eq!(erc20(&mut ctx), before, "a refused withdrawal moved no ERC-20");
+    refused(&mut ctx, TEST_VAULT, &withdraw_input(u64::MAX), WITHDRAW_PAUSED, "paused, overdrawn");
+    assert_eq!(spot(&mut ctx), before, "a refused withdrawal moved the spot balance");
 
-    ok(&mut ctx, ALICE, &depositCall { amount: U256::from(1_000_000u64) }.abi_encode());
+    ok(&mut ctx, TEST_VAULT, &deposit_input(1_000_000));
     ok(&mut ctx, ALICE, &transferToPerpCall { amount: 1_000_000 }.abi_encode());
     ok(&mut ctx, ALICE, &transferFromPerpCall { amount: 1_000_000 }.abi_encode());
     ok(
@@ -1051,30 +1051,30 @@ fn the_withdrawal_pause_refuses_withdraw_and_nothing_else() {
     ok(&mut ctx, ALICE, &cancel_input(id));
 
     ok(&mut ctx, ADMIN, &setWithdrawalsPausedCall { paused: false }.abi_encode());
-    let held = erc20(&mut ctx).0;
-    ok(&mut ctx, ALICE, &withdraw_input(1_000_000));
-    assert_eq!(erc20(&mut ctx).0, held + U256::from(1_000_000u64), "withdrawn");
+    let held = spot(&mut ctx);
+    ok(&mut ctx, TEST_VAULT, &withdraw_input(1_000_000));
+    assert_eq!(spot(&mut ctx), held - U256::from(1_000_000u64), "withdrawn");
 
     // A global halt does not stop a withdrawal; the pause does, whatever the status.
     ok(&mut ctx, GUARDIAN, &setGlobalStatusCall { status: 2 }.abi_encode());
-    ok(&mut ctx, ALICE, &withdraw_input(1_000_000));
+    ok(&mut ctx, TEST_VAULT, &withdraw_input(1_000_000));
     ok(&mut ctx, GUARDIAN, &setWithdrawalsPausedCall { paused: true }.abi_encode());
-    refused(&mut ctx, ALICE, &withdraw_input(1_000_000), WITHDRAW_PAUSED, "halted and paused");
+    refused(&mut ctx, TEST_VAULT, &withdraw_input(1_000_000), WITHDRAW_PAUSED, "halted and paused");
 }
 
 /// Spec §4's unaffected list, with EVERY switch thrown (global halt, market halt, withdrawals
-/// paused): `deposit`, `transferToPerp`, `transferFromPerp`, `internalTransfer`,
+/// paused): `vaultDeposit`, `transferToPerp`, `transferFromPerp`, `internalTransfer`,
 /// `createSubAccount`, `registerApiKey`, `revokeApiKey`, `addPositionMargin` and the views all
 /// succeed.
 #[test]
 fn the_unaffected_selectors_run_with_every_switch_thrown() {
     let (mut ctx, _) = gates_fixture();
-    mint_usdc(&mut ctx, ALICE, 10_000_000);
-    ok(&mut ctx, ALICE, &depositCall { amount: U256::from(5_000_000u64) }.abi_encode());
+    install_test_vault(&mut ctx);
+    ok(&mut ctx, TEST_VAULT, &deposit_input(5_000_000));
     set_pair(&mut ctx, 2, 2);
     ok(&mut ctx, GUARDIAN, &setWithdrawalsPausedCall { paused: true }.abi_encode());
 
-    ok(&mut ctx, ALICE, &depositCall { amount: U256::from(1_000_000u64) }.abi_encode());
+    ok(&mut ctx, TEST_VAULT, &deposit_input(1_000_000));
     ok(&mut ctx, ALICE, &transferToPerpCall { amount: 1_000_000 }.abi_encode());
     ok(&mut ctx, ALICE, &transferFromPerpCall { amount: 1_000_000 }.abi_encode());
     let sub = createSubAccountCall::abi_decode_returns(&ok(

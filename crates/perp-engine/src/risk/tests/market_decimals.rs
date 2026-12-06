@@ -544,7 +544,7 @@ fn credit_past_i64_is_adld_at_max_price(m: AtTheBound, bob_isolated: bool, sweep
     assert_eq!((opened.amount, opened.v_quote_balance as i128), (m.a_max, -cost), "{what}");
     let m0 = opened.margin as i128;
     let sum = |h: &mut InMemoryHost| -> i128 {
-        let mut s = storage::load_insurance_fund(h).unwrap() as i128;
+        let mut s = storage::load_insurance_fund(h).unwrap();
         for u in [ALICE, BOB] {
             let a = storage::load_account(h, u).unwrap();
             let p = storage::load_position(h, u, PROBE).unwrap();
@@ -597,14 +597,16 @@ fn credit_past_i64_is_adld_at_max_price(m: AtTheBound, bob_isolated: bool, sweep
         assert_eq!(storage::load_position(&mut h, u, PROBE).unwrap().amount, 0, "{what}: {u}");
     }
     // Sold at her own entry: no PnL, so her shortfall is exactly the debt past her silo — bad debt,
-    // with no fund to cover it (`InsuranceFundDepleted`). BOB is paid in full.
+    // with no fund to cover it: the empty fund takes it all and goes below zero by it (O15),
+    // `InsuranceFundDepleted` reporting all of it. BOB is paid in full.
     let shortfall = -(m0 + pay);
     let depleted: Vec<i128> =
         decode_events::<InsuranceFundDepleted>(&logs).iter().map(|e| e.badDebt as i128).collect();
     assert_eq!(depleted, vec![shortfall], "{what}");
-    assert_eq!(storage::load_insurance_fund(&mut h).unwrap(), 0, "{what}");
-    let moved = pay + gets + shortfall;
-    assert_eq!(sum(&mut h), before + moved, "{what}: only the funding and the bad debt move it");
+    assert_eq!(storage::load_insurance_fund(&mut h).unwrap(), -shortfall, "{what}");
+    // Nothing socialised: only the funding moves the custody sum.
+    let moved = pay + gets;
+    assert_eq!(sum(&mut h), before + moved, "{what}: only the funding moves it");
 }
 
 /// **The oracle's sweep** used to `panic!` here ("an isolated liquidation failed … signed value
@@ -654,25 +656,26 @@ fn equity_gate(m: &AtTheBound, credit: i128) -> u64 {
     p
 }
 
-/// The rows `absorb_bad_debt_into_insurance_fund` publishes for `bad_debt` against a fund of
-/// `fund`: `InsuranceFundChanged` `(delta, newBalance)` in pieces of at most `2^63` (an `int64`
-/// delta holds `−2^63` and no less), each with the balance after it, then `InsuranceFundDepleted`
-/// for what the fund could not cover.
-fn absorbed_rows(fund: u64, bad_debt: i128) -> (Vec<(i64, u128)>, Vec<i128>) {
-    let absorbed = bad_debt.min(fund as i128);
+/// The rows `absorb_bad_debt_into_insurance_fund` publishes for `bad_debt` (one absorption, at
+/// most `u64::MAX`) against a fund of `fund`: the WHOLE amount (O15 — the signed fund goes below
+/// zero by what it cannot cover) as `InsuranceFundChanged` `(delta, newBalance)` in pieces of at
+/// most `2^63` (an `int64` delta holds `−2^63` and no less), each with the balance after it, then
+/// `InsuranceFundDepleted` for the part the fund's positive balance did not cover (Q22).
+fn absorbed_rows(fund: i128, bad_debt: i128) -> (Vec<(i64, i128)>, Vec<i128>) {
     let mut changed = vec![];
-    let mut left = absorbed;
+    let mut left = bad_debt;
     while left > 0 {
         let piece = left.min(1 << 63);
         left -= piece;
-        changed.push((-piece as i64, u128::try_from(fund as i128 - absorbed + left).unwrap()));
+        changed.push((i64::try_from(-piece).unwrap(), fund - bad_debt + left));
     }
-    let uncovered = if bad_debt > absorbed { vec![bad_debt - absorbed] } else { vec![] };
+    let covered = bad_debt.min(fund.max(0));
+    let uncovered = if bad_debt > covered { vec![bad_debt - covered] } else { vec![] };
     (changed, uncovered)
 }
 
 /// `(InsuranceFundChanged (delta, newBalance), InsuranceFundDepleted badDebt)` rows in `logs`.
-fn fund_rows(logs: &[primitives::Log]) -> (Vec<(i64, u128)>, Vec<i128>) {
+fn fund_rows(logs: &[primitives::Log]) -> (Vec<(i64, i128)>, Vec<i128>) {
     let changed = decode_events::<InsuranceFundChanged>(logs);
     let depleted = decode_events::<InsuranceFundDepleted>(logs);
     (
@@ -727,7 +730,7 @@ fn credit_past_i64_closes_through_the_book(
     limit(&mut h, CAROL, 0, bid, m.a_max, "CAROL rests the bid");
 
     let sum = |h: &mut InMemoryHost| -> i128 {
-        let mut s = storage::load_insurance_fund(h).unwrap() as i128;
+        let mut s = storage::load_insurance_fund(h).unwrap();
         for u in [ALICE, BOB, CAROL, ADMIN] {
             let a = storage::load_account(h, u).unwrap();
             let p = storage::load_position(h, u, PROBE).unwrap();
@@ -735,7 +738,7 @@ fn credit_past_i64_closes_through_the_book(
         }
         s
     };
-    storage::save_insurance_fund(&mut h, u128::from(fund_if)).unwrap();
+    storage::save_insurance_fund(&mut h, i128::from(fund_if)).unwrap();
     let before = sum(&mut h);
     let alice_wallet = storage::load_account(&mut h, ALICE).unwrap().perp_wallet_balance;
     let state = FundingState {
@@ -775,16 +778,18 @@ fn credit_past_i64_closes_through_the_book(
     let carol = storage::load_position(&mut h, CAROL, PROBE).unwrap();
     assert_eq!((carol.amount, carol.v_quote_balance as i128), (m.a_max, -fill), "{what}");
 
-    // The close credit, negated: past `i64::MAX`, and all of it bad debt — the fund's as far as it
-    // goes (an empty fund: all of it `InsuranceFundDepleted`).
+    // The close credit, negated: past `i64::MAX`, and all of it bad debt — ALL of it the fund's
+    // (O15: what it cannot cover takes it below zero; an empty fund: all of it
+    // `InsuranceFundDepleted`, and the fund ends at minus the debt).
     let bad_debt = -(credit + fill);
     assert!(bad_debt > i64::MAX as i128, "{what}");
-    assert_eq!(fund_rows(&logs), absorbed_rows(fund_if, bad_debt), "{what}");
-    let absorbed = bad_debt.min(fund_if as i128);
-    let fund_after = storage::load_insurance_fund(&mut h).unwrap() as i128;
-    assert_eq!(fund_after, fund_if as i128 - absorbed, "{what}");
-    let moved = pay + gets + bad_debt - absorbed;
-    assert_eq!(sum(&mut h), before + moved, "{what}: only the funding and the bad debt move it");
+    assert_eq!(fund_rows(&logs), absorbed_rows(fund_if as i128, bad_debt), "{what}");
+    let fund_after = storage::load_insurance_fund(&mut h).unwrap();
+    assert_eq!(fund_after, fund_if as i128 - bad_debt, "{what}");
+    // Nothing is socialised any more: the fund carries the whole debt, so only the funding moves
+    // the custody sum.
+    let moved = pay + gets;
+    assert_eq!(sum(&mut h), before + moved, "{what}: only the funding moves it");
 }
 
 /// **The oracle's sweep** `panic!`ked here ("an isolated liquidation failed … settlement: close
@@ -939,10 +944,10 @@ fn credit_past_i64_closes_outside_her_liquidation(m: AtTheBound, how: OrdinaryCl
     } else {
         0
     };
-    storage::save_insurance_fund(&mut h, u128::from(fund_if)).unwrap();
+    storage::save_insurance_fund(&mut h, i128::from(fund_if)).unwrap();
     let users = [ALICE, BOB, CAROL, DAVE, EVE, ADMIN];
     let sum = |h: &mut InMemoryHost| -> i128 {
-        let mut s = storage::load_insurance_fund(h).unwrap() as i128;
+        let mut s = storage::load_insurance_fund(h).unwrap();
         for u in users {
             let a = storage::load_account(h, u).unwrap();
             let p = storage::load_position(h, u, PROBE).unwrap();
@@ -994,18 +999,19 @@ fn credit_past_i64_closes_outside_her_liquidation(m: AtTheBound, how: OrdinaryCl
 
     let bad_debt = -(credit + fill);
     assert!(bad_debt > i64::MAX as i128, "{what}");
-    let (mut changed, mut uncovered) = absorbed_rows(fund_if, bad_debt);
-    let absorbed = bad_debt.min(fund_if as i128);
-    let rest = (fund_if as i128 - absorbed) as u64;
+    let (mut changed, mut uncovered) = absorbed_rows(fund_if as i128, bad_debt);
+    let rest = fund_if as i128 - bad_debt;
     if eve_bad_debt > 0 {
         let (c, u) = absorbed_rows(rest, eve_bad_debt);
         changed.extend(c);
         uncovered.extend(u);
     }
-    assert_eq!(fund_rows(&logs), (changed, uncovered.clone()), "{what}");
-    let depleted: i128 = uncovered.iter().sum();
-    let moved = pay + gets + depleted;
-    assert_eq!(sum(&mut h), before + moved, "{what}: only the funding and the bad debt move it");
+    assert_eq!(fund_rows(&logs), (changed, uncovered), "{what}");
+    let fund_after = storage::load_insurance_fund(&mut h).unwrap();
+    assert_eq!(fund_after, rest - eve_bad_debt.max(0), "{what}");
+    // The fund carries every debt in full (O15): only the funding moves the custody sum.
+    let moved = pay + gets;
+    assert_eq!(sum(&mut h), before + moved, "{what}: only the funding moves it");
 }
 
 /// **Her own reduce-only close** (mark under and over the gate), **a taker on her resting
@@ -1099,10 +1105,10 @@ fn an_adl_past_u64(m: AtTheBound, fund_if: u64) {
     let past = i64::MAX as i128 + carol.margin as i128 + 10;
     carol.last_funding_index = delta - (past * scale + a - 1) / a;
     storage::save_position(&mut h, CAROL, PROBE, &carol, AccountUpdateReason::Adjustment).unwrap();
-    storage::save_insurance_fund(&mut h, u128::from(fund_if)).unwrap();
+    storage::save_insurance_fund(&mut h, i128::from(fund_if)).unwrap();
     let users = [ALICE, BOB, CAROL, EVE, ADMIN];
     let sum = |h: &mut InMemoryHost| -> i128 {
-        let mut s = storage::load_insurance_fund(h).unwrap() as i128;
+        let mut s = storage::load_insurance_fund(h).unwrap();
         for u in users {
             let a = storage::load_account(h, u).unwrap();
             let p = storage::load_position(h, u, PROBE).unwrap();
@@ -1140,16 +1146,19 @@ fn an_adl_past_u64(m: AtTheBound, fund_if: u64) {
     assert!(alice_short > i64::MAX as i128 && eve_short > 0, "{what}");
     let total = alice_short + eve_short;
     assert!(total > u64::MAX as i128, "{what}: past u64 ({total})");
-    // `u64::MAX` first, against the fund; the rest against what is left of it (nothing).
-    let (changed, mut depleted) = absorbed_rows(fund_if, u64::MAX as i128);
-    let left = fund_if as i128 - (u64::MAX as i128).min(fund_if as i128);
-    let (more_changed, more_depleted) = absorbed_rows(left as u64, total - u64::MAX as i128);
-    assert!(more_changed.is_empty(), "{what}");
+    // `u64::MAX` first, against the fund; the rest against what is left of it — below zero now
+    // (O15), so all of the rest is `InsuranceFundDepleted` too.
+    let (mut changed, mut depleted) = absorbed_rows(fund_if as i128, u64::MAX as i128);
+    let left = fund_if as i128 - u64::MAX as i128;
+    let (more_changed, more_depleted) = absorbed_rows(left, total - u64::MAX as i128);
+    assert!(!more_changed.is_empty(), "{what}");
+    changed.extend(more_changed);
     depleted.extend(more_depleted);
-    assert_eq!(fund_rows(&logs), (changed, depleted.clone()), "{what}");
-    assert_eq!(storage::load_insurance_fund(&mut h).unwrap(), 0, "{what}");
-    let moved = pay_a[0] + pay_e[0] + depleted.iter().sum::<i128>();
-    assert_eq!(sum(&mut h), before + moved, "{what}: only the funding and the bad debt move it");
+    assert_eq!(fund_rows(&logs), (changed, depleted), "{what}");
+    assert_eq!(storage::load_insurance_fund(&mut h).unwrap(), fund_if as i128 - total, "{what}");
+    // The fund carries every debt in full (O15): only the funding moves the custody sum.
+    let moved = pay_a[0] + pay_e[0];
+    assert_eq!(sum(&mut h), before + moved, "{what}: only the funding moves it");
 }
 
 /// **The sum is `u128`, absorbed in `u64` pieces**: on every market, against an empty fund (two

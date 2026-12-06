@@ -13,7 +13,8 @@ use crate::{
     events::emit_position_changed,
     risk::funding::apply_funding_settlement,
     interface::IPerpDex::{
-        self, addMarketCall, addPositionMarginCall, depositInsuranceFundCall, getAdminCall,
+        self, acceptAdminCall, addMarketCall, addPositionMarginCall, depositInsuranceFundCall,
+        getAdminCall, getPendingAdminCall,
         getGuardianAddressCall, getIndexModeCall, getIndexModeReturn, getIndexPriceCall,
         getIndexPriceReturn, getInsuranceFundCall,
         getMarginTiersCall, getMarginTiersReturn, getMarkPriceCall, getMarketCall,
@@ -25,7 +26,6 @@ use crate::{
         setMarketManagerAddressCall, setMarketStatusCall, setOracleAddressCall,
         setWithdrawalsPausedCall, transferAdminCall,
         updateIndexPriceCall, updateIndexPriceFromBookCall, updateMarketCall,
-        withdrawInsuranceFundCall,
     },
     math::{
         calc_funding_rate, calc_value, calc_value_i64, checked_u64_to_i64,
@@ -58,6 +58,7 @@ mod liquidation;
 mod market;
 mod position_margin;
 mod trading_status;
+mod vault;
 
 // One file per section. The globs keep every `crate::risk::X` path resolving; the
 // `pub(super)` items they carry are what the sibling sections and `risk::tests` (through
@@ -73,6 +74,7 @@ pub use liquidation::*;
 pub use market::*;
 pub use position_margin::*;
 pub use trading_status::*;
+pub use vault::*;
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 

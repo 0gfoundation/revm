@@ -32,7 +32,7 @@ use crate::{
         AccountUpdateReason, MarginTiers, Market, OrderEntry, PerpPosition, UserAccount,
         MAX_USER_MARKETS,
     },
-    PERP_DEX_ADDRESS, USDC_ADDRESS,
+    PERP_DEX_ADDRESS,
 };
 
 // ── Fixtures ───────────────────────────────────────────────────────────────
@@ -74,7 +74,7 @@ fn make_ctx() -> TestCtx {
     // switches it (`margin_type::test_gate::isolated_by_default`), under the real gate.
     crate::margin::margin_type::test_gate::isolated_by_default();
     let mut ctx: TestCtx = Context::new(db, SpecId::CANCUN);
-    for addr in [USDC_ADDRESS, PERP_DEX_ADDRESS, ALICE, BOB, ADMIN] {
+    for addr in [PERP_DEX_ADDRESS, ALICE, BOB, ADMIN] {
         JournalTr::load_account(ctx.journal_mut(), addr).unwrap();
     }
     storage::save_admin(&mut ctx, ADMIN).unwrap();

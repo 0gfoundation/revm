@@ -12,13 +12,14 @@
 //! * [`order_key`] is the **raw 32-byte order id** (no room for a prefix). The order id is
 //!   itself a preimage-resistant keccak output, so it cannot be steered onto any structured
 //!   (prefixed) key — the same separation the EVM relies on between mapping and scalar slots.
-//! * [`erc20_balance_slot`] stays `keccak256(...)` because it addresses a **real ERC-20
-//!   contract's on-trie storage** (MockUSDC `_balances`), a different store entirely.
+//!
+//! (The engine no longer addresses any ERC-20 storage: custody moved to the PerpDexVault contract,
+//! which moves its own tokens. The former `erc20_balance_slot` keccak exception is gone.)
 //!
 //! Changing this layout moves every off-trie key and the block commitment → it is a CHAIN
 //! change (requires a chain wipe + golden re-pin + `BLOCK_COMMITMENT_VERSION` bump).
 
-use primitives::{keccak256, Address, B256};
+use primitives::{Address, B256};
 
 // ── Key-family prefixes (4-byte, ASCII, must be pairwise distinct) ─────────────
 const PFX_ADMIN: [u8; 4] = *b"admn";
@@ -171,26 +172,6 @@ fn pack_addr_u8(prefix: [u8; 4], user: Address, key_id: u8) -> B256 {
     buf[4..24].copy_from_slice(user.as_slice());
     buf[24] = key_id;
     B256::new(buf)
-}
-
-// ── ERC-20 helper (on-trie, external contract — stays keccak) ──────────────────
-
-/// Standard OpenZeppelin ERC-20 `_balances[account]` storage slot.
-///
-/// Both OZ v4 and OZ v5 non-upgradeable ERC20 store `_balances` as the first
-/// state variable (slot 0).  EIP-7201 namespaced storage is only used by
-/// `ERC20Upgradeable.sol`, not by the standard `ERC20.sol`.
-///
-/// Slot = `keccak256(abi.encode(account, uint256(0)))`. This addresses a REAL ERC-20
-/// contract's on-trie storage (not the off-trie perp store), so it MUST stay keccak to match
-/// the Solidity mapping layout — it is a different store and never collides with packed
-/// off-trie keys.
-#[inline]
-pub fn erc20_balance_slot(account: Address) -> B256 {
-    let mut buf = [0u8; 64];
-    buf[12..32].copy_from_slice(account.as_slice()); // left-pad address to 32 bytes
-                                                     // buf[32..64] stays zero → mapping at slot 0
-    keccak256(buf)
 }
 
 // ── Commitment anchor (on-trie slot under 0x1003) ──────────────────────────────
@@ -479,7 +460,9 @@ pub fn market_manager_key() -> B256 {
 // ── Emergency stop (guardian role + global trading state) ──────────────────────
 
 /// Authorized guardian address (Address; zero = not set). The guardian may flip the emergency
-/// switches (`setMarketStatus`, `setGlobalStatus`, `setWithdrawalsPaused`) and nothing else.
+/// switches (`setMarketStatus`, `setGlobalStatus`, `setWithdrawalsPaused`) and cancel a pending
+/// vault change (`cancelVaultChange`) or insurance-fund withdrawal
+/// (`cancelInsuranceFundWithdrawal`), and nothing else.
 pub const GUARDIAN_KEY: B256 = packed_const(PFX_GUARDIAN);
 
 /// See [`GUARDIAN_KEY`].
@@ -587,7 +570,10 @@ pub fn premium_accumulator_key(market_id: u64) -> B256 {
 
 // ── Insurance Fund ──────────────────────────────────────────────────────────────
 
-/// Global insurance fund balance (u64, USDC micro-units).
+/// Global insurance fund balance (`i128`, USDC micro-units; compact msgpack int / `bin16`). It MAY
+/// BE NEGATIVE: a deficit the fund cannot cover takes it below zero (owner decision O15), and that
+/// negative balance is the on-chain record of the uncovered shortfall — later inflows (clearance
+/// fees, admin deposits) fill it first. Absent = 0.
 pub const INSURANCE_FUND_KEY: B256 = packed_const(PFX_INSURANCE_FUND);
 
 /// See [`INSURANCE_FUND_KEY`].

@@ -1,4 +1,7 @@
-//! Deposit, withdraw, and inter-wallet transfer logic for the PerpDEX.
+//! Inter-wallet transfers (spot ↔ perp wallet, direct and signed) and the `getAccount` view.
+//!
+//! Money enters and leaves the exchange through the custody vault (`account::custody`:
+//! `vaultDeposit` / `vaultWithdraw`); the engine's own ERC-20 `deposit` / `withdraw` are gone.
 
 use alloy_primitives::IntoLogData;
 use alloy_sol_types::SolCall;
@@ -9,144 +12,24 @@ use crate::{
     account::signing::{
         check_api_key_expiry, check_recv_window, gc_seen_buckets_best_effort, verify_ed25519,
     },
-        errors::{perp_err, perp_invariant_err, perp_overflow},
+    errors::{perp_err, perp_overflow},
     interface::IPerpDex::{
-        self, depositCall, getAccountCall, getAccountReturn, transferFromPerpCall,
-        transferFromPerpSignedCall, transferToPerpCall, transferToPerpSignedCall, withdrawCall,
-        TransferFromPerp, TransferToPerp,
+        getAccountCall, getAccountReturn, transferFromPerpCall, transferFromPerpSignedCall,
+        transferToPerpCall, transferToPerpSignedCall, TransferFromPerp, TransferToPerp,
     },
-    storage::{self, load_erc20_balance, save_erc20_balance},
+    storage,
     types::{AccountUpdateReason, MAX_PERP_WALLET_BALANCE},
-    PERP_DEX_ADDRESS, USDC_ADDRESS,
+    PERP_DEX_ADDRESS,
     PerpError,
 };
 
 /// `transferFromPerp` / `transferFromPerpSigned`'s refusal of a move that would take the SPOT
-/// balance past `i64::MAX` — the cap `deposit` (its "total balance would exceed i64::MAX") and
-/// `internalTransfer`'s spot credit already hold every spot balance to. A perp wallet past
+/// balance past `i64::MAX` — the cap `vaultDeposit` (its "total balance would exceed i64::MAX")
+/// and `internalTransfer`'s spot credit already hold every spot balance to. A perp wallet past
 /// `i64::MAX` (the fee sink, a large realized profit) still exits: by repeated `transferFromPerp` +
-/// `withdraw`, each leaving the spot balance within it (T2, decision 6).
+/// vault withdrawal, each leaving the spot balance within it (T2, decision 6).
 pub(crate) const TRANSFER_FROM_PERP_SPOT_CAP_REJECT: &str =
     "transferFromPerp: spot balance would exceed i64::MAX";
-
-/// `deposit(uint256 amount)` — pull USDC from caller → DEX, credit internal account.
-pub fn run_deposit<H: PerpHost>(
-    input_bytes: &[u8],
-    caller: Address,
-    context: &mut H,
-) -> Result<Bytes, PerpError> {
-    let args = depositCall::abi_decode_validate(input_bytes)
-        .map_err(|_| perp_err("deposit: invalid calldata"))?;
-    let amount = args.amount;
-
-    if amount.is_zero() {
-        return Err(perp_err("deposit: amount must be > 0"));
-    }
-
-    // ── VALIDATE + COMPUTE (validate-then-apply, #23: all fallible logic BEFORE any write) ──
-    // Load balances and run every reject up front, so a rejected deposit leaves ZERO writes
-    // (previously the two ERC-20 legs moved before the MAX check → under commit-only, before the
-    // undo backstop, a reject stranded custody: USDC loss).
-    let user_usdc = load_erc20_balance(context, USDC_ADDRESS, caller)?;
-    if user_usdc < amount {
-        return Err(perp_err("deposit: insufficient USDC balance"));
-    }
-    let dex_usdc = load_erc20_balance(context, USDC_ADDRESS, PERP_DEX_ADDRESS)?;
-    let mut account = storage::load_account(context, caller)?;
-    let prev: U256 = account.usdc_balance.clone().into();
-    // Both `U256` adds are CHECKED here, in VALIDATE (T2): ruint's `+` wraps, so an unchecked add
-    // past `2^256` would have credited a wrapped balance (or zeroed the DEX's custody) without a
-    // word. Unreachable with an ERC-20 whose supply fits `U256` — defensive, and before the first
-    // write. `user_usdc - amount` is guarded by the `<` check above.
-    let new_balance =
-        prev.checked_add(amount).ok_or_else(|| perp_overflow("deposit: spot balance"))?;
-    if new_balance > U256::from(MAX_PERP_WALLET_BALANCE) {
-        return Err(perp_err("deposit: total balance would exceed i64::MAX"));
-    }
-    let new_dex =
-        dex_usdc.checked_add(amount).ok_or_else(|| perp_overflow("deposit: DEX custody"))?;
-
-    // ── APPLY (no logic reject past this point; only DB-error `?`, which aborts the block) ──
-    save_erc20_balance(context, USDC_ADDRESS, caller, user_usdc - amount)?; // 1. debit caller USDC
-    save_erc20_balance(context, USDC_ADDRESS, PERP_DEX_ADDRESS, new_dex)?; // 2. credit DEX custody
-    account.usdc_balance = new_balance.into(); // 3. credit internal spot balance
-    // `Deposit`: value crossed the venue boundary — ERC-20 USDC pulled into custody. This is the
-    // DEPOSIT half of the DEPOSIT/WITHDRAW pair (see `AccountUpdateReason`); the spot ↔ perp-wallet
-    // move inside the venue is `AssetTransfer`, not this.
-    storage::save_account(context, caller, account, AccountUpdateReason::Deposit)?;
-
-    context.log(Log {
-        address: PERP_DEX_ADDRESS,
-        data: IPerpDex::Deposit {
-            user: caller,
-            amount,
-        }
-        .to_log_data(),
-    });
-
-    Ok(Bytes::new())
-}
-
-/// `withdraw(uint256 amount)` — return USDC from DEX → caller, debit internal account.
-pub fn run_withdraw<H: PerpHost>(
-    input_bytes: &[u8],
-    caller: Address,
-    context: &mut H,
-) -> Result<Bytes, PerpError> {
-    let args = withdrawCall::abi_decode_validate(input_bytes)
-        .map_err(|_| perp_err("withdraw: invalid calldata"))?;
-    // The emergency stop's withdrawal pause (spec §4): the ONE thing it stops is money leaving the
-    // exchange, which is this call. Moves that keep the money inside (`transferFromPerp`,
-    // `internalTransfer`) are not paused, and no trading status stops a withdrawal. First after
-    // the decode: a paused exchange answers every withdrawal the same way.
-    if storage::load_global_trading_state(context)?.withdrawals_paused {
-        return Err(perp_err("withdraw: withdrawals are paused"));
-    }
-    let amount = args.amount;
-
-    if amount.is_zero() {
-        return Err(perp_err("withdraw: amount must be > 0"));
-    }
-
-    // ── VALIDATE + COMPUTE (validate-then-apply: all fallible logic + loads BEFORE any write) ──
-    let mut account = storage::load_account(context, caller)?;
-    let prev: U256 = account.usdc_balance.clone().into();
-    if prev < amount {
-        return Err(perp_err("withdraw: insufficient internal balance"));
-    }
-    let dex_usdc = load_erc20_balance(context, USDC_ADDRESS, PERP_DEX_ADDRESS)?;
-    let user_usdc = load_erc20_balance(context, USDC_ADDRESS, caller)?;
-    // Custody invariant: the DEX always holds >= the sum of internal balances, so dex >= amount.
-    // Reject before any write rather than underflow `dex_usdc - amount` after the account debit.
-    if dex_usdc < amount {
-        return Err(perp_invariant_err(
-            "withdraw: DEX custody below withdrawal amount",
-        ));
-    }
-    // CHECKED, in VALIDATE (T2): ruint's `+` wraps, and this credit used to be the call's LAST
-    // write. Unreachable with an ERC-20 whose supply fits `U256` — defensive, and pre-write.
-    let new_user = user_usdc
-        .checked_add(amount)
-        .ok_or_else(|| perp_overflow("withdraw: user USDC balance"))?;
-
-    // ── APPLY (no logic reject past this point; only DB-error `?`, which aborts the block) ──
-    account.usdc_balance = (prev - amount).into(); // 1. debit internal spot balance
-    // `Withdraw`: value leaves the venue (USDC returned to the caller's ERC-20 balance).
-    storage::save_account(context, caller, account, AccountUpdateReason::Withdraw)?;
-    save_erc20_balance(context, USDC_ADDRESS, PERP_DEX_ADDRESS, dex_usdc - amount)?; // 2. debit DEX custody
-    save_erc20_balance(context, USDC_ADDRESS, caller, new_user)?; // 3. return USDC to caller
-
-    context.log(Log {
-        address: PERP_DEX_ADDRESS,
-        data: IPerpDex::Withdraw {
-            user: caller,
-            amount,
-        }
-        .to_log_data(),
-    });
-
-    Ok(Bytes::new())
-}
 
 /// `transferToPerp(uint64 amount)` — move USDC from spot balance → perp trading wallet.
 pub fn run_transfer_to_perp<H: PerpHost>(
@@ -463,7 +346,7 @@ pub fn run_get_account<H: PerpHost>(
             // P2) — `max(0, availableBalance)` for an account with no cross position. Floors at
             // zero because "withdraw a negative amount" is meaningless; the un-clamped value stays
             // visible in `availableBalance` above. NOTE this is the perp→spot limit, not the
-            // protocol withdrawal limit (`withdraw` gates on `usdcBalance`).
+            // protocol withdrawal limit (`vaultWithdraw` gates on `usdcBalance`).
             maxWithdrawAmount: s.max_withdraw_amount,
             // The per-market detail behind every total above, one row per market in the index, from
             // the SAME walk that produced them — so the totals are self-checkable against the rows

@@ -83,6 +83,14 @@ pub fn run_set_global_status<H: PerpHost>(
 }
 
 /// `setWithdrawalsPaused(bool paused)` — admin or guardian.
+///
+/// PAUSING (a change from open to paused) also cancels a pending vault change in the same call
+/// (`docs/perpdex-vault-custody-spec.md` Q10): `WithdrawalsPausedChanged`, then
+/// `VaultChangeCancelled(newVault, caller)`. Otherwise a stolen admin key could propose, pause and
+/// keep withdrawals shut for the whole 72 hours — the delay exists so users can leave. Refusing
+/// only the EXECUTION while paused would not do: pausing until a second before the deadline would
+/// leave users one second. Resuming touches no vault change; an insurance-fund withdrawal is never
+/// touched (Q32).
 pub fn run_set_withdrawals_paused<H: PerpHost>(
     input_bytes: &[u8],
     caller: Address,
@@ -97,10 +105,15 @@ pub fn run_set_withdrawals_paused<H: PerpHost>(
     if state.withdrawals_paused == args.paused {
         return Ok(Bytes::new());
     }
+    // Q10: the change this pause cancels — read before the first write (validate-then-apply).
+    let cancelled = if args.paused { storage::load_pending_vault_change(context)? } else { None };
 
     // ── APPLY (all rejects passed) ──
     state.withdrawals_paused = args.paused;
     storage::save_global_trading_state(context, &state)?;
+    if cancelled.is_some() {
+        storage::save_pending_vault_change(context, None)?;
+    }
 
     context.log(Log {
         address: PERP_DEX_ADDRESS,
@@ -110,6 +123,13 @@ pub fn run_set_withdrawals_paused<H: PerpHost>(
         }
         .to_log_data(),
     });
+    if let Some(change) = cancelled {
+        context.log(Log {
+            address: PERP_DEX_ADDRESS,
+            data: IPerpDex::VaultChangeCancelled { newVault: change.new_vault, by: caller }
+                .to_log_data(),
+        });
+    }
     Ok(Bytes::new())
 }
 

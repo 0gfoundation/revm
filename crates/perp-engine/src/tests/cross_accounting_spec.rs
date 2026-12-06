@@ -72,12 +72,13 @@ use crate::interface::IPerpDex::{
     placeAlgoOrderCall, placeOrderCall, placeOrderSignedCall, registerApiKeyCall,
     removePositionMarginCall, setBasisModeCall, setLeverageCall, setMarginTiersCall,
     setMarginTypeCall, setMarginTypeSignedCall, setUserFeeRatesCall, transferFromPerpCall,
-    transferToPerpCall, updateIndexPriceCall, updateMarketCall, withdrawInsuranceFundCall,
+    transferToPerpCall, updateIndexPriceCall, updateMarketCall,
+    executeInsuranceFundWithdrawalCall,
     AccountBalanceChanged, AccountPosition, Adl, CrossLiquidationEnded, CrossLiquidationStarted,
     FundingSettled, Liquidation, OrderCancelled, PlaceItem, PositionChanged, Trade,
 };
 use crate::types::{AccountUpdateReason, MarginTiers, Market};
-use crate::{run_perp_dex_call, storage, PERP_DEX_ADDRESS, USDC_ADDRESS};
+use crate::{run_perp_dex_call, storage, PERP_DEX_ADDRESS};
 
 // ── Fixture ──────────────────────────────────────────────────────────────────────────────────
 
@@ -211,7 +212,7 @@ fn gate() -> bool {
 
 fn make_ctx() -> TestCtx {
     let mut ctx: TestCtx = Context::new(InMemoryDB::default(), SpecId::CANCUN);
-    for a in [USDC_ADDRESS, PERP_DEX_ADDRESS, ADMIN, Address::ZERO] {
+    for a in [PERP_DEX_ADDRESS, ADMIN, Address::ZERO] {
         JournalTr::load_account(ctx.journal_mut(), a).unwrap();
     }
     ctx
@@ -258,7 +259,7 @@ fn fresh() -> TestCtx {
     }
     // A funded insurance fund: an isolated liquidation that closes past bankruptcy (the band is
     // off here) is absorbed rather than left unbacked, so the identity closes on every path.
-    storage::save_insurance_fund(&mut ctx, u128::try_from(BIG).unwrap()).unwrap();
+    storage::save_insurance_fund(&mut ctx, i128::from(BIG)).unwrap();
     for m in MARKETS {
         let t = table(m);
         ok(
@@ -582,7 +583,7 @@ fn custody(ctx: &mut TestCtx, u: Address, with_pf: bool) -> i128 {
 }
 
 fn total_custody(ctx: &mut TestCtx) -> i128 {
-    let mut v = storage::load_insurance_fund(ctx).unwrap() as i128;
+    let mut v = storage::load_insurance_fund(ctx).unwrap();
     for u in users() {
         v += custody(ctx, u, true);
     }
@@ -792,8 +793,8 @@ fn attempt(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> Result<Call, Str
     let liquidation_path = sel == updateIndexPriceCall::SELECTOR
         || sel == liquidateCall::SELECTOR
         || sel == drainDeferredWorkCall::SELECTOR;
-    let if_call =
-        sel == depositInsuranceFundCall::SELECTOR || sel == withdrawInsuranceFundCall::SELECTOR;
+    let if_call = sel == depositInsuranceFundCall::SELECTOR
+        || sel == executeInsuranceFundWithdrawalCall::SELECTOR;
     let if_after = storage::load_insurance_fund(ctx).unwrap();
     if !liquidation_path && !if_call {
         assert_eq!(if_after, if_before, "the insurance fund moved on an ordinary call");
@@ -816,7 +817,7 @@ fn attempt(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> Result<Call, Str
                 }
             }
             if if_call && u == caller {
-                flow -= if_after as i128 - if_before as i128;
+                flow -= if_after - if_before;
             }
             assert_eq!(
                 custody(ctx, u, true) - with_pf,
@@ -1019,7 +1020,7 @@ fn wallet(ctx: &mut TestCtx, u: Address) -> i128 {
 }
 
 fn insurance(ctx: &mut TestCtx) -> i128 {
-    storage::load_insurance_fund(ctx).unwrap() as i128
+    storage::load_insurance_fund(ctx).unwrap()
 }
 
 /// Cancels every resting order `u` holds on `m`.

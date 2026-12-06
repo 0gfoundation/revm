@@ -29,7 +29,10 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("corrupt cross-legs blob (varint overflow)", "a decode error of a corrupt blob"),
     ("perp wallet: balance overflow", "the MAX_PERP_WALLET_BALANCE ceiling of a user credit"),
     ("perp wallet: amount exceeds i64::MAX", "the per-operation amount cap of credit/debit_perp"),
-    ("deposit: total balance would exceed i64::MAX", "the spot balance cap of a deposit"),
+    (
+        "vaultDeposit: total balance would exceed i64::MAX",
+        "the spot balance cap of a vault deposit",
+    ),
     (
         "internalTransfer: destination balance would exceed i64::MAX",
         "the spot balance cap of an internal transfer",

@@ -1,12 +1,12 @@
 //! The call shell's undo backstop on the standalone host ([`InMemoryHost`]).
 //!
 //! A host-level failpoint ([`Faulty`]) fails the `n`-th fallible host access of ONE call — a byte
-//! or decoded cold read, an ERC-20 read, or an ERC-20 write (failing AFTER the write landed) — for
-//! every `n` the call reaches, once as a `Reject` and once as a `Fatal`. Whatever the call had
-//! written by then, the outcome must be exact:
+//! or decoded cold read, or a code-kind read (`initVault`) — for every `n` the call reaches, once
+//! as a `Reject` and once as a `Fatal`. Whatever the call had written by then, the outcome must be
+//! exact:
 //!
 //! * a `Reject` → a reverted call, and the host (the block's whole perp delta on both tiers, the
-//!   ERC-20 balances, the log stream, the batch working set) is exactly what it was;
+//!   log stream, the batch working set) is exactly what it was;
 //! * a `Fatal` → `Err(Fatal)` (never swallowed — no `Fatal` is ever absorbed, T4 P0), the host
 //!   exactly what it was even before the transaction is discarded, and still after `discard_tx`;
 //! * in both cases the transaction CONTINUES identically: the same call, un-armed, on the trial
@@ -20,7 +20,6 @@
 //! The InMemoryHost unit test at the top pins the host's own checkpoint semantics (every tier,
 //! nesting, sticky writes, the tx boundaries) without the engine.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use alloy_sol_types::SolCall;
@@ -29,14 +28,17 @@ use perp_core::{error::perp_err, typed_store::TypedPerpStore};
 use primitives::{address, Address, FixedBytes, Log, B256, U256};
 
 use crate::{
-    host::{InMemoryHost, MemCheckpoint, PerpHost},
+    host::{CodeKind, InMemoryHost, MemCheckpoint, PerpHost},
     interface::IPerpDex::{
-        asSubAccountCall, batchPlaceOrdersCall, createSubAccountCall, depositCall, placeOrderCall,
-        withdrawCall, PlaceItem,
+        asSubAccountCall, batchPlaceOrdersCall, createSubAccountCall, initVaultCall,
+        placeOrderCall, PlaceItem,
     },
     run_perp_dex_call, storage,
+    tests::test_vault::{
+        set_test_vault_code, vault_deposit_input, vault_withdraw_input, TEST_VAULT,
+    },
     types::{AccountUpdateReason, MarginTiers, Market},
-    PerpError, PerpOutput, USDC_ADDRESS,
+    PerpError, PerpOutput,
 };
 
 pub(super) const ADMIN: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
@@ -58,17 +60,13 @@ fn in_memory_host_checkpoints_roll_back_every_tier() {
 
     let mut h = InMemoryHost::new(1);
     h.perp_store(k(1), vec![1]);
-    h.set_external_balance(USDC_ADDRESS, ALICE, U256::from(10)).unwrap();
     h.live().note_account_to_settle(ALICE, 1);
     h.commit_tx();
     let delta_before = h.clone().end_block();
-    let balances_before = h.balances.clone();
 
     let outer = h.checkpoint();
     h.perp_store(k(1), vec![2]);
     h.perp_store(k(2), vec![2]);
-    h.set_external_balance(USDC_ADDRESS, ALICE, U256::from(20)).unwrap();
-    h.set_external_balance(USDC_ADDRESS, BOB, U256::from(5)).unwrap();
     h.log(Log::default());
     let inner = h.checkpoint();
     h.perp_store_sticky(k(3), vec![3]);
@@ -83,9 +81,6 @@ fn in_memory_host_checkpoints_roll_back_every_tier() {
     assert_eq!(h.overlay.get(&k(1)), Some(&[1u8][..]));
     assert_eq!(h.overlay.get(&k(2)), None, "a key new since the checkpoint falls through again");
     assert_eq!(h.overlay.get(&k(3)), Some(&[3u8][..]), "… and across the outer revert too");
-    assert_eq!(h.balances, balances_before);
-    assert_eq!(h.external_balance(USDC_ADDRESS, BOB).unwrap(), U256::ZERO);
-    assert!(!h.balances.contains_key(&(USDC_ADDRESS, BOB)), "an absent balance is absent again");
     assert!(h.logs.is_empty());
     let writes = h.perp_write_count();
 
@@ -95,7 +90,6 @@ fn in_memory_host_checkpoints_roll_back_every_tier() {
     assert_eq!(h.overlay.get(&k(3)), None);
     let mut c = h.clone();
     assert_eq!(c.end_block(), delta_before, "nothing of the discarded tx is left");
-    assert_eq!(h.balances, balances_before);
     assert_eq!(h.perp_undo_len(), 0);
     assert_eq!(h.perp_write_count(), writes, "rollbacks never decrement the write count");
 
@@ -116,11 +110,9 @@ fn in_memory_host_discard_tx_undoes_committed_frames_on_every_tier() {
     let mut h = InMemoryHost::new(1);
     fund(&mut h, ALICE, 1_000);
     h.perp_store(k(1), vec![1]);
-    h.set_external_balance(USDC_ADDRESS, ALICE, U256::from(10)).unwrap();
     h.log(Log::default());
     h.commit_tx();
     let delta_before = h.clone().end_block();
-    let balances_before = h.balances.clone();
     let logs_before = h.logs.clone();
     let alice_before = storage::load_account(&mut h, ALICE).unwrap();
 
@@ -129,8 +121,6 @@ fn in_memory_host_discard_tx_undoes_committed_frames_on_every_tier() {
     fund(&mut h, BOB, 7);
     h.perp_store(k(1), vec![2]);
     h.perp_store(k(2), vec![2]);
-    h.set_external_balance(USDC_ADDRESS, ALICE, U256::from(20)).unwrap();
-    h.set_external_balance(USDC_ADDRESS, BOB, U256::from(5)).unwrap();
     h.log(Log::default());
     h.checkpoint_commit();
     let _ = cp;
@@ -140,7 +130,6 @@ fn in_memory_host_discard_tx_undoes_committed_frames_on_every_tier() {
 
     h.discard_tx();
     assert_eq!(h.clone().end_block(), delta_before, "a typed or byte write of the tx is left");
-    assert_eq!(h.balances, balances_before, "an ERC-20 write of the tx is left");
     assert_eq!(h.logs, logs_before, "a log of the tx is left");
     assert_eq!(storage::load_account(&mut h, ALICE).unwrap(), alice_before);
     assert_eq!(storage::load_account(&mut h, BOB).unwrap().perp_wallet_balance, 0);
@@ -179,8 +168,6 @@ struct Trip {
     attached: bool,
     /// The call had written perp state.
     wrote: bool,
-    /// The call had moved an ERC-20 balance.
-    balances_moved: bool,
 }
 
 /// An [`InMemoryHost`] whose `at`-th fallible host access fails with `kind` — every access, or
@@ -192,7 +179,6 @@ pub(super) struct Faulty {
     only_key: Option<B256>,
     hits: u64,
     writes_at_arm: u64,
-    balances_at_arm: HashMap<(Address, Address), U256>,
     trip: Option<Trip>,
     /// `checkpoint()` calls so far.
     pub(super) checkpoints: u64,
@@ -201,14 +187,12 @@ pub(super) struct Faulty {
 impl Faulty {
     pub(super) fn new(inner: InMemoryHost, at: u64, kind: Kind) -> Self {
         let writes_at_arm = inner.perp_write_count();
-        let balances_at_arm = inner.balances.clone();
         Self {
             inner,
             arm: Some((at, kind)),
             only_key: None,
             hits: 0,
             writes_at_arm,
-            balances_at_arm,
             trip: None,
             checkpoints: 0,
         }
@@ -247,7 +231,6 @@ impl Faulty {
                 self.trip = Some(Trip {
                     attached: self.inner.live.batch_attached(),
                     wrote: self.inner.perp_write_count() != self.writes_at_arm,
-                    balances_moved: self.inner.balances != self.balances_at_arm,
                 });
                 Err(match kind {
                     Kind::Reject => perp_err("perpdex: fault-inject"),
@@ -288,20 +271,9 @@ impl PerpHost for Faulty {
     fn chain_id(&self) -> u64 {
         self.inner.chain_id()
     }
-    fn external_balance(&mut self, token: Address, owner: Address) -> Result<U256, PerpError> {
+    fn code_kind(&mut self, addr: Address) -> Result<CodeKind, PerpError> {
         self.hit_key(None)?;
-        self.inner.external_balance(token, owner)
-    }
-    /// Fails AFTER the write landed (a host whose bookkeeping errs once the slot is written), so
-    /// the rollback has a real ERC-20 write to undo.
-    fn set_external_balance(
-        &mut self,
-        token: Address,
-        owner: Address,
-        value: U256,
-    ) -> Result<(), PerpError> {
-        self.inner.set_external_balance(token, owner, value)?;
-        self.hit_key(None)
+        self.inner.code_kind(addr)
     }
     fn checkpoint(&mut self) -> MemCheckpoint {
         self.checkpoints += 1;
@@ -336,7 +308,6 @@ impl PerpHost for Faulty {
 pub(super) struct Print {
     /// The block's net perp delta so far (both tiers), sorted.
     delta: Vec<(B256, Vec<u8>)>,
-    balances: Vec<((Address, Address), U256)>,
     logs: Vec<Log>,
     attached: bool,
 }
@@ -344,9 +315,7 @@ pub(super) struct Print {
 pub(super) fn print(h: &InMemoryHost) -> Print {
     let mut delta: Vec<_> = h.clone().end_block().into_iter().map(|(k, e)| (k, e.bytes)).collect();
     delta.sort();
-    let mut balances: Vec<_> = h.balances.iter().map(|(k, v)| (*k, *v)).collect();
-    balances.sort();
-    Print { delta, balances, logs: h.logs.clone(), attached: h.live.batch_attached() }
+    Print { delta, logs: h.logs.clone(), attached: h.live.batch_attached() }
 }
 
 /// A batch's status records, `(tag, orderId, reason)` in item order (every batch selector returns
@@ -400,8 +369,6 @@ struct Stats {
     /// Reject trips with an attached batch working set that reverted the WHOLE call (T4): a fault
     /// after an item's first write.
     reject_mid_batch: u32,
-    /// Trips after the call had moved an ERC-20 balance.
-    after_erc20_write: u32,
     /// Faults the call absorbed (a batch's write-clean per-item reject, or a read the call's
     /// result does not depend on).
     absorbed: u32,
@@ -430,7 +397,6 @@ fn sweep(base: &InMemoryHost, caller: Address, input: &[u8], batch: bool) -> Sta
             };
             stats.trips += 1;
             stats.after_writes += trip.wrote as u32;
-            stats.after_erc20_write += trip.balances_moved as u32;
             let mut h = trial.inner;
             let what = format!("{kind:?} at host access {at} ({trip:?})");
             match (kind, out) {
@@ -540,22 +506,40 @@ pub(super) fn item(side: u8, price: u64, qty: u64) -> PlaceItem {
     }
 }
 
-/// A market with a resting BOB ask at `PRICE` and a BOB bid below it, ALICE funded on both
-/// wallets, and the block ended — so the calls under test start from cold reads, the way a
-/// block's first touches do.
-pub(super) fn world() -> InMemoryHost {
+/// A market with a resting BOB ask at `PRICE` and a BOB bid below it, ALICE and BOB funded in
+/// their perp wallets — no custody vault yet, the block still open.
+fn world_base() -> InMemoryHost {
     let mut h = InMemoryHost::new(1_700_000_000);
     storage::save_admin(&mut h, ADMIN).unwrap();
     storage::save_market(&mut h, &market()).unwrap();
     fund(&mut h, ALICE, 1_000_000_000_000);
     fund(&mut h, BOB, 1_000_000_000_000);
-    h.set_external_balance(USDC_ADDRESS, ALICE, U256::from(5_000_000_000u64)).unwrap();
     h.commit_tx();
     let (o, _) = tx(&mut h, BOB, &place_input(1, PRICE, 3));
     assert!(!o.reverted);
     let (o, _) = tx(&mut h, BOB, &place_input(0, PRICE - 100, 2));
     assert!(!o.reverted);
-    let (o, _) = tx(&mut h, ALICE, &depositCall { amount: U256::from(1_000_000u64) }.abi_encode());
+    h
+}
+
+/// [`world_base`] with the block ended and NO custody vault set (the test vault's code deployed,
+/// so `initVault(TEST_VAULT)` can run) — for sweeping `initVault` itself.
+pub(super) fn world_before_vault() -> InMemoryHost {
+    let mut h = world_base();
+    set_test_vault_code(&mut h);
+    h.end_block();
+    h
+}
+
+/// [`world_base`], the test vault set by the admin's `initVault` and a 1 USDC vault deposit to
+/// ALICE's spot balance, and the block ended — so the calls under test start from cold reads, the
+/// way a block's first touches do.
+pub(super) fn world() -> InMemoryHost {
+    let mut h = world_base();
+    set_test_vault_code(&mut h);
+    let (o, _) = tx(&mut h, ADMIN, &initVaultCall { vault: TEST_VAULT }.abi_encode());
+    assert!(!o.reverted);
+    let (o, _) = tx(&mut h, TEST_VAULT, &vault_deposit_input(ALICE, 1_000_000u64));
     assert!(!o.reverted);
     h.end_block();
     h
@@ -572,22 +556,131 @@ fn swept<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// The custody calls roll back from every host fault. (The engine moves no token any more: the
+/// old ERC-20-leg rollback test is gone; that the VAULT's revert undoes the engine's ledger write
+/// is an end-to-end property of the real revm handler, covered by ee-tests.)
 #[test]
-fn deposit_and_withdraw_roll_back_the_erc20_leg_with_the_perp_leg() {
+fn vault_deposit_and_withdraw_roll_back_from_every_host_fault() {
     let base = world();
-    let d = swept(|| {
-        sweep(&base, ALICE, &depositCall { amount: U256::from(7_000u64) }.abi_encode(), false)
-    });
-    let w = swept(|| {
-        sweep(&base, ALICE, &withdrawCall { amount: U256::from(5_000u64) }.abi_encode(), false)
-    });
-    println!("deposit {d:?}\nwithdraw {w:?}");
-    assert!(d.trips > 0 && w.trips > 0, "deposit {d:?}, withdraw {w:?}");
-    assert!(
-        d.after_erc20_write + w.after_erc20_write > 0,
-        "no fault after an ERC-20 write: deposit {d:?}, withdraw {w:?}"
-    );
-    assert!(d.after_writes + w.after_writes > 0, "deposit {d:?}, withdraw {w:?}");
+    let d = swept(|| sweep(&base, TEST_VAULT, &vault_deposit_input(ALICE, 7_000u64), false));
+    let w = swept(|| sweep(&base, TEST_VAULT, &vault_withdraw_input(ALICE, 5_000u64), false));
+    println!("vaultDeposit {d:?}\nvaultWithdraw {w:?}");
+    assert!(d.trips > 0 && w.trips > 0, "vaultDeposit {d:?}, vaultWithdraw {w:?}");
+    // The reads after their writes are the debug build's cross-checks: none in release.
+    if cfg!(debug_assertions) {
+        assert!(d.after_writes + w.after_writes > 0, "vaultDeposit {d:?}, vaultWithdraw {w:?}");
+    }
+}
+
+/// `initVault` rolls back from every host fault — its code-kind read included (a fault there is a
+/// storage error: `Fatal`, never a "not a contract" revert).
+#[test]
+fn init_vault_rolls_back_from_every_host_fault() {
+    let base = world_before_vault();
+    let s = swept(|| sweep(&base, ADMIN, &initVaultCall { vault: TEST_VAULT }.abi_encode(), false));
+    println!("initVault {s:?}");
+    assert!(s.trips > 0, "initVault {s:?}");
+}
+
+/// The vault change and the two-step admin roll back from every host fault: a fresh and a
+/// REPLACING proposal (its code-kind read included), a cancel, the withdrawal pause cancelling a
+/// pending change (`gsts` and `pvlt` written), the matured execution (`valt` and `pvlt`), the
+/// nomination and the accept (`admn` and `padm`).
+#[test]
+fn the_vault_change_and_the_admin_handover_roll_back_from_every_host_fault() {
+    use crate::interface::IPerpDex::{
+        acceptAdminCall, cancelVaultChangeCall, executeVaultChangeCall, proposeVaultChangeCall,
+        setWithdrawalsPausedCall, transferAdminCall,
+    };
+    const NEW_VAULT: Address = address!("5afe00000000000000000000000000000000beef");
+    const OTHER_VAULT: Address = address!("5afe00000000000000000000000000000000f00d");
+    const NEW_ADMIN: Address = address!("6666666666666666666666666666666666666666");
+    let propose = |v: Address| proposeVaultChangeCall { newVault: v }.abi_encode();
+
+    let mut base = world();
+    base.set_code(NEW_VAULT, crate::tests::test_vault::TEST_VAULT_CODE.to_vec());
+    base.set_code(OTHER_VAULT, crate::tests::test_vault::TEST_VAULT_CODE.to_vec());
+    let fresh = swept(|| sweep(&base, ADMIN, &propose(NEW_VAULT), false));
+    let (o, _) = tx(&mut base, ADMIN, &propose(NEW_VAULT));
+    assert!(!o.reverted);
+    base.end_block();
+    let replacing = swept(|| sweep(&base, ADMIN, &propose(OTHER_VAULT), false));
+    let cancel = swept(|| sweep(&base, ADMIN, &cancelVaultChangeCall {}.abi_encode(), false));
+    let pause = setWithdrawalsPausedCall { paused: true }.abi_encode();
+    let pause = swept(|| sweep(&base, ADMIN, &pause, false));
+    base.now += crate::types::ADMIN_DELAY_SECS;
+    let execute = executeVaultChangeCall {}.abi_encode();
+    let execute = swept(|| sweep(&base, TEST_VAULT, &execute, false));
+    let nominate = transferAdminCall { newAdmin: NEW_ADMIN }.abi_encode();
+    let nominate_s = swept(|| sweep(&base, ADMIN, &nominate, false));
+    let (o, _) = tx(&mut base, ADMIN, &nominate);
+    assert!(!o.reverted);
+    base.end_block();
+    let accept = swept(|| sweep(&base, NEW_ADMIN, &acceptAdminCall {}.abi_encode(), false));
+    let all = [
+        ("propose", &fresh),
+        ("propose (replacing)", &replacing),
+        ("cancel", &cancel),
+        ("pause (cancelling)", &pause),
+        ("execute", &execute),
+        ("transferAdmin", &nominate_s),
+        ("acceptAdmin", &accept),
+    ];
+    for (name, s) in all {
+        println!("{name} {s:?}");
+        assert!(s.trips > 0, "{name} {s:?}");
+        // Validate-then-apply: every host read (the code kind among them) precedes the first
+        // write, so no fault here ever lands after one. (The write failpoint's trips after each
+        // write are `fault_sweep::vault_change_selectors`'.)
+        assert_eq!(s.after_writes, 0, "{name}: a host read after a write: {s:?}");
+    }
+}
+
+/// The insurance-fund withdrawal rolls back from every host fault: a fresh and a REPLACING
+/// proposal and a cancel — each with every host read before its first write (validate-then-apply,
+/// vault spec §12.3) — the matured execution (`infd`, `pifw` and the admin's account; the only
+/// reads after its writes are the end-of-call snapshot drain's, as on every call that moves a
+/// wallet), and the deposit into a NEGATIVE fund (it also reads the fund after the admin wallet's
+/// write, as it always did: the addition cannot fail, Q23).
+#[test]
+fn the_insurance_fund_withdrawal_rolls_back_from_every_host_fault() {
+    use crate::interface::IPerpDex::{
+        cancelInsuranceFundWithdrawalCall, depositInsuranceFundCall,
+        executeInsuranceFundWithdrawalCall, proposeInsuranceFundWithdrawalCall,
+    };
+    let propose = |amount| proposeInsuranceFundWithdrawalCall { amount }.abi_encode();
+
+    let mut base = world();
+    storage::mutate_account(&mut base, ADMIN, |a| a.perp_wallet_balance = 100_000_000).unwrap();
+    storage::save_insurance_fund(&mut base, -5_000_000).unwrap();
+    base.commit_tx();
+    base.end_block();
+    let deposit = depositInsuranceFundCall { amount: 10_000_000 }.abi_encode();
+    let deposit_s = swept(|| sweep(&base, ADMIN, &deposit, false));
+    let (o, _) = tx(&mut base, ADMIN, &deposit);
+    assert!(!o.reverted);
+    base.end_block();
+    let fresh = swept(|| sweep(&base, ADMIN, &propose(1_000_000), false));
+    let (o, _) = tx(&mut base, ADMIN, &propose(1_000_000));
+    assert!(!o.reverted);
+    base.end_block();
+    let replacing = swept(|| sweep(&base, ADMIN, &propose(2_000_000), false));
+    let cancel = cancelInsuranceFundWithdrawalCall {}.abi_encode();
+    let cancel = swept(|| sweep(&base, ADMIN, &cancel, false));
+    base.now += crate::types::ADMIN_DELAY_SECS;
+    let execute = executeInsuranceFundWithdrawalCall {}.abi_encode();
+    let execute = swept(|| sweep(&base, ADMIN, &execute, false));
+    println!("deposit (negative fund) {deposit_s:?}\nexecute {execute:?}");
+    assert!(deposit_s.trips > 0 && execute.trips > 0, "deposit {deposit_s:?}, execute {execute:?}");
+    // (No `after_writes` claim on the execution: the reads after its writes are the debug build's
+    // cross-checks, so the count differs between profiles. Its trips are swept either way.)
+    for (name, s) in
+        [("propose", &fresh), ("propose (replacing)", &replacing), ("cancel", &cancel)]
+    {
+        println!("{name} {s:?}");
+        assert!(s.trips > 0, "{name} {s:?}");
+        assert_eq!(s.after_writes, 0, "{name}: a host read after a write: {s:?}");
+    }
 }
 
 #[test]

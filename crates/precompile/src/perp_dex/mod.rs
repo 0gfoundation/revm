@@ -33,7 +33,7 @@ pub use perp_engine::{interface, trading};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
-pub use perp_engine::{PERP_DEX_ADDRESS, USDC_ADDRESS};
+pub use perp_engine::PERP_DEX_ADDRESS;
 
 pub use perp_engine::{CANCEL_ORDER_GAS, PLACE_ORDER_GAS};
 

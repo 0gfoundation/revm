@@ -1,7 +1,8 @@
 use super::*;
 use crate::{
     interface::IPerpDex::{
-        addMarketCall, addPositionMarginCall, cancelOrderSignedCall, depositCall,
+        acceptAdminCall, addMarketCall, addPositionMarginCall, cancelOrderSignedCall,
+        initVaultCall,
         depositInsuranceFundCall, getAccountCall, getApiKeysCall, getAveragePremiumIndexCall,
         getBookLevelCall, getBookPricesCall, getFundingStateCall, getIndexPriceCall,
         getInsuranceFundCall, getMarkPriceCall, getOpenOrdersCall, getPositionCall,
@@ -10,17 +11,21 @@ use crate::{
         removePositionMarginCall, revokeApiKeyCall, setLeverageCall, setLeverageSignedCall,
         setMarketManagerAddressCall, setOracleAddressCall, setUserFeeRatesCall,
         transferAdminCall, transferFromPerpCall, transferToPerpCall, updateIndexPriceCall,
-        updateMarketCall, withdrawCall, withdrawInsuranceFundCall,
+        updateMarketCall, proposeInsuranceFundWithdrawalCall, getAdminCall, getPendingAdminCall,
+        getPendingInsuranceFundWithdrawalCall, getPendingVaultChangeCall, getVaultAddressCall,
     },
     run_perp_dex_call,
     storage::keys as storage_keys,
+    tests::test_vault::{
+        deploy_test_vault_code, vault_deposit_input, vault_withdraw_input, TEST_VAULT,
+    },
 };
 use ed25519_dalek::{Signer, SigningKey};
-use primitives::{b256, keccak256, Bytes, B256};
+use primitives::{b256, Bytes, B256};
 
 const ORACLE: Address = address!("4444444444444444444444444444444444444444");
 const MANAGER: Address = address!("5555555555555555555555555555555555555555");
-/// Fresh admin the scenario hands control to at the very end (transferAdmin).
+/// Fresh admin the scenario hands control to at the very end (transferAdmin + acceptAdmin).
 const NEW_ADMIN: Address = address!("6666666666666666666666666666666666666666");
 
 /// Pinned final commitment-slot value of `run_golden_scenario`.
@@ -210,8 +215,8 @@ const NEW_ADMIN: Address = address!("6666666666666666666666666666666666666666");
 ///   * `carol_ask_status` is NEW: `Open`. The sell rests (it is above the surviving 80-tick bid).
 ///
 /// Everything else is IDENTICAL: all three positions, `alice_account`, `bob_account`,
-/// `bob_erc20`, `admin_perp_wallet`, `insurance_fund`, `market_fee_total`, `funding` and every
-/// other order status. Phase 9c neither trades nor liquidates (ALICE and BOB are flat; CAROL's
+/// `bob_erc20` (since removed — the vault round), `admin_perp_wallet`, `insurance_fund`,
+/// `market_fee_total`, `funding` and every other order status. Phase 9c neither trades nor liquidates (ALICE and BOB are flat; CAROL's
 /// equity at the new mark is 700_000 against a 150_000 maintenance requirement), and change (2)
 /// is not reachable in this scenario at all — no maker here is ever short of its opening margin,
 /// which is why it carries no snapshot movement and is covered by
@@ -569,10 +574,11 @@ struct BusinessSnapshot {
     alice_account: (U256, i64),
     bob_account: (U256, i64),
     carol_account: (U256, i64),
-    bob_erc20: U256,
+    // `bob_erc20` was removed in the custody-vault round (spec Q9): the engine no longer moves or
+    // reads any token, so there is no ERC-20 balance to pin. INTENDED business change.
     /// Trading-fee sink (taker+maker fees credit the admin's perp wallet).
     admin_perp_wallet: i64,
-    insurance_fund: u64,
+    insurance_fund: i128,
     market_fee_total: u64,
     mark_price: u64,
     /// (fundingRate, nextFundingTime)
@@ -595,6 +601,15 @@ struct BusinessSnapshot {
     /// CAROL's resting ask against her SHORT — the scenario's only sell-side open-order
     /// requirement, and the only place the Assuming-Price markup reaches the snapshot.
     carol_ask_status: u8,
+    /// The custody-vault round's global state, read back through its getters (so a regression in
+    /// it is a named field, not only commitment drift): `getVaultAddress`, `getAdmin`,
+    /// `getPendingAdmin`, `getPendingVaultChange` (`(newVault, executableAt, expiresAt)`) and
+    /// `getPendingInsuranceFundWithdrawal` (`(amount, executableAt, expiresAt)`).
+    vault: Address,
+    admin: Address,
+    pending_admin: Address,
+    pending_vault_change: (Address, u64, u64),
+    pending_if_withdrawal: (u64, u64, u64),
 }
 
 fn expected_snapshot() -> BusinessSnapshot {
@@ -646,7 +661,16 @@ fn expected_snapshot() -> BusinessSnapshot {
         //   5. cross P3 (Q3 / J5): the clearance fee is 50 bps of the NOTIONAL closed
         //      (0.04 @ $70 = 2_800_000 → 14_000), no longer of the silo margin (7_954):
         //      6_046 more leaves her wallet for the IF below (999_059_631 → 999_053_585).
-        alice_account: (U256::from(500_000_000u64), 999_053_585),
+        //   6. the vault round (O17, Q36): the clearance fee is the testnet 5000 bps of
+        //      what her close LEFT — half her close credit (J5's base). Her 0.04 long
+        //      (entry $100.75) closes in two legs: the book takes 0.03 at BOB's $80 bid,
+        //      realizing −622_500, and the residual 0.01 is ADL'd to BOB at the $70 mark,
+        //      realizing −307_500; so the close credit is her 1_590_918 silo − 622_500 −
+        //      307_500 = 660_918, and the fee ⌊660_918 / 2⌋ = 330_459, where it was 14_000:
+        //      316_459 more leaves her wallet for the IF below (999_053_585 → 998_737_126).
+        //      (Spec §13.6 says "about 1.4M close credit", after the P3 note above: an
+        //      erratum — the J5 cap never bound before, so that figure was never checked.)
+        alice_account: (U256::from(500_000_000u64), 998_737_126),
         // BOB perp = 1e9 + 830_000 short PnL (622_500 on the 3-QTY
         //   liquidation leg + 207_500 on the QTY closed via CAROL) + 400
         //   funding credit − 1_446 maker fees − 400_000 still reserved for
@@ -668,18 +692,18 @@ fn expected_snapshot() -> BusinessSnapshot {
         // 810_000 and this field would read 3_390_000. Nothing is debited — ooIM is subtracted
         // on read, so her wallet is still 4_200_000.
         carol_account: (U256::from(5_000_000u64), 3_300_000),
-        // 2e9 seed − 1.5e9 deposit + 0.5e9 withdraw.
-        bob_erc20: U256::from(1_000_000_000u64),
-        // 100M funding − 50M IF deposit + 1M IF withdraw + 3_461 fees
-        //   (liquidation close taker fee waived — fix B).
-        admin_perp_wallet: 51_003_461,
-        // 50M deposit − 1M withdraw + 14_000 clearance fee: 50 bps of the 2_800_000
-        //   NOTIONAL ALICE's liquidation closed (0.04 @ the $70 mark — cross P3, Q3). It
-        //   was 7_954 = 50 bps of her 1_590_918 pre-liquidation silo margin until the fee
-        //   moved to the notional basis; the 6_046 difference is exactly what ALICE's
-        //   wallet above gives up. Its J5 cap (the close credit her close returned to the
-        //   wallet) does not bind.
-        insurance_fund: 49_014_000,
+        // 100M funding − 50M IF deposit + 3_461 fees (liquidation close taker fee waived —
+        //   fix B). The 1M IF withdrawal is only PROPOSED now (vault spec Q37: it waits
+        //   72 hours and the scenario does not skip them), so it no longer lands here
+        //   (51_003_461 → 50_003_461).
+        admin_perp_wallet: 50_003_461,
+        // 50M deposit + 330_459 clearance fee: half the 660_918 close credit ALICE's
+        //   liquidation returned to her wallet (1_590_918 silo − 622_500 on the book leg −
+        //   307_500 on the ADL leg; O17 at the testnet 5000 bps, J5's base). The
+        //   1M withdrawal stays pending (Q37). History: 7_954 (50 bps of her 1_590_918 silo),
+        //   then 14_000 (50 bps of the 2_800_000 notional closed, cross P3 — 49_014_000 with
+        //   the 1M withdrawal executed), now 330_459.
+        insurance_fund: 50_330_459,
         // ALICE takers 2_015 + BOB maker 806 + 480 + 160 (CAROL's taker fee
         //   is 0 bps; the liquidation close taker fee is waived — fix B).
         market_fee_total: 3_461,
@@ -702,6 +726,17 @@ fn expected_snapshot() -> BusinessSnapshot {
         bob_tail_bid_status: OrderStatus::Open as u8,
         carol_close_status: DELETED,
         carol_ask_status: OrderStatus::Open as u8,
+        // The setup's `initVault` (Q1), right after `initAdmin`; never changed.
+        vault: TEST_VAULT,
+        // Phase 10's two-step handover (O12): NEW_ADMIN accepted, and accepting cleared the
+        // nomination.
+        admin: NEW_ADMIN,
+        pending_admin: Address::ZERO,
+        // No vault change was ever proposed here.
+        pending_vault_change: (Address::ZERO, 0, 0),
+        // Phase 9's withdrawal, PROPOSED at block time 3_600 and never executed (Q37): executable
+        // 72 hours later (3_600 + 259_200), expiring 7 days after that (+ 604_800).
+        pending_if_withdrawal: (1_000_000, 262_800, 867_600),
     }
 }
 
@@ -720,34 +755,13 @@ fn golden_commitment_slot() -> B256 {
     B256::new(b)
 }
 
-/// Standard OZ ERC-20 `_balances[user]` slot (mapping at slot 0), derived
-/// locally for the same anti-tautology reason as `golden_commitment_slot`.
-fn golden_erc20_balance_slot(user: Address) -> B256 {
-    let mut buf = [0u8; 64];
-    buf[12..32].copy_from_slice(user.as_slice());
-    keccak256(buf)
-}
-
-/// Fresh context with ERC-20 USDC seeded for ALICE / BOB / CAROL / ADMIN so
-/// the full deposit → transferToPerp pipeline can run through the entry point.
+/// Fresh context with the test custody vault deployed (contract code at `TEST_VAULT`, so the
+/// scenario's `initVault` passes), so the full vault deposit → transferToPerp pipeline can run
+/// through the entry point. The vault holds the tokens off-engine; nothing here seeds a balance.
 fn golden_ctx() -> TestCtx {
-    let mut db = InMemoryDB::default();
-    for (user, amount) in [
-        (ALICE, 2_000_000_000u64), // $2,000
-        (BOB, 2_000_000_000),
-        (CAROL, 10_000_000),  // $10 — only used for the post-liquidation step
-        (ADMIN, 500_000_000), // $500
-    ] {
-        db.insert_account_storage(
-            USDC_ADDRESS,
-            golden_erc20_balance_slot(user).into(),
-            U256::from(amount),
-        )
-        .unwrap();
-    }
-    let mut ctx: TestCtx = Context::new(db, SpecId::CANCUN);
+    let mut ctx: TestCtx = Context::new(InMemoryDB::default(), SpecId::CANCUN);
+    deploy_test_vault_code(&mut ctx);
     for addr in [
-        USDC_ADDRESS,
         PERP_DEX_ADDRESS,
         ALICE,
         BOB,
@@ -1023,11 +1037,6 @@ fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
         storage_keys::commitment_slot(),
         "commitment anchor slot moved"
     );
-    assert_eq!(
-        golden_erc20_balance_slot(ALICE),
-        storage_keys::erc20_balance_slot(ALICE),
-        "erc20 balance slot derivation moved"
-    );
 
     let mut ctx = golden_ctx();
     let sk = SigningKey::from_bytes(&[7u8; 32]);
@@ -1044,6 +1053,15 @@ fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
         &initAdminCall { admin: ALICE }.abi_encode(),
         "already initialised",
     );
+    // The custody vault (vault round): the admin sets it once; every deposit and withdrawal below
+    // is the vault calling `vaultDeposit` / `vaultWithdraw`. A stranger cannot set it.
+    dex_call_expect_revert(
+        &mut ctx,
+        ALICE,
+        &initVaultCall { vault: TEST_VAULT }.abi_encode(),
+        "not authorised: caller is not admin",
+    );
+    dex_call(&mut ctx, ADMIN, &initVaultCall { vault: TEST_VAULT }.abi_encode());
     dex_call(
         &mut ctx,
         ADMIN,
@@ -1071,7 +1089,8 @@ fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
             priceUpdateInterval: 15,
             fundingInterval: 3_600,
             interestRate: 100,
-            liquidationFeeRateBps: 50,
+            // The testnet clearance fee: 50% of what a liquidation's close leaves (O17, Q36).
+            liquidationFeeRateBps: 5_000,
             initialMarkPrice: PRICE,
             // Disabled band (>> this scenario's max price = 10x mark): the golden
             // scenario is the matching/settlement/commitment regression, not a band
@@ -1093,7 +1112,7 @@ fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
             priceUpdateInterval: 15,
             fundingInterval: 3_600,
             interestRate: 100,
-            liquidationFeeRateBps: 50,
+            liquidationFeeRateBps: 5_000,
             priceBandBps: 1_000_000, // keep the golden band disabled (see addMarket above)
         }
         .abi_encode(),
@@ -1136,16 +1155,9 @@ fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
         .abi_encode(),
     );
 
-    // Phase 3 — fund accounts: ERC-20 → spot (deposit) → perp wallet.
+    // Phase 3 — fund accounts: the custody vault credits spot (`vaultDeposit`) → perp wallet.
     for user in [ALICE, BOB] {
-        dex_call(
-            &mut ctx,
-            user,
-            &depositCall {
-                amount: U256::from(1_500_000_000u64),
-            }
-            .abi_encode(),
-        );
+        dex_call(&mut ctx, TEST_VAULT, &vault_deposit_input(user, 1_500_000_000u64));
         dex_call(
             &mut ctx,
             user,
@@ -1155,14 +1167,7 @@ fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
             .abi_encode(),
         );
     }
-    dex_call(
-        &mut ctx,
-        ADMIN,
-        &depositCall {
-            amount: U256::from(200_000_000u64),
-        }
-        .abi_encode(),
-    );
+    dex_call(&mut ctx, TEST_VAULT, &vault_deposit_input(ADMIN, 200_000_000u64));
     dex_call(
         &mut ctx,
         ADMIN,
@@ -1487,7 +1492,10 @@ fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
         .abi_encode(),
     );
 
-    // Phase 9 — insurance fund, crash, liquidation.
+    // Phase 9 — insurance fund, crash, liquidation. The withdrawal waits 72 hours (vault spec
+    // Q37): it is only PROPOSED here and stays pending for the rest of the scenario — its `pifw`
+    // key enters the commitment — because skipping 72 hours would move every later phase's
+    // funding and oracle staleness; the execution is the unit tests' and the fixture's.
     dex_call(
         &mut ctx,
         ADMIN,
@@ -1496,12 +1504,12 @@ fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
     dex_call(
         &mut ctx,
         ADMIN,
-        &withdrawInsuranceFundCall { amount: 1_000_000 }.abi_encode(),
+        &proposeInsuranceFundWithdrawalCall { amount: 1_000_000 }.abi_encode(),
     );
     dex_call_expect_revert(
         &mut ctx,
         BOB,
-        &withdrawInsuranceFundCall { amount: 1 }.abi_encode(),
+        &proposeInsuranceFundWithdrawalCall { amount: 1 }.abi_encode(),
         "not admin",
     );
 
@@ -1550,14 +1558,7 @@ fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
     // Phase 9b — CAROL funds up; BOB quotes two same-price bids and CAROL's
     // taker sell consumes exactly the head (closing BOB's residual short),
     // so the tail survives via the SELL-side matcher early-exit.
-    dex_call(
-        &mut ctx,
-        CAROL,
-        &depositCall {
-            amount: U256::from(10_000_000u64),
-        }
-        .abi_encode(),
-    );
+    dex_call(&mut ctx, TEST_VAULT, &vault_deposit_input(CAROL, 10_000_000u64));
     dex_call(
         &mut ctx,
         CAROL,
@@ -1661,33 +1662,25 @@ fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
         }
         .abi_encode(),
     );
-    dex_call(
-        &mut ctx,
-        BOB,
-        &withdrawCall {
-            amount: U256::from(500_000_000u64),
-        }
-        .abi_encode(),
-    );
+    dex_call(&mut ctx, TEST_VAULT, &vault_withdraw_input(BOB, 500_000_000u64));
     dex_call(&mut ctx, ALICE, &revokeApiKeyCall { keyId: 0 }.abi_encode());
 
     // Hand over admin last, after all fee-sink activity (the snapshot reads
     // ADMIN's account explicitly, so the handover does not disturb it).
-    // Auth + zero-address gates first, under rolled-back checkpoints.
-    dex_call_expect_revert(
-        &mut ctx,
-        ADMIN,
-        &transferAdminCall {
-            newAdmin: Address::ZERO,
-        }
-        .abi_encode(),
-        "cannot be zero address",
-    );
+    // Two-step (vault round): the gates first, under rolled-back checkpoints — a
+    // stranger cannot nominate, and nobody can accept before a nomination; then
+    // ADMIN nominates, a wrong address cannot accept, and NEW_ADMIN accepts.
     dex_call_expect_revert(
         &mut ctx,
         BOB,
         &transferAdminCall { newAdmin: BOB }.abi_encode(),
         "caller is not admin",
+    );
+    dex_call_expect_revert(
+        &mut ctx,
+        NEW_ADMIN,
+        &acceptAdminCall {}.abi_encode(),
+        "no admin transfer pending",
     );
     dex_call(
         &mut ctx,
@@ -1697,6 +1690,13 @@ fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
         }
         .abi_encode(),
     );
+    dex_call_expect_revert(
+        &mut ctx,
+        BOB,
+        &acceptAdminCall {}.abi_encode(),
+        "caller is not the pending admin",
+    );
+    dex_call(&mut ctx, NEW_ADMIN, &acceptAdminCall {}.abi_encode());
 
     // View stretch #2 — pure reads (under #16d the slot is untouched until the block-end
     // finalize below, so it stays at genesis throughout the scenario).
@@ -1825,7 +1825,28 @@ fn take_snapshot(ctx: &mut TestCtx, ids: &ScenarioOrderIds) -> BusinessSnapshot 
         .abi_encode(),
     ))
     .unwrap();
-    let bob_erc20 = storage::load_erc20_balance(ctx, USDC_ADDRESS, BOB).unwrap();
+    let vault = getVaultAddressCall::abi_decode_returns(&dex_view(
+        ctx,
+        &getVaultAddressCall {}.abi_encode(),
+    ))
+    .unwrap();
+    let admin = getAdminCall::abi_decode_returns(&dex_view(ctx, &getAdminCall {}.abi_encode()))
+        .unwrap();
+    let pending_admin = getPendingAdminCall::abi_decode_returns(&dex_view(
+        ctx,
+        &getPendingAdminCall {}.abi_encode(),
+    ))
+    .unwrap();
+    let pvc = getPendingVaultChangeCall::abi_decode_returns(&dex_view(
+        ctx,
+        &getPendingVaultChangeCall {}.abi_encode(),
+    ))
+    .unwrap();
+    let pifw = getPendingInsuranceFundWithdrawalCall::abi_decode_returns(&dex_view(
+        ctx,
+        &getPendingInsuranceFundWithdrawalCall {}.abi_encode(),
+    ))
+    .unwrap();
 
     // `availableBalance` is `int128` on the wire since T1; the snapshot keeps its `i64` fields
     // (business semantics are unchanged), so a balance past `i64` fails loudly here.
@@ -1839,11 +1860,9 @@ fn take_snapshot(ctx: &mut TestCtx, ids: &ScenarioOrderIds) -> BusinessSnapshot 
         alice_account: (alice_acct.usdcBalance, available(&alice_acct)),
         bob_account: (bob_acct.usdcBalance, available(&bob_acct)),
         carol_account: (carol_acct.usdcBalance, available(&carol_acct)),
-        bob_erc20,
         admin_perp_wallet: available(&admin_acct),
-        // `uint128` on the wire since T1; the snapshot keeps its `u64` fields (business semantics
-        // are unchanged), so a value past `u64` fails loudly here rather than being narrowed.
-        insurance_fund: u64::try_from(insurance_fund).unwrap(),
+        // `int128` on the wire since the signed fund (O15), and in the snapshot too.
+        insurance_fund,
         market_fee_total: u64::try_from(market_fee_total).unwrap(),
         mark_price,
         funding: (funding.fundingRate, funding.nextFundingTime),
@@ -1858,6 +1877,11 @@ fn take_snapshot(ctx: &mut TestCtx, ids: &ScenarioOrderIds) -> BusinessSnapshot 
         bob_tail_bid_status: order_status(ctx, ids.bob_tail_bid),
         carol_close_status: order_status(ctx, ids.carol_close),
         carol_ask_status: order_status(ctx, ids.carol_ask),
+        vault,
+        admin,
+        pending_admin,
+        pending_vault_change: (pvc.newVault, pvc.executableAt, pvc.expiresAt),
+        pending_if_withdrawal: (pifw.amount, pifw.executableAt, pifw.expiresAt),
     }
 }
 
@@ -1868,8 +1892,9 @@ fn take_snapshot(ctx: &mut TestCtx, ids: &ScenarioOrderIds) -> BusinessSnapshot 
 #[cfg(feature = "fault-inject")]
 pub(crate) fn run_and_assert_pins() {
     let (commitment, snapshot) = run_golden_scenario();
-    assert_eq!(commitment, GOLDEN_COMMITMENT, "the golden commitment drifted under the sweep");
+    // The business end state first, so a drift that is more than the hash names itself.
     assert_eq!(snapshot, expected_snapshot(), "the golden end state drifted under the sweep");
+    assert_eq!(commitment, GOLDEN_COMMITMENT, "the golden commitment drifted under the sweep");
 }
 
 #[test]
@@ -1878,15 +1903,16 @@ fn commitment_golden_scenario() {
     // Printed for the (re-)pin procedure — visible with --nocapture or on failure.
     println!("golden commitment = {commitment}");
     println!("golden snapshot = {snapshot:#?}");
-    assert_eq!(
-        commitment, GOLDEN_COMMITMENT,
-        "perp write-stream commitment drifted: SAFE refactors must keep it \
-         bit-identical; only CHAIN changes may re-pin (see module docs)"
-    );
+    // The business end state first, so a drift that is more than the hash names itself.
     assert_eq!(
         snapshot,
         expected_snapshot(),
         "business end-state drifted — semantics changed, not just the hash"
+    );
+    assert_eq!(
+        commitment, GOLDEN_COMMITMENT,
+        "perp write-stream commitment drifted: SAFE refactors must keep it \
+         bit-identical; only CHAIN changes may re-pin (see module docs)"
     );
 }
 

@@ -29,7 +29,8 @@ use crate::{
     run_perp_dex_call, storage,
     trading::run_place_order,
     types::{AccountUpdateReason, MarginTiers, Market, PerpPosition, Side, UserAccount},
-    PerpError, PERP_DEX_ADDRESS, USDC_ADDRESS,
+    tests::test_vault::{install_test_vault, vault_deposit_input, vault_withdraw_input, TEST_VAULT},
+    PerpError, PERP_DEX_ADDRESS,
 };
 use crate::call::{selectors_map, PerpOutput};
 use crate::events::stream_test_support::{account_update_reasons, assert_account_update_groups};
@@ -38,7 +39,7 @@ use crate::interface::IPerpDex::{
     addMarketCall, addPositionMarginCall, asSubAccountCall, batchCancelOrdersCall,
     batchCancelOrdersSignedCall, batchPlaceOrdersCall, batchPlaceOrdersSignedCall,
     cancelAlgoOrderCall, cancelAlgoOrderSignedCall, cancelOrderCall, cancelOrderSignedCall,
-    createSubAccountCall, depositCall, depositInsuranceFundCall, drainDeferredWorkCall,
+    createSubAccountCall, depositInsuranceFundCall, drainDeferredWorkCall,
     getAccountCall, getAccountMarginCall, getAdminCall, getAlgoOrderCall, getApiKeyCall,
     getApiKeysCall, getAveragePremiumIndexCall, getBookLevelCall, getBookPricesCall,
     getFundingStateCall, getGuardianAddressCall, getIndexModeCall, getIndexPriceCall,
@@ -56,11 +57,15 @@ use crate::interface::IPerpDex::{
     setMarketStatusCall, setOracleAddressCall, setWithdrawalsPausedCall,
     setUserFeeRatesCall, transferAdminCall, transferFromPerpCall, transferFromPerpSignedCall,
     transferToPerpCall, transferToPerpSignedCall, updateIndexPriceCall,
-    updateIndexPriceFromBookCall, updateMarketCall, withdrawCall, withdrawInsuranceFundCall,
+    updateIndexPriceFromBookCall, updateMarketCall, cancelInsuranceFundWithdrawalCall,
+    executeInsuranceFundWithdrawalCall, getPendingInsuranceFundWithdrawalCall,
+    proposeInsuranceFundWithdrawalCall,
+    getVaultAddressCall, initVaultCall, vaultDepositCall, vaultWithdrawCall, acceptAdminCall,
+    cancelVaultChangeCall, executeVaultChangeCall, getPendingAdminCall, getPendingVaultChangeCall,
+    proposeVaultChangeCall,
     AccountBalanceChanged, ApiKeyRegistered, InternalTransfer, Liquidation, OrderPlaced,
     PlaceItem, PositionChanged, SubAccountCreated, Trade, TransferToPerp, UserFeeRatesUpdated,
 };
-use crate::storage::keys::erc20_balance_slot;
 use crate::types::{
     derive_sub_account, AccountUpdateReason as R, AlgoOrderType, ApiKey, MAX_SUB_ACCOUNTS,
 };
@@ -86,7 +91,7 @@ fn make_ctx() -> TestCtx {
     // switches it (`margin_type::test_gate::isolated_by_default`), under the real gate.
     crate::margin::margin_type::test_gate::isolated_by_default();
     let mut ctx: TestCtx = Context::new(db, SpecId::CANCUN);
-    for addr in [USDC_ADDRESS, PERP_DEX_ADDRESS, ALICE, KEEPER, MAKER, ADMIN] {
+    for addr in [PERP_DEX_ADDRESS, ALICE, KEEPER, MAKER, ADMIN] {
         JournalTr::load_account(ctx.journal_mut(), addr).unwrap();
     }
     ctx
@@ -229,8 +234,6 @@ const SIGNED_RECV: u64 = 60;
 
 const E_NOT_MASTER: &str = "asSubAccount: caller is not the master of subAccount";
 const E_DENIED: &str = "asSubAccount: inner selector is not allowed for a sub-account";
-const E_DENIED_DW: &str =
-    "asSubAccount: a sub-account cannot deposit or withdraw (move funds through its master)";
 const E_NO_SELECTOR: &str = "asSubAccount: inner call has no selector";
 const E_EOA: &str = "perpdex: EOA direct calls only";
 const E_DELEGATED: &str = "perpdex: DELEGATECALL and CALLCODE are not allowed";
@@ -324,7 +327,7 @@ struct World {
     owned: Vec<Owned>,
     bids: Vec<u64>,
     asks: Vec<u64>,
-    insurance_fund: u128,
+    insurance_fund: i128,
 }
 
 fn owned(ctx: &mut TestCtx, user: Address) -> Owned {
@@ -993,7 +996,10 @@ enum Wrap {
         inner_reject: &'static str,
         inner_gas: u64,
     },
-    /// `deposit` / `withdraw` — refused with their own message (decision 4).
+    /// The custody calls `vaultDeposit` / `vaultWithdraw` (decision 4: a sub's money leaves through
+    /// its master). Refused with the GENERIC text since the vault round — the engine's own
+    /// `deposit` / `withdraw` and their dedicated message are gone; the custody calls take the
+    /// vault as their caller, never a user, so there is nothing a sub could reach through them.
     DenyMoneyInOut,
     /// Every other selector (spec §3 DENY).
     Deny,
@@ -1028,9 +1034,14 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         ("registerApiKey", registerApiKeyCall::SELECTOR, allow("registerApiKey: invalid calldata", 30_000)),
         ("revokeApiKey", revokeApiKeyCall::SELECTOR, allow("revokeApiKey: invalid calldata", 20_000)),
         ("internalTransfer", internalTransferCall::SELECTOR, allow("internalTransfer: invalid calldata", 50_000)),
-        // ── DENY: ERC-20 legs keyed to the caller (decision 4) ──
-        ("deposit", depositCall::SELECTOR, DenyMoneyInOut),
-        ("withdraw", withdrawCall::SELECTOR, DenyMoneyInOut),
+        // ── DENY: the custody vault's money in / out (decision 4) ──
+        ("vaultDeposit", vaultDepositCall::SELECTOR, DenyMoneyInOut),
+        ("vaultWithdraw", vaultWithdrawCall::SELECTOR, DenyMoneyInOut),
+        ("initVault", initVaultCall::SELECTOR, Deny),
+        // The vault change: admin / guardian / current-vault calls, never through the wrapper.
+        ("proposeVaultChange", proposeVaultChangeCall::SELECTOR, Deny),
+        ("cancelVaultChange", cancelVaultChangeCall::SELECTOR, Deny),
+        ("executeVaultChange", executeVaultChangeCall::SELECTOR, Deny),
         // ── DENY: no nesting / no recursion ──
         ("createSubAccount", createSubAccountCall::SELECTOR, Deny),
         ("asSubAccount", asSubAccountCall::SELECTOR, Deny),
@@ -1048,6 +1059,7 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         // ── DENY: admin / role / oracle / market-manager / market-config / insurance fund ──
         ("initAdmin", initAdminCall::SELECTOR, Deny),
         ("transferAdmin", transferAdminCall::SELECTOR, Deny),
+        ("acceptAdmin", acceptAdminCall::SELECTOR, Deny),
         ("setUserFeeRates", setUserFeeRatesCall::SELECTOR, Deny),
         ("setMaxMakerRebate", setMaxMakerRebateCall::SELECTOR, Deny),
         ("setMarketManagerAddress", setMarketManagerAddressCall::SELECTOR, Deny),
@@ -1064,12 +1076,23 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         ("updateIndexPrice", updateIndexPriceCall::SELECTOR, Deny),
         ("updateIndexPriceFromBook", updateIndexPriceFromBookCall::SELECTOR, Deny),
         ("depositInsuranceFund", depositInsuranceFundCall::SELECTOR, Deny),
-        ("withdrawInsuranceFund", withdrawInsuranceFundCall::SELECTOR, Deny),
+        // The 72-hour insurance-fund withdrawal (vault spec §12): admin / guardian only.
+        ("proposeInsuranceFundWithdrawal", proposeInsuranceFundWithdrawalCall::SELECTOR, Deny),
+        ("cancelInsuranceFundWithdrawal", cancelInsuranceFundWithdrawalCall::SELECTOR, Deny),
+        ("executeInsuranceFundWithdrawal", executeInsuranceFundWithdrawalCall::SELECTOR, Deny),
         // ── DENY: permissionless protocol work, not per-caller ──
         ("liquidate", liquidateCall::SELECTOR, Deny),
         ("drainDeferredWork", drainDeferredWorkCall::SELECTOR, Deny),
         // ── DENY: every view ──
         ("getAdmin", getAdminCall::SELECTOR, Deny),
+        ("getVaultAddress", getVaultAddressCall::SELECTOR, Deny),
+        ("getPendingVaultChange", getPendingVaultChangeCall::SELECTOR, Deny),
+        ("getPendingAdmin", getPendingAdminCall::SELECTOR, Deny),
+        (
+            "getPendingInsuranceFundWithdrawal",
+            getPendingInsuranceFundWithdrawalCall::SELECTOR,
+            Deny,
+        ),
         ("getAccount", getAccountCall::SELECTOR, Deny),
         ("getUserFeeRates", getUserFeeRatesCall::SELECTOR, Deny),
         ("getMaxMakerRebate", getMaxMakerRebateCall::SELECTOR, Deny),
@@ -1120,8 +1143,14 @@ fn the_as_sub_account_whitelist_matches_the_spec_for_every_selector_in_the_table
          selector here (default DENY) before it ships"
     );
     // 74 + the emergency stop's six (setGuardianAddress, getGuardianAddress, setMarketStatus,
-    // setGlobalStatus, setWithdrawalsPaused, getTradingStatus), all DENY.
-    assert_eq!(table.len(), 80);
+    // setGlobalStatus, setWithdrawalsPaused, getTradingStatus), all DENY; then the vault round:
+    // −deposit −withdraw +vaultDeposit +vaultWithdraw +initVault +getVaultAddress, all DENY; then
+    // the vault change and the two-step admin: +proposeVaultChange +cancelVaultChange
+    // +executeVaultChange +getPendingVaultChange +acceptAdmin +getPendingAdmin, all DENY; then the
+    // insurance-fund withdrawal: −withdrawInsuranceFund +proposeInsuranceFundWithdrawal
+    // +cancelInsuranceFundWithdrawal +executeInsuranceFundWithdrawal
+    // +getPendingInsuranceFundWithdrawal, all DENY.
+    assert_eq!(table.len(), 91);
     assert_eq!(table.iter().filter(|r| matches!(r.2, Wrap::Allow { .. })).count(), 15);
     // `internalTransfer` is not key-signable (spec §5): no signed twin exists.
     assert!(!names.iter().any(|n| n.starts_with("internalTransfer") && n.ends_with("Signed")));
@@ -1134,7 +1163,7 @@ fn the_as_sub_account_whitelist_matches_the_spec_for_every_selector_in_the_table
         let input = as_sub(SA0, selector.to_vec());
         let out = match class {
             Wrap::Deny => rejected_as(&mut ctx, MA, &input, E_DENIED, name),
-            Wrap::DenyMoneyInOut => rejected_as(&mut ctx, MA, &input, E_DENIED_DW, name),
+            Wrap::DenyMoneyInOut => rejected_as(&mut ctx, MA, &input, E_DENIED, name),
             Wrap::Allow { inner_reject, .. } => {
                 rejected_as(&mut ctx, MA, &input, inner_reject, name)
             }
@@ -1683,8 +1712,7 @@ fn internal_transfer_moves_every_wallet_combination_inside_a_family() {
         }
     }
     assert_eq!(money(&mut ctx, &family), total);
-    // No ERC-20 moved: the custody contract balance of the DEX is untouched (still 0).
-    assert_eq!(storage::load_erc20_balance(&mut ctx, USDC_ADDRESS, PERP_DEX_ADDRESS).unwrap(), U256::ZERO);
+    // No token moves either way: `internalTransfer` is a ledger move, the vault is not involved.
 }
 
 /// §5 / §9 external rules + every common reject, each write-free, then the accepted shapes at
@@ -1832,54 +1860,49 @@ fn a_perp_source_is_gated_on_derived_available_and_a_mark_move_moves_the_gate() 
 }
 
 // ═════════════════════════════════════════════════════════════════════════════════════════
-// Decision 4: no deposit / withdraw for a sub
+// Decision 4: no money in / out through the wrapper; money leaves via the master
 // ═════════════════════════════════════════════════════════════════════════════════════════
 
-/// §9 "deposit/withdraw via asSubAccount rejected" — with VALID calldata, a sub holding both an
-/// internal spot balance AND real ERC-20 USDC at its derived address, so a bypass would move
-/// money. Then the sanctioned route out: sub → master by `internalTransfer`, master withdraws.
+/// §9 "the custody calls via asSubAccount rejected" — with VALID calldata, against a sub holding
+/// an internal spot balance, so a bypass would move money: the master wraps `vaultWithdraw` /
+/// `vaultDeposit` for its sub (refused: not whitelisted), and calls them directly (refused: only
+/// the vault may). The vault's `depositFor(sub, x)` IS accepted (spec Q17) — a credit to the sub's
+/// spot balance. Then the sanctioned route out: sub → master by `internalTransfer`, and the vault
+/// withdraws for the master.
 #[test]
-fn deposit_and_withdraw_through_the_wrapper_are_refused_and_money_leaves_via_the_master() {
-    let mut db = InMemoryDB::default();
-    for (who, amount) in [(MA, 5_000 * ONE_USDC), (SA0, 1_000 * ONE_USDC)] {
-        db.insert_account_storage(USDC_ADDRESS, erc20_balance_slot(who).into(), U256::from(amount))
-            .unwrap();
-    }
+fn the_custody_calls_through_the_wrapper_are_refused_and_money_leaves_via_the_master() {
     // Isolated margin, explicitly: every position this suite opens is ISOLATED unless a test
     // switches it (`margin_type::test_gate::isolated_by_default`), under the real gate.
     crate::margin::margin_type::test_gate::isolated_by_default();
-    let mut ctx: TestCtx = Context::new(db, SpecId::CANCUN);
-    for a in [USDC_ADDRESS, PERP_DEX_ADDRESS, MA, SA0, ADMIN] {
+    let mut ctx: TestCtx = Context::new(InMemoryDB::default(), SpecId::CANCUN);
+    for a in [PERP_DEX_ADDRESS, MA, SA0, ADMIN] {
         JournalTr::load_account(ctx.journal_mut(), a).unwrap();
     }
     setup_market(&mut ctx);
-    let erc20 = |ctx: &mut TestCtx, who| {
-        storage::load_erc20_balance(ctx, USDC_ADDRESS, who).unwrap().to::<u64>()
-    };
+    install_test_vault(&mut ctx);
 
-    ok(&mut ctx, MA, &depositCall { amount: U256::from(3_000 * ONE_USDC) }.abi_encode());
+    ok(&mut ctx, TEST_VAULT, &vault_deposit_input(MA, 3_000 * ONE_USDC));
     assert_eq!(create(&mut ctx, MA, "desk"), SA0);
     ok(&mut ctx, MA, &xfer(SA0, SPOT, SPOT, 2_000 * ONE_USDC));
-    let ledger = |ctx: &mut TestCtx| {
-        (erc20(ctx, MA), erc20(ctx, SA0), erc20(ctx, PERP_DEX_ADDRESS), spot(ctx, MA), spot(ctx, SA0))
-    };
+    // Q17: the vault's `depositFor(sub, x)` credits the sub (its family's money).
+    ok(&mut ctx, TEST_VAULT, &vault_deposit_input(SA0, 1_000 * ONE_USDC));
+    let ledger = |ctx: &mut TestCtx| (spot(ctx, MA), spot(ctx, SA0));
     let before = ledger(&mut ctx);
-    assert_eq!(
-        before,
-        (2_000 * ONE_USDC, 1_000 * ONE_USDC, 3_000 * ONE_USDC, 1_000 * ONE_USDC, 2_000 * ONE_USDC)
-    );
+    assert_eq!(before, (1_000 * ONE_USDC, 3_000 * ONE_USDC));
 
-    let out = rejected(&mut ctx, MA, &as_sub(SA0, withdrawCall { amount: U256::from(500 * ONE_USDC) }.abi_encode()), E_DENIED_DW);
+    let wrapped = as_sub(SA0, vault_withdraw_input(SA0, 500 * ONE_USDC));
+    let out = rejected(&mut ctx, MA, &wrapped, E_DENIED);
     assert_eq!(out.gas_used, OVERHEAD);
-    let out = rejected(&mut ctx, MA, &as_sub(SA0, depositCall { amount: U256::from(500 * ONE_USDC) }.abi_encode()), E_DENIED_DW);
+    let wrapped = as_sub(SA0, vault_deposit_input(SA0, 500 * ONE_USDC));
+    let out = rejected(&mut ctx, MA, &wrapped, E_DENIED);
     assert_eq!(out.gas_used, OVERHEAD);
-    assert_eq!(ledger(&mut ctx), before, "no ERC-20 or internal balance moved");
+    // Directly, the master is not the vault.
+    let not_vault = "vaultWithdraw: caller is not the current vault";
+    rejected(&mut ctx, MA, &vault_withdraw_input(SA0, 500 * ONE_USDC), not_vault);
+    assert_eq!(ledger(&mut ctx), before, "no internal balance moved");
 
     // The sanctioned route: the sub's money leaves through its master.
     ok(&mut ctx, MA, &as_sub(SA0, xfer(MA, SPOT, SPOT, 500 * ONE_USDC)));
-    ok(&mut ctx, MA, &withdrawCall { amount: U256::from(1_500 * ONE_USDC) }.abi_encode());
-    assert_eq!(
-        ledger(&mut ctx),
-        (3_500 * ONE_USDC, 1_000 * ONE_USDC, 1_500 * ONE_USDC, 0, 1_500 * ONE_USDC)
-    );
+    ok(&mut ctx, TEST_VAULT, &vault_withdraw_input(MA, 1_500 * ONE_USDC));
+    assert_eq!(ledger(&mut ctx), (0, 2_500 * ONE_USDC));
 }

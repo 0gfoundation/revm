@@ -136,7 +136,7 @@ pub(crate) type TxCtx = Context<BlockEnv, TxEnv, CfgEnv, CanonDb, Journal<CanonD
 pub(crate) fn make_tx_ctx(accounts: &[Address]) -> TxCtx {
     crate::margin::margin_type::test_gate::isolated_by_default();
     let mut ctx: TxCtx = Context::new(CanonDb::default(), SpecId::CANCUN);
-    for &a in [crate::USDC_ADDRESS, crate::PERP_DEX_ADDRESS].iter().chain(accounts) {
+    for &a in [crate::PERP_DEX_ADDRESS].iter().chain(accounts) {
         JournalTr::load_account(ctx.journal_mut(), a).unwrap();
     }
     ctx

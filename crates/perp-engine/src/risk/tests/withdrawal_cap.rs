@@ -150,7 +150,7 @@ fn assert_regime(row: &AccountPosition, want: Regime) {
 struct Snapshot {
     pos: PerpPosition,
     account: UserAccount,
-    insurance_fund: u128,
+    insurance_fund: i128,
     perp_writes: u64,
 }
 
@@ -1441,16 +1441,16 @@ fn t16_full_close_after_the_cap() {
 }
 
 /// T16 ④: liquidation after the cap. The reported $87.99 is honoured by `liquidate()` on both
-/// sides — refused at $88.00, executed at $87.99 into a MAKER bid. Taker fee waived; a 5%
-/// clearance fee on the $527.94 notional closed (26.397e6 — under its J5 cap, the 87.94e6 the
-/// close returned to the wallet) goes to the insurance fund. Realized
+/// sides — refused at $88.00, executed at $87.99 into a MAKER bid. Taker fee waived; the testnet
+/// clearance fee, half the 87.94e6 the close returned to the wallet (43.97e6, O17), goes to the
+/// insurance fund. Realized
 /// `6·87.99·1e6 − 6e8 = −72_060_000`; the silo covers it (no bad debt); total wallet moves by
 /// `realized − clearance fee`.
 #[test]
 fn t16_liquidation_after_the_cap() {
     let mut ctx = withdrawn_to_cap();
     let mut market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
-    market.liquidation_fee_rate_bps = 500;
+    market.liquidation_fee_rate_bps = 5_000;
     storage::save_market(&mut ctx, &market).unwrap();
 
     set_mark(&mut ctx, 8_800);
@@ -1474,8 +1474,8 @@ fn t16_liquidation_after_the_cap() {
     let liquidation = decode::<Liquidation>(&logs);
     assert_eq!(liquidation.len(), 1);
     let clearance = liquidation[0].reward;
-    assert_eq!(clearance, 26_397_000);
-    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap() - if0, u128::from(clearance));
+    assert_eq!(clearance, 43_970_000);
+    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap() - if0, i128::from(clearance));
     assert_eq!(
         total_wallet(&mut ctx) - tw0,
         trades[0].takerRealizedPnl - clearance as i64

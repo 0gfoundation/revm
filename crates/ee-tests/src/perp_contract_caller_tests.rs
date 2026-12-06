@@ -7,17 +7,17 @@
 //! above that reverts later takes their writes with it.
 //!
 //! The contracts are hand-assembled forwarders ([`forwarder`]): each copies a fixed list of
-//! payloads from its own code and sends them to `0x…1003` one after another.
+//! payloads from its own code and sends them to `0x…1003` one after another ([`forwarder_to`]: to
+//! any target — `perp_vault_tests` chains two of them).
 
 use alloy_sol_types::SolCall;
 use perp_engine::{
     fault::{self, FaultKind},
     interface::IPerpDex::{
-        batchPlaceOrdersCall, depositCall, getAccountCall, internalTransferCall, transferToPerpCall,
-        withdrawCall, PlaceItem,
+        batchPlaceOrdersCall, getAccountCall, internalTransferCall, transferFromPerpCall,
+        transferToPerpCall, vaultWithdrawCall, PlaceItem,
     },
-    storage::keys::erc20_balance_slot,
-    USDC_ADDRESS,
+    PERP_DEX_ADDRESS,
 };
 use revm::{
     context::{ContextTr, JournalTr, TxEnv},
@@ -28,19 +28,19 @@ use revm::{
 };
 
 use crate::perp_undo_tests::{
-    ok, place, print, register_key, revert_reason, send, signed_place, world, PerpEvm,
-    Unavailable, ALICE, BOB, PRICE, TX_GAS, USD,
+    ok, place, print, register_key, revert_reason, send, signed_place, vault_deposit, via_vault,
+    world, PerpEvm, Unavailable, ALICE, BOB, PRICE, TX_GAS, USD,
 };
 
 const MALLORY: Address = address!("3333333333333333333333333333333333333333");
-const E_DELEGATED: &str = "perpdex: DELEGATECALL and CALLCODE are not allowed";
+pub(crate) const E_DELEGATED: &str = "perpdex: DELEGATECALL and CALLCODE are not allowed";
 const E_SIGNED: &str = "perpdex: signed calls must be sent directly by an EOA";
 
 // ── The forwarder ───────────────────────────────────────────────────────────────────────────
 
 /// The opcode a forwarder reaches `0x…1003` with.
 #[derive(Debug, Clone, Copy)]
-enum Op {
+pub(crate) enum Op {
     Call = 0xf1,
     CallCode = 0xf2,
     DelegateCall = 0xf4,
@@ -49,7 +49,7 @@ enum Op {
 
 /// What a forwarder does when one of its perp calls fails.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum OnFail {
+pub(crate) enum OnFail {
     /// Revert with the callee's revert data.
     Bubble,
     /// Carry on (a `try`): the failed call is simply dropped.
@@ -58,7 +58,7 @@ enum OnFail {
 
 /// How a forwarder ends once every call has gone through.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Then {
+pub(crate) enum Then {
     /// STOP: the transaction succeeds with the perp calls' effects.
     Stop,
     /// REVERT with empty data: a frame ABOVE the perp calls reverts after they succeeded.
@@ -70,7 +70,18 @@ enum Then {
 /// Runtime code that sends `payloads` to `0x…1003` in order with `op` and all the gas, then ends
 /// with `then`. The payloads ride at the end of the code (CODECOPY). PUSH0 needs Shanghai; the
 /// test chain runs Cancun.
-fn forwarder(op: Op, payloads: &[Vec<u8>], on_fail: OnFail, then: Then) -> Bytes {
+pub(crate) fn forwarder(op: Op, payloads: &[Vec<u8>], on_fail: OnFail, then: Then) -> Bytes {
+    forwarder_to(PERP_DEX_ADDRESS, op, payloads, on_fail, then)
+}
+
+/// [`forwarder`] to any `target` (PUSH20), e.g. another forwarder.
+pub(crate) fn forwarder_to(
+    target: Address,
+    op: Op,
+    payloads: &[Vec<u8>],
+    on_fail: OnFail,
+    then: Then,
+) -> Bytes {
     fn push2(code: &mut Vec<u8>, v: usize) -> usize {
         let v = u16::try_from(v).expect("fits PUSH2");
         code.push(0x61);
@@ -91,7 +102,8 @@ fn forwarder(op: Op, payloads: &[Vec<u8>], on_fail: OnFail, then: Then) -> Bytes
         if matches!(op, Op::Call | Op::CallCode) {
             code.push(0x5f); // value
         }
-        push2(&mut code, 0x1003);
+        code.push(0x73); // PUSH20 target
+        code.extend_from_slice(target.as_slice());
         code.extend_from_slice(&[0x5a, op as u8]); // GAS, op
         match on_fail {
             OnFail::Ignore => code.push(0x50), // POP the success flag
@@ -126,7 +138,7 @@ fn forwarder(op: Op, payloads: &[Vec<u8>], on_fail: OnFail, then: Then) -> Bytes
 }
 
 /// Puts `code` at `at`, an address the chain has not loaded yet.
-fn deploy(evm: &mut PerpEvm, at: Address, code: Bytes) {
+pub(crate) fn deploy(evm: &mut PerpEvm, at: Address, code: Bytes) {
     assert!(!evm.ctx.journal_ref().state.contains_key(&at), "{at} already loaded");
     evm.ctx
         .db_mut()
@@ -135,7 +147,11 @@ fn deploy(evm: &mut PerpEvm, at: Address, code: Bytes) {
 }
 
 /// One transaction from `from` to `to` (a forwarder: it ignores its calldata).
-fn poke(evm: &mut PerpEvm, from: Address, to: Address) -> Result<ExecutionResult, EVMError<Unavailable>> {
+pub(crate) fn poke(
+    evm: &mut PerpEvm,
+    from: Address,
+    to: Address,
+) -> Result<ExecutionResult, EVMError<Unavailable>> {
     evm.transact_one(
         TxEnv::builder()
             .caller(from)
@@ -147,7 +163,7 @@ fn poke(evm: &mut PerpEvm, from: Address, to: Address) -> Result<ExecutionResult
 }
 
 #[track_caller]
-fn poke_ok(evm: &mut PerpEvm, from: Address, to: Address) -> ExecutionResult {
+pub(crate) fn poke_ok(evm: &mut PerpEvm, from: Address, to: Address) -> ExecutionResult {
     let r = poke(evm, from, to).expect("not a hard failure");
     assert!(r.is_success(), "{to}: {r:?}");
     r
@@ -158,18 +174,6 @@ fn balances(evm: &mut PerpEvm, user: Address) -> (U256, i128) {
     let r = ok(evm, ALICE, &getAccountCall { user }.abi_encode());
     let a = getAccountCall::abi_decode_returns(r.output().expect("output")).expect("decodes");
     (a.usdcBalance, a.totalWalletBalance)
-}
-
-/// `user`'s USDC (ERC-20) balance as the journal holds it.
-fn erc20(evm: &PerpEvm, user: Address) -> U256 {
-    let slot: U256 = erc20_balance_slot(user).into();
-    evm.ctx
-        .journal_ref()
-        .state
-        .get(&USDC_ADDRESS)
-        .and_then(|a| a.storage.get(&slot))
-        .map(|s| s.present_value)
-        .unwrap_or_default()
 }
 
 fn transfer_spot(to: Address, dollars: u64) -> Vec<u8> {
@@ -205,8 +209,10 @@ const C2: Address = address!("c000000000000000000000000000000000000002");
 
 // ── Cases ───────────────────────────────────────────────────────────────────────────────────
 
-/// A contract calls with CALL and acts as ITSELF: four perp calls in one transaction on its own
-/// spot / perp wallet / position, the ERC-20 legs of `withdraw` / `deposit` paying and pulling it.
+/// A contract calls with CALL and acts as ITSELF: three perp calls in one transaction on its own
+/// spot / perp wallet / position. Its money arrives through the custody vault (another contract,
+/// whose CALL the engine also admits) and leaves the same way (`vaultWithdraw`, for the contract's
+/// own account); the contract itself cannot play the vault.
 #[test]
 fn a_contract_calls_the_perp_dex_as_itself() {
     let mut evm = world();
@@ -220,8 +226,7 @@ fn a_contract_calls_the_perp_dex_as_itself() {
             &[
                 to_perp(400),
                 place(0, PRICE, 2, 0),
-                withdrawCall { amount: U256::from(60 * USD) }.abi_encode(),
-                depositCall { amount: U256::from(10 * USD) }.abi_encode(),
+                transferFromPerpCall { amount: 10 * USD }.abi_encode(),
             ],
             OnFail::Bubble,
             Then::Stop,
@@ -231,9 +236,18 @@ fn a_contract_calls_the_perp_dex_as_itself() {
     assert!(!r.logs().is_empty(), "the fill published its events");
 
     let (spot, wallet) = balances(&mut evm, C1);
-    assert_eq!(spot, U256::from(50 * USD), "500 in, 400 to perp, 60 out, 10 back");
-    assert!(wallet > 0 && wallet <= (400 * USD) as i128, "{wallet}");
-    assert_eq!(erc20(&evm, C1), U256::from(50 * USD), "the ERC-20 legs paid the contract");
+    assert_eq!(spot, U256::from(110 * USD), "500 in, 400 to perp, 10 back");
+    assert!(wallet > 0 && wallet <= (390 * USD) as i128, "{wallet}");
+    // Money in and out of the contract's account goes through the vault, like anyone's.
+    via_vault(&mut evm, ALICE, &vault_deposit(C1, 10));
+    let out = vaultWithdrawCall { account: C1, amount: U256::from(60 * USD) }.abi_encode();
+    via_vault(&mut evm, ALICE, &out);
+    assert_eq!(balances(&mut evm, C1).0, U256::from(60 * USD), "110 + 10 in − 60 out");
+    // A contract that is not the vault cannot credit itself.
+    deploy(&mut evm, C2, forwarder(Op::Call, &[vault_deposit(C2, 1)], OnFail::Bubble, Then::Stop));
+    let r = poke(&mut evm, ALICE, C2).unwrap();
+    assert_eq!(revert_reason(&r), "vaultDeposit: caller is not the current vault");
+    assert_eq!(balances(&mut evm, C2).0, U256::ZERO);
     let r = ok(&mut evm, ALICE, &getAccountCall { user: C1 }.abi_encode());
     let a = getAccountCall::abi_decode_returns(r.output().unwrap()).unwrap();
     assert_eq!(a.positions.len(), 1, "the contract holds the position");
@@ -241,7 +255,7 @@ fn a_contract_calls_the_perp_dex_as_itself() {
 }
 
 /// A frame above the contract's perp calls reverts after all of them SUCCEEDED (a fill, a batch):
-/// nothing of them is left — not in the block's perp delta, the USDC storage or the logs — and a
+/// nothing of them is left — not in the block's perp delta or the logs — and a
 /// chain that saw the reverted attempt behaves exactly like one that never did, call for call.
 #[test]
 fn an_outer_revert_unwinds_every_perp_call_it_made() {

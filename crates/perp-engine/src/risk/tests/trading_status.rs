@@ -204,10 +204,15 @@ fn who_may_flip_which_switch() {
     }
 }
 
-/// D3: the guardian holds the emergency switches and NOTHING else of the admin's.
+/// D3: the guardian holds the emergency switches and NOTHING else of the admin's — beyond
+/// cancelling a pending vault change (custody spec O11): it can neither propose one nor nominate an
+/// admin.
 #[test]
 fn the_guardian_holds_no_other_admin_selector() {
-    use crate::interface::IPerpDex::{depositInsuranceFundCall, setMarketManagerAddressCall};
+    use crate::interface::IPerpDex::{
+        depositInsuranceFundCall, proposeVaultChangeCall, setMarketManagerAddressCall,
+        transferAdminCall,
+    };
     let mut ctx = fixture();
     let world = role_world(&mut ctx);
     for (name, input, reason) in [
@@ -224,6 +229,16 @@ fn the_guardian_holds_no_other_admin_selector() {
             "setMarketManagerAddress",
             setMarketManagerAddressCall { manager: GUARDIAN }.abi_encode(),
             NOT_ADMIN,
+        ),
+        (
+            "proposeVaultChange",
+            proposeVaultChangeCall { newVault: GUARDIAN }.abi_encode(),
+            NOT_ADMIN,
+        ),
+        (
+            "transferAdmin",
+            transferAdminCall { newAdmin: GUARDIAN }.abi_encode(),
+            "transferAdmin: caller is not admin",
         ),
     ] {
         let (reverted, got) = role_call(&mut ctx, GUARDIAN, &input);

@@ -24,18 +24,20 @@
 //! share_k    trunc(E · MM_k / ΣMM)                         the MM-proportional share (Q5, D4)
 //! BP_k       the price at which closing the whole position realizes uPnL_k − share_k, rounded
 //!            in the account's favour; the IOC limit is BP_k clamped into the mark's band (Q4)
-//! fee        trunc(notional(mark, closed) · rate / 10^4), cross cap max(0, E_after), isolated
-//!            cap the close credit (Q3, J5)
+//! fee        O17 (vault spec §13): isolated trunc(min(closeCredit, max(0, W_post)) · rate / 10^4);
+//!            cross, per close phase, min(trunc(max(0, E_after) · ΔMM · rate / (ΣMM_before · 10^4)),
+//!            trunc(headroom · rate / 10^4)), headroom = max(0, E_after − ΣMM_after), 0 below
+//!            maintenance (Q33 / Q34)
 //! LP1        (WB − TMM1 + UPNL1 + cumB − Side·Pos·EP) / (Pos·MMR_B − Side·Pos)   (§1.5)
 //! ```
 //!
 //! # What every call is held to ([`World::attempt`])
 //!
 //! * a REFUSED call: zero perp writes, no log, a bit-identical world;
-//! * an ACCEPTED call: the custody identity `Σ (spot + W + Σ (margin + vQuote + PF)) + IF` moves
-//!   by exactly what the insurance fund could not cover (`InsuranceFundDepleted.badDebt`, the one
-//!   socialised amount) — so a liquidation, a fee, an ADL fill and a clearance all conserve value
-//!   to the unit, and so does a funding epoch on this suite's grids, where every payment is a
+//! * an ACCEPTED call: the custody identity `Σ (spot + W + Σ (margin + vQuote + PF)) + IF` does
+//!   not move — the insurance fund is SIGNED (O15) and takes every deficit in full, so nothing is
+//!   socialised — so a liquidation, a fee, an ADL fill and a clearance all conserve value to the
+//!   unit, and so does a funding epoch on this suite's grids, where every payment is a
 //!   whole unit (`bd = pd = 0` in the fuzz; a market with decimals has funding off). On any other
 //!   grid an epoch BURNS dust — each position's payment is rounded toward −∞ on its own (review
 //!   Q5), less than one unit per position — and the identity would drop by it; `Σ amount == 0`
@@ -82,7 +84,7 @@ use crate::interface::IPerpDex::{
     InsuranceFundDepleted, Liquidation, OrderCancelled, OrderPlaced, PlaceItem, Trade,
 };
 use crate::types::{MarginTiers, Market};
-use crate::{run_perp_dex_call, storage, PERP_DEX_ADDRESS, USDC_ADDRESS};
+use crate::{run_perp_dex_call, storage, PERP_DEX_ADDRESS};
 
 // ── Fixture ──────────────────────────────────────────────────────────────────────────────────
 
@@ -399,7 +401,7 @@ impl World {
 
     fn new(specs: Vec<Spec>) -> World {
         let mut ctx: TestCtx = Context::new(InMemoryDB::default(), SpecId::CANCUN);
-        for a in [USDC_ADDRESS, PERP_DEX_ADDRESS, ADMIN, Address::ZERO] {
+        for a in [PERP_DEX_ADDRESS, ADMIN, Address::ZERO] {
             JournalTr::load_account(ctx.journal_mut(), a).unwrap();
         }
         storage::save_admin(&mut ctx, ADMIN).unwrap();
@@ -432,7 +434,7 @@ impl World {
             .unwrap();
             storage::save_mark_price(&mut ctx, s.id, s.mark0).unwrap();
         }
-        storage::save_insurance_fund(&mut ctx, u128::try_from(BIG).unwrap()).unwrap();
+        storage::save_insurance_fund(&mut ctx, BIG).unwrap();
         storage::flush_account_snapshots(&mut ctx).unwrap();
         let _ = take_logs(&mut ctx);
         let mut w = World { ctx, users: Vec::new(), specs, now: 1_000_005, last_out: Vec::new() };
@@ -495,9 +497,9 @@ impl World {
         let _ = take_logs(&mut self.ctx);
     }
 
-    /// Fixture only: the insurance fund.
-    fn set_fund(&mut self, v: u64) {
-        storage::save_insurance_fund(&mut self.ctx, u128::from(v)).unwrap();
+    /// Fixture only: the insurance fund (signed, O15).
+    fn set_fund(&mut self, v: i128) {
+        storage::save_insurance_fund(&mut self.ctx, v).unwrap();
     }
 
     fn set_now(&mut self, t: u64) {
@@ -516,7 +518,7 @@ impl World {
     }
 
     fn fund(&mut self) -> i128 {
-        storage::load_insurance_fund(&mut self.ctx).unwrap() as i128
+        storage::load_insurance_fund(&mut self.ctx).unwrap()
     }
 
     fn flagged(&mut self, u: Address) -> bool {
@@ -703,14 +705,10 @@ impl World {
             assert!(self.snapshot() == before_world, "[{reason}] the refused call moved state");
             return Err(reason);
         }
-        let socialised: i128 =
-            evs::<InsuranceFundDepleted>(&logs).iter().map(|d| d.badDebt as i128).sum();
+        // O15: the signed fund carries every shortfall, so the identity holds EXACTLY — through
+        // an `InsuranceFundDepleted` too (it used to open by its `badDebt`).
         let after = self.custody();
-        assert_eq!(
-            after - before,
-            socialised,
-            "custody moved by other than the socialised shortfall: caller {caller} selector {sel:?}"
-        );
+        assert_eq!(after, before, "custody moved: caller {caller} selector {sel:?}");
         self.check_invariants(&format!("after {sel:?} by {caller}"));
         Ok(logs)
     }
@@ -911,12 +909,19 @@ impl World {
         (upper as u64, lower as u64)
     }
 
-    /// The clearance fee due on `qty` closed at the stored mark (Q3), before any cap.
-    fn fee_due(&mut self, m: u64, qty: u64) -> i128 {
-        let s = self.spec(m).clone();
-        let mark = self.mark(m);
-        value(mark, qty as i128, s.bd, s.pd) * s.fee_bps as i128 / 10_000
-    }
+}
+
+/// The model of one cross close PHASE's clearance fee (O17, vault spec §13.2, Q33 / Q34): the
+/// phase's maintenance-margin share of the equity it left, `due = ⌊max(0, e1) · ΔMM · bps /
+/// (ΣMM_before · 10^4)⌋`, capped at the same fraction of the headroom above maintenance,
+/// `⌊max(0, e1 − cmm1) · bps / 10^4⌋` (0 while still below). `(e1, cmm1)` is the health check
+/// after the phase's close, before its fee; `dmm` the maintenance margin the phase took off the
+/// closed market; `cmm0` the `Σ MM` before the phase.
+fn phase_fee(bps: u32, e1: i128, cmm1: i128, dmm: i128, cmm0: i128) -> i128 {
+    let b = i128::from(bps);
+    let due = if cmm0 > 0 { e1.max(0) * dmm * b / (cmm0 * 10_000) } else { e1.max(0) * b / 10_000 };
+    let headroom = if e1 < cmm1 { 0 } else { e1 - cmm1 };
+    due.min(headroom * b / 10_000)
 }
 
 // ═════════════════════════════════════════════════════════════════════════════════════════════
@@ -1354,7 +1359,7 @@ fn ep_the_ioc_limit_is_clamped_into_the_band() {
     w.fill(ALICE, M1, 10, 1_000);
     w.set_wallet(ALICE, d(700));
     w.set_band(M1, 200);
-    w.set_fee_rate(M1, 125);
+    w.set_fee_rate(M1, 5_000);
     w.rest(DAVE, M1, BUY, 918, 10);
     let if0 = w.fund();
     let logs = w.tick(M1, 900);
@@ -1444,117 +1449,213 @@ fn ep_the_stale_guard_skips_a_market_older_than_three_intervals_to_the_second() 
     assert!(w.flagged(ALICE));
 }
 
-/// **Q6 inside one market, the fee before the stop check.** Long 10 at a mark of 920 with `E = $400
-/// < $460`: the IOC (limit 880) takes the 3 bid at 915; the clearance fee on those 3 (1 % of the
-/// notional at the mark, $27.60, under the cap `E_after = $385`) is charged, and the account is
-/// back at maintenance (`$357.40 ≥ $322`) — the liquidation STOPS with 7 still open: no ADL.
+/// **Q6 inside one market, the fee before the stop check — vault spec §13.4 "spec 部分清算".** Long
+/// 10 at a mark of 920 with `E = $400 < $460`: the IOC (limit 880) takes the 3 bid at 915, leaving
+/// `E_after = $385` against `Σ MM = $322`. At the testnet 5000 bps the phase's share is `due =
+/// ⌊$385 × 138/460 × ½⌋ = 57_750_000`, capped at half the $63 headroom: the fee is 31_500_000, and
+/// the account stays back at maintenance (`$353.50 ≥ $322`, a 31_500_000 buffer — at least
+/// ⌊headroom / 2⌋) — the liquidation STOPS with 7 still open: no ADL.
 #[test]
 fn ep_a_partial_fill_that_restores_the_account_stops_the_episode_after_its_fee() {
     let mut w = std_world();
     w.fill(ALICE, M1, 10, 1_000);
     w.set_wallet(ALICE, d(1_200));
-    w.set_fee_rate(M1, 100);
+    w.set_fee_rate(M1, 5_000);
     w.rest(DAVE, M1, BUY, 915, 3);
     let if0 = w.fund();
     let logs = w.tick(M1, 920);
     assert_eq!(closes(&logs, ALICE), vec![(M1, 880, 10, LIMIT, IOC)]);
     assert!(evs::<Adl>(&logs).is_empty(), "restored by the IOC: nothing goes to ADL");
-    let fee = w.fee_due(M1, 3);
-    assert_eq!(fee, 27_600_000);
+    let fee = phase_fee(5_000, d(385), d(322), d(138), d(460));
+    assert_eq!(fee, 31_500_000);
     let liq = evs::<Liquidation>(&logs);
     assert_eq!((liq[0].amount, liq[0].reward as i128), (10, fee));
     assert_eq!(w.fund() - if0, fee, "the fee went to the insurance fund");
     let a = w.acct(ALICE);
     assert_eq!(a.leg(M1).amount, 7);
     assert_eq!((a.e, a.cmm), (d(385) - fee, d(322)));
+    assert!(a.e - a.cmm >= (d(385) - d(322)) / 2, "a buffer of at least half the headroom");
     assert!(!a.flagged);
     assert_eq!(evs::<CrossLiquidationEnded>(&logs).len(), 1);
 }
 
-/// **Q3 / J5 — the clearance fee is the closed notional × the rate, capped.**
-/// * cross: at `max(0, E_after)` — 5 % of $9,200 is $460, but only $100 of equity is left;
-/// * cross, both legs: the IOC's 4 and then the ADL's 6 are each charged, each at the equity then
-///   left; the account still under, M2 closes too (at the mark, `E ≥ 0`) and pays its own;
-/// * cross, at the EQUITY, not the wallet: with 6 of M1 still open at a loss the wallet holds
-///   $1,120 but `E` only $520 — a 20 % fee ($720 due) takes $520, and the account goes on at
-///   `E = 0`;
-/// * isolated: at the CLOSE CREDIT — the silo returned $50 to the wallet, so $50 of the $452.50,
-///   not a cent of the $5,000 cross wallet (J5).
+/// **O17 — the clearance fee is a share of what the close LEFT** (vault spec §13.2 – §13.5):
+/// * cross, closed out: `E_after = $100`, the one leg's share is all of it and so is the headroom,
+///   so the testnet 5000 bps take $50 — and never more than `E_after` (P3);
+/// * cross, two legs (§13.4 "两腿"): the IOC's 4 leave `E = $520 < Σ MM = $770`, so that phase
+///   pays 0 (still below maintenance); the ADL's 6 at the mark leave `E = $520 ≥ Σ MM = $500`:
+///   its share would be `⌊$520 × 270/770 × ½⌋ = 91_168_831`, capped at half the $20 headroom —
+///   $10, so `E = $510` and the episode STOPS with M2 KEPT (uncapped, the fee took the account back
+///   under and closed M2 too);
+/// * cross, two legs at the 10_000 bps bound: the same ADL phase pays all the $20 headroom and no
+///   more — `E = $500 = Σ MM`, healthy (the rule is strict `<`), M2 still kept;
+/// * isolated: a share of the CLOSE CREDIT — the silo returned $50 to the wallet, so $25, not a
+///   cent of the $5,000 cross wallet (J5).
 #[test]
 fn ep_the_clearance_fee_is_capped_at_the_equity_left_cross_and_the_close_credit_isolated() {
-    // Cross, capped at E_after.
+    // Cross, closed out: half of E_after.
     let mut w = std_world();
     w.fill(ALICE, M1, 10, 1_000);
     w.set_wallet(ALICE, d(1_100));
-    w.set_fee_rate(M1, 500);
+    w.set_fee_rate(M1, 5_000);
     w.rest(DAVE, M1, BUY, 900, 10);
     let if0 = w.fund();
     let logs = w.tick(M1, 920);
-    assert_eq!(w.fee_due(M1, 10), d(460));
-    assert_eq!(evs::<Liquidation>(&logs)[0].reward as i128, d(100));
-    assert_eq!(w.fund() - if0, d(100));
+    assert_eq!(evs::<Liquidation>(&logs)[0].reward as i128, d(50));
+    assert_eq!(w.fund() - if0, d(50));
     let a = w.acct(ALICE);
-    assert!(a.flat() && a.w == 0);
+    assert!(a.flat() && a.w == d(50));
     assert!(evs::<InsuranceFundDepleted>(&logs).is_empty());
     assert!(
         evs::<InsuranceFundChanged>(&logs).iter().all(|c| c.delta > 0),
         "the fund only received: nothing to clear"
     );
 
-    // Cross, the IOC leg and the ADL leg each charged.
-    let mut w = std_world();
-    w.fill(ALICE, M1, 10, 1_000);
-    w.fill(ALICE, M2, 10, 1_000);
-    w.set_wallet(ALICE, d(1_600));
-    w.set_fee_rate(M1, 100);
-    w.set_fee_rate(M2, 100);
-    w.rest(DAVE, M1, BUY, 880, 4);
-    let if0 = w.fund();
-    let logs = w.tick(M1, 900);
-    let liq: Vec<(u64, i128)> =
-        evs::<Liquidation>(&logs).iter().map(|l| (l.marketId, l.reward as i128)).collect();
-    // M1: $36 on the 4 the book took (E then $520), $54 on the 6 ADL took at 900 (E then $484);
-    // E = $430 < $500: M2 closes at the mark by ADL and pays 1 % of $10,000.
-    assert_eq!(liq, vec![(M1, d(36) + d(54)), (M2, d(100))]);
-    assert_eq!(w.fund() - if0, d(190));
-    let a = w.acct(ALICE);
-    assert!(a.flat() && !a.flagged);
-    assert_eq!(a.w, d(330));
+    // Cross, two legs: the IOC phase pays 0, the ADL phase half the headroom, M2 kept.
+    for (bps, fee) in [(5_000u32, d(10)), (10_000, d(20))] {
+        let mut w = std_world();
+        w.fill(ALICE, M1, 10, 1_000);
+        w.fill(ALICE, M2, 10, 1_000);
+        w.set_wallet(ALICE, d(1_600));
+        w.set_fee_rate(M1, bps);
+        w.set_fee_rate(M2, bps);
+        w.rest(DAVE, M1, BUY, 880, 4);
+        let if0 = w.fund();
+        let logs = w.tick(M1, 900);
+        assert_eq!(phase_fee(bps, d(520), d(770), d(180), d(950)), 0, "the IOC phase");
+        assert_eq!(phase_fee(bps, d(520), d(500), d(270), d(770)), fee, "the ADL phase");
+        let liq: Vec<(u64, i128)> =
+            evs::<Liquidation>(&logs).iter().map(|l| (l.marketId, l.reward as i128)).collect();
+        assert_eq!(liq, vec![(M1, fee)], "bps {bps}: M2 is never closed");
+        let adl: Vec<(u64, u64, u64)> =
+            evs::<Adl>(&logs).iter().map(|a| (a.marketId, a.qty, a.price)).collect();
+        assert_eq!(adl, vec![(M1, 6, 900)], "bps {bps}: the M1 rest at the mark, nothing on M2");
+        assert_eq!(w.fund() - if0, fee);
+        let a = w.acct(ALICE);
+        assert_eq!(a.leg(M2).amount, 10, "bps {bps}: M2 kept");
+        assert_eq!((a.e, a.cmm), (d(520) - fee, d(500)));
+        assert!(!a.flagged && !a.below(), "bps {bps}: restored, and the fee kept it so");
+        assert_eq!(a.w, d(520) - fee);
+    }
 
-    // Cross, capped at the equity while a losing position is still open.
-    let mut w = std_world();
-    w.fill(ALICE, M1, 10, 1_000);
-    w.fill(ALICE, M2, 10, 1_000);
-    w.set_wallet(ALICE, d(1_600));
-    w.set_fee_rate(M1, 2_000);
-    w.rest(DAVE, M1, BUY, 880, 4);
-    let if0 = w.fund();
-    let logs = w.tick(M1, 900);
-    assert_eq!(w.fee_due(M1, 4), d(720));
-    let liq: Vec<(u64, i128)> =
-        evs::<Liquidation>(&logs).iter().map(|l| (l.marketId, l.reward as i128)).collect();
-    assert_eq!(liq, vec![(M1, d(520)), (M2, 0)], "E_after = $520 while W = $1,120");
-    let adl: Vec<(u64, u64)> = evs::<Adl>(&logs).iter().map(|a| (a.marketId, a.price)).collect();
-    assert_eq!(adl, vec![(M1, 900), (M2, 1_000)], "E = 0 after the fee: still at the mark");
-    assert_eq!(w.fund() - if0, d(520));
-    let a = w.acct(ALICE);
-    assert!(a.flat() && !a.flagged && a.w == 0);
-
-    // Isolated, capped at the close credit.
+    // Isolated: half the close credit.
     let mut w = std_world();
     w.set_type(CAROL, M1, ISOLATED);
     w.fill(CAROL, M1, 10, 1_000);
     w.set_wallet(CAROL, d(5_000));
-    w.set_fee_rate(M1, 500);
+    w.set_fee_rate(M1, 5_000);
     w.rest(DAVE, M1, BUY, 905, 10);
     let if0 = w.fund();
     let logs = w.tick(M1, 905);
     let liq = evs::<Liquidation>(&logs);
     assert_eq!((liq.len(), liq[0].user, liq[0].marginType), (1, CAROL, ISOLATED));
-    assert_eq!(w.fee_due(M1, 10), 452_500_000);
-    assert_eq!(liq[0].reward as i128, d(50), "the close credit, not the wallet");
-    assert_eq!(w.fund() - if0, d(50));
-    assert_eq!(w.wallet(CAROL), d(5_000));
+    assert_eq!(liq[0].reward as i128, d(25), "half the close credit, not the wallet");
+    assert_eq!(w.fund() - if0, d(25));
+    assert_eq!(w.wallet(CAROL), d(5_025));
+}
+
+/// **P2 — an account closed out in one episode pays exactly `⌊E_final × bps / 10_000⌋`, whatever
+/// its number of legs** (vault spec §13.2 / §13.6). ALICE CROSSED long 1 on each of `n` markets at
+/// $1,000 (5% maintenance: $50 a leg), her wallet set to $37: `E = $37` is under even ONE leg's
+/// maintenance, so the episode closes every leg — each by ADL at the mark (no book), `E` unmoved.
+/// Every phase but the last ends below maintenance and pays 0; the last pays half of the $37.
+/// The former literal formula (each leg `50% × E_after × MM_k / Σ MM`, uncapped) would have paid
+/// `1 − C(2n, n) / 4ⁿ` of it: 62.5% at n = 2, 86% at n = 16.
+#[test]
+fn ep_n_legs_closed_out_pay_half_the_equity_left_once() {
+    for n in [2u64, 3, 16] {
+        let specs: Vec<Spec> = (1..=n)
+            .map(|id| Spec { fee_bps: 5_000, ..Spec::whole(id, 1_000, &T10) })
+            .collect();
+        let mut w = World::new(specs);
+        w.enroll(ALICE, BIG);
+        for m in 1..=n {
+            w.set_lev(ALICE, m, 10);
+            w.fill(ALICE, m, 1, 1_000);
+        }
+        w.set_wallet(ALICE, d(37));
+        let a = w.acct(ALICE);
+        assert_eq!((a.e, a.cmm), (d(37), d(50) * n as i128), "n = {n}");
+        let if0 = w.fund();
+        let logs = w.tick(1, 1_000);
+        let rewards: Vec<(u64, u64)> =
+            evs::<Liquidation>(&logs).iter().map(|l| (l.marketId, l.reward)).collect();
+        assert_eq!(rewards.len() as u64, n, "n = {n}: every leg closed in the one episode");
+        assert!(rewards[..rewards.len() - 1].iter().all(|r| r.1 == 0), "n = {n}: {rewards:?}");
+        assert_eq!(rewards.last().unwrap().1, 18_500_000, "n = {n}: half of the $37, once");
+        assert_eq!(w.fund() - if0, 18_500_000, "n = {n}");
+        let a = w.acct(ALICE);
+        assert!(a.flat() && !a.flagged, "n = {n}");
+        assert_eq!(a.w, 18_500_000, "n = {n}: the other half stays hers");
+    }
+}
+
+/// **P1 — within an episode the fee never changes what is closed** (vault spec §13.2, §13.6 "性质
+/// 测试"). Random CROSSED accounts — 2 to 4 legs of either side, random sizes — over random books
+/// (DAVE's resting orders on the closing side, at and below the mark for a long's close, at and
+/// above for a short's), the wallet set so the account is anywhere from bankrupt to just under
+/// maintenance; one tick of the first market runs the episode. The same world at 0 and at 5000
+/// bps gives the same `Trade` and `Adl` sequences and the same final position in every market:
+/// only the wallet, the fund and `Liquidation.reward` may differ. Scope as the spec sets it: ONE
+/// liquidated account per sweep (DAVE, the ISOLATED counterparty, has a deep wallet and no mark
+/// moves), ONE episode compared (no later tick).
+#[test]
+fn ep_the_fee_never_changes_what_an_episode_closes() {
+    type Trades = Vec<(u64, Address, Address, u64, u64)>;
+    type Run = (Trades, Vec<(u64, Address, u64, u64)>, Vec<i64>, i128);
+    fn run(seed: u64, bps: u32) -> Run {
+        let mut rng = Rng(seed);
+        let n = 2 + rng.below(3);
+        let specs: Vec<Spec> = (1..=n)
+            .map(|id| Spec { fee_bps: bps, ..Spec::whole(id, 1_000, &T10) })
+            .collect();
+        let mut w = World::new(specs);
+        w.enroll(ALICE, BIG);
+        for m in 1..=n {
+            w.set_lev(ALICE, m, 10);
+            let qty = 1 + rng.below(20) as i64;
+            let qty = if rng.chance(1, 3) { -qty } else { qty };
+            w.fill(ALICE, m, qty, 1_000);
+            // DAVE's book on the closing side: up to three levels inside the 10% from the mark.
+            let side = if qty > 0 { BUY } else { SELL };
+            for _ in 0..rng.below(4) {
+                let off = rng.below(60);
+                let price = if qty > 0 { 1_000 - off } else { 1_000 + off };
+                w.rest(DAVE, m, side, price, 1 + rng.below(qty.unsigned_abs()));
+            }
+        }
+        let a = w.acct(ALICE);
+        // `E` anywhere in [−Σ MM / 2, Σ MM): bankrupt to just under maintenance.
+        let span = (a.cmm + a.cmm / 2).max(1) as u64;
+        let e = a.cmm - 1 - rng.below(span) as i128;
+        w.set_wallet(ALICE, a.w + (e - a.e));
+        assert!(w.acct(ALICE).below(), "seed {seed}");
+        let if0 = w.fund();
+        let logs = w.tick(1, 1_000);
+        let trades = evs::<Trade>(&logs)
+            .iter()
+            .map(|t| (t.marketId, t.taker, t.maker, t.quantity, t.price))
+            .collect();
+        let adls =
+            evs::<Adl>(&logs).iter().map(|a| (a.marketId, a.adlUser, a.qty, a.price)).collect();
+        let positions = (1..=n).map(|m| w.pos(ALICE, m).amount).collect();
+        let liquidated: Vec<Address> = evs::<Liquidation>(&logs).iter().map(|l| l.user).collect();
+        assert!(liquidated.iter().all(|u| *u == ALICE), "seed {seed}: one liquidated account");
+        (trades, adls, positions, w.fund() - if0)
+    }
+    let (mut charged, mut partial) = (0, 0);
+    for seed in 0..150u64 {
+        let (t0, a0, p0, f0) = run(seed, 0);
+        let (t5, a5, p5, f5) = run(seed, 5_000);
+        assert_eq!(f0, 0, "seed {seed}: rate 0 charges nothing");
+        assert_eq!(t5, t0, "seed {seed}: the fee changed the trades");
+        assert_eq!(a5, a0, "seed {seed}: the fee changed the ADL fills");
+        assert_eq!(p5, p0, "seed {seed}: the fee changed the positions left");
+        charged += u32::from(f5 > 0);
+        partial += u32::from(p5.iter().any(|&p| p != 0));
+    }
+    // Coverage: both shapes are reached — fees charged, and episodes stopped with legs left.
+    assert!(charged >= 20 && partial >= 10, "charged {charged}, partial {partial}");
 }
 
 // ── Budget and continuation ──────────────────────────────────────────────────────────────────
@@ -1987,19 +2088,19 @@ fn adl_the_clean_tier_is_judged_on_the_fill() {
 // Q8 / R4 — the negative-wallet clearance
 // ═════════════════════════════════════════════════════════════════════════════════════════════
 
-/// Asserts the clearance of `deficit` for `u` in `logs`: the fund paid `deficit` (or what it had),
-/// the wallet is 0, and `u`'s last two rows are the deficit and then the `INSURANCE_CLEAR` at 0.
+/// Asserts the clearance of `deficit` for `u` in `logs`: the fund paid ALL of `deficit` (O15 — a
+/// short fund goes below zero by the rest), the wallet is 0, `InsuranceFundDepleted` reports the
+/// part the fund's positive balance did not cover (Q22), and `u`'s last two rows are the deficit
+/// and then the `INSURANCE_CLEAR` at 0.
 fn assert_cleared(w: &mut World, logs: &[Log], u: Address, deficit: i128, fund_before: i128) {
-    let covered = deficit.min(fund_before);
+    let covered = deficit.min(fund_before.max(0));
     assert_eq!(w.wallet(u), 0, "the wallet is cleared to zero");
-    assert_eq!(w.fund(), fund_before - covered, "the fund paid the deficit (what it had)");
+    assert_eq!(w.fund(), fund_before - deficit, "the fund paid the whole deficit");
     let paid: Vec<i128> =
         evs::<InsuranceFundChanged>(logs).iter().map(|c| c.delta as i128).collect();
-    if covered > 0 {
-        assert_eq!(paid.last(), Some(&-covered));
-    }
+    assert_eq!(paid.last(), Some(&-deficit));
     let short: i128 = evs::<InsuranceFundDepleted>(logs).iter().map(|x| x.badDebt as i128).sum();
-    assert_eq!(short, deficit - covered, "the uncovered rest is socialised");
+    assert_eq!(short, deficit - covered, "Depleted: the part the fund's balance did not cover");
     let r = rows(logs, u);
     assert!(r.len() >= 2, "{r:?}");
     assert_eq!(r[r.len() - 2].1, -deficit, "the deficit is published first");
@@ -2075,22 +2176,28 @@ fn clr_the_last_close_clears_a_negative_wallet_on_every_route() {
     assert_cleared(&mut w, &logs, BOB, d(20), f - d(200));
 }
 
-/// **R4 — a short fund pays what it has**: the wallet still ends at 0, the fund at 0, and the rest
-/// is socialised (`InsuranceFundDepleted`) — the one place custody grows, by exactly that.
+/// **O15 — a short fund pays it ALL and goes below zero**: the wallet still ends at 0, the fund at
+/// `fund − deficit`, and `InsuranceFundDepleted` reports the part its balance did not cover — no
+/// longer socialised: custody does not move ([`World::attempt`]). An empty fund publishes the
+/// whole deficit as `InsuranceFundChanged` too (it used to log no change); a fund already below
+/// zero goes deeper, all of it Depleted.
 #[test]
-fn clr_a_short_insurance_fund_pays_what_it_has_and_the_rest_is_socialised() {
-    for fund in [d(500), 0] {
+fn clr_a_short_insurance_fund_pays_everything_and_goes_below_zero() {
+    for fund in [d(500), 0, -d(100)] {
         let mut w = underwater();
-        w.set_fund(fund as u64);
+        w.set_fund(fund);
         w.rest(DAVE, M1, BUY, 850, 10);
         let logs = w.ok(ALICE, &mkt_ro(M1, SELL, 10));
         assert_cleared(&mut w, &logs, ALICE, d(1_400), fund);
-        assert_eq!(w.fund(), 0);
+        assert_eq!(w.fund(), fund - d(1_400));
         let dep = evs::<InsuranceFundDepleted>(&logs);
         assert_eq!((dep.len(), dep[0].marketId), (1, M1));
-        if fund == 0 {
-            assert!(evs::<InsuranceFundChanged>(&logs).is_empty(), "an empty fund logs no change");
-        }
+        assert_eq!(dep[0].badDebt as i128, d(1_400) - fund.max(0));
+        let changed = evs::<InsuranceFundChanged>(&logs);
+        assert_eq!(
+            changed.iter().map(|c| (c.delta as i128, c.newBalance)).collect::<Vec<_>>(),
+            [(-d(1_400), fund - d(1_400))]
+        );
     }
 }
 
@@ -2157,7 +2264,7 @@ struct Stats {
     iso_closes: u64,
     adl_fills: u64,
     clearances: u64,
-    socialised: u64,
+    depleted: u64,
     deferrals: u64,
     flagged_after_tick: u64,
     refused_2023: u64,
@@ -2190,7 +2297,7 @@ impl Stats {
         self.iso_closes += o.iso_closes;
         self.adl_fills += o.adl_fills;
         self.clearances += o.clearances;
-        self.socialised += o.socialised;
+        self.depleted += o.depleted;
         self.deferrals += o.deferrals;
         self.flagged_after_tick += o.flagged_after_tick;
         self.refused_2023 += o.refused_2023;
@@ -2228,7 +2335,7 @@ fn fuzz_specs(n: u64) -> Vec<Spec> {
     ];
     let marks = [1_000, 500, 200, 100, 50];
     let bands = [10_000, 500, 1_000, 10_000, 300];
-    let fees = [125, 0, 500, 0, 125];
+    let fees = [5_000, 0, 5_000, 0, 5_000];
     let funding = [Some(300), Some(-200), None, Some(100), None];
     (0..n)
         .map(|i| {
@@ -2279,7 +2386,7 @@ impl Fuzz {
         // A third of the seeds run on a small or an EMPTY insurance fund.
         match rng.below(3) {
             0 => w.set_fund(0),
-            1 => w.set_fund(d(2_000) as u64),
+            1 => w.set_fund(d(2_000)),
             _ => {}
         }
         let mut traders = Vec::new();
@@ -2405,7 +2512,7 @@ impl Fuzz {
         s.adl_fills += evs::<Adl>(logs).len() as u64;
         let paid = evs::<InsuranceFundChanged>(logs).into_iter().filter(|c| c.delta < 0);
         s.clearances += paid.count() as u64;
-        s.socialised += evs::<InsuranceFundDepleted>(logs).len() as u64;
+        s.depleted += evs::<InsuranceFundDepleted>(logs).len() as u64;
     }
 
     fn mark(&mut self, m: u64) -> u64 {
@@ -2947,8 +3054,8 @@ fn fuzz_many(
 /// while the clock runs (stale marks).
 ///
 /// Every call: the oracle and the drain never revert or panic, refusals are write-clean, the
-/// custody identity holds (only the socialised shortfall moves it), `Σ amount == 0`, the stored
-/// invariants. After every tick: detection is complete. At the end: every account healthy or flat
+/// custody identity holds exactly (the signed fund carries every shortfall), `Σ amount == 0`, the
+/// stored invariants. After every tick: detection is complete. At the end: every account healthy or flat
 /// at `W ≥ 0`, nothing flagged, the views equal to the model. (`fuzz_is_deterministic`: a seed
 /// replayed gives the same digest for every call.)
 ///
@@ -2962,7 +3069,7 @@ fn fuzz_never_err_conserves_and_ends_healthy_five_markets() {
     if seeds >= 4 && steps >= 1_000 {
         assert!(s.episodes > 0 && s.episodes_ended > 0 && s.cross_closes > 0, "cross episodes");
         assert!(s.iso_closes > 0 && s.adl_fills > 0, "isolated closes and ADL");
-        assert!(s.clearances + s.socialised > 0, "a negative wallet cleared");
+        assert!(s.clearances + s.depleted > 0, "a negative wallet cleared");
         assert!(s.min_wallet < 0 && s.min_e < 0, "a negative wallet and E < 0 reached");
         assert!(s.refused_2023 > 0, "the freeze was met");
         assert!(s.flagged_after_tick > 0, "an episode outlived its tick");

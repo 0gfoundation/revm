@@ -64,7 +64,7 @@ use crate::interface::IPerpDex::{
     Adl, Liquidation, MarginTiersUpdated, MarginTypeChanged, PositionChanged, Trade,
 };
 use crate::types::{AccountUpdateReason, MarginTiers, MarginType, Market, PerpPosition};
-use crate::{run_perp_dex_call, storage, PERP_DEX_ADDRESS, USDC_ADDRESS};
+use crate::{run_perp_dex_call, storage, PERP_DEX_ADDRESS};
 
 // ── Fixture ──────────────────────────────────────────────────────────────────────────────────
 
@@ -180,7 +180,7 @@ fn gate_off() -> crate::margin::margin_type::test_gate::Guard {
 fn make_ctx() -> TestCtx {
     let db = InMemoryDB::default();
     let mut ctx: TestCtx = Context::new(db, SpecId::CANCUN);
-    for addr in [USDC_ADDRESS, PERP_DEX_ADDRESS, ADMIN, Address::ZERO] {
+    for addr in [PERP_DEX_ADDRESS, ADMIN, Address::ZERO] {
         JournalTr::load_account(ctx.journal_mut(), addr).unwrap();
     }
     ctx
@@ -310,7 +310,7 @@ fn revert_reason(out: &PerpOutput) -> String {
 /// `Σ (perp wallet + position margin + vQuote)` over every enrolled account and market, plus the
 /// insurance fund. Nothing here charges a fee, so no call may move it.
 fn value(ctx: &mut TestCtx) -> i128 {
-    let mut v = storage::load_insurance_fund(ctx).unwrap() as i128;
+    let mut v = storage::load_insurance_fund(ctx).unwrap();
     for u in users() {
         v += storage::load_account(ctx, u).unwrap().perp_wallet_balance as i128;
         for m in MARKETS {

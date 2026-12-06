@@ -17,7 +17,7 @@ use crate::{
     },
     run_perp_dex_call, storage,
     types::{AccountUpdateReason, AlgoOrderType, ApiKey, MarginTiers, Market},
-    PerpOutput, PERP_DEX_ADDRESS, USDC_ADDRESS,
+    PerpOutput, PERP_DEX_ADDRESS,
 };
 
 const ALICE: Address = address!("1111111111111111111111111111111111111111");
@@ -41,7 +41,7 @@ type TestCtx = Context<BlockEnv, TxEnv, CfgEnv, InMemoryDB, Journal<InMemoryDB>,
 
 fn make_ctx() -> TestCtx {
     let mut ctx: TestCtx = Context::new(InMemoryDB::default(), SpecId::CANCUN);
-    for addr in [USDC_ADDRESS, PERP_DEX_ADDRESS, ALICE, BOB, ADMIN] {
+    for addr in [PERP_DEX_ADDRESS, ALICE, BOB, ADMIN] {
         JournalTr::load_account(ctx.journal_mut(), addr).unwrap();
     }
     storage::save_admin(&mut ctx, ADMIN).unwrap();

@@ -4,10 +4,13 @@
 use alloy_sol_types::SolCall;
 use perp_core::compute_block_commitment;
 use perp_engine::{
-    interface::IPerpDex::{cancelOrderCall, placeOrderCall},
+    interface::IPerpDex::{
+        cancelOrderCall, getVaultAddressCall, initVaultCall, placeOrderCall, transferToPerpCall,
+        vaultDepositCall, vaultWithdrawCall,
+    },
     run_perp_dex_call, storage,
     types::{AccountUpdateReason, MarginTiers, Market},
-    InMemoryHost, PerpHost, USDC_ADDRESS,
+    CodeKind, InMemoryHost, PerpHost,
 };
 use primitives::{address, Address, FixedBytes, U256};
 
@@ -15,6 +18,8 @@ const ADMIN: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
 const ALICE: Address = address!("2000000000000000000000000000000000000001");
 const BOB: Address = address!("2000000000000000000000000000000000000002");
 const MARKET_ID: u64 = 1;
+/// The custody vault: a contract (PerpDexVault) on chain; here an address with code.
+const VAULT: Address = address!("5afe00000000000000000000000000000000c0de");
 
 fn market() -> Market {
     Market {
@@ -70,7 +75,6 @@ fn place_match_cancel_and_block_commitment() {
     storage::save_market(&mut host, &market()).unwrap();
     fund(&mut host, ALICE, 1_000_000_000_000_000_000);
     fund(&mut host, BOB, 1_000_000_000_000_000_000);
-    let _ = USDC_ADDRESS; // deposit/withdraw bridge unused here (funded directly)
 
     // Bob rests an ask 2 @ $500.00; Alice's buy 3 crosses: fills 2, rests 1.
     let _bob_ask = place(&mut host, BOB, 1, 50_000, 2);
@@ -111,4 +115,43 @@ fn place_match_cancel_and_block_commitment() {
     run_perp_dex_call(&cancel2, u64::MAX, ALICE, U256::ZERO, false, &mut h2).unwrap();
     let c2 = compute_block_commitment(U256::ZERO, &h2.end_block());
     assert_eq!(c1, c2, "same op stream → same chained commitment");
+}
+
+/// Money in and out through the custody vault, standalone: the admin sets the vault (it must hold
+/// contract code — `InMemoryHost::set_code`), the vault credits and debits a SPOT balance, and
+/// each custody call returns its own selector as the magic value.
+#[test]
+fn vault_custody_round_trip() {
+    let mut host = InMemoryHost::new(1_700_000_000);
+    storage::save_admin(&mut host, ADMIN).unwrap();
+    let call = |host: &mut InMemoryHost, from: Address, input: Vec<u8>| {
+        let out = run_perp_dex_call(&input, 1_000_000, from, U256::ZERO, false, host).unwrap();
+        host.commit_tx();
+        out
+    };
+    // No code yet: not a contract.
+    assert_eq!(host.code_kind(VAULT).unwrap(), CodeKind::Empty);
+    let out = call(&mut host, ADMIN, initVaultCall { vault: VAULT }.abi_encode());
+    assert!(out.reverted, "an EOA cannot be the vault");
+    host.set_code(VAULT, vec![0x60, 0x00, 0x80, 0xfd]);
+    assert!(!call(&mut host, ADMIN, initVaultCall { vault: VAULT }.abi_encode()).reverted);
+    let out = call(&mut host, ALICE, getVaultAddressCall {}.abi_encode());
+    assert_eq!(getVaultAddressCall::abi_decode_returns(&out.bytes).unwrap(), VAULT);
+
+    let dep = vaultDepositCall { account: ALICE, amount: U256::from(5_000_000u64) }.abi_encode();
+    // Only the vault may credit.
+    assert!(call(&mut host, ALICE, dep.clone()).reverted);
+    let out = call(&mut host, VAULT, dep);
+    assert!(!out.reverted);
+    assert_eq!(&out.bytes[..4], &vaultDepositCall::SELECTOR, "the magic return");
+    let to_perp = transferToPerpCall { amount: 1_000_000 }.abi_encode();
+    assert!(!call(&mut host, ALICE, to_perp).reverted);
+    let wd = vaultWithdrawCall { account: ALICE, amount: U256::from(4_000_000u64) }.abi_encode();
+    let out = call(&mut host, VAULT, wd);
+    assert!(!out.reverted);
+    assert_eq!(&out.bytes[..4], &vaultWithdrawCall::SELECTOR, "the magic return");
+    let acc = storage::load_account(&mut host, ALICE).unwrap();
+    let spot: U256 = acc.usdc_balance.clone().into();
+    assert_eq!(spot, U256::ZERO);
+    assert_eq!(acc.perp_wallet_balance, 1_000_000);
 }

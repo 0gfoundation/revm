@@ -13,7 +13,8 @@
 //! * a PARTIAL cross liquidation (Q6): M1 crashes, ALICE's account falls below cross maintenance,
 //!   the episode cancels every order she has — her ISOLATED market's included (Q2) — sends a
 //!   limit IOC at her bankruptcy price, the book takes part of it, and she is back at maintenance:
-//!   the rest stays hers, the flag ends, the clearance fee is 1.25% of the notional closed (Q3);
+//!   the rest stays hers, the flag ends, and the clearance fee is the testnet 5000 bps of what the
+//!   close left, capped at half the headroom above maintenance (O17, Q33 / Q34);
 //! * an ADL (R5): M3 spikes, DAVE's account is BANKRUPT, the book has nothing for his IOC, and the
 //!   short is ADL-ed against the winner that ranks first — BOB's isolated long in profit, ahead of
 //!   ERIN's cross long at a LOSS (`uPnL · E / N²`);
@@ -34,20 +35,32 @@
 //!   now fills at the MARK ($180, was his MM-share bankruptcy price $173.57). BOB's wallet
 //!   +$64.30 (`accounts[1]`, $4,735.50 → $4,799.80); DAVE's cleared deficit $35.70 → $100.00, so
 //!   the insurance fund −$64.30 (`insurance_fund`, $967.80 → $903.50).
+//! * The vault round (O17, Q36, vault spec §13.4 "全仓 golden"): the clearance fee is the testnet
+//!   5000 bps of the value left after the close (all three markets). ALICE's IOC phase leaves
+//!   `E = $99.40` against `Σ MM = $70`: its share would be `⌊$99.40 × 46.67/116.67 × ½⌋ =
+//!   19_879_999`, capped at half the $29.40 headroom — $14.70 (was 1.25% of the $280 closed,
+//!   $3.50). ALICE's wallet $275.90 → $264.70 and `E` $95.90 → $84.70 (`accounts[0]`); the fund
+//!   $903.50 → $914.70 (`insurance_fund`, now `int128`-typed: it may go negative, O15).
 use alloy_sol_types::{SolCall, SolError, SolEvent};
 use context::{BlockEnv, CfgEnv, Context, ContextTr, Journal, JournalTr, TxEnv};
 use database::InMemoryDB;
 use primitives::{address, b256, hardfork::SpecId, Address, FixedBytes, Log, B256, U256};
 
 use crate::interface::IPerpDex::{
-    addMarketCall, depositCall, depositInsuranceFundCall, getAccountCall, getFundingStateCall,
+    addMarketCall, depositInsuranceFundCall, getAccountCall, getFundingStateCall,
     getInsuranceFundCall, getMarkPriceCall, getMarketFeeTotalCall, getPositionCall,
-    getSymbolConfigCall, initAdminCall, placeOrderCall, setLeverageCall, setMarginTypeCall,
+    getVaultAddressCall,
+    getSymbolConfigCall, initAdminCall, initVaultCall, placeOrderCall, setLeverageCall,
+    setMarginTypeCall,
     setOracleAddressCall, setUserFeeRatesCall, transferToPerpCall, updateIndexPriceCall,
     AccountBalanceChanged, Adl, CrossLiquidationEnded, CrossLiquidationStarted, FundingSettled,
     InsuranceFundChanged, Liquidation, OrderCancelled, Trade,
 };
-use crate::{run_perp_dex_call, storage, PERP_DEX_ADDRESS, USDC_ADDRESS};
+use crate::{
+    run_perp_dex_call, storage,
+    tests::test_vault::{deploy_test_vault_code, vault_deposit_input, TEST_VAULT},
+    PERP_DEX_ADDRESS,
+};
 
 type TestCtx = Context<BlockEnv, TxEnv, CfgEnv, InMemoryDB, Journal<InMemoryDB>, ()>;
 
@@ -131,13 +144,15 @@ struct CrossSnapshot {
     accounts: [(i64, i64, i64, u64, u64); 5],
     /// Per trader: the liquidation flag (`liq_flags` bit 0).
     in_liquidation: [bool; 5],
-    insurance_fund: u64,
+    insurance_fund: i128,
     /// The admin's perp wallet — the trading-fee sink — after its insurance-fund deposit.
     admin_wallet: i64,
     marks: [u64; 3],
     market_fee_totals: [u64; 3],
     /// M1's `getFundingState`: `(fundingRate, nextFundingTime)`.
     m1_funding: (i64, u64),
+    /// `getVaultAddress`: the vault the scenario's `initVault` set (Q1).
+    vault: Address,
 }
 
 fn expected_snapshot() -> CrossSnapshot {
@@ -158,9 +173,9 @@ fn expected_snapshot() -> CrossSnapshot {
             [(4, -280 * D, 0), (0, 0, 0), (-6, 1_140 * D, 0)],
         ],
         accounts: [
-            // ALICE: W = $399.50 − $0.10 funding − $120 realized − $3.50 fee = $275.90;
-            // E = W − $180 = $95.90; A = E − PIM $140 = −$44.10; X = 0; Σ MM = $70.
-            (275_900_000, 95_900_000, -44_100_000, 0, 70 * USD),
+            // ALICE: W = $399.50 − $0.10 funding − $120 realized − $14.70 fee = $264.70;
+            // E = W − $180 = $84.70; A = E − PIM $140 = −$55.30; X = 0; Σ MM = $70.
+            (264_700_000, 84_700_000, -55_300_000, 0, 70 * USD),
             // BOB, isolated only: W = $5,000 − $2,000 silos + $999.80 + $800 from the ADL (his
             // $400 silo and the $400 gain at the $180 mark).
             (4_799_800_000, 4_799_800_000, 4_799_800_000, 4_799_800_000, 0),
@@ -173,8 +188,8 @@ fn expected_snapshot() -> CrossSnapshot {
             (100_000 * D, 100_060 * D, 98_700 * D, 98_700 * USD, 226_666_666),
         ],
         in_liquidation: [false; 5],
-        // $1,000 deposited + ALICE's $3.50 clearance fee − DAVE's $100 clearance.
-        insurance_fund: 903_500_000,
+        // $1,000 deposited + ALICE's $14.70 clearance fee − DAVE's $100 clearance.
+        insurance_fund: 914_700_000,
         // $2,000 − the $1,000 fund deposit + $1.00 of trading fees.
         admin_wallet: 1_001_000_000,
         // M2's is `addMarket`'s initial mark: its oracle never published.
@@ -182,25 +197,18 @@ fn expected_snapshot() -> CrossSnapshot {
         market_fee_totals: [700_000, 100_000, 200_000],
         // The interest-rate clamp; the epoch that started at t = 900 rolled over at 4500.
         m1_funding: (100, 8_100),
+        vault: TEST_VAULT,
     }
 }
 
 // ── Plumbing ───────────────────────────────────────────────────────────────────────────────
 
+/// A fresh chain with the test custody vault deployed (contract code at `TEST_VAULT`, so the
+/// scenario's `initVault` passes). The vault holds the tokens off-engine; nothing is seeded.
 fn fresh_chain() -> TestCtx {
-    let mut db = InMemoryDB::default();
-    for (user, dollars) in
-        [(ALICE, 1_000), (BOB, 5_000), (DAVE, 700), (ERIN, 1_000), (MAKER, 100_000), (ADMIN, 2_000)]
-    {
-        db.insert_account_storage(
-            USDC_ADDRESS,
-            storage::keys::erc20_balance_slot(user).into(),
-            U256::from(dollars * USD),
-        )
-        .unwrap();
-    }
-    let mut ctx: TestCtx = Context::new(db, SpecId::CANCUN);
-    for a in [USDC_ADDRESS, PERP_DEX_ADDRESS, ADMIN, ORACLE].into_iter().chain(TRADERS) {
+    let mut ctx: TestCtx = Context::new(InMemoryDB::default(), SpecId::CANCUN);
+    deploy_test_vault_code(&mut ctx);
+    for a in [PERP_DEX_ADDRESS, ADMIN, ORACLE].into_iter().chain(TRADERS) {
         JournalTr::load_account(ctx.journal_mut(), a).unwrap();
     }
     ctx
@@ -309,6 +317,8 @@ fn run_cross_golden_scenario_inner() -> (B256, CrossSnapshot) {
     // Phase 0 (t = 900) — roles, the three markets, fee rates.
     at(ctx, 900);
     run(ctx, ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
+    // The custody vault (vault round): every deposit below is the vault's `vaultDeposit`.
+    run(ctx, ADMIN, &initVaultCall { vault: TEST_VAULT }.abi_encode());
     run(ctx, ADMIN, &setOracleAddressCall { oracle: ORACLE }.abi_encode());
     for m in MARKETS {
         let add = addMarketCall {
@@ -323,7 +333,8 @@ fn run_cross_golden_scenario_inner() -> (B256, CrossSnapshot) {
             priceUpdateInterval: 15,
             fundingInterval: if m == M1 { 3_600 } else { 0 },
             interestRate: 100,
-            liquidationFeeRateBps: 125,
+            // The testnet clearance fee: 50% of what a liquidation's close leaves (O17, Q36).
+            liquidationFeeRateBps: 5_000,
             initialMarkPrice: px(100),
             priceBandBps: 1_000_000,
         };
@@ -334,12 +345,13 @@ fn run_cross_golden_scenario_inner() -> (B256, CrossSnapshot) {
         run(ctx, ADMIN, &rates.abi_encode());
     }
 
-    // Phase 1 — money in: ERC-20 → spot → perp wallet; the admin seeds the insurance fund.
+    // Phase 1 — money in: the vault credits spot (`vaultDeposit`) → perp wallet; the admin seeds
+    // the insurance fund.
     for (user, dollars) in
         [(ALICE, 600), (BOB, 5_000), (DAVE, 700), (ERIN, 1_000), (MAKER, 100_000), (ADMIN, 2_000)]
     {
         let spot = if user == ALICE { 1_000 } else { dollars };
-        run(ctx, user, &depositCall { amount: U256::from(spot * USD) }.abi_encode());
+        run(ctx, TEST_VAULT, &vault_deposit_input(user, spot * USD));
         run(ctx, user, &transferToPerpCall { amount: dollars * USD }.abi_encode());
     }
     run(ctx, ADMIN, &depositInsuranceFundCall { amount: 1_000 * USD }.abi_encode());
@@ -417,8 +429,10 @@ fn run_cross_golden_scenario_inner() -> (B256, CrossSnapshot) {
     assert_eq!(funding.len(), 1);
     assert_eq!((funding[0].user, funding[0].marketId, funding[0].amount), (ALICE, M1, -100_000));
     // The IOC at her bankruptcy price ($60.06) takes MAKER's 4 @ $70, and that is enough:
-    // `E = $95.90 ≥ Σ MM = $70` — after the 1.25% fee on the $280 closed ($3.50). The other 6
-    // stay hers, nothing is ADL-ed, the flag ends.
+    // `E = $99.40 ≥ Σ MM = $70`. The phase's clearance fee (O17 at 5000 bps): its share of the
+    // equity left, `⌊99_400_000 × 46_666_666 × ½ / 116_666_666⌋ = 19_879_999`, capped at half the
+    // $29.40 headroom — $14.70 — so `E = $84.70`, still $14.70 above maintenance. The other 6 stay
+    // hers, nothing is ADL-ed, the flag ends.
     let trades = evs::<Trade>(&logs);
     assert_eq!(trades.len(), 1);
     assert_eq!(
@@ -430,13 +444,13 @@ fn run_cross_golden_scenario_inner() -> (B256, CrossSnapshot) {
     assert_eq!(liq.len(), 1);
     assert_eq!(
         (liq[0].user, liq[0].marketId, liq[0].amount, liq[0].reward, liq[0].marginType),
-        (ALICE, M1, 10, 3_500_000, CROSSED)
+        (ALICE, M1, 10, 14_700_000, CROSSED)
     );
     let ended = evs::<CrossLiquidationEnded>(&logs);
     assert_eq!(ended.len(), 1);
     assert_eq!(
         (ended[0].user, ended[0].marketId, ended[0].crossMarginBalance),
-        (ALICE, M1, 95_900_000)
+        (ALICE, M1, 84_700_000)
     );
     assert_eq!(ended[0].totalCrossMaintMargin, u128::from(70 * USD));
     assert!(!flagged(ctx, ALICE));
@@ -541,9 +555,8 @@ fn take_snapshot(ctx: &mut TestCtx) -> CrossSnapshot {
         positions,
         accounts,
         in_liquidation,
-        // `uint128` on the wire since T1; the snapshot keeps its `u64` shape (it pins business
-        // semantics, which the widening does not change), so a fund past `u64` fails loudly here.
-        insurance_fund: u64::try_from(view(ctx, &getInsuranceFundCall {})).unwrap(),
+        // `int128` on the wire since the signed fund (O15), and in the snapshot too.
+        insurance_fund: view(ctx, &getInsuranceFundCall {}),
         // `int128` on the wire since T1, like `accounts` above.
         admin_wallet: i64::try_from(view(ctx, &getAccountCall { user: ADMIN }).totalCrossWalletBalance)
             .unwrap(),
@@ -553,6 +566,7 @@ fn take_snapshot(ctx: &mut TestCtx) -> CrossSnapshot {
         market_fee_totals: MARKETS
             .map(|m| u64::try_from(view(ctx, &getMarketFeeTotalCall { marketId: m })).unwrap()),
         m1_funding: (funding.fundingRate, funding.nextFundingTime),
+        vault: view(ctx, &getVaultAddressCall {}),
     }
 }
 
@@ -561,8 +575,9 @@ fn take_snapshot(ctx: &mut TestCtx) -> CrossSnapshot {
 #[cfg(feature = "fault-inject")]
 pub(crate) fn run_and_assert_pins() {
     let (commitment, snapshot) = run_cross_golden_scenario();
-    assert_eq!(commitment, CROSS_GOLDEN_COMMITMENT, "the cross golden commitment drifted");
+    // Business first, so a drift that is more than the hash names itself.
     assert_eq!(snapshot, expected_snapshot(), "the cross business end state drifted");
+    assert_eq!(commitment, CROSS_GOLDEN_COMMITMENT, "the cross golden commitment drifted");
 }
 
 #[test]
@@ -578,6 +593,7 @@ fn cross_golden_scenario() {
     let (commitment, snapshot) = run_cross_golden_scenario();
     println!("cross golden commitment = {commitment}");
     println!("cross golden snapshot = {snapshot:#?}");
-    assert_eq!(commitment, CROSS_GOLDEN_COMMITMENT, "the cross golden commitment drifted");
+    // Business first, so a drift that is more than the hash names itself.
     assert_eq!(snapshot, expected_snapshot(), "the cross business end state drifted");
+    assert_eq!(commitment, CROSS_GOLDEN_COMMITMENT, "the cross golden commitment drifted");
 }

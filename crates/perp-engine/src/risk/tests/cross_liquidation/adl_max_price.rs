@@ -64,7 +64,7 @@ fn set_max_price(ctx: &mut TestCtx, m: u64, max_price: u64) {
 /// ALICE CROSSED `side` 10 on M1 @ $100 against BOB (ISOLATED, the other side, at 3x: a
 /// $333.333333 silo), her wallet set to $100 after it: at the $100 mark `E = $100` against
 /// `Σ MM = $166.666666` — under maintenance, still solvent. A fund of $1,000.
-fn alice_10_on_m1(ctx: &mut TestCtx, side: u8) -> u64 {
+fn alice_10_on_m1(ctx: &mut TestCtx, side: u8) -> i128 {
     set_leverage(ctx, BOB, M1, 3);
     trade(ctx, M1, ALICE, BOB, side, px(100), 10);
     set_wallet(ctx, ALICE, usd(100));
@@ -77,12 +77,10 @@ fn alice_10_on_m1(ctx: &mut TestCtx, side: u8) -> u64 {
 /// BOB's silo on 10 @ $100 at 3x.
 const BOB_SILO: i64 = 333_333_333;
 
-/// `liquidate(ALICE, M1)` by KEEPER, under the custody identity (the fund's socialised part, if
-/// any, opens it by exactly that much): the call's logs.
+/// `liquidate(ALICE, M1)` by KEEPER, under the custody identity — EXACT, a short fund included:
+/// the signed fund takes every deficit in full (O15), nothing is socialised. The call's logs.
 fn liquidate_alice(ctx: &mut TestCtx, ledger: &mut Ledger) -> Vec<Log> {
     let logs = ok(ctx, KEEPER, &liquidate(ALICE, M1));
-    ledger.total +=
-        evs::<InsuranceFundDepleted>(&logs).iter().map(|d| d.badDebt as i128).sum::<i128>();
     ledger.check(ctx, "after liquidate()");
     assert_eq!(evs::<CrossLiquidationStarted>(&logs).len(), 1);
     assert_eq!(evs::<CrossLiquidationEnded>(&logs).len(), 1, "no cross position left");
@@ -101,8 +99,9 @@ fn liquidate_alice(ctx: &mut TestCtx, ledger: &mut Ledger) -> Vec<Log> {
 ///   the call clears it against the fund (Q8: `InsuranceFundChanged(−50_000_000)`, an
 ///   `INSURANCE_CLEAR` row at 0) — the route the band's edge leaves a cross deficit on; no bad debt
 ///   is reported by the ADL itself. BOB +$150.
-/// * the same with a $20 fund: it pays $20 and `InsuranceFundDepleted(M1, 30_000_000)` socialises
-///   the rest; ALICE still ends at 0, BOB is still paid at $85.
+/// * the same with a $20 fund: it pays all $50 and goes $30 below zero (O15) —
+///   `InsuranceFundChanged(−50, −30)`, `InsuranceFundDepleted(M1, 30_000_000)` for the part its
+///   balance did not cover; ALICE still ends at 0, BOB is still paid at $85.
 ///
 /// At the mark each fill was neutral: ALICE kept $100, BOB realized 0.
 #[test]
@@ -114,7 +113,7 @@ fn in_the_window_a_cross_long_is_adld_at_max_price_and_its_gap_takes_the_q8_rout
     ] {
         let mut ctx = make_ctx();
         alice_10_on_m1(&mut ctx, BUY);
-        storage::save_insurance_fund(&mut ctx, u128::try_from(fund).unwrap()).unwrap();
+        storage::save_insurance_fund(&mut ctx, i128::from(fund)).unwrap();
         set_max_price(&mut ctx, M1, max_price);
         let mut ledger = Ledger::open(&mut ctx);
         let bob_w0 = wallet(&mut ctx, BOB);
@@ -129,15 +128,16 @@ fn in_the_window_a_cross_long_is_adld_at_max_price_and_its_gap_takes_the_q8_rout
         if left >= 0 {
             assert_eq!(wallet(&mut ctx, ALICE), left);
             assert!(evs::<InsuranceFundChanged>(&logs).is_empty());
-            assert_eq!(insurance_fund(&mut ctx), fund as u64);
+            assert_eq!(insurance_fund(&mut ctx), fund as i128);
         } else if depleted == 0 {
-            assert_cleared(&mut ctx, &logs, ALICE, -left, fund as u64);
-            assert_eq!(insurance_fund(&mut ctx), usd(950) as u64);
+            assert_cleared(&mut ctx, &logs, ALICE, -left, fund as i128);
+            assert_eq!(insurance_fund(&mut ctx), i128::from(usd(950)));
         } else {
             assert_eq!(wallet(&mut ctx, ALICE), 0);
-            assert_eq!(insurance_fund(&mut ctx), 0);
+            assert_eq!(insurance_fund(&mut ctx), i128::from(usd(-30)));
             let changed = evs::<InsuranceFundChanged>(&logs);
-            assert_eq!(changed.iter().map(|c| c.delta).collect::<Vec<_>>(), [-fund]);
+            let moves: Vec<_> = changed.iter().map(|c| (c.delta, c.newBalance)).collect();
+            assert_eq!(moves, [(usd(-50), i128::from(usd(-30)))]);
             let d = evs::<InsuranceFundDepleted>(&logs);
             let d: Vec<(u64, u64)> = d.iter().map(|d| (d.marketId, d.badDebt)).collect();
             assert_eq!(d, [(M1, depleted as u64)]);
@@ -221,7 +221,7 @@ fn a_long_winner_that_cannot_sell_at_max_price_is_fallback_tier_its_shortfall_th
     assert_eq!(shortfall, 66_666_667);
     let changed = evs::<InsuranceFundChanged>(&logs);
     assert_eq!(changed.iter().map(|c| c.delta).collect::<Vec<_>>(), [-shortfall]);
-    assert_eq!(insurance_fund(&mut ctx), fund - shortfall as u64);
+    assert_eq!(insurance_fund(&mut ctx), fund - shortfall as i128);
     assert!(evs::<InsuranceFundDepleted>(&logs).is_empty());
 
     // BOB (3x) and CAROL (1x), 5 each: the clean one first at $60, by address at $95.
@@ -253,7 +253,7 @@ fn a_long_winner_that_cannot_sell_at_max_price_is_fallback_tier_its_shortfall_th
         assert_eq!(wallet(&mut ctx, CAROL) - carol_w0, carol_silo - loss);
         assert_eq!(wallet(&mut ctx, BOB) - bob_w0, (bob_silo - loss).max(0));
         assert_eq!(bob_shortfall, (loss - bob_silo).max(0));
-        assert_eq!(insurance_fund(&mut ctx), fund - bob_shortfall as u64, "maxPrice {max_price}");
+        assert_eq!(insurance_fund(&mut ctx), fund - bob_shortfall as i128, "maxPrice {max_price}");
         assert!(!flagged(&mut ctx, ALICE));
     }
 }
@@ -434,7 +434,7 @@ fn in_the_window_a_cross_long_winner_that_cannot_sell_at_max_price_ends_at_zero_
     let changed = evs::<InsuranceFundChanged>(&logs);
     assert_eq!(changed.iter().map(|c| c.delta).collect::<Vec<_>>(), [usd(-100)]);
     assert!(rows(&logs, CAROL).iter().all(|r| r.reason != INSURANCE_CLEAR));
-    assert_eq!(insurance_fund(&mut ctx), fund - usd(100) as u64);
+    assert_eq!(insurance_fund(&mut ctx), fund - i128::from(usd(100)));
 }
 
 /// **(c) A CROSSED SHORT winner gains at `maxPrice`, and is still served last when its `E` is

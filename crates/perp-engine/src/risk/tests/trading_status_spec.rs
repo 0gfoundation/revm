@@ -49,7 +49,7 @@ use crate::interface::IPerpDex::{
     addPositionMarginCall, asSubAccountCall, batchCancelOrdersCall, batchCancelOrdersSignedCall,
     batchPlaceOrdersCall, batchPlaceOrdersSignedCall, cancelAlgoOrderCall,
     cancelAlgoOrderSignedCall, cancelOrderCall, cancelOrderSignedCall, createSubAccountCall,
-    depositCall, depositInsuranceFundCall, drainDeferredWorkCall, getAccountCall,
+    depositInsuranceFundCall, drainDeferredWorkCall, getAccountCall,
     getAccountMarginCall, getAdminCall, getAlgoOrderCall, getApiKeyCall, getApiKeysCall,
     getAveragePremiumIndexCall, getBookLevelCall, getBookPricesCall, getFundingStateCall,
     getGuardianAddressCall, getIndexModeCall, getIndexPriceCall, getInsuranceFundCall,
@@ -65,10 +65,21 @@ use crate::interface::IPerpDex::{
     setMaxMakerRebateCall, setOracleAddressCall, setUserFeeRatesCall, setWithdrawalsPausedCall,
     transferAdminCall, transferFromPerpCall, transferFromPerpSignedCall, transferToPerpCall,
     transferToPerpSignedCall, updateIndexPriceCall, updateIndexPriceFromBookCall,
-    updateMarketCall, withdrawCall, withdrawInsuranceFundCall, GlobalStatusChanged,
+    updateMarketCall, GlobalStatusChanged,
     GuardianUpdated, MarkPriceUpdated, MarketStatusChanged, PlaceItem, WithdrawalsPausedChanged,
+    getVaultAddressCall, initVaultCall, vaultDepositCall, vaultWithdrawCall, Deposit, Withdraw,
+    VaultChanged, acceptAdminCall, cancelVaultChangeCall, executeVaultChangeCall,
+    getPendingAdminCall, getPendingVaultChangeCall, proposeVaultChangeCall, AdminTransferStarted,
+    AdminTransferred, VaultChangeCancelled, VaultChangeProposed,
+    cancelInsuranceFundWithdrawalCall, executeInsuranceFundWithdrawalCall,
+    getPendingInsuranceFundWithdrawalCall, proposeInsuranceFundWithdrawalCall,
+    InsuranceFundChanged, InsuranceFundDepleted, InsuranceFundWithdrawalCancelled,
+    InsuranceFundWithdrawalExecuted, InsuranceFundWithdrawalProposed,
 };
-use crate::types::{AlgoOrderType, ApiKey, MarginType};
+use crate::tests::test_vault::{
+    install_test_vault, vault_deposit_input, vault_withdraw_input, TEST_VAULT, TEST_VAULT_CODE,
+};
+use crate::types::{AlgoOrderType, ApiKey, MarginType, PendingIfWithdrawal, PendingVaultChange};
 use ed25519_dalek::{Signer, SigningKey};
 use primitives::keccak256;
 use std::collections::BTreeSet;
@@ -109,7 +120,9 @@ const E_REMOVE_HALTED: &str = "removePositionMargin: market halted";
 const E_LEVERAGE_HALTED: &str = "setLeverage: market halted";
 const E_MARGIN_TYPE_HALTED: &str = "setMarginType: market halted";
 const E_LIQUIDATE_HALTED: &str = "liquidate: market halted";
-const E_WITHDRAW_PAUSED: &str = "withdraw: withdrawals are paused";
+const E_WITHDRAW_PAUSED: &str = "vaultWithdraw: withdrawals are paused";
+const E_PROPOSE_PAUSED: &str = "proposeVaultChange: withdrawals are paused";
+const E_EXECUTE_PAUSED: &str = "executeVaultChange: withdrawals are paused";
 const E_NOT_ADMIN: &str = "not authorised: caller is not admin";
 const E_NOT_ADMIN_OR_GUARDIAN: &str = "not authorised: caller is not admin or guardian";
 const E_NOT_SWITCH_ROLE: &str = "not authorised: caller is not admin, guardian or market manager";
@@ -419,19 +432,79 @@ fn spec_table() -> Vec<Row> {
             let input = liquidateCall { user: VICTIM, marketId: MARKET_ID }.abi_encode();
             act(KEEPER, input).then(|ctx, _| assert_eq!(position(ctx, VICTIM).amount, 0))
         }),
-        // ── money: only `withdraw` stops, and only for the pause ──
-        row("deposit", depositCall::SELECTOR, Unaffected, |ctx, _| {
-            let (held, before) = (erc20(ctx, ALICE), balances(ctx, ALICE));
-            act(ALICE, depositCall { amount: U256::from(USDC) }.abi_encode()).then(move |ctx, _| {
-                assert_eq!(erc20(ctx, ALICE), held - U256::from(USDC), "the ERC-20 left");
+        // ── money: only `vaultWithdraw` stops, and only for the pause ──
+        row("vaultDeposit", vaultDepositCall::SELECTOR, Unaffected, |ctx, _| {
+            let before = balances(ctx, ALICE);
+            act(TEST_VAULT, vault_deposit_input(ALICE, USDC)).then(move |ctx, _| {
                 assert_eq!(balances(ctx, ALICE), (before.0 + USDC as i128, before.1), "spot +1");
             })
         }),
-        row("withdraw", withdrawCall::SELECTOR, PauseRefuses(E_WITHDRAW_PAUSED), |ctx, _| {
-            let held = erc20(ctx, ALICE);
-            act(ALICE, withdrawCall { amount: U256::from(USDC) }.abi_encode()).then(move |ctx, _| {
-                assert_eq!(erc20(ctx, ALICE), held + U256::from(USDC), "withdrawn");
+        row(
+            "vaultWithdraw",
+            vaultWithdrawCall::SELECTOR,
+            PauseRefuses(E_WITHDRAW_PAUSED),
+            |ctx, _| {
+                let before = balances(ctx, ALICE);
+                act(TEST_VAULT, vault_withdraw_input(ALICE, USDC)).then(move |ctx, _| {
+                    assert_eq!(balances(ctx, ALICE), (before.0 - USDC as i128, before.1), "spot −1");
+                })
+            },
+        ),
+        // `initVault` needs NO vault set: the arrangement clears the fixture's test vault and
+        // deploys code at a fresh one. An admin selector, unaffected by every switch.
+        row("initVault", initVaultCall::SELECTOR, Unaffected, |ctx, _| {
+            storage::store_blob(ctx, crate::storage::keys::vault_key(), &[]).unwrap();
+            deploy_spec_vault(ctx);
+            act(ADMIN, initVaultCall { vault: SPEC_VAULT }.abi_encode()).then(|ctx, _| {
+                assert_eq!(storage::load_vault(ctx).unwrap(), SPEC_VAULT);
             })
+        }),
+        // ── the vault change (custody spec Q10): the pause refuses a proposal and an execution,
+        // and throwing it cancels a pending change; a cancel is never refused ──
+        row(
+            "proposeVaultChange",
+            proposeVaultChangeCall::SELECTOR,
+            PauseRefuses(E_PROPOSE_PAUSED),
+            |ctx, _| {
+                deploy_spec_vault(ctx);
+                act(ADMIN, proposeVaultChangeCall { newVault: SPEC_VAULT }.abi_encode()).then(
+                    |ctx, _| {
+                        let p = storage::load_pending_vault_change(ctx).unwrap().unwrap();
+                        assert_eq!(p.new_vault, SPEC_VAULT);
+                    },
+                )
+            },
+        ),
+        row("cancelVaultChange", cancelVaultChangeCall::SELECTOR, Unaffected, |ctx, _| {
+            // Proposed while open; in a paused cell the pause already cancelled it, and the
+            // cancel is the no-op success (Q16).
+            deploy_spec_vault(ctx);
+            ok(ctx, ADMIN, &proposeVaultChangeCall { newVault: SPEC_VAULT }.abi_encode());
+            act(GUARDIAN, cancelVaultChangeCall {}.abi_encode()).then(|ctx, _| {
+                assert_eq!(storage::load_pending_vault_change(ctx).unwrap(), None);
+                assert_eq!(storage::load_vault(ctx).unwrap(), TEST_VAULT);
+            })
+        }),
+        row(
+            "executeVaultChange",
+            executeVaultChangeCall::SELECTOR,
+            PauseRefuses(E_EXECUTE_PAUSED),
+            |ctx, _| {
+                // A change matured at the block clock, written directly (the 72 hours are the
+                // vault suite's business), to a contract (execution re-reads its code). A paused
+                // cell's pause cancels it first; the pause refusal answers before "no vault
+                // change pending".
+                deploy_spec_vault(ctx);
+                let p = PendingVaultChange { new_vault: SPEC_VAULT, executable_at: T };
+                storage::save_pending_vault_change(ctx, Some(&p)).unwrap();
+                act(TEST_VAULT, executeVaultChangeCall {}.abi_encode()).then(|ctx, _| {
+                    assert_eq!(storage::load_vault(ctx).unwrap(), SPEC_VAULT);
+                    assert_eq!(storage::load_pending_vault_change(ctx).unwrap(), None);
+                })
+            },
+        ),
+        row("getPendingVaultChange", getPendingVaultChangeCall::SELECTOR, View, |_, _| {
+            query(getPendingVaultChangeCall {}.abi_encode())
         }),
         row("transferToPerp", transferToPerpCall::SELECTOR, Unaffected, |ctx, _| {
             let before = balances(ctx, ALICE);
@@ -547,9 +620,22 @@ fn spec_table() -> Vec<Row> {
             AlwaysRefused("initAdmin: admin already initialised"),
             |_, _| act(STRANGER, initAdminCall { admin: STRANGER }.abi_encode()),
         ),
+        // Two-step: `transferAdmin` only nominates; the nominee takes over with `acceptAdmin`.
         row("transferAdmin", transferAdminCall::SELECTOR, Unaffected, |_, _| {
-            act(ADMIN, transferAdminCall { newAdmin: KEEPER }.abi_encode())
-                .then(|ctx, _| assert_eq!(storage::load_admin(ctx).unwrap(), KEEPER))
+            act(ADMIN, transferAdminCall { newAdmin: KEEPER }.abi_encode()).then(|ctx, _| {
+                assert_eq!(storage::load_pending_admin(ctx).unwrap(), KEEPER);
+                assert_eq!(storage::load_admin(ctx).unwrap(), ADMIN);
+            })
+        }),
+        row("acceptAdmin", acceptAdminCall::SELECTOR, Unaffected, |ctx, _| {
+            ok(ctx, ADMIN, &transferAdminCall { newAdmin: KEEPER }.abi_encode());
+            act(KEEPER, acceptAdminCall {}.abi_encode()).then(|ctx, _| {
+                assert_eq!(storage::load_admin(ctx).unwrap(), KEEPER);
+                assert_eq!(storage::load_pending_admin(ctx).unwrap(), Address::ZERO);
+            })
+        }),
+        row("getPendingAdmin", getPendingAdminCall::SELECTOR, View, |_, _| {
+            query(getPendingAdminCall {}.abi_encode())
         }),
         row("setUserFeeRates", setUserFeeRatesCall::SELECTOR, Unaffected, |_, _| {
             let input = setUserFeeRatesCall { user: ALICE, makerFeePpm: 100, takerFeePpm: 200 };
@@ -616,18 +702,72 @@ fn spec_table() -> Vec<Row> {
         row("depositInsuranceFund", depositInsuranceFundCall::SELECTOR, Unaffected, |ctx, _| {
             let fund = storage::load_insurance_fund(ctx).unwrap();
             act(ADMIN, depositInsuranceFundCall { amount: USDC }.abi_encode()).then(move |ctx, _| {
-                assert_eq!(storage::load_insurance_fund(ctx).unwrap(), fund + u128::from(USDC));
+                assert_eq!(storage::load_insurance_fund(ctx).unwrap(), fund + i128::from(USDC));
             })
         }),
-        row("withdrawInsuranceFund", withdrawInsuranceFundCall::SELECTOR, Unaffected, |ctx, _| {
-            ok(ctx, ADMIN, &depositInsuranceFundCall { amount: 2 * USDC }.abi_encode());
-            let fund = storage::load_insurance_fund(ctx).unwrap();
-            act(ADMIN, withdrawInsuranceFundCall { amount: USDC }.abi_encode()).then(move |ctx, _| {
-                assert_eq!(storage::load_insurance_fund(ctx).unwrap(), fund - u128::from(USDC));
-            })
-        }),
+        // The 72-hour insurance-fund withdrawal (vault spec §12, Q32): no trading status and not
+        // the withdrawal pause refuses any of it, and the pause does not cancel a pending one.
+        row(
+            "proposeInsuranceFundWithdrawal",
+            proposeInsuranceFundWithdrawalCall::SELECTOR,
+            Unaffected,
+            |ctx, _| {
+                ok(ctx, ADMIN, &depositInsuranceFundCall { amount: 2 * USDC }.abi_encode());
+                act(ADMIN, proposeInsuranceFundWithdrawalCall { amount: USDC }.abi_encode()).then(
+                    |ctx, _| {
+                        let p = storage::load_pending_if_withdrawal(ctx).unwrap().unwrap();
+                        assert_eq!(p.amount, USDC);
+                    },
+                )
+            },
+        ),
+        row(
+            "cancelInsuranceFundWithdrawal",
+            cancelInsuranceFundWithdrawalCall::SELECTOR,
+            Unaffected,
+            |ctx, _| {
+                // Proposed while open; unlike a vault change, a paused cell's pause leaves it
+                // pending (Q32), so every cell cancels a real one.
+                ok(ctx, ADMIN, &depositInsuranceFundCall { amount: 2 * USDC }.abi_encode());
+                ok(ctx, ADMIN, &proposeInsuranceFundWithdrawalCall { amount: USDC }.abi_encode());
+                act(GUARDIAN, cancelInsuranceFundWithdrawalCall {}.abi_encode()).then(|ctx, d| {
+                    assert_eq!(storage::load_pending_if_withdrawal(ctx).unwrap(), None);
+                    let cancelled = decode_events::<InsuranceFundWithdrawalCancelled>(d.logs);
+                    assert_eq!((cancelled.len(), cancelled[0].amount), (1, USDC));
+                })
+            },
+        ),
+        row(
+            "executeInsuranceFundWithdrawal",
+            executeInsuranceFundWithdrawalCall::SELECTOR,
+            Unaffected,
+            |ctx, _| {
+                // A withdrawal matured at the block clock, written directly (the 72 hours are the
+                // insurance suite's business).
+                ok(ctx, ADMIN, &depositInsuranceFundCall { amount: 2 * USDC }.abi_encode());
+                let p = PendingIfWithdrawal { amount: USDC, executable_at: T };
+                storage::save_pending_if_withdrawal(ctx, Some(&p)).unwrap();
+                let fund = storage::load_insurance_fund(ctx).unwrap();
+                act(ADMIN, executeInsuranceFundWithdrawalCall {}.abi_encode()).then(
+                    move |ctx, _| {
+                        let left = fund - i128::from(USDC);
+                        assert_eq!(storage::load_insurance_fund(ctx).unwrap(), left);
+                        assert_eq!(storage::load_pending_if_withdrawal(ctx).unwrap(), None);
+                    },
+                )
+            },
+        ),
+        row(
+            "getPendingInsuranceFundWithdrawal",
+            getPendingInsuranceFundWithdrawalCall::SELECTOR,
+            View,
+            |_, _| query(getPendingInsuranceFundWithdrawalCall {}.abi_encode()),
+        ),
         // ── every view ──
         row("getAdmin", getAdminCall::SELECTOR, View, |_, _| query(getAdminCall {}.abi_encode())),
+        row("getVaultAddress", getVaultAddressCall::SELECTOR, View, |_, _| {
+            query(getVaultAddressCall {}.abi_encode())
+        }),
         row("getAccount", getAccountCall::SELECTOR, View, |_, _| {
             query(getAccountCall { user: ALICE }.abi_encode())
         }),
@@ -732,8 +872,8 @@ fn spec_table() -> Vec<Row> {
 
 /// `roles_fixture` (admin, ORACLE, MANAGER, market 1 at a $100 mark) plus GUARDIAN, the block clock
 /// at [`T`], ALICE's healthy isolated long, the returned key registered as key 0 of ALICE and of
-/// KEEPER (a flat account, for the margin-type rows), and ALICE with $100 on her spot balance and
-/// $100 more of ERC-20 USDC. Every switch is off.
+/// KEEPER (a flat account, for the margin-type rows), the test vault installed, and ALICE with
+/// $100 on her spot balance, deposited through it. Every switch is off.
 fn fixture() -> (TestCtx, SigningKey) {
     let mut ctx = roles_fixture();
     ctx.block.timestamp = U256::from(T);
@@ -747,8 +887,8 @@ fn fixture() -> (TestCtx, SigningKey) {
         let key = ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 };
         storage::save_api_key(&mut ctx, user, 0, key).unwrap();
     }
-    storage::save_erc20_balance(&mut ctx, USDC_ADDRESS, ALICE, U256::from(200 * USDC)).unwrap();
-    ok(&mut ctx, ALICE, &depositCall { amount: U256::from(100 * USDC) }.abi_encode());
+    install_test_vault(&mut ctx);
+    ok(&mut ctx, TEST_VAULT, &vault_deposit_input(ALICE, 100 * USDC));
     let _ = JournalTr::take_logs(ctx.journal_mut());
     (ctx, sk)
 }
@@ -832,15 +972,13 @@ fn world(ctx: &mut TestCtx) -> Vec<Vec<u8>> {
         storage::load_guardian(ctx).unwrap(),
         storage::load_oracle(ctx).unwrap(),
         storage::load_market_manager(ctx).unwrap(),
+        storage::load_vault(ctx).unwrap(),
+        storage::load_pending_admin(ctx).unwrap(),
     ] {
         w.push(a.to_vec());
     }
-    w.push(erc20(ctx, ALICE).to_be_bytes_vec());
+    w.push(enc(&storage::load_pending_vault_change(ctx).unwrap()));
     w
-}
-
-fn erc20(ctx: &mut TestCtx, user: Address) -> U256 {
-    storage::load_erc20_balance(ctx, USDC_ADDRESS, user).unwrap()
 }
 
 // ── calldata and arrangements ────────────────────────────────────────────────────────────────
@@ -1357,8 +1495,13 @@ fn every_selector_follows_the_spec_rule_table() {
         "the shell's selector table and the spec's rule table differ — classify the new selector \
          here (spec §4) before it ships"
     );
-    // 80 selectors; placeOrder and placeOrderSigned twice (plain and reduce-only).
-    assert_eq!((shell.len(), table.len()), (80, 82));
+    // 91 selectors (the vault round: −deposit −withdraw +vaultDeposit +vaultWithdraw +initVault
+    // +getVaultAddress, then +proposeVaultChange +cancelVaultChange +executeVaultChange
+    // +getPendingVaultChange +acceptAdmin +getPendingAdmin, then −withdrawInsuranceFund
+    // +proposeInsuranceFundWithdrawal +cancelInsuranceFundWithdrawal
+    // +executeInsuranceFundWithdrawal +getPendingInsuranceFundWithdrawal); placeOrder and
+    // placeOrderSigned twice (plain and reduce-only).
+    assert_eq!((shell.len(), table.len()), (91, 93));
     for r in &table {
         let is_static = selectors_map()[&r.selector].1;
         assert_eq!(matches!(r.rule, Rule::View), is_static, "{}: view iff static", r.name);
@@ -1461,6 +1604,338 @@ fn the_abi_delta_is_pinned() {
     }
 }
 
+/// **The custody-vault ABI delta, pinned literally** (`docs/perpdex-vault-custody-spec.md` §3;
+/// `cast sig` / `cast sig-event`, outside this codebase). `Deposit` / `Withdraw` keep their topic0
+/// (now emitted by `vaultDeposit` / `vaultWithdraw`), and the deleted `deposit(uint256)` /
+/// `withdraw(uint256)` are no longer routed.
+#[test]
+fn the_vault_abi_delta_is_pinned() {
+    use primitives::hex;
+    for (name, got, want) in [
+        ("vaultDeposit(address,uint256)", vaultDepositCall::SELECTOR, hex!("042bbe3a")),
+        ("vaultWithdraw(address,uint256)", vaultWithdrawCall::SELECTOR, hex!("0fe31eb1")),
+        ("initVault(address)", initVaultCall::SELECTOR, hex!("2ebe3fbb")),
+        ("getVaultAddress()", getVaultAddressCall::SELECTOR, hex!("65cacaa4")),
+        ("proposeVaultChange(address)", proposeVaultChangeCall::SELECTOR, hex!("8e6708de")),
+        ("cancelVaultChange()", cancelVaultChangeCall::SELECTOR, hex!("a9772f03")),
+        ("executeVaultChange()", executeVaultChangeCall::SELECTOR, hex!("a775945d")),
+        ("getPendingVaultChange()", getPendingVaultChangeCall::SELECTOR, hex!("2ca6348f")),
+        // `transferAdmin` keeps its selector (its meaning became "nominate").
+        ("transferAdmin(address)", transferAdminCall::SELECTOR, hex!("75829def")),
+        ("acceptAdmin()", acceptAdminCall::SELECTOR, hex!("0e18b681")),
+        ("getPendingAdmin()", getPendingAdminCall::SELECTOR, hex!("d0468156")),
+    ] {
+        assert_eq!(got, want, "{name}");
+        assert!(selectors_map().contains_key(&got), "{name} is not routed");
+    }
+    let gone_selectors =
+        [("deposit(uint256)", hex!("b6b55f25")), ("withdraw(uint256)", hex!("2e1a7d4d"))];
+    for (name, gone) in gone_selectors {
+        assert!(!selectors_map().contains_key(&gone), "{name} is still routed");
+    }
+    for (name, got, want) in [
+        (
+            "VaultChanged(address,address)",
+            VaultChanged::SIGNATURE_HASH,
+            hex!("16e2accad9173abff57b295b56993ec5d86b3cbf791fea02f02a6616463754ea"),
+        ),
+        (
+            "Deposit(address,uint256)",
+            Deposit::SIGNATURE_HASH,
+            hex!("e1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c"),
+        ),
+        (
+            "Withdraw(address,uint256)",
+            Withdraw::SIGNATURE_HASH,
+            hex!("884edad9ce6fa2440d8a54cc123490eb96d2768479d49ff9c7366125a9424364"),
+        ),
+        (
+            "VaultChangeProposed(address,address,uint64,uint64)",
+            VaultChangeProposed::SIGNATURE_HASH,
+            hex!("9a8f59d095399aecf1dec78f6c59600483c9095a3edc7fcbb0b27d1b18544b3b"),
+        ),
+        (
+            "VaultChangeCancelled(address,address)",
+            VaultChangeCancelled::SIGNATURE_HASH,
+            hex!("50ccaeb9129ed14d988cbaf2c15832e548440dc13da59c0f9980727afc5c877b"),
+        ),
+        (
+            "AdminTransferStarted(address,address)",
+            AdminTransferStarted::SIGNATURE_HASH,
+            hex!("e5cd1c804f1c9cc6d7009e4c0fb532f0e2d8863524c3323a6b3790c3f80bf25c"),
+        ),
+        // Unchanged; now emitted by `acceptAdmin`.
+        (
+            "AdminTransferred(address,address)",
+            AdminTransferred::SIGNATURE_HASH,
+            hex!("f8ccb027dfcd135e000e9d45e6cc2d662578a8825d4c45b5e32e0adf67e79ec6"),
+        ),
+    ] {
+        assert_eq!(got.0, want, "{name}");
+    }
+    // Q8 gas, Q-static: the custody calls 40_000, the admin-side calls 30_000, the getters 5_000
+    // views.
+    for (name, sel, want) in [
+        ("vaultDeposit", vaultDepositCall::SELECTOR, (40_000, false)),
+        ("vaultWithdraw", vaultWithdrawCall::SELECTOR, (40_000, false)),
+        ("initVault", initVaultCall::SELECTOR, (30_000, false)),
+        ("getVaultAddress", getVaultAddressCall::SELECTOR, (5_000, true)),
+        ("proposeVaultChange", proposeVaultChangeCall::SELECTOR, (30_000, false)),
+        ("cancelVaultChange", cancelVaultChangeCall::SELECTOR, (30_000, false)),
+        ("executeVaultChange", executeVaultChangeCall::SELECTOR, (30_000, false)),
+        ("getPendingVaultChange", getPendingVaultChangeCall::SELECTOR, (5_000, true)),
+        ("transferAdmin", transferAdminCall::SELECTOR, (30_000, false)),
+        ("acceptAdmin", acceptAdminCall::SELECTOR, (30_000, false)),
+        ("getPendingAdmin", getPendingAdminCall::SELECTOR, (5_000, true)),
+    ] {
+        assert_eq!(selectors_map()[&sel], want, "{name}");
+        assert!(!crate::call::is_signed_selector(sel), "{name} must stay callable by a contract");
+    }
+}
+
+/// **The insurance-fund ABI delta, pinned literally** (`docs/perpdex-vault-custody-spec.md` §11.2,
+/// §12.2; `cast sig` / `cast sig-event`, outside this codebase): the four withdrawal selectors and
+/// three events, `InsuranceFundChanged`'s new topic0 (`newBalance` is `int128`), the unchanged
+/// `getInsuranceFund` selector and `InsuranceFundDepleted` topic0, the deleted
+/// `withdrawInsuranceFund(uint64)` no longer routed, and the gas / static flags of §12.2.
+#[test]
+fn the_insurance_fund_abi_delta_is_pinned() {
+    use crate::interface::IPerpDex::getInsuranceFundCall;
+    use primitives::hex;
+    for (name, got, want) in [
+        (
+            "proposeInsuranceFundWithdrawal(uint64)",
+            proposeInsuranceFundWithdrawalCall::SELECTOR,
+            hex!("1636b970"),
+        ),
+        (
+            "cancelInsuranceFundWithdrawal()",
+            cancelInsuranceFundWithdrawalCall::SELECTOR,
+            hex!("bbe7662f"),
+        ),
+        (
+            "executeInsuranceFundWithdrawal()",
+            executeInsuranceFundWithdrawalCall::SELECTOR,
+            hex!("930f5d28"),
+        ),
+        (
+            "getPendingInsuranceFundWithdrawal()",
+            getPendingInsuranceFundWithdrawalCall::SELECTOR,
+            hex!("4b77e71f"),
+        ),
+        // Unchanged: its return word moved from `uint128` to `int128`.
+        ("getInsuranceFund()", getInsuranceFundCall::SELECTOR, hex!("158626f7")),
+    ] {
+        assert_eq!(got, want, "{name}");
+        assert!(selectors_map().contains_key(&got), "{name} is not routed");
+    }
+    assert!(
+        !selectors_map().contains_key(&hex!("53b0f02a")),
+        "withdrawInsuranceFund(uint64) is still routed"
+    );
+    for (name, got, want) in [
+        (
+            "InsuranceFundWithdrawalProposed(uint64,uint64,uint64)",
+            InsuranceFundWithdrawalProposed::SIGNATURE_HASH,
+            hex!("0cbed2284386b7dbfb6f90eba7b9f65448af6d2dad02b51ac99f1cecadd09702"),
+        ),
+        (
+            "InsuranceFundWithdrawalCancelled(uint64,address)",
+            InsuranceFundWithdrawalCancelled::SIGNATURE_HASH,
+            hex!("c249f659fea36175f53c0d5b927ba124eb904d8041ba998acb5b0e09e985b52d"),
+        ),
+        (
+            "InsuranceFundWithdrawalExecuted(address,uint64)",
+            InsuranceFundWithdrawalExecuted::SIGNATURE_HASH,
+            hex!("9b906f0bbff134c2535c500678e0986a195058c63c9be7f72b675e489eb59075"),
+        ),
+        // Was 0x97a40c1d…3f27d9 with `uint128 newBalance`.
+        (
+            "InsuranceFundChanged(int64,int128)",
+            InsuranceFundChanged::SIGNATURE_HASH,
+            hex!("fd87ccdfb75498130b03b05cbe2bc825c8e0f9170d19c02804205772c76fed1a"),
+        ),
+        // Unchanged (its meaning changed, Q22).
+        (
+            "InsuranceFundDepleted(uint64,uint64)",
+            InsuranceFundDepleted::SIGNATURE_HASH,
+            hex!("ee9ffdc720c3461d0a855a2d3b5de6d87a299e6cdad09807a9558d5a391bd3ba"),
+        ),
+    ] {
+        assert_eq!(got.0, want, "{name}");
+    }
+    // §12.2 gas and static flags; none signed, so a contract (a multisig) may call them.
+    for (name, sel, want) in [
+        ("proposeIFW", proposeInsuranceFundWithdrawalCall::SELECTOR, (30_000, false)),
+        ("cancelIFW", cancelInsuranceFundWithdrawalCall::SELECTOR, (30_000, false)),
+        ("executeIFW", executeInsuranceFundWithdrawalCall::SELECTOR, (40_000, false)),
+        ("getPendingIFW", getPendingInsuranceFundWithdrawalCall::SELECTOR, (5_000, true)),
+        ("getInsuranceFund", getInsuranceFundCall::SELECTOR, (5_000, true)),
+    ] {
+        assert_eq!(selectors_map()[&sel], want, "{name}");
+        assert!(!crate::call::is_signed_selector(sel), "{name} must stay callable by a contract");
+    }
+}
+
+/// **The vault round's event and getter SHAPES, pinned word by word** — which parameters are
+/// `indexed` (a topic) and which are data, and the return tuples of the getters. topic0 (pinned
+/// above) cannot catch an `indexed` drift: the signature hash ignores `indexed`, and every decode
+/// in these tests goes through the same `sol!`, so a moved `indexed` would keep topic0 and
+/// mis-decode silently in an ethers / backend consumer. The expected topics and data words are
+/// built by hand here, from the spec's declarations (§3, §11.2, §12.2).
+#[test]
+fn the_vault_round_event_and_getter_shapes_are_pinned() {
+    use crate::interface::IPerpDex::{
+        executeVaultChangeReturn, getPendingInsuranceFundWithdrawalReturn,
+        getPendingVaultChangeReturn,
+    };
+    use primitives::{FixedBytes, LogData, B256};
+    let (a, b, c) = (
+        address!("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"),
+        address!("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"),
+        address!("c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"),
+    );
+    // ABI words: an address right-aligned, a uint right-aligned, an int sign-extended, a bytes4
+    // left-aligned.
+    let addr = |x: Address| B256::left_padding_from(x.as_slice());
+    let uint = |x: u64| B256::left_padding_from(&x.to_be_bytes());
+    let int = |x: i128| {
+        let mut w = if x < 0 { [0xff; 32] } else { [0; 32] };
+        w[16..].copy_from_slice(&x.to_be_bytes());
+        B256::from(w)
+    };
+    let bytes4 = |x: [u8; 4]| B256::right_padding_from(&x);
+    let words = |ws: &[B256]| ws.iter().flat_map(|w| w.0).collect::<Vec<u8>>();
+    let event = |name: &str, log: LogData, topics: &[B256], data: &[B256]| {
+        assert_eq!(log.topics(), topics, "{name}: topics (indexed parameters)");
+        assert_eq!(log.data.as_ref(), words(data).as_slice(), "{name}: data words");
+    };
+
+    // §3: the vault events — every address indexed, the times data.
+    event(
+        "VaultChanged",
+        VaultChanged { previousVault: a, newVault: b }.to_log_data(),
+        &[VaultChanged::SIGNATURE_HASH, addr(a), addr(b)],
+        &[],
+    );
+    event(
+        "VaultChangeProposed",
+        VaultChangeProposed { currentVault: a, newVault: b, executableAt: 7, expiresAt: 9 }
+            .to_log_data(),
+        &[VaultChangeProposed::SIGNATURE_HASH, addr(a), addr(b)],
+        &[uint(7), uint(9)],
+    );
+    event(
+        "VaultChangeCancelled",
+        VaultChangeCancelled { newVault: b, by: c }.to_log_data(),
+        &[VaultChangeCancelled::SIGNATURE_HASH, addr(b), addr(c)],
+        &[],
+    );
+    event(
+        "AdminTransferStarted",
+        AdminTransferStarted { currentAdmin: a, pendingAdmin: b }.to_log_data(),
+        &[AdminTransferStarted::SIGNATURE_HASH, addr(a), addr(b)],
+        &[],
+    );
+    event(
+        "AdminTransferred",
+        AdminTransferred { previousAdmin: a, newAdmin: b }.to_log_data(),
+        &[AdminTransferred::SIGNATURE_HASH, addr(a), addr(b)],
+        &[],
+    );
+    event(
+        "Deposit",
+        Deposit { user: a, amount: U256::from(5u64) }.to_log_data(),
+        &[Deposit::SIGNATURE_HASH, addr(a)],
+        &[uint(5)],
+    );
+    event(
+        "Withdraw",
+        Withdraw { user: a, amount: U256::from(5u64) }.to_log_data(),
+        &[Withdraw::SIGNATURE_HASH, addr(a)],
+        &[uint(5)],
+    );
+    event(
+        "WithdrawalsPausedChanged",
+        WithdrawalsPausedChanged { paused: true, by: c }.to_log_data(),
+        &[WithdrawalsPausedChanged::SIGNATURE_HASH, addr(c)],
+        &[uint(1)],
+    );
+    // §11.2 / §12.2: the insurance-fund events — only the caller / admin / market indexed.
+    event(
+        "InsuranceFundWithdrawalProposed",
+        InsuranceFundWithdrawalProposed { amount: 5, executableAt: 7, expiresAt: 9 }.to_log_data(),
+        &[InsuranceFundWithdrawalProposed::SIGNATURE_HASH],
+        &[uint(5), uint(7), uint(9)],
+    );
+    event(
+        "InsuranceFundWithdrawalCancelled",
+        InsuranceFundWithdrawalCancelled { amount: 5, by: c }.to_log_data(),
+        &[InsuranceFundWithdrawalCancelled::SIGNATURE_HASH, addr(c)],
+        &[uint(5)],
+    );
+    event(
+        "InsuranceFundWithdrawalExecuted",
+        InsuranceFundWithdrawalExecuted { admin: a, amount: 5 }.to_log_data(),
+        &[InsuranceFundWithdrawalExecuted::SIGNATURE_HASH, addr(a)],
+        &[uint(5)],
+    );
+    event(
+        "InsuranceFundChanged",
+        InsuranceFundChanged { delta: -3, newBalance: -10 }.to_log_data(),
+        &[InsuranceFundChanged::SIGNATURE_HASH],
+        &[int(-3), int(-10)],
+    );
+    event(
+        "InsuranceFundDepleted",
+        InsuranceFundDepleted { marketId: 4, badDebt: 5 }.to_log_data(),
+        &[InsuranceFundDepleted::SIGNATURE_HASH, uint(4)],
+        &[uint(5)],
+    );
+
+    // The getters' and the custody calls' return words.
+    let ret = |name: &str, got: Vec<u8>, want: &[B256]| {
+        assert_eq!(got, words(want), "{name}: return words");
+    };
+    ret(
+        "getPendingVaultChange",
+        getPendingVaultChangeCall::abi_encode_returns(&getPendingVaultChangeReturn {
+            newVault: b,
+            executableAt: 7,
+            expiresAt: 9,
+        }),
+        &[addr(b), uint(7), uint(9)],
+    );
+    ret(
+        "getPendingInsuranceFundWithdrawal",
+        getPendingInsuranceFundWithdrawalCall::abi_encode_returns(
+            &getPendingInsuranceFundWithdrawalReturn { amount: 5, executableAt: 7, expiresAt: 9 },
+        ),
+        &[uint(5), uint(7), uint(9)],
+    );
+    ret(
+        "executeVaultChange",
+        executeVaultChangeCall::abi_encode_returns(&executeVaultChangeReturn {
+            magic: FixedBytes(executeVaultChangeCall::SELECTOR),
+            newVault: b,
+        }),
+        &[bytes4(executeVaultChangeCall::SELECTOR), addr(b)],
+    );
+    ret(
+        "vaultDeposit",
+        vaultDepositCall::abi_encode_returns(&FixedBytes(vaultDepositCall::SELECTOR)),
+        &[bytes4(vaultDepositCall::SELECTOR)],
+    );
+    ret(
+        "vaultWithdraw",
+        vaultWithdrawCall::abi_encode_returns(&FixedBytes(vaultWithdrawCall::SELECTOR)),
+        &[bytes4(vaultWithdrawCall::SELECTOR)],
+    );
+    ret("getVaultAddress", getVaultAddressCall::abi_encode_returns(&b), &[addr(b)]);
+    ret("getPendingAdmin", getPendingAdminCall::abi_encode_returns(&b), &[addr(b)]);
+    ret("getInsuranceFund", getInsuranceFundCall::abi_encode_returns(&-10i128), &[int(-10)]);
+}
+
 // ── §3 / §9 the role matrix ──────────────────────────────────────────────────────────────────
 
 /// One switch of the role matrix: its name, its two calls (stricter, then back), the roles it is
@@ -1474,6 +1949,18 @@ struct Switch {
 }
 
 const NEW_GUARDIAN: Address = address!("9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b");
+
+/// The vault the `initVault` row sets (the fixture's test vault cleared first), and the one the
+/// vault-change rows propose and switch to.
+const SPEC_VAULT: Address = address!("5afe00000000000000000000000000000000beef");
+
+/// Gives [`SPEC_VAULT`] contract code (what `initVault` / `proposeVaultChange` / `executeVaultChange`
+/// check).
+fn deploy_spec_vault(ctx: &mut TestCtx) {
+    let j = ctx.journal_mut();
+    j.load_account(SPEC_VAULT).unwrap();
+    j.set_code(SPEC_VAULT, state::Bytecode::new_raw(TEST_VAULT_CODE.to_vec().into()));
+}
 
 fn switches(guardian: Address) -> Vec<Switch> {
     vec![

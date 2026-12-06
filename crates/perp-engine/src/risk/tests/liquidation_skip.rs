@@ -306,7 +306,8 @@ fn settle_skip_locals_restores_and_charges() {
     assert_eq!((budget, adl, deferred), (0, 7, true));
 }
 
-/// Fault sweep (`fault-inject`) of the Q6 maker-capped tick with a CLEARANCE FEE (125 bps): the
+/// Fault sweep (`fault-inject`) of the Q6 maker-capped tick with a CLEARANCE FEE (the testnet 5000
+/// bps of the close credit): the
 /// book leg stops on the distinct-maker cap and sets the deferral, and the fee charge then writes
 /// — so a fault there is a skip whose attempt had set `deferred`, and the skip must restore it
 /// (amendment A10: with a zero fee no write follows the deferral, and the restore would go
@@ -318,7 +319,7 @@ fn fault_sweep_a_maker_capped_tick() {
     let mut ctx = make_ctx();
     super::liquidation_cap::maker_capped_fixture(&mut ctx, 130, 130);
     let mut market = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
-    market.liquidation_fee_rate_bps = 125;
+    market.liquidation_fee_rate_bps = 5_000;
     storage::save_market(&mut ctx, &market).unwrap();
     advance_block_to(&mut ctx, 31);
     let _ = JournalTr::take_logs(ctx.journal_mut());
@@ -402,7 +403,7 @@ fn silo_floor_and_cap_worlds() -> Vec<(&'static str, TestCtx)> {
     const INDEX: i128 = 100_000_000_000_000_000_000;
     let mut worlds = vec![];
     for (name, fund, maker_bid) in [
-        ("floor, fund 0", 0u128, false),
+        ("floor, fund 0", 0i128, false),
         ("floor, fund 1e18", 1_000_000_000_000_000_000, false),
         ("floor, into a bid", 0, true),
     ] {
@@ -423,7 +424,7 @@ fn silo_floor_and_cap_worlds() -> Vec<(&'static str, TestCtx)> {
     market.price_decimals = 0;
     market.max_price = MARK;
     market.max_quantity = 1;
-    market.liquidation_fee_rate_bps = 125;
+    market.liquidation_fee_rate_bps = 5_000;
     storage::save_market(&mut ctx, &market).unwrap();
     storage::save_mark_price(&mut ctx, MARKET_ID, MARK).unwrap();
     storage::save_account(
@@ -485,8 +486,10 @@ fn fault_sweep_the_silo_floor_and_cap_liquidations() {
                 + decode_events::<InsuranceFundDepleted>(&logs).len();
             assert!(fund_rows > 0, "{name}: the floor's absorption");
         } else {
+            // The fee is half the exact close credit `1_776_707`, the spill included (O17, H4 —
+            // `a_capped_silo_closed_by_its_liquidation_is_charged_on_the_exact_close_credit`).
             let w = storage::load_account(&mut ctx, ALICE).unwrap().perp_wallet_balance;
-            assert_eq!(w, w0, "{name}: the spill and the close credit both went to the fee");
+            assert_eq!(w, w0 + 888_354, "{name}: the spill and the close credit, less the fee");
             assert_eq!(position(&mut ctx, ALICE).amount, 0, "{name}: closed");
         }
     }

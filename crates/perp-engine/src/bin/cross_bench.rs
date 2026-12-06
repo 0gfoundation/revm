@@ -137,7 +137,7 @@ impl Mode {
 }
 
 /// The market every scenario trades: the cross tests' grid, the band off (≥ 100%), funding off,
-/// Binance's 125 bps clearance fee on the notional closed (Q3 / R7), the default 3x tier table
+/// the testnet clearance fee (5000 bps of what the close leaves, O17), the default 3x tier table
 /// (`MM = N / 6`).
 fn market(id: u64) -> Market {
     Market {
@@ -153,7 +153,7 @@ fn market(id: u64) -> Market {
         status: 0,
         funding_interval: 0,
         interest_rate: 0,
-        liquidation_fee_rate_bps: 125,
+        liquidation_fee_rate_bps: 5_000,
         price_band_bps: 10_000,
         mark_price: P,
         tiers: MarginTiers::default(),
@@ -282,7 +282,7 @@ fn seal(h: &mut InMemoryHost, k: u64) {
 fn restore(snap: &InMemoryHost) -> InMemoryHost {
     let mut h = InMemoryHost::new(snap.now);
     h.committed = snap.committed.clone();
-    h.balances = snap.balances.clone();
+    h.code = snap.code.clone();
     h
 }
 
@@ -412,17 +412,8 @@ impl PerpHost for Counting<'_> {
         self.inner.chain_id()
     }
 
-    fn external_balance(&mut self, token: Address, owner: Address) -> Result<U256, PerpError> {
-        self.inner.external_balance(token, owner)
-    }
-
-    fn set_external_balance(
-        &mut self,
-        token: Address,
-        owner: Address,
-        value: U256,
-    ) -> Result<(), PerpError> {
-        self.inner.set_external_balance(token, owner, value)
+    fn code_kind(&mut self, addr: Address) -> Result<perp_engine::CodeKind, PerpError> {
+        self.inner.code_kind(addr)
     }
 
     fn checkpoint(&mut self) -> Self::Checkpoint {

@@ -5,7 +5,11 @@ pub use perp_core::keys;
 use crate::host::PerpHost;
 use context_interface::journaled_state::PerpDelta;
 use context_interface::JournalTr;
-use primitives::{Address, B256, U256};
+use primitives::{Address, B256};
+// The storage test modules (`use super::*`) read `U256` through here; the module itself no longer
+// does since the ERC-20 balance helpers left with the custody vault round.
+#[cfg(test)]
+use primitives::U256;
 use serde::Deserialize;
 
 use crate::PERP_DEX_ADDRESS;
@@ -14,8 +18,9 @@ use crate::{
     types::{
         AccountUpdateReason, ApiKey, FundingState, GlobalTradingState, IndexModeState,
         IndexPriceHistory, IndexPriceState, Market,
-        MarketHot, Order, OrderEntry, PerpPosition, PremiumIndexAccumulator, PriceBasisEwma, PriceBasisWindow,
-        Side, TradingStatus, UserAccount, UserFeeRates, MAX_USER_MARKETS,
+        MarketHot, Order, OrderEntry, PendingIfWithdrawal, PendingVaultChange, PerpPosition,
+        PremiumIndexAccumulator, PriceBasisEwma, PriceBasisWindow, Side, TradingStatus,
+        UserAccount, UserFeeRates, MAX_USER_MARKETS,
     },
     PerpError,
 };
@@ -25,17 +30,19 @@ use keys::{
     bid_level_key, bid_prices_key, commitment_slot, cross_legs_key, funding_state_key,
     global_status_key, guardian_key, index_mode_state_key, index_price_history_key,
     index_price_state_key, insurance_fund_key, market_fee_total_key, max_maker_rebate_key,
-    market_hot_key, market_key, market_manager_key, oracle_key, order_key, position_key,
+    market_hot_key, market_key, market_manager_key, oracle_key, order_key, pending_admin_key,
+    pending_if_withdrawal_key, pending_vault_key, position_key,
     position_registry_key, premium_accumulator_key, price_basis_ewma_key, price_basis_window_key,
     algo_down_level_key, algo_down_prices_key, algo_up_level_key, algo_up_prices_key,
     trade_count_key, user_algo_orders_key, user_buy_orders_key, user_markets_key,
-    user_sell_orders_key,
+    user_sell_orders_key, vault_key,
 };
 
 // Canonical codec + block commitment live in `perp_core`; re-exported so in-crate callers
 // (and the bench harness) keep their `storage::encode`-style paths.
 pub use perp_core::codec::{
-    decode, encode, encode_compact_u128, pack_level, unpack_level, unpack_order_ids, LevelBlob,
+    decode, encode, encode_compact_i128, encode_compact_u128, pack_level, unpack_level,
+    unpack_order_ids, LevelBlob,
 };
 pub use perp_core::commitment::{compute_block_commitment, BLOCK_COMMITMENT_VERSION};
 
@@ -236,7 +243,7 @@ pub(crate) fn store_blob_sticky_owned<H: PerpHost>(
 /// Block-end hook (catalog #16d): folds the block's net perp delta into the on-trie 0x1003 anchor
 /// ONCE, replacing the per-call [`flush_commitment`]. The block executor calls this after
 /// [`JournalTr::take_perp_delta`], while the journal is still alive. No-op on an empty delta.
-/// `warm_account` + `touch_account` mirror `flush_commitment` / `save_erc20_balance`.
+/// `warm_account` + `touch_account` mirror `flush_commitment`.
 ///
 /// This writes a journaled `sstore` into the journal overlay ONLY — it does NOT itself reach the
 /// `State`/bundle. Because the block executor's `finish`/`into_db` merely extract
@@ -433,7 +440,7 @@ pub fn load_account_ref<H: PerpHost>(
 /// sites cannot simply leave the work to this mark: a drained header lands at the end of the call,
 /// where it owns nothing and every position row it should have carried is an orphan.
 ///
-/// "Everyone else" is what genuinely publishes NO position row: deposit/withdraw/transfer,
+/// "Everyone else" is what genuinely publishes NO position row: vault deposit/withdraw, transfer,
 /// the fee recipient (an incidental party to a fill rather than a counterparty — one
 /// row per fill for a pure fee sink is noise, and its wallet move is not named by any `Trade` or
 /// `PositionChanged`), and the settled end state of a multi-leg liquidation. Those are legitimate
@@ -1163,26 +1170,6 @@ pub fn add_market_fee_total<H: PerpHost>(
     let total = load_market_fee_total(context, market_id)? + u128::from(amount);
     let buf = encode_compact_u128(total)?;
     store_blob(context, market_fee_total_key(market_id), &buf)
-}
-
-// ── ERC-20 balance helpers ─────────────────────────────────────────────────────
-
-pub fn load_erc20_balance<H: PerpHost>(
-    context: &mut H,
-    token: Address,
-    account: Address,
-) -> Result<U256, PerpError> {
-    context.external_balance(token, account)
-}
-
-pub fn save_erc20_balance<H: PerpHost>(
-    context: &mut H,
-    token: Address,
-    account: Address,
-    balance: U256,
-) -> Result<(), PerpError> {
-    context.set_external_balance(token, account, balance)?;
-    crate::fault::after_write()
 }
 
 // ── PerpPosition ──────────────────────────────────────────────────────────────
@@ -3328,6 +3315,80 @@ pub fn save_guardian<H: PerpHost>(
     store_blob(context, guardian_key(), &buf)
 }
 
+// ── Custody vault ─────────────────────────────────────────────────────────────
+
+/// The CURRENT custody vault — the one caller `vaultDeposit` / `vaultWithdraw` accept;
+/// `Address::ZERO` while none is set. Byte tier, encoded like the guardian (bin8(20)).
+pub fn load_vault<H: PerpHost>(context: &mut H) -> Result<Address, PerpError> {
+    let buf = load_blob(context, vault_key())?;
+    if buf.is_empty() {
+        return Ok(Address::ZERO);
+    }
+    decode(&buf)
+}
+
+/// Writes the current custody vault. An ORDINARY (non-sticky) write on purpose: a vault
+/// transaction that reverts after the engine call must undo it. Validation (non-zero, a contract,
+/// set once by `initVault`) is the caller's.
+pub fn save_vault<H: PerpHost>(context: &mut H, vault: Address) -> Result<(), PerpError> {
+    let buf = encode(&vault)?;
+    store_blob(context, vault_key(), &buf)
+}
+
+/// The pending vault change (`proposeVaultChange`'s 72-hour timelock); `None` while none is
+/// pending. Byte tier, positional `PendingVaultChange`. A change that expired untouched still reads
+/// back — expiry is the caller's comparison against `expires_at`, never a delete.
+pub fn load_pending_vault_change<H: PerpHost>(
+    context: &mut H,
+) -> Result<Option<PendingVaultChange>, PerpError> {
+    let buf = load_blob(context, pending_vault_key())?;
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    decode(&buf).map(Some)
+}
+
+/// Writes the pending vault change; `None` writes the empty value (a delete), the `gsts` way, so
+/// "no change pending" has the one encoding of an absent key. An ORDINARY (non-sticky) write:
+/// a reverting transaction must undo it. Validation is the callers'.
+pub fn save_pending_vault_change<H: PerpHost>(
+    context: &mut H,
+    pending: Option<&PendingVaultChange>,
+) -> Result<(), PerpError> {
+    match pending {
+        None => store_blob(context, pending_vault_key(), &[]),
+        Some(p) => {
+            let buf = encode(p)?;
+            store_blob(context, pending_vault_key(), &buf)
+        }
+    }
+}
+
+// ── Two-step admin transfer ───────────────────────────────────────────────────
+
+/// The nominated admin (`transferAdmin`); `Address::ZERO` while none is nominated. Byte tier,
+/// encoded like the admin itself (bin8(20)).
+pub fn load_pending_admin<H: PerpHost>(context: &mut H) -> Result<Address, PerpError> {
+    let buf = load_blob(context, pending_admin_key())?;
+    if buf.is_empty() {
+        return Ok(Address::ZERO);
+    }
+    decode(&buf)
+}
+
+/// Writes the nominated admin; `Address::ZERO` (no nomination) writes the empty value (a delete),
+/// so an absent key is the one encoding of "none". An ORDINARY (non-sticky) write.
+pub fn save_pending_admin<H: PerpHost>(
+    context: &mut H,
+    pending: Address,
+) -> Result<(), PerpError> {
+    if pending == Address::ZERO {
+        return store_blob(context, pending_admin_key(), &[]);
+    }
+    let buf = encode(&pending)?;
+    store_blob(context, pending_admin_key(), &buf)
+}
+
 // ── Global trading state (emergency stop) ─────────────────────────────────────
 
 /// The global trading state — the global status and the withdrawal pause. Byte tier, like the
@@ -3536,15 +3597,19 @@ pub fn save_funding_state<H: PerpHost>(
 
 // ── Insurance Fund ────────────────────────────────────────────────────────────
 
-/// The insurance fund balance (`getInsuranceFund`): a `u128`, read from either compact form (see
-/// [`save_insurance_fund`]).
+/// The insurance fund balance (`getInsuranceFund`): a SIGNED `i128`, read from either compact form
+/// (see [`save_insurance_fund`]); an absent key is 0.
 ///
-/// `u128` so that every credit to it is exact: the admin deposit, the liquidation clearance fee
-/// (on the sweep path) and the absorption arithmetic. As a `u64` a deposit could refuse after its
-/// wallet write, and the clearance fee was silently clamped to `u64::MAX − IF`, waiving it once
-/// the fund neared `u64::MAX` (a state two admin deposits of `i64::MAX` reached). Each credit is at
-/// most `u64::MAX`, so `2^128` needs `2^64` of them.
-pub fn load_insurance_fund<H: PerpHost>(context: &mut H) -> Result<u128, PerpError> {
+/// Signed (owner decision O15, `docs/perpdex-vault-custody-spec.md` §11): a deficit the fund cannot
+/// cover takes it below zero instead of being socialised, so a negative balance IS the on-chain
+/// record of the uncovered shortfall, and every later inflow (a clearance fee, an admin deposit)
+/// fills it first. Nothing gates on its sign except the insurance-fund withdrawal (A-4).
+///
+/// Every writer moves it with `i128` SATURATING arithmetic and a `debug_assert!` on the bound (Q23):
+/// each credit or debit is at most `u64::MAX` (an absorption) or `2^127` (a negative wallet's
+/// clearance), so the bound needs some `2^64` operations — unreachable — and the writers stay
+/// TOTAL (only the storage layer errs).
+pub fn load_insurance_fund<H: PerpHost>(context: &mut H) -> Result<i128, PerpError> {
     let buf = load_blob(context, insurance_fund_key())?;
     if buf.is_empty() {
         return Ok(0);
@@ -3552,30 +3617,69 @@ pub fn load_insurance_fund<H: PerpHost>(context: &mut H) -> Result<u128, PerpErr
     decode(&buf)
 }
 
-/// Stores the insurance fund balance with [`encode_compact_u128`]: byte-identical to the former
-/// `u64` blob while the balance fits a `u64`.
+/// Stores the insurance fund balance with [`encode_compact_i128`]: a plain msgpack int while it
+/// fits an `i64` — byte-identical, on `[0, i64::MAX]`, to the former unsigned compact form (and to
+/// the `u64` blob before it) — and a 16-byte `bin` beyond.
 pub fn save_insurance_fund<H: PerpHost>(
     context: &mut H,
-    balance: u128,
+    balance: i128,
 ) -> Result<(), PerpError> {
-    let buf = encode_compact_u128(balance)?;
+    let buf = encode_compact_i128(balance)?;
     store_blob(context, insurance_fund_key(), &buf)
 }
 
-/// Absorb up to `deficit` from the insurance fund.
-/// Returns `(absorbed, remaining_deficit)`.
-/// If the fund covers everything, `remaining_deficit` is 0.
-/// If the fund is insufficient, it is drained to zero and `remaining_deficit` > 0.
+/// Absorb ALL of `deficit` into the insurance fund (O15: never capped — what the fund cannot cover
+/// takes it below zero). Returns `(absorbed, uncovered)`: `absorbed` is always `deficit`, and
+/// `uncovered = deficit − min(deficit, max(0, b))` — the part the balance `b` BEFORE the
+/// absorption did not cover (Q22's `InsuranceFundDepleted.badDebt`), positive exactly when the fund
+/// crosses from `≥ 0` to `< 0` or was already below zero.
+///
+/// Writes `b − deficit`, saturating (Q23): `deficit ≤ u64::MAX`, so saturation needs a fund already
+/// within `u64::MAX` of `i128::MIN` — about `2^63` maximal absorptions, unreachable.
 pub fn absorb_from_insurance_fund<H: PerpHost>(
     context: &mut H,
     deficit: u64,
 ) -> Result<(u64, u64), PerpError> {
     let balance = load_insurance_fund(context)?;
-    // `min(deficit, balance)`, exact and total: a balance past `u64::MAX` covers any `u64` deficit.
-    let absorbed = u64::try_from(balance).map_or(deficit, |b| deficit.min(b));
-    let remaining = deficit - absorbed;
-    save_insurance_fund(context, balance - u128::from(absorbed))?;
-    Ok((absorbed, remaining))
+    // `min(deficit, max(0, b))`, exact and total: a balance past `u64::MAX` covers any `u64`.
+    let covered = u64::try_from(balance.max(0)).map_or(deficit, |b| deficit.min(b));
+    let uncovered = deficit - covered;
+    let new_balance = balance.saturating_sub(i128::from(deficit));
+    debug_assert!(
+        balance.checked_sub(i128::from(deficit)) == Some(new_balance),
+        "insurance fund saturated at i128::MIN absorbing {deficit} from {balance}"
+    );
+    save_insurance_fund(context, new_balance)?;
+    Ok((deficit, uncovered))
+}
+
+/// The pending insurance-fund withdrawal (`proposeInsuranceFundWithdrawal`'s 72-hour timelock);
+/// `None` while none is pending. Byte tier, positional `PendingIfWithdrawal`. One that expired
+/// untouched still reads back — expiry is the caller's comparison against `expires_at`.
+pub fn load_pending_if_withdrawal<H: PerpHost>(
+    context: &mut H,
+) -> Result<Option<PendingIfWithdrawal>, PerpError> {
+    let buf = load_blob(context, pending_if_withdrawal_key())?;
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    decode(&buf).map(Some)
+}
+
+/// Writes the pending insurance-fund withdrawal; `None` writes the empty value (a delete), the
+/// `gsts` way. An ORDINARY (non-sticky) write: a reverting transaction must undo it. Validation is
+/// the callers'.
+pub fn save_pending_if_withdrawal<H: PerpHost>(
+    context: &mut H,
+    pending: Option<&PendingIfWithdrawal>,
+) -> Result<(), PerpError> {
+    match pending {
+        None => store_blob(context, pending_if_withdrawal_key(), &[]),
+        Some(p) => {
+            let buf = encode(p)?;
+            store_blob(context, pending_if_withdrawal_key(), &buf)
+        }
+    }
 }
 
 // ── Signed-order replay guard (seen-signature set) ─────────────────────────────

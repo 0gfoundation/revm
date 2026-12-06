@@ -398,67 +398,67 @@ pub(crate) fn apply_isolated_liquidation<H: PerpHost>(
         run_adl(context, user, market, mark_price, adl_budget, None)?;
     }
 
-    // ── THE CLEARANCE FEE: a rate on the NOTIONAL this call closed (Q3), capped at the CLOSE
-    // CREDIT it returned to the wallet (J5) ───────────────────────────────────────────────────────
+    // ── THE CLEARANCE FEE: a SHARE of what the close left (O17, Q35) ───────────────────────────
     //
-    // Binance's Liquidation Clearance Fee is `Position Nominal Value × Liquidation Fee Rate`
-    // (cross report F21), and owner decision Q3 makes it that for BOTH margin types:
-    // `notional(mark, closed) × liquidation_fee_rate_bps / 10_000`. It used to be the same rate on
-    // the silo margin the close CONSUMED, which only an isolated position has — a cross position's
-    // `margin` is always 0 — so one rule for both modes needs the notional basis. See
-    // [`charge_clearance_fee`] for the arithmetic and the rate's semantics (R7).
+    // Owner decision O17 (`docs/perpdex-vault-custody-spec.md` §13): the fee is
+    // `liquidation_fee_rate_bps / 10_000` of the VALUE LEFT AFTER THE CLOSE — 5000 = 50% on the
+    // testnet — and for an isolated position that value is the CLOSE CREDIT the close returned to
+    // the wallet (the silo margin it released plus the realized PnL). It replaces owner decision
+    // Q3's `notional(mark, closed) × rate` capped at that credit (Binance's Liquidation Clearance
+    // Fee). Computed here, and the FINAL fee is handed to [`charge_clearance_fee`] (§13.3: a cross
+    // fee is capped after the rate is applied, so the rate cannot be the charger's).
+    //
+    // ── THE BASE: J5's `min(close credit, max(0, W_post))` ──────────────────────────────────────
+    //
+    // The fee is debited from `perp_wallet_balance`, and since cross margin (P2) that is the CROSS
+    // wallet: an isolated liquidation's fee must never draw on the collateral of the account's
+    // cross positions. Binance deducts it "from the assets made available for the position", i.e.
+    // from what the close releases. So the base is the close CREDIT — the wallet's rise across the
+    // two close legs (`apply_position_fill` releases the silo plus the realized PnL into it; a fill
+    // worse than the bankruptcy price returns nothing, its shortfall being bad debt) — and never
+    // more than the wallet then holds: a close credit that only netted a pre-existing negative
+    // wallet (a receivable) toward zero is not cash to charge, and a fee must never create or
+    // deepen a deficit. `fee ≤ close credit`, so the cross side ends no lower than before the
+    // close.
     //
     // ── ON WHAT THIS CALL ACTUALLY CLOSED ──────────────────────────────────────────────────────
     //
-    // `closed` is the quantity THIS call took off the position (book leg + ADL), never the entry
-    // size. A liquidation does NOT always finish in one call: the book leg can stop on the band or
-    // the distinct-maker cap, and the ADL leg on the shared fill budget or on too little eligible
-    // opposite interest. The position then stays open and is re-swept — and a fee on the size at
-    // ENTRY would charge the user again every round, a geometric series paid for OUR gas caps. On
-    // the closed quantity the rounds sum to one fee (up to one unit of flooring per round), with no
-    // state to remember that this victim was already charged, and a call that closed NOTHING —
-    // empty book, no ADL budget — charges nothing.
-    //
-    // ── J5: AT MOST WHAT THE CLOSE RETURNED TO THE WALLET ──────────────────────────────────────
-    //
-    // The fee is debited from `perp_wallet_balance`, and since cross margin (P2) that is the CROSS
-    // wallet: uncapped, an isolated liquidation's fee would quietly draw on the collateral of the
-    // account's cross positions. Binance deducts it "from the assets made available for the
-    // position", i.e. from what the close releases. So the cap is the close CREDIT — the wallet's
-    // rise across the two close legs (`apply_position_fill` releases the silo plus the realized
-    // PnL into it; a fill worse than the bankruptcy price returns nothing, its shortfall being bad
-    // debt) — and never more than the wallet then holds: a close credit that only netted a
-    // pre-existing negative wallet (a receivable) toward zero is not cash to charge, and a fee must
-    // never create or deepen a deficit.
+    // A liquidation does NOT always finish in one call: the book leg can stop on the band or the
+    // distinct-maker cap, and the ADL leg on the shared fill budget or on too little eligible
+    // opposite interest. The position then stays open and is re-swept. Each pass charges its own
+    // close credit, so the rounds sum to the fee one pass would have charged on the sum of their
+    // credits, up to one unit of flooring per round — no state remembers that this victim was
+    // already charged. (That holds for ISOLATED only: a CROSSED close split over passes pays no
+    // more, and usually less, than one pass — see `cross_liquidation`'s fee.) A call that closed
+    // NOTHING — empty book, no ADL budget, or the funding CAP's spill alone raising the wallet —
+    // charges nothing (`closed_quantity == 0`).
     //
     // ⚠️ So a BANKRUPT isolated liquidation pays (almost) nothing — Binance's "no clearance fee for
-    // a bankrupt position" holds up to ROUNDING DUST, not exactly. Closed through the book worse
-    // than its bankruptcy price, it returns nothing and pays 0 — as does a long's residual ADL'd at
-    // a `maxPrice` below its `P_b` (`adl::isolated_adl_price`; the gap is bad debt). Otherwise its
-    // book-unfillable residual is ADL'd AT its bankruptcy price `P_b`, which `calc_bankruptcy_price`
-    // rounds in the position's favour, so that close returns the equity surplus `S` left at `P_b`:
-    // up to one price unit's worth of the residual `q` — `0 ≤ S ≤ calc_value(1, q)` (one more on a
-    // short), and `≤ calc_value(1, q) − 1` wherever `pd + bd ≤ 6`, as on every devnet market — plus
-    // at most a quote unit per ADL fill of flooring where `pd + bd > 6` or the close is partial.
-    // That dust IS the close credit, so the fee is `min(due, dust)`: it goes to the insurance fund,
-    // not to the victim, whose wallet nets `dust − fee` (0 whenever the due covers it). The devnet
-    // gate's case — long 0.01 BTC @ $100,000 on a 332_333_333 silo, mark $40,000:
-    // `P_b = 6_676_667`, `S = 33`, fee 33 of the 2_000_000 due — is pinned by
+    // a bankrupt position" holds up to a share of ROUNDING DUST, not exactly. Closed through the
+    // book worse than its bankruptcy price, it returns nothing and pays 0 — as does a long's
+    // residual ADL'd at a `maxPrice` below its `P_b` (`adl::isolated_adl_price`; the gap is bad
+    // debt). Otherwise its book-unfillable residual is ADL'd AT its bankruptcy price `P_b`, which
+    // `calc_bankruptcy_price` rounds in the position's favour, so that close returns the equity
+    // surplus `S` left at `P_b`: up to one price unit's worth of the residual `q` —
+    // `0 ≤ S ≤ calc_value(1, q)` (one more on a short), and `≤ calc_value(1, q) − 1` wherever
+    // `pd + bd ≤ 6`, as on every devnet market — plus at most a quote unit per ADL fill of flooring
+    // where `pd + bd > 6` or the close is partial. That dust IS the close credit, so the fee is
+    // `⌊S × bps / 10_000⌋` and the victim keeps the rest. The devnet gate's case — long 0.01 BTC @
+    // $100,000 on a 332_333_333 silo, mark $40,000: `P_b = 6_676_667`, `S = 33`, fee 16 at 5000
+    // bps — is pinned by
     // `a_bankrupt_isolated_adl_pays_its_bankruptcy_price_rounding_dust_as_the_clearance_fee`. A
-    // book fill BETTER than `P_b` is no dust: it realizes a real surplus, charged up to the due.
+    // book fill BETTER than `P_b` is no dust: it realizes a real surplus, charged its share.
     let post_amount = storage::load_position_ref(context, user, market_id)?.amount;
     let closed_quantity = liquidation_quantity.saturating_sub(post_amount.unsigned_abs());
     let post_close_wallet = storage::load_account_ref(context, user)?.perp_wallet_balance;
     // `i128` wallets (exact): no cast.
     let close_credit = (post_close_wallet - pre_close_wallet).max(0);
-    let fee_cap = close_credit.min(post_close_wallet.max(0));
+    let base = close_credit.min(post_close_wallet.max(0));
     let clearance_fee = charge_clearance_fee(
         context,
         user,
-        market,
-        mark_price,
         closed_quantity,
-        fee_cap,
+        share_bps(base, market.liquidation_fee_rate_bps),
     )?;
 
     context.log(Log {
@@ -478,94 +478,55 @@ pub(crate) fn apply_isolated_liquidation<H: PerpHost>(
     Ok((liq_amount, clearance_fee))
 }
 
-/// The liquidation CLEARANCE FEE due on `closed_quantity` closed in `market` at `mark_price` —
-/// `notional × liquidation_fee_rate_bps / 10_000`, floored — before any cap.
-///
-/// # The rate (R7)
-///
-/// `Market::liquidation_fee_rate_bps` is a rate on the closed NOTIONAL, for both margin types —
-/// Binance's `exchangeInfo.liquidationFee` (`0.0125` = 125 bps on BTCUSDT / ETHUSDT / BNBUSDT,
-/// `0.015` on SOLUSDT; cross report F22). It used to be a rate on the isolated silo margin the
-/// close consumed. The engine has no default of its own (every market states its rate at
-/// `addMarket` / `updateMarket`), and the devnet markets were never calibrated on the old basis:
-/// they all run at 0 (`perpdex-perf` `LIQUIDATION_FEE_RATE_BPS = 0n`, the US-equity
-/// `markets.json`), which means "no fee" under both readings. So nothing is re-scaled here; a market
-/// that wants Binance's fee states Binance's number, 125.
-///
-/// # Total
-///
-/// The notional is `calc_value`, saturated to `u64::MAX` where it would not fit (the cap binds long
-/// before); the product is `u128`, saturating. No `Err` — this runs on the sweep path.
-///
-/// The saturation is dead on every liquidation (T2 CF): the closed quantity is at most the
-/// position's, and the liquidation's verdict has just valued the whole position at this same mark
-/// in `i64` (Q7 holds every position's value at its market's `maxPrice` within `i64`; one it cannot
-/// value is `Faulted` and never reaches a close). It stays for totality on a state that breaks Q7.
-pub(crate) fn clearance_fee_due(market: &Market, mark_price: u64, closed_quantity: u64) -> u128 {
-    let notional =
-        calc_value(mark_price, closed_quantity, market.base_decimals, market.price_decimals)
-            .unwrap_or(u64::MAX);
-    (notional as u128).saturating_mul(market.liquidation_fee_rate_bps as u128) / 10_000
+/// `⌊max(0, value) × bps / 10_000⌋` — the clearance fee's rate applied to a value (O17: the share
+/// of what a close left), floored once. EXACT and TOTAL: the product is formed in `U256`
+/// (`value < 2^127`, `bps < 2^32`), and the result is at most `value` for `bps ≤ 10_000`
+/// (`MAX_LIQUIDATION_FEE_RATE_BPS`), so it fits an `i128`; a corrupt `bps` past that saturates.
+pub(crate) fn share_bps(value: i128, bps: u32) -> i128 {
+    use alloy_primitives::U256;
+    if value <= 0 || bps == 0 {
+        return 0;
+    }
+    let q = U256::from(value.unsigned_abs()) * U256::from(bps) / U256::from(10_000u32);
+    i128::try_from(u128::try_from(q).unwrap_or(u128::MAX)).unwrap_or(i128::MAX)
 }
 
-/// Charge the liquidation clearance fee on `closed_quantity` ([`clearance_fee_due`]) to `user`'s
-/// perp wallet, at most `cap`, and credit it to the insurance fund. Returns the fee charged.
+/// Charge the liquidation clearance fee `fee` — FINAL, computed by the caller (§13.3) — to
+/// `user`'s perp wallet and credit it to the insurance fund. Returns the fee charged.
 ///
-/// The CAP is the caller's, because it is the one thing the two margin types differ in (owner
-/// decision Q3): an ISOLATED liquidation passes the close credit its close returned to the wallet
-/// (J5 — see `liquidate_position`), a CROSS one `max(0, E_after)`. Either way a bankrupt
-/// liquidation passes at most the ROUNDING DUST its close at the bankruptcy price leaves — that
-/// price is rounded in the account's favour, so the close keeps a surplus of up to one price unit's
-/// worth of the closed size (`≤ calc_value(1, |amount|) − 1` wherever `pd + bd ≤ 6`; the exact
-/// bound is `perp_core::math::calc_bankruptcy_price`'s) — and pays `min(due, dust)` into the fund:
-/// Binance's "no clearance fee for a bankrupt position" up to that dust (devnet: 33 and 99 on
-/// 0.01 BTC, against 2_000_000 and 3_163_005 due).
+/// The caller computes the fee because the two margin types differ in it (O17): an ISOLATED
+/// liquidation passes `⌊min(close credit, max(0, W_post)) × bps / 10_000⌋` (Q35, see
+/// `liquidate_position`), a CROSS one each phase's `min(due, ⌊headroom × bps / 10_000⌋)` (Q33 /
+/// Q34, see `cross_liquidation`) — a cap applied AFTER the rate, so the rate cannot be applied
+/// here (it would be applied twice on the cross side). A call that closed nothing
+/// (`closed_quantity == 0`) or a fee `≤ 0` charges nothing, writes nothing and emits nothing.
 ///
-/// TOTAL (J4) beyond the storage layer: the fee is further bounded to `i64::MAX` (the per-operation
-/// amount `debit_perp` takes, and the `int64 delta` of `InsuranceFundChanged`), so `debit_perp`
-/// cannot fail. The wallet is `i128` and the fund `u128`, so neither the debit nor the fund credit
-/// needs a room check, and both are exact. Each used to be a silent clamp: to `W − i64::MIN` (a
-/// waiver of the fee on a deeply negative cross wallet) and to `u64::MAX − IF` (a waiver of every
-/// clearance fee once the fund neared `u64::MAX`, which two admin deposits reached). A fee of `0`
-/// writes nothing and emits nothing.
+/// TOTAL (J4) beyond the storage layer: the fee is clamped to `i64::MAX` (the per-operation amount
+/// `debit_perp` takes, and the `int64 delta` of `InsuranceFundChanged`; C-7), so `debit_perp`
+/// cannot fail. It never binds on a reachable state: either caller's fee is at most `bps / 10_000`
+/// of a value the liquidation has just computed from positions Q7 holds within `i64`. The wallet
+/// is `i128` (exact) and the fund an `i128` credited with saturation (Q23, unreachable) — a
+/// negative fund is filled first (O15).
 pub(crate) fn charge_clearance_fee<H: PerpHost>(
     context: &mut H,
     user: Address,
-    market: &Market,
-    mark_price: u64,
     closed_quantity: u64,
-    cap: i128,
+    fee: i128,
 ) -> Result<u64, PerpError> {
-    if closed_quantity == 0 || cap <= 0 || market.liquidation_fee_rate_bps == 0 {
+    if closed_quantity == 0 || fee <= 0 {
         return Ok(0);
     }
+    // C-7: at most `i64::MAX` — the conversion IS that `min` (total, no `as`).
+    let delta = i64::try_from(fee).unwrap_or(i64::MAX);
+    // `delta > 0`, so this is the same value as a `u64`.
+    let fee = delta.unsigned_abs();
     let old_if = storage::load_insurance_fund(context)?;
     let mut account = storage::load_account(context, user)?;
-    // `min(due, cap, i64::MAX)`. The `i64::MAX` bound is the per-operation amount (`debit_perp`'s
-    // guard, the `int64 delta` below), and the conversion IS that `min`: total, no `as`. No wallet
-    // or fund bound: `W − fee` (`i128`) and `IF + fee` (`u128`) are exact.
-    //
-    // The `i64::MAX` bound can never bind (T2 CF): `liquidation_fee_rate_bps <= 10_000`
-    // (`MAX_LIQUIDATION_FEE_RATE_BPS`, enforced by `addMarket` / `updateMarket`) makes `due` at most
-    // the closed notional at `mark_price`, and that is at most the position's notional there, which
-    // the liquidation's verdict has just computed in `i64` (Q7; a position it cannot value is
-    // `Faulted` and never closed). The conversion stays total for a state that breaks either bound.
-    let due = clearance_fee_due(market, mark_price, closed_quantity);
-    debug_assert!(
-        due <= i64::MAX as u128,
-        "clearance fee due {due} past i64: liquidationFeeRateBps > 10_000 or a position past Q7"
-    );
-    let delta = i64::try_from(due.min(cap.unsigned_abs())).unwrap_or(i64::MAX);
-    // `delta ≥ 0`, so this is the same value as a `u64`.
-    let fee = delta.unsigned_abs();
-    if fee == 0 {
-        return Ok(0);
-    }
     account.debit_perp(fee)?;
     // `InsuranceClear`: the counterparty of this wallet move IS the insurance fund — the clearance
     // fee is debited here and credited to the fund just below.
     storage::save_account(context, user, account, AccountUpdateReason::InsuranceClear)?;
-    let new_if = old_if + u128::from(fee);
+    let new_if = crate::risk::insurance::fund_plus(old_if, fee);
     storage::save_insurance_fund(context, new_if)?;
     context.log(Log {
         address: PERP_DEX_ADDRESS,

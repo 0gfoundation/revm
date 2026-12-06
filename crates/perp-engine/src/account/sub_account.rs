@@ -27,9 +27,9 @@ use crate::{
     interface::IPerpDex::{
         self, addPositionMarginCall, asSubAccountCall, batchCancelOrdersCall,
         batchPlaceOrdersCall, cancelAlgoOrderCall, cancelOrderCall, createSubAccountCall,
-        depositCall, getMasterCall, getSubAccountsCall, internalTransferCall, placeAlgoOrderCall,
+        getMasterCall, getSubAccountsCall, internalTransferCall, placeAlgoOrderCall,
         placeOrderCall, registerApiKeyCall, removePositionMarginCall, revokeApiKeyCall,
-        setLeverageCall, setMarginTypeCall, transferFromPerpCall, transferToPerpCall, withdrawCall,
+        setLeverageCall, setMarginTypeCall, transferFromPerpCall, transferToPerpCall,
     },
     math::QUOTE_DECIMALS,
     storage,
@@ -43,7 +43,7 @@ use crate::{
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 /// `internalTransfer` wallet code: the SPOT balance (`UserAccount::usdc_balance`, the
-/// deposit/withdraw layer).
+/// layer `vaultDeposit` credits and `vaultWithdraw` debits).
 pub const WALLET_SPOT: u8 = 0;
 /// `internalTransfer` wallet code: the PERP wallet (`UserAccount::perp_wallet_balance`).
 pub const WALLET_PERP: u8 = 1;
@@ -93,14 +93,15 @@ pub const AS_SUB_ACCOUNT_OVERHEAD_GAS: u64 = 5_000;
 ///
 /// Everything else is refused, and each class is refused for a reason, not by omission:
 ///
-/// * `deposit` / `withdraw` — decision 4: a sub's money enters and leaves through its master
-///   (`internalTransfer`). Their ERC-20 legs pull from / pay to `caller`, and a derived address has
-///   no key to ever spend ERC-20, so a `withdraw` would strand USDC at a keyless address. ⚠️ The
-///   denial is not free on the other side: anyone CAN ERC-20-transfer USDC to a sub address (say,
-///   as an exchange withdrawal destination), and `deposit` — which debits `caller`'s ERC-20, so it
-///   would be a pure rescue path with no stranding risk — is the only thing that could sweep it in.
-///   With it denied, such USDC is unrecoverable; clients must never present a sub address as an
-///   ERC-20 destination. (Whitelisting `deposit` alone would close that; it is an owner call.)
+/// * the custody calls `vaultDeposit` / `vaultWithdraw` (and the vault admin selectors) — decision
+///   4: a sub's money leaves through its master (`internalTransfer`). The custody calls take the
+///   VAULT as their caller, never a user, so wrapping them could only ever be refused by the vault
+///   check; they fall to the generic refusal like every other non-whitelisted selector. ⚠️ USDC
+///   ERC-20-transferred to a sub address (say, as an exchange withdrawal destination) is still lost
+///   for good: a derived address has no key, so it can neither approve the vault nor call it, and
+///   the vault withdraws only for its `msg.sender`. Clients must never present a sub address as an
+///   ERC-20 destination. Money CAN reach a sub through the vault's `depositFor(sub, x)`: the engine
+///   accepts it (spec Q17) and the master moves it on with `internalTransfer`.
 /// * `createSubAccount` — no nesting.
 /// * `asSubAccount` — no recursion (it would also re-enter this wrapper's gas accounting).
 /// * every `*Signed` selector — they authenticate an explicit `account` argument by signature and
@@ -314,12 +315,6 @@ pub fn run_as_sub_account<H: PerpHost>(
         .get(..4)
         .and_then(|s| s.try_into().ok())
         .ok_or_else(|| perp_err("asSubAccount: inner call has no selector"))?;
-    if inner == depositCall::SELECTOR || inner == withdrawCall::SELECTOR {
-        return Err(perp_err(
-            "asSubAccount: a sub-account cannot deposit or withdraw \
-             (move funds through its master)",
-        ));
-    }
     if !sub_account_selector_allowed(inner) {
         return Err(perp_err(
             "asSubAccount: inner selector is not allowed for a sub-account",
@@ -366,13 +361,15 @@ pub fn run_internal_transfer<H: PerpHost>(
     if to == PERP_DEX_ADDRESS {
         return Err(perp_err("internalTransfer: recipient cannot be the PerpDEX itself"));
     }
-    // The USDC token contract can never call the PerpDEX, so a credit to it is stranded for good —
-    // and pasting the token address where a recipient belongs is the easiest client mistake there
-    // is. A keyless address IN GENERAL cannot be detected (a derived sub index ≥
-    // `MAX_SUB_ACCOUNTS` is one), so nothing broader is attempted.
-    if to == crate::USDC_ADDRESS {
+    // Q18: the CURRENT custody vault never calls `internalTransfer` and withdraws only for its
+    // `msg.sender`, never for itself, so a credit to it is stranded for good — and pasting the vault
+    // address where a recipient belongs is the easiest client mistake there is. A keyless address
+    // IN GENERAL cannot be detected (a derived sub index ≥ `MAX_SUB_ACCOUNTS` is one; a pending or
+    // retired vault another), so nothing broader is attempted. `to` is not zero here, so an unset
+    // vault (zero) never matches.
+    if to == storage::load_vault(context)? {
         return Err(perp_err(
-            "internalTransfer: recipient is the USDC token contract, which can never use its balance",
+            "internalTransfer: recipient is the vault contract, which can never use its balance",
         ));
     }
     if from == to && from_wallet == to_wallet {
@@ -477,7 +474,7 @@ fn debit_wallet(acct: &mut UserAccount, wallet: u8, amount: u64) -> Result<(), P
 }
 
 /// Credits `amount` to one of `acct`'s wallets, refusing a result above the same `i64::MAX` cap
-/// `deposit` enforces on the spot balance (and `credit_perp` on the perp wallet).
+/// `vaultDeposit` enforces on the spot balance (and `credit_perp` on the perp wallet).
 fn credit_wallet(acct: &mut UserAccount, wallet: u8, amount: u64) -> Result<(), PerpError> {
     if wallet == WALLET_SPOT {
         let spot: U256 = acct.usdc_balance.clone().into();

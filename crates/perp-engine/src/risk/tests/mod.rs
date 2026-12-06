@@ -18,7 +18,6 @@ use crate::{
         AccountUpdateReason, FundingState, IndexPriceHistory, MarginTiers, PerpPosition,
         PremiumIndexAccumulator, PriceBasisWindow, UserAccount, UserFeeRates,
     },
-    USDC_ADDRESS,
 };
 
 const ALICE: Address = address!("1111111111111111111111111111111111111111");
@@ -53,7 +52,7 @@ fn make_ctx() -> TestCtx {
     // switches it (`margin_type::test_gate::isolated_by_default`), under the real gate.
     crate::margin::margin_type::test_gate::isolated_by_default();
     let mut ctx: TestCtx = Context::new(db, SpecId::CANCUN);
-    for addr in [USDC_ADDRESS, PERP_DEX_ADDRESS, ALICE, KEEPER, MAKER, ADMIN] {
+    for addr in [PERP_DEX_ADDRESS, ALICE, KEEPER, MAKER, ADMIN] {
         JournalTr::load_account(ctx.journal_mut(), addr).unwrap();
     }
     ctx
@@ -528,7 +527,7 @@ fn seed_absorbing_short(ctx: &mut TestCtx, contracts: i64) {
 
 // Σ(perp_wallet + margin + vQuote) over `users`, plus the global insurance fund.
 fn conservation_sum(ctx: &mut TestCtx, users: &[Address]) -> i128 {
-    let mut s = storage::load_insurance_fund(ctx).unwrap() as i128;
+    let mut s = storage::load_insurance_fund(ctx).unwrap();
     for &u in users {
         let a = storage::load_account(ctx, u).unwrap();
         let p = storage::load_position(ctx, u, MARKET_ID).unwrap();
@@ -2120,7 +2119,7 @@ fn a_funding_bankrupt_isolated_position_is_liquidated_at_the_silo_floor() {
     const M: i128 = -9_999_999_999_800_000_000;
     const EXCESS: u64 = 776_627_962_945_224_193;
     for (route, fund, maker_bid) in [
-        ("drain", 0u128, false),
+        ("drain", 0i128, false),
         ("liquidate", 0, false),
         ("liquidate", 1_000_000_000_000_000_000, false),
         ("drain", 0, true),
@@ -2163,12 +2162,15 @@ fn a_funding_bankrupt_isolated_position_is_liquidated_at_the_silo_floor() {
         let logs = JournalTr::take_logs(ctx.journal_mut());
         let rows = funding_liquidation_rows(&logs);
         assert!(!rows.contains(&"SweepItemSkipped"), "{at}: skipped");
-        let fund_row = if fund == 0 { "InsuranceFundDepleted" } else { "InsuranceFundChanged" };
-        assert_eq!(
-            rows[..4],
-            ["FundingSettled", fund_row, "AccountBalanceChanged", "PositionChanged"],
-            "{at}: the payment, the fund, then the group"
-        );
+        // The fund absorbs the excess IN FULL (O15): `InsuranceFundChanged` always, then — an
+        // empty fund going below zero — `InsuranceFundDepleted` for what it did not cover (Q22).
+        let (third, fourth) = if fund == 0 {
+            ("InsuranceFundDepleted", "AccountBalanceChanged")
+        } else {
+            ("AccountBalanceChanged", "PositionChanged")
+        };
+        let want = ["FundingSettled", "InsuranceFundChanged", third, fourth];
+        assert_eq!(rows[..4], want, "{at}: the payment, the fund, then the group");
         let settled = decode_events::<FundingSettled>(&logs);
         assert_eq!((settled[0].user, settled[0].amount), (ALICE, payment), "{at}");
         let changed = decode_events::<PositionChanged>(&logs);
@@ -2178,10 +2180,11 @@ fn a_funding_bankrupt_isolated_position_is_liquidated_at_the_silo_floor() {
         let after = position(&mut ctx, ALICE);
         assert!(!after.liq_quarantined, "{at}: quarantined");
 
+        // Every absorption is published in full by `InsuranceFundChanged` (O15); a `Depleted` row
+        // only reports the part already in it that the fund's positive balance did not cover.
         let absorbed: u128 = decode_events::<InsuranceFundChanged>(&logs)
             .iter()
             .map(|e| u128::from(e.delta.unsigned_abs()))
-            .chain(decode_events::<InsuranceFundDepleted>(&logs).iter().map(|e| u128::from(e.badDebt)))
             .sum();
         if maker_bid {
             // Closed into the bid at $100 (`uPnL = 0`): the floor's excess now, the close's
@@ -2197,6 +2200,8 @@ fn a_funding_bankrupt_isolated_position_is_liquidated_at_the_silo_floor() {
                 "{at}: open at the floor, re-anchored"
             );
             if fund == 0 {
+                let c = decode_events::<InsuranceFundChanged>(&logs);
+                assert_eq!((c[0].delta, c[0].newBalance), (-(EXCESS as i64), -(EXCESS as i128)));
                 let d = decode_events::<InsuranceFundDepleted>(&logs);
                 assert_eq!((d[0].marketId, d[0].badDebt), (MARKET_ID, EXCESS), "{at}");
             } else {
@@ -2222,9 +2227,15 @@ fn a_funding_bankrupt_isolated_position_is_liquidated_at_the_silo_floor() {
 /// wallet: `FundingSettled.amount = 1_000`, the header's cross wallet `W0 + 900`, the position row
 /// at `i64::MAX`, no insurance-fund row. The book and ADL are empty, so the capped position stays
 /// open (solvent at every representable price).
+///
+/// And the clearance fee's GUARD (vault spec Q35): at the testnet 5000 bps the spill raises her
+/// wallet by 900 — a "close credit" of 900 had the base been read after it — yet this pass closed
+/// NOTHING, so it charges nothing (`Liquidation.reward = 0`, the fund untouched).
 #[test]
 fn a_funding_credit_past_the_silo_cap_is_spilled_to_the_wallet() {
-    use crate::interface::IPerpDex::{AccountBalanceChanged, FundingSettled, PositionChanged};
+    use crate::interface::IPerpDex::{
+        AccountBalanceChanged, FundingSettled, Liquidation, PositionChanged,
+    };
     const MARK: u64 = 9_223_372_036_854;
     let mut ctx = make_ctx();
     setup_market(&mut ctx);
@@ -2232,6 +2243,7 @@ fn a_funding_credit_past_the_silo_cap_is_spilled_to_the_wallet() {
     market.price_decimals = 0;
     market.max_price = MARK;
     market.max_quantity = 1;
+    market.liquidation_fee_rate_bps = 5_000;
     storage::save_market(&mut ctx, &market).unwrap();
     storage::save_mark_price(&mut ctx, MARKET_ID, MARK).unwrap();
     let w0 = storage::load_account(&mut ctx, ALICE).unwrap().perp_wallet_balance;
@@ -2283,17 +2295,18 @@ fn a_funding_credit_past_the_silo_cap_is_spilled_to_the_wallet() {
     assert!(!after.liq_quarantined);
     assert_eq!(storage::load_account(&mut ctx, ALICE).unwrap().perp_wallet_balance, w0 + 900);
     assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), if0, "the fund is untouched");
+    let liq = decode_events::<Liquidation>(&logs);
+    assert_eq!((liq.len(), liq[0].amount, liq[0].reward), (1, -1, 0), "closed nothing: no fee");
 }
 
 /// **T2 (D5-d, amendment H4): the CAP, CLOSED — the clearance fee's J5 base is the wallet BEFORE
 /// the spill.** The cap vehicle above (ALICE short 1 at the mark `9_223_372_036_854`, `M =
-/// i64::MAX + 900`, equity `uPnL + M = 1_776_707`), now with MAKER's ask of 1 AT the mark and a
-/// 125 bps fee, so this pass closes her. The fee due (1.25 % of `|N|`) is far above the close
-/// credit, so J5 caps it at the credit the close returns to her wallet — in the EXACT model
-/// `M + uPnL_p = 1_776_707`, which counts the `900` the cap spilled. So the reward is `1_776_707`,
-/// the fund gains exactly that, and her wallet ends where it started: the spill and the close
-/// credit both go to the fee. Read after the spill, the base would leave her the `900` and charge
-/// `1_775_807`.
+/// i64::MAX + 900`, equity `uPnL + M = 1_776_707`), now with MAKER's ask of 1 AT the mark and the
+/// testnet 5000 bps fee, so this pass closes her. The fee is half the credit the close returns to
+/// her wallet (J5's base, O17) — in the EXACT model `M + uPnL_p = 1_776_707`, which counts the
+/// `900` the cap spilled. So the reward is `⌊1_776_707 / 2⌋ = 888_353`, the fund gains exactly
+/// that, and her wallet ends `888_354` above where it started. Read after the spill, the base would
+/// be `1_775_807` and the fee `887_903`.
 #[test]
 fn a_capped_silo_closed_by_its_liquidation_is_charged_on_the_exact_close_credit() {
     use crate::interface::IPerpDex::{FundingSettled, Liquidation, Trade};
@@ -2304,7 +2317,7 @@ fn a_capped_silo_closed_by_its_liquidation_is_charged_on_the_exact_close_credit(
     market.price_decimals = 0;
     market.max_price = MARK;
     market.max_quantity = 1;
-    market.liquidation_fee_rate_bps = 125;
+    market.liquidation_fee_rate_bps = 5_000;
     storage::save_market(&mut ctx, &market).unwrap();
     storage::save_mark_price(&mut ctx, MARKET_ID, MARK).unwrap();
     storage::save_account(
@@ -2343,18 +2356,18 @@ fn a_capped_silo_closed_by_its_liquidation_is_charged_on_the_exact_close_credit(
     assert_eq!(trades, [(ALICE, MARK, 1)], "closed into MAKER's ask at the mark");
     let liq = decode_events::<Liquidation>(&logs);
     assert_eq!(liq.len(), 1);
-    assert_eq!(liq[0].reward, 1_776_707, "J5: the exact close credit M + uPnL_p, spill included");
+    assert_eq!(liq[0].reward, 888_353, "J5: half the close credit M + uPnL_p, spill included");
     let after = position(&mut ctx, ALICE);
     assert_eq!((after.amount, after.margin), (0, 0));
     let w = storage::load_account(&mut ctx, ALICE).unwrap().perp_wallet_balance;
-    assert_eq!(w, w0, "the spill and the close credit both went to the fee");
-    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), if0 + 1_776_707);
+    assert_eq!(w, w0 + 888_354, "the spill and the close credit, less the fee on both");
+    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), if0 + 888_353);
 }
 
 /// Everything a REFUSED call must leave bit-identical: ALICE's stored position (`margin` AND
 /// `last_funding_index`, i.e. the funding was not settled on the way out), her account, the
 /// insurance fund and the perp write counter. Paired with an empty log journal at each call site.
-fn alice_untouched_snapshot(ctx: &mut TestCtx) -> (PerpPosition, UserAccount, u128, u64) {
+fn alice_untouched_snapshot(ctx: &mut TestCtx) -> (PerpPosition, UserAccount, i128, u64) {
     (
         position(ctx, ALICE),
         storage::load_account(ctx, ALICE).unwrap(),
@@ -3858,7 +3871,7 @@ fn set_margin_tiers_requires_admin_or_market_manager() {
 // ── Role gates, one gated CALL SITE at a time ───────────────────────────────
 //
 // The gate functions are exercised through other selectors (`updateIndexPriceFromBook`,
-// `setMarginTiers`, `withdrawInsuranceFund`; `updateIndexPrice` from a stranger in
+// `setMarginTiers`, `proposeInsuranceFundWithdrawal`; `updateIndexPrice` from a stranger in
 // `oracle_timestamp.rs`); these pin each gated call site from every role it does not grant, so
 // dropping one `require_*` line cannot pass silently. Roles are the ABI docs' (`interface.rs`):
 // `updateIndexPrice` — admin or the configured oracle; `addMarket` / `updateMarket` — admin or the
@@ -3920,7 +3933,7 @@ fn update_market_input() -> Vec<u8> {
 }
 
 /// The roles/markets/fund/index a gated call could have moved.
-fn role_world(ctx: &mut TestCtx) -> (Address, Address, u128, bool, u64, u64, i128) {
+fn role_world(ctx: &mut TestCtx) -> (Address, Address, i128, bool, u64, u64, i128) {
     (
         storage::load_oracle(ctx).unwrap(),
         storage::load_market_manager(ctx).unwrap(),
@@ -5393,9 +5406,11 @@ fn liquidate_short_buys_full_position_from_asks() {
     assert_eq!(wallet(&mut ctx, KEEPER), 0);
 }
 
-/// **The clearance fee is levied on what this call CLOSED, so n rounds cost one fee.** (On the
-/// notional closed since cross P3 / Q3; on the silo margin consumed before — the property is the
-/// same either way.)
+/// **The clearance fee is levied on what this call CLOSED, so n rounds cost one fee — up to one
+/// unit of flooring per round** (vault spec §13.5). Isolated, the fee is `bps / 10_000` of each
+/// round's CLOSE CREDIT (O17), and the credits of the rounds add up to the one-shot credit, so the
+/// rounds' fees add up to the one-shot fee less at most one floored unit each. (A CROSSED close
+/// split over passes has no such property — see `cross_liquidation`'s fee.)
 ///
 /// A liquidation does not always finish in one call — the book leg can stop on the band or the
 /// distinct-maker cap, the ADL leg on the shared fill budget or on too little eligible opposite
@@ -5404,16 +5419,17 @@ fn liquidate_short_buys_full_position_from_asks() {
 /// liquidation, because of OUR gas caps.
 ///
 /// Here the book absorbs half, there is no ADL counterparty, so the rest defers; a second round
-/// finishes it. The two fees must sum to the ONE-SHOT fee, which the control half measures rather
-/// than restates. Under the old rule the split run was strictly more expensive — that is the
-/// `assert!` at the end, and it is what fails if the base reverts to the ENTRY size.
+/// finishes it. The two fees must sum to the ONE-SHOT fee within the two rounds' flooring, which
+/// the control half measures rather than restates. Under the old rule the split run was strictly
+/// more expensive — that is the last `assert!`, and it is what fails if the base reverts to the
+/// ENTRY size.
 #[test]
 fn a_liquidation_split_over_two_rounds_pays_one_clearance_fee() {
     // ── split: 5 units through the book, 5 deferred, then the rest ──
     let mut ctx = make_ctx();
     setup_market(&mut ctx);
     let mut m = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
-    m.liquidation_fee_rate_bps = 500;
+    m.liquidation_fee_rate_bps = 5_000;
     storage::save_market(&mut ctx, &m).unwrap();
     save_position(&mut ctx, QTY, -ENTRY_VALUE);
     storage::save_mark_price(&mut ctx, MARKET_ID, LONG_LIQ_PRICE).unwrap();
@@ -5434,7 +5450,7 @@ fn a_liquidation_split_over_two_rounds_pays_one_clearance_fee() {
     let mut ctl = make_ctx();
     setup_market(&mut ctl);
     let mut m = storage::load_market(&mut ctl, MARKET_ID).unwrap().unwrap();
-    m.liquidation_fee_rate_bps = 500;
+    m.liquidation_fee_rate_bps = 5_000;
     storage::save_market(&mut ctl, &m).unwrap();
     save_position(&mut ctl, QTY, -ENTRY_VALUE);
     storage::save_mark_price(&mut ctl, MARKET_ID, LONG_LIQ_PRICE).unwrap();
@@ -5443,34 +5459,35 @@ fn a_liquidation_split_over_two_rounds_pays_one_clearance_fee() {
     assert_eq!(position(&mut ctl, ALICE).amount, 0);
     let one_shot = storage::load_insurance_fund(&mut ctl).unwrap();
 
-    assert_eq!(
-        split_total, one_shot,
-        "splitting a liquidation must not change what it costs the user"
+    assert!(
+        (split_total - one_shot).abs() <= 2,
+        "splitting a liquidation must not change what it costs the user beyond one unit of \
+         flooring per round: split={split_total} one_shot={one_shot}"
     );
-    // The sharp one. Round 1 closed exactly half the position, so it pays exactly half the fee.
-    // Under the old `entry margin x rate` base it would have paid the WHOLE fee up front — and the
-    // deferred half would then have been charged again next round, for 1.5x in total. Reverting
-    // the base makes this `one_shot == one_shot`... on the left and fails here.
-    assert_eq!(
-        fee_1 * 2,
-        one_shot,
+    assert!(one_shot > 0);
+    // The sharp one. Round 1 closed exactly half the position, so it pays half the fee (up to its
+    // flooring). Under the old `entry margin x rate` base it would have paid the WHOLE fee up front
+    // — and the deferred half would then have been charged again next round, for 1.5x in total.
+    assert!(
+        (fee_1 * 2 - one_shot).abs() <= 2,
         "half the position closed must cost half the fee: one_shot={one_shot} round1={fee_1}"
     );
 }
 
-/// **Q3: the clearance fee is a rate on the NOTIONAL closed — and J5: an isolated one never takes
-/// more than its close returned to the wallet.**
+/// **O17: the isolated clearance fee is a SHARE of the close credit — J5: of what the close
+/// returned to the wallet, never of the wallet's other money.**
 ///
 /// Long 10 @ $100 on a $200 silo, closed into a $81 bid: realized −$190, so the close returns only
-/// $10 to the wallet. 5% of the $810 notional closed is $40.50 — but the cap is the $10 close
-/// credit, not the $60 the wallet then holds: the other $50 is collateral the close did not
-/// release (since cross margin, the wallet IS the cross pool), and the fee must not reach it.
+/// $10 to the wallet. At the testnet 5000 bps the fee is half of that $10 close credit, $5 — not a
+/// share of the $60 the wallet then holds: the other $50 is collateral the close did not release
+/// (since cross margin, the wallet IS the cross pool), and the fee must not reach it. (The former
+/// rule, 5% of the $810 notional closed capped at the close credit, took the whole $10.)
 #[test]
 fn an_isolated_clearance_fee_is_capped_at_the_close_credit() {
     let mut ctx = make_ctx();
     setup_market(&mut ctx);
     let mut m = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
-    m.liquidation_fee_rate_bps = 500;
+    m.liquidation_fee_rate_bps = 5_000;
     storage::save_market(&mut ctx, &m).unwrap();
     save_position(&mut ctx, QTY, -ENTRY_VALUE);
     storage::save_mark_price(&mut ctx, MARKET_ID, 8_100).unwrap();
@@ -5481,33 +5498,26 @@ fn an_isolated_clearance_fee_is_capped_at_the_close_credit() {
 
     assert_eq!(position(&mut ctx, ALICE).amount, 0);
     let fee = storage::load_insurance_fund(&mut ctx).unwrap() - if_before;
-    // The uncapped fee at the market's stored rate, on the $810 notional closed.
-    let uncapped = 810_000_000u128 * u128::from(m.liquidation_fee_rate_bps) / 10_000;
-    assert_eq!(uncapped, 40_500_000);
-    assert!(
-        uncapped > fee,
-        "the uncapped notional fee ($40.50) must exceed the cap for this to test it"
-    );
-    assert_eq!(fee, 10_000_000, "capped at the $10 close credit (J5)");
+    assert_eq!(fee, 5_000_000, "50% of the $10 close credit (J5's base, O17)");
     assert_eq!(
         wallet(&mut ctx, ALICE),
-        USER_WALLET,
-        "the wallet keeps exactly what it held before the close: the fee took the whole credit \
-         and nothing else"
+        USER_WALLET + 5_000_000,
+        "the wallet keeps what it held before the close plus the half of the credit the fee \
+         left: the fee took a share of the credit and nothing else"
     );
 }
 
 /// **A BANKRUPT isolated liquidation pays no clearance fee** (Binance: none on a bankrupt
 /// position). Long 10 @ $100 on a $200 silo closed into a $75 bid: realized −$250, the silo covers
-/// $200 and $50 is bad debt — the close returns nothing to the wallet, so the J5 cap is 0 however
-/// large the notional fee would be. (That is a fill WORSE than its $80 bankruptcy price; a residual
+/// $200 and $50 is bad debt — the close returns nothing to the wallet, so the fee's base (J5) is 0
+/// whatever the rate. (That is a fill WORSE than its $80 bankruptcy price; a residual
 /// ADL'd AT a rounded bankruptcy price pays the rounding dust — the next test.)
 #[test]
 fn a_bankrupt_isolated_liquidation_pays_no_clearance_fee() {
     let mut ctx = make_ctx();
     setup_market(&mut ctx);
     let mut m = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
-    m.liquidation_fee_rate_bps = 500;
+    m.liquidation_fee_rate_bps = 5_000;
     storage::save_market(&mut ctx, &m).unwrap();
     storage::save_insurance_fund(&mut ctx, 1_000_000_000).unwrap();
     save_position(&mut ctx, QTY, -ENTRY_VALUE);
@@ -5530,21 +5540,22 @@ fn a_bankrupt_isolated_liquidation_pays_no_clearance_fee() {
     );
 }
 
-/// **…but a bankrupt residual ADL'd AT its bankruptcy price pays that price's ROUNDING DUST.** The
-/// devnet liquidation gate's `fee` case on its own numbers (2026-10-27), where the harness had
-/// asserted 0 and the engine charged 33.
+/// **…but a bankrupt residual ADL'd AT its bankruptcy price pays a share of that price's ROUNDING
+/// DUST.** The devnet liquidation gate's `fee` case on its own numbers (2026-10-27), where the
+/// harness had asserted 0 and the engine charged 33 (all of the dust, under the former notional
+/// rule's 50 bps); at the testnet 5000 bps of the close credit it is 16 (vault spec §13.5 — 50 bps
+/// of it would floor to 0).
 ///
 /// A BTC-PERP-like market — base 3 / price 2 decimals, tick 10, so `calc_value(P, q) = 10·P·q`
-/// exactly — at 50 bps. ALICE: ISOLATED long 0.01 (`amount` 10) @ $100,000 at 3x, `vQuote` −1e9,
+/// exactly — at 5000 bps. ALICE: ISOLATED long 0.01 (`amount` 10) @ $100,000 at 3x, `vQuote` −1e9,
 /// silo 332_333_333 (the 1e9 / 3 initial margin less the gate's 1_000_000 taker fee); KEEPER the
 /// opposite isolated short. The oracle ticks to $40,000 with an empty book: ALICE's equity there is
 /// −267_666_667, so the whole 10 go to ADL at her bankruptcy price, which a long rounds UP —
 /// `⌈667_666_667 / 100⌉ = 6_676_667` — and at which she keeps `667_666_700 − 667_666_667 = 33`.
 ///
-/// That 33 is the close credit (J5), so of the 2_000_000 due (50 bps of the $400 closed at the
-/// mark) she pays exactly 33: the dust goes to the insurance fund and her wallet nets 0. It sits
-/// inside the bound `calc_value(1, 10) − 1 = 99` (`pd + bd ≤ 6`), and the system's value is
-/// conserved — no bad debt, nothing minted.
+/// That 33 is the close credit (J5), so she pays `⌊33 × 5000 / 10_000⌋ = 16` to the insurance fund
+/// and her wallet nets 17. It sits inside the bound `calc_value(1, 10) − 1 = 99` (`pd + bd ≤ 6`),
+/// and the system's value is conserved — no bad debt, nothing minted.
 #[test]
 fn a_bankrupt_isolated_adl_pays_its_bankruptcy_price_rounding_dust_as_the_clearance_fee() {
     const SILO: i64 = 332_333_333;
@@ -5555,7 +5566,7 @@ fn a_bankrupt_isolated_adl_pays_its_bankruptcy_price_rounding_dust_as_the_cleara
     m.base_decimals = 3;
     m.tick_size = 10;
     m.max_price = 100_000_000;
-    m.liquidation_fee_rate_bps = 50;
+    m.liquidation_fee_rate_bps = 5_000;
     storage::save_market(&mut ctx, &m).unwrap();
     storage::save_mark_price(&mut ctx, MARKET_ID, 10_000_000).unwrap();
     seed_position_account(&mut ctx, ALICE, QTY, -ENTRY_VALUE, SILO, 3, USER_WALLET as i64);
@@ -5596,29 +5607,26 @@ fn a_bankrupt_isolated_adl_pays_its_bankruptcy_price_rounding_dust_as_the_cleara
         "she loses her silo less the surplus"
     );
 
-    // The fee: due 2_000_000, capped at the 33 close credit.
-    let due = clearance_fee_due(&m, 4_000_000, QTY as u64);
-    assert_eq!(due, 2_000_000);
+    // The fee: half of the 33 close credit, floored.
     let liq = decode_events::<crate::interface::IPerpDex::Liquidation>(&logs);
     assert_eq!(liq.len(), 1);
     assert_eq!(
         (liq[0].user, liq[0].amount, liq[0].reward, liq[0].markPrice, liq[0].marginType),
-        (ALICE, QTY, 33, 4_000_000, crate::types::MarginType::Isolated.code())
+        (ALICE, QTY, 16, 4_000_000, crate::types::MarginType::Isolated.code())
     );
-    assert!((liq[0].reward as u128) < due, "dust, not the fee due");
     assert!(
         liq[0].reward < calc_value(1, QTY as u64, 3, 2).unwrap(),
         "under one price unit's worth of the closed size (`pd + bd ≤ 6`)"
     );
     let if_events = decode_events::<crate::interface::IPerpDex::InsuranceFundChanged>(&logs);
     assert_eq!(if_events.len(), 1);
-    assert_eq!((if_events[0].delta, if_events[0].newBalance), (33, if_before + 33));
-    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), if_before + 33);
+    assert_eq!((if_events[0].delta, if_events[0].newBalance), (16, if_before + 16));
+    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), if_before + 16);
 
-    // The parties: ALICE's wallet rose by the 33 and paid it on, KEEPER booked the rest.
+    // The parties: ALICE's wallet rose by the 33 and paid 16 of it on, KEEPER booked the rest.
     assert_eq!(position(&mut ctx, ALICE).amount, 0);
     assert_eq!(position(&mut ctx, KEEPER).amount, 0);
-    assert_eq!(wallet(&mut ctx, ALICE), USER_WALLET, "+33 close credit, −33 clearance fee");
+    assert_eq!(wallet(&mut ctx, ALICE), USER_WALLET + 17, "+33 close credit, −16 clearance fee");
     assert_eq!(
         wallet(&mut ctx, KEEPER),
         (333_333_333 + ENTRY_VALUE - 667_666_700) as u64,
@@ -6088,21 +6096,23 @@ mod value_conservation;
 // is necessary but NOT sufficient to answer "is a persistent negative `perp_wallet_balance` a
 // receivable or a leak?", because the negative wallet is one of the terms of that sum: a
 // self-consistent ledger stays self-consistent whether the number in it is collectable or fiction.
-// The question that CAN tell them apart is whether the ledger still matches the real, on-trie USDC
-// the precompile actually custodies.
+// The question that CAN tell them apart is whether the ledger still matches the real USDC the
+// custody vault actually holds.
 //
 // # The custody identity, derived from the write sites
 //
-// The DEX's ERC-20 USDC balance is written in exactly TWO places in the whole engine —
-// `account::deposit_withdraw::run_deposit` (credit) and `run_withdraw` (debit); `grep
-// save_erc20_balance` finds no third. So custody moves only on genuine external flows, and
-// everything else in the engine can only ever REDISTRIBUTE it between internal buckets:
+// The custody vault's USDC moves with the ledger in exactly TWO places in the whole engine —
+// `account::custody::run_vault_deposit` (credit) and `run_vault_withdraw` (debit); the engine itself
+// moves no token at all. So custody moves only on genuine external flows, and everything else in
+// the engine can only ever REDISTRIBUTE it between internal buckets. The engine no longer SEES the
+// token, so `D` is the suite's own record of the vault's flows (the off-chain monitor reads
+// `token.balanceOf(vault)` instead, spec §6.2):
 //
 // ```text
-// D  = erc20_balance(USDC, PERP_DEX_ADDRESS)             deposit_withdraw.rs:52 / :101
+// D  = Σ vaultDeposit − Σ vaultWithdraw                  account/custody.rs
 //
-// D == Σ_users usdc_balance                              spot leg   (deposit_withdraw.rs:53/:99,
-//                                                                    :136/:180)
+// D == Σ_users usdc_balance                              spot leg   (account/custody.rs,
+//                                                                    deposit_withdraw.rs transfers)
 //   +  Σ_users perp_wallet_balance     ← SIGNED          cross wallet (types/account.rs:62)
 //   +  Σ_positions margin                                isolated silo (types/position.rs)
 //   +  insurance_fund                                    mutualised buffer (storage.rs:2015)

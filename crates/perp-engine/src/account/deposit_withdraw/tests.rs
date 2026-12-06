@@ -6,14 +6,15 @@ use database::InMemoryDB;
 use primitives::{address, hardfork::SpecId};
 
 use crate::{
-    account::{run_get_user_fee_rates, run_set_user_fee_rates},
+    account::{
+        run_get_user_fee_rates, run_set_user_fee_rates, run_vault_deposit, run_vault_withdraw,
+    },
     interface::IPerpDex::{
-        depositCall, getAccountCall, getUserFeeRatesCall, setUserFeeRatesCall,
-        transferFromPerpCall, transferToPerpCall, withdrawCall, AccountBalanceChanged,
+        getAccountCall, getUserFeeRatesCall, setUserFeeRatesCall, transferFromPerpCall,
+        transferToPerpCall, AccountBalanceChanged,
     },
     storage,
-    storage::keys::erc20_balance_slot,
-    USDC_ADDRESS,
+    tests::test_vault::{install_test_vault, vault_deposit_input, vault_withdraw_input, TEST_VAULT},
 };
 
 const ALICE: Address = address!("1111111111111111111111111111111111111111");
@@ -21,18 +22,27 @@ const ADMIN: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
 
 type TestCtx = Context<BlockEnv, TxEnv, CfgEnv, InMemoryDB, Journal<InMemoryDB>, ()>;
 
-fn make_ctx(alice_usdc: U256) -> TestCtx {
-    let mut db = InMemoryDB::default();
-    db.insert_account_storage(USDC_ADDRESS, erc20_balance_slot(ALICE).into(), alice_usdc)
-        .unwrap();
+/// A fresh chain with the test custody vault installed: ALICE's money arrives only through it.
+fn make_ctx() -> TestCtx {
     // Isolated margin, explicitly: every position this suite opens is ISOLATED unless a test
     // switches it (`margin_type::test_gate::isolated_by_default`), under the real gate.
     crate::margin::margin_type::test_gate::isolated_by_default();
-    let mut ctx: TestCtx = Context::new(db, SpecId::CANCUN);
-    for addr in [USDC_ADDRESS, PERP_DEX_ADDRESS, ALICE, ADMIN] {
+    let mut ctx: TestCtx = Context::new(InMemoryDB::default(), SpecId::CANCUN);
+    for addr in [PERP_DEX_ADDRESS, ALICE, ADMIN] {
         JournalTr::load_account(ctx.journal_mut(), addr).unwrap();
     }
+    install_test_vault(&mut ctx);
     ctx
+}
+
+/// The vault credits `amount` to ALICE's spot balance (`vaultDeposit`, below the shell).
+fn deposit(ctx: &mut TestCtx, amount: U256) -> Result<Bytes, crate::PerpError> {
+    run_vault_deposit(&vault_deposit_input(ALICE, amount), TEST_VAULT, ctx)
+}
+
+/// The vault debits `amount` from ALICE's spot balance (`vaultWithdraw`, below the shell).
+fn withdraw(ctx: &mut TestCtx, amount: U256) -> Result<Bytes, crate::PerpError> {
+    run_vault_withdraw(&vault_withdraw_input(ALICE, amount), TEST_VAULT, ctx)
 }
 
 /// `(usdcBalance, availableBalance)` — the two fields these deposit/withdraw/transfer tests care
@@ -52,10 +62,10 @@ fn decode_user_fee_rates(bytes: &Bytes) -> (i64, u64) {
 }
 
 #[test]
-fn deposit_moves_usdc_to_internal_account() {
+fn a_vault_deposit_credits_the_internal_account() {
     let amount = U256::from(1_000_000u64);
-    let mut ctx = make_ctx(amount);
-    run_deposit(&depositCall { amount }.abi_encode(), ALICE, &mut ctx).unwrap();
+    let mut ctx = make_ctx();
+    deposit(&mut ctx, amount).unwrap();
     let ret = run_get_account(&getAccountCall { user: ALICE }.abi_encode(), &mut ctx).unwrap();
     let (usdc, _available) = decode_get_account(&ret);
     assert_eq!(usdc, amount);
@@ -63,7 +73,7 @@ fn deposit_moves_usdc_to_internal_account() {
 
 #[test]
 fn get_user_fee_rates_defaults_to_zero() {
-    let mut ctx = make_ctx(U256::ZERO);
+    let mut ctx = make_ctx();
 
     let ret = run_get_user_fee_rates(&getUserFeeRatesCall { user: ALICE }.abi_encode(), &mut ctx)
         .unwrap();
@@ -73,7 +83,7 @@ fn get_user_fee_rates_defaults_to_zero() {
 
 #[test]
 fn admin_can_set_user_fee_rates() {
-    let mut ctx = make_ctx(U256::ZERO);
+    let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
 
     run_set_user_fee_rates(
@@ -98,7 +108,7 @@ fn admin_can_set_user_fee_rates() {
 /// `f > 1/(2·L_max)` simply makes a max-leverage open fail maintenance).
 #[test]
 fn set_user_fee_rates_accepts_100000_ppm_and_rejects_100001() {
-    let mut ctx = make_ctx(U256::ZERO);
+    let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
 
     run_set_user_fee_rates(
@@ -141,60 +151,30 @@ fn set_user_fee_rates_accepts_100000_ppm_and_rejects_100001() {
 }
 
 #[test]
-fn deposit_rejects_zero_amount() {
-    let mut ctx = make_ctx(U256::from(1_000_000u64));
-    let err = run_deposit(
-        &depositCall { amount: U256::ZERO }.abi_encode(),
-        ALICE,
-        &mut ctx,
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("amount must be > 0"), "{err}");
+fn a_vault_deposit_rejects_a_zero_amount() {
+    let mut ctx = make_ctx();
+    let err = deposit(&mut ctx, U256::ZERO).unwrap_err();
+    assert_eq!(err.to_string(), "vaultDeposit: amount must be > 0");
 }
 
 #[test]
-fn deposit_rejects_when_total_would_exceed_i64_max() {
+fn a_vault_deposit_rejects_when_total_would_exceed_i64_max() {
     // Two deposits of 2/3 * i64::MAX each: individually valid, cumulatively overflows.
     let two_thirds = U256::from(i64::MAX as u64 / 3 * 2);
-    let mut ctx = make_ctx(U256::MAX);
-    run_deposit(
-        &depositCall { amount: two_thirds }.abi_encode(),
-        ALICE,
-        &mut ctx,
-    )
-    .unwrap();
+    let mut ctx = make_ctx();
+    deposit(&mut ctx, two_thirds).unwrap();
     // Capture state after the first (valid) deposit.
-    let caller_usdc_before = storage::load_erc20_balance(&mut ctx, USDC_ADDRESS, ALICE).unwrap();
-    let dex_usdc_before =
-        storage::load_erc20_balance(&mut ctx, USDC_ADDRESS, PERP_DEX_ADDRESS).unwrap();
-    let internal_before = storage::load_account(&mut ctx, ALICE)
-        .unwrap()
-        .usdc_balance
-        .clone();
+    let internal_before = storage::load_account(&mut ctx, ALICE).unwrap().usdc_balance.clone();
+    let w0 = JournalTr::perp_write_count(ctx.journal_mut());
 
-    let err = run_deposit(
-        &depositCall { amount: two_thirds }.abi_encode(),
-        ALICE,
-        &mut ctx,
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("exceed i64::MAX"), "{err}");
+    let err = deposit(&mut ctx, two_thirds).unwrap_err();
+    assert_eq!(err.to_string(), "vaultDeposit: total balance would exceed i64::MAX");
 
     // validate-then-apply: the rejected deposit must leave ZERO writes. This unit test drives the
     // handler below the shell and never invokes checkpoint_revert, so any pre-error write is
-    // VISIBLE here — under the old write-then-error ordering the caller/DEX USDC legs had already
-    // moved before the MAX reject (a USDC loss under commit-only). This asserts the reject touches
-    // nothing.
-    assert_eq!(
-        storage::load_erc20_balance(&mut ctx, USDC_ADDRESS, ALICE).unwrap(),
-        caller_usdc_before,
-        "rejected deposit moved caller USDC"
-    );
-    assert_eq!(
-        storage::load_erc20_balance(&mut ctx, USDC_ADDRESS, PERP_DEX_ADDRESS).unwrap(),
-        dex_usdc_before,
-        "rejected deposit moved DEX custody"
-    );
+    // VISIBLE here. The vault reverts the whole transaction on a refusal, so its tokens never
+    // move either.
+    assert_eq!(JournalTr::perp_write_count(ctx.journal_mut()), w0, "a refused deposit wrote");
     assert_eq!(
         storage::load_account(&mut ctx, ALICE).unwrap().usdc_balance,
         internal_before,
@@ -203,66 +183,29 @@ fn deposit_rejects_when_total_would_exceed_i64_max() {
 }
 
 #[test]
-fn deposit_rejects_insufficient_erc20_balance() {
-    let mut ctx = make_ctx(U256::from(500_000u64));
-    let err = run_deposit(
-        &depositCall {
-            amount: U256::from(1_000_000u64),
-        }
-        .abi_encode(),
-        ALICE,
-        &mut ctx,
-    )
-    .unwrap_err();
-    assert!(
-        err.to_string().contains("insufficient USDC balance"),
-        "{err}"
-    );
-}
-
-#[test]
-fn withdraw_returns_usdc_to_wallet() {
+fn a_vault_withdraw_debits_the_internal_account() {
     let amount = U256::from(1_000_000u64);
-    let mut ctx = make_ctx(amount);
-    run_deposit(&depositCall { amount }.abi_encode(), ALICE, &mut ctx).unwrap();
-    run_withdraw(&withdrawCall { amount }.abi_encode(), ALICE, &mut ctx).unwrap();
+    let mut ctx = make_ctx();
+    deposit(&mut ctx, amount).unwrap();
+    withdraw(&mut ctx, amount).unwrap();
     let ret = run_get_account(&getAccountCall { user: ALICE }.abi_encode(), &mut ctx).unwrap();
     let (usdc, _) = decode_get_account(&ret);
     assert_eq!(usdc, U256::ZERO);
 }
 
 #[test]
-fn withdraw_rejects_overdraft() {
-    let mut ctx = make_ctx(U256::ZERO);
-    let err = run_withdraw(
-        &withdrawCall {
-            amount: U256::from(1_000_000u64),
-        }
-        .abi_encode(),
-        ALICE,
-        &mut ctx,
-    )
-    .unwrap_err();
-    assert!(
-        err.to_string().contains("insufficient internal balance"),
-        "{err}"
-    );
+fn a_vault_withdraw_rejects_an_overdraft() {
+    let mut ctx = make_ctx();
+    let err = withdraw(&mut ctx, U256::from(1_000_000u64)).unwrap_err();
+    assert_eq!(err.to_string(), "vaultWithdraw: insufficient internal balance");
 }
 
 #[test]
 fn transfer_to_and_from_perp_wallet() {
     let deposit_amt = U256::from(2_000_000u64);
     let transfer_amt: u64 = 1_000_000;
-    let mut ctx = make_ctx(deposit_amt);
-    run_deposit(
-        &depositCall {
-            amount: deposit_amt,
-        }
-        .abi_encode(),
-        ALICE,
-        &mut ctx,
-    )
-    .unwrap();
+    let mut ctx = make_ctx();
+    deposit(&mut ctx, deposit_amt).unwrap();
     run_transfer_to_perp(
         &transferToPerpCall {
             amount: transfer_amt,
@@ -302,7 +245,7 @@ fn transfer_to_and_from_perp_wallet() {
 /// value with a precise analogue here would be the ambiguous one. `transferToPerp` /
 /// `transferFromPerp` move the same asset between two WALLETS and touch no position, which is the
 /// `ASSET_TRANSFER` shape; that in turn leaves `DEPOSIT` / `WITHDRAW` to mean what they say — value
-/// crossing the venue boundary, in and out of ERC-20 custody.
+/// crossing the venue boundary, in and out of the custody vault.
 ///
 /// Every row here is a 0-position group, which is why the reason is the ONLY thing that distinguishes
 /// four of them: an indexer watching `usdcBalance` move by 1_000_000 cannot otherwise tell a deposit
@@ -313,7 +256,7 @@ fn the_four_wallet_selectors_each_report_their_own_reason() {
     use crate::types::AccountUpdateReason as R;
 
     let amount = U256::from(2_000_000u64);
-    let mut ctx = make_ctx(amount);
+    let mut ctx = make_ctx();
 
     /// Drives one handler inside an explicit call boundary (these tests bypass the shell, which is
     /// what normally opens and drains the coalescing set) and returns that call's reasons.
@@ -337,10 +280,10 @@ fn the_four_wallet_selectors_each_report_their_own_reason() {
 
     assert_eq!(
         reasons_of(&mut ctx, |ctx| {
-            run_deposit(&depositCall { amount }.abi_encode(), ALICE, ctx).unwrap();
+            deposit(ctx, amount).unwrap();
         }),
         vec![R::Deposit],
-        "USDC pulled into custody is value ENTERING the venue"
+        "USDC the vault took in is value ENTERING the venue"
     );
     assert_eq!(
         reasons_of(&mut ctx, |ctx| {
@@ -369,16 +312,16 @@ fn the_four_wallet_selectors_each_report_their_own_reason() {
     );
     assert_eq!(
         reasons_of(&mut ctx, |ctx| {
-            run_withdraw(&withdrawCall { amount }.abi_encode(), ALICE, ctx).unwrap();
+            withdraw(ctx, amount).unwrap();
         }),
         vec![R::Withdraw],
-        "USDC returned to the caller is value LEAVING the venue"
+        "USDC the vault pays out is value LEAVING the venue"
     );
 }
 
 #[test]
 fn get_account_returns_zero_for_new_user() {
-    let mut ctx = make_ctx(U256::ZERO);
+    let mut ctx = make_ctx();
     let ret = run_get_account(&getAccountCall { user: ALICE }.abi_encode(), &mut ctx).unwrap();
     let (usdc, available) = decode_get_account(&ret);
     assert_eq!(usdc, U256::ZERO);
@@ -402,7 +345,7 @@ fn get_account_returns_zero_for_new_user() {
 /// surfaces, including the one now reached from a WRITE path.
 #[test]
 fn get_account_on_a_bare_account_reports_a_negative_cross_wallet_unclamped() {
-    let mut ctx = make_ctx(U256::ZERO);
+    let mut ctx = make_ctx();
     let mut account = storage::load_account(&mut ctx, ALICE).unwrap();
     account.perp_wallet_balance = -1_000_000;
     // This write MARKS, and the end-of-call drain folds the (empty) index — so an empty index that
@@ -476,16 +419,18 @@ fn get_account_on_a_bare_account_reports_a_negative_cross_wallet_unclamped() {
     );
 }
 
-/// A deposit writes the USDC ERC-20 balance (on-trie, EVM journal) AND the internal perp
-/// account (off-trie, perp section). Reverting the surrounding checkpoint must roll BOTH
-/// back in lock-step — the one place the EVM journal and the perp undo log must agree.
+/// A vault deposit writes the internal perp account (off-trie, perp section) and its `Deposit` log
+/// (EVM journal). Reverting the surrounding checkpoint — the vault's frame reverting after the
+/// engine returned — must roll BOTH back in lock-step.
 #[test]
-fn deposit_revert_rolls_back_both_legs_in_lock_step() {
+fn a_vault_deposit_revert_rolls_back_the_ledger_and_the_log_in_lock_step() {
     let amount = U256::from(1_000_000u64);
-    let mut ctx = make_ctx(amount); // ALICE holds `amount` USDC (ERC-20, on-trie)
+    let mut ctx = make_ctx();
+    let _ = JournalTr::take_logs(ctx.journal_mut());
 
     let cp = ctx.journal_mut().checkpoint();
-    run_deposit(&depositCall { amount }.abi_encode(), ALICE, &mut ctx).unwrap();
+    deposit(&mut ctx, amount).unwrap();
+    assert!(!ctx.journal_ref().logs.is_empty(), "the deposit logged");
     let (usdc_internal_mid, _) = decode_get_account(
         &run_get_account(&getAccountCall { user: ALICE }.abi_encode(), &mut ctx).unwrap(),
     );
@@ -497,17 +442,13 @@ fn deposit_revert_rolls_back_both_legs_in_lock_step() {
         &run_get_account(&getAccountCall { user: ALICE }.abi_encode(), &mut ctx).unwrap(),
     );
     assert_eq!(usdc_internal_after, U256::ZERO, "the off-trie write is rolled back");
-    // ...together with the on-trie ERC-20 balance (EVM journal).
-    assert_eq!(
-        storage::load_erc20_balance(&mut ctx, USDC_ADDRESS, ALICE).unwrap(),
-        amount,
-        "on-trie ERC-20 balance reverts with the EVM journal"
-    );
+    // ...together with the log (EVM journal).
+    assert!(ctx.journal_ref().logs.is_empty(), "the Deposit log reverts with the EVM journal");
 }
 
 #[test]
 fn get_account_reports_available_wallet_net_of_allocations() {
-    let mut ctx = make_ctx(U256::ZERO);
+    let mut ctx = make_ctx();
     storage::save_account(
         &mut ctx,
         ALICE,
@@ -580,11 +521,11 @@ fn get_account_reports_available_wallet_net_of_allocations() {
 #[test]
 fn successful_call_emits_one_final_balance_after_image() {
     let amount = U256::from(1_000_000_u64);
-    let mut ctx = make_ctx(amount);
+    let mut ctx = make_ctx();
     let output = crate::run_perp_dex_call(
-        &depositCall { amount }.abi_encode(),
+        &vault_deposit_input(ALICE, amount),
         1_000_000,
-        ALICE,
+        TEST_VAULT,
         U256::ZERO,
         false,
         &mut ctx,
@@ -592,11 +533,10 @@ fn successful_call_emits_one_final_balance_after_image() {
     .unwrap();
     assert!(!output.reverted);
     // Gas is FLAT per selector — one number for the whole call regardless of how many events it
-    // emits (per-event metering is rejected outright). 50_000 → 70_000 when the event grew into the
-    // account-level roll-up (one `getAccount`-equivalent fold), then 70_000 → 60_000 when the payload
-    // narrowed to the three balances: the emit fold is now one position load per market with no tier
-    // walk, no uPnL and no ooIM, i.e. about half a `getAccount`. See the `SELECTORS` account block.
-    assert_eq!(output.gas_used, 60_000);
+    // emits (per-event metering is rejected outright). The retired `deposit` paid 60_000 (one
+    // snapshot fold plus two ERC-20 slot read-modify-writes); `vaultDeposit` is the 40_000 tier
+    // (spec Q8). See the `SELECTORS` custody block.
+    assert_eq!(output.gas_used, 40_000);
 
     let events = JournalTr::take_logs(ctx.journal_mut())
         .into_iter()
@@ -640,20 +580,19 @@ fn successful_call_emits_one_final_balance_after_image() {
 
 #[test]
 fn reverted_call_emits_no_balance_after_image() {
-    let mut ctx = make_ctx(U256::ZERO);
+    let mut ctx = make_ctx();
     let output = crate::run_perp_dex_call(
-        &depositCall { amount: U256::ZERO }.abi_encode(),
+        &vault_deposit_input(ALICE, U256::ZERO),
         1_000_000,
-        ALICE,
+        TEST_VAULT,
         U256::ZERO,
         false,
         &mut ctx,
     )
     .unwrap();
     assert!(output.reverted);
-    // A reverted call still pays the flat selector price (60_000 with the narrowed snapshot), and
-    // emits nothing.
-    assert_eq!(output.gas_used, 60_000);
+    // A reverted call still pays the flat selector price (40_000), and emits nothing.
+    assert_eq!(output.gas_used, 40_000);
     assert!(JournalTr::take_logs(ctx.journal_mut())
         .iter()
         .all(|log| log.data.topics().first() != Some(&AccountBalanceChanged::SIGNATURE_HASH)));
@@ -661,7 +600,7 @@ fn reverted_call_emits_no_balance_after_image() {
 
 #[test]
 fn metadata_only_call_emits_no_balance_after_image() {
-    let mut ctx = make_ctx(U256::ZERO);
+    let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
 
     let output = crate::run_perp_dex_call(
@@ -687,20 +626,18 @@ fn metadata_only_call_emits_no_balance_after_image() {
         .all(|log| log.data.topics().first() != Some(&AccountBalanceChanged::SIGNATURE_HASH)));
 }
 
-// ── T2: the custody adds are checked in VALIDATE ─────────────────────────────────
+// ── T2: the spot credit is checked in VALIDATE ───────────────────────────────────
 //
-// ruint's `+` wraps, so the deposit's two credits and the withdraw's caller credit used to wrap
-// past `2^256` without a word (a DEX custody of `U256::MAX` became 0). Unreachable with an ERC-20
-// whose supply fits `U256`; each is now a checked add before the call's first write, refused
-// write-clean (the call shell's strict cfg(test) backstop would panic on a write-then-revert).
-//
-// The backstop counts PERP writes only, and the shell's EVM revert restores an ERC-20 leg, so the
-// shell alone cannot see an ERC-20 balance written before a refusal (a deposit's first two writes
-// are both ERC-20). Each test therefore also runs the call's core DIRECTLY, with no revert around
-// it ([`refused_before_any_write`]): whatever it wrote before refusing would still be there.
+// ruint's `+` wraps, so a deposit's spot credit used to wrap past `2^256` without a word.
+// Unreachable while the spot balance is held to `i64::MAX`; it is a checked add before the call's
+// first write, refused write-clean (the call shell's strict cfg(test) backstop would panic on a
+// write-then-revert). (The custody vault round removed the two ERC-20 legs — the DEX custody
+// credit and the withdrawal's caller credit — together with their wrap tests: the engine moves no
+// token.) The test also runs the call's core DIRECTLY, with no revert around it
+// ([`refused_before_any_write`]): whatever it wrote before refusing would still be there.
 
-/// `run` (a call's core, outside the shell) refuses with `reason` and leaves the custody — both
-/// ERC-20 balances, the spot balance and the perp wallet — exactly as it was: nothing written.
+/// `run` (a call's core, outside the shell) refuses with `reason` and leaves ALICE's spot balance
+/// and perp wallet exactly as they were: nothing written.
 fn refused_before_any_write(
     ctx: &mut TestCtx,
     run: impl FnOnce(&mut TestCtx) -> Result<Bytes, crate::PerpError>,
@@ -720,12 +657,10 @@ fn shell(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> (bool, String) {
     (out.reverted, crate::tests::tx_frame::reason(&out))
 }
 
-/// `(ALICE's ERC-20, the DEX's ERC-20, ALICE's spot, ALICE's perp wallet)`.
-fn custody(ctx: &mut TestCtx) -> (U256, U256, U256, i128) {
-    let a = storage::load_erc20_balance(ctx, USDC_ADDRESS, ALICE).unwrap();
-    let d = storage::load_erc20_balance(ctx, USDC_ADDRESS, PERP_DEX_ADDRESS).unwrap();
+/// `(ALICE's spot, ALICE's perp wallet)`.
+fn custody(ctx: &mut TestCtx) -> (U256, i128) {
     let acc = storage::load_account(ctx, ALICE).unwrap();
-    (a, d, acc.usdc_balance.into(), acc.perp_wallet_balance)
+    (acc.usdc_balance.into(), acc.perp_wallet_balance)
 }
 
 fn set_spot(ctx: &mut TestCtx, spot: U256, wallet: i128) {
@@ -736,49 +671,17 @@ fn set_spot(ctx: &mut TestCtx, spot: U256, wallet: i128) {
 }
 
 #[test]
-fn a_deposit_whose_custody_credit_would_wrap_is_refused_write_clean() {
-    let mut ctx = make_ctx(U256::from(1));
-    storage::save_erc20_balance(&mut ctx, USDC_ADDRESS, PERP_DEX_ADDRESS, U256::MAX).unwrap();
-    let before = custody(&mut ctx);
-    let _ = JournalTr::take_logs(ctx.journal_mut());
-    let (reverted, reason) =
-        shell(&mut ctx, ALICE, &depositCall { amount: U256::from(1) }.abi_encode());
-    assert!(reverted);
-    assert_eq!(reason, "arithmetic overflow (deposit: DEX custody)");
-    assert_eq!(custody(&mut ctx), before, "the custody did not wrap to 0");
-    assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty());
-    let input = depositCall { amount: U256::from(1) }.abi_encode();
-    refused_before_any_write(&mut ctx, |c| run_deposit(&input, ALICE, c), &reason);
-}
-
-#[test]
-fn a_deposit_whose_spot_credit_would_wrap_is_refused_write_clean() {
-    let mut ctx = make_ctx(U256::MAX);
+fn a_vault_deposit_whose_spot_credit_would_wrap_is_refused_write_clean() {
+    let mut ctx = make_ctx();
     set_spot(&mut ctx, U256::from(10), 0);
     let before = custody(&mut ctx);
     // `10 + (U256::MAX − 5)` wraps to 4 — under the spot cap, so the cap check alone let it in.
-    let (reverted, reason) =
-        shell(&mut ctx, ALICE, &depositCall { amount: U256::MAX - U256::from(5) }.abi_encode());
+    let input = vault_deposit_input(ALICE, U256::MAX - U256::from(5));
+    let (reverted, reason) = shell(&mut ctx, TEST_VAULT, &input);
     assert!(reverted);
-    assert_eq!(reason, "arithmetic overflow (deposit: spot balance)");
+    assert_eq!(reason, "arithmetic overflow (vaultDeposit: spot balance)");
     assert_eq!(custody(&mut ctx), before);
-    let input = depositCall { amount: U256::MAX - U256::from(5) }.abi_encode();
-    refused_before_any_write(&mut ctx, |c| run_deposit(&input, ALICE, c), &reason);
-}
-
-#[test]
-fn a_withdraw_whose_caller_credit_would_wrap_is_refused_write_clean() {
-    let mut ctx = make_ctx(U256::MAX);
-    storage::save_erc20_balance(&mut ctx, USDC_ADDRESS, PERP_DEX_ADDRESS, U256::from(1)).unwrap();
-    set_spot(&mut ctx, U256::from(1), 0);
-    let before = custody(&mut ctx);
-    let (reverted, reason) =
-        shell(&mut ctx, ALICE, &withdrawCall { amount: U256::from(1) }.abi_encode());
-    assert!(reverted);
-    assert_eq!(reason, "arithmetic overflow (withdraw: user USDC balance)");
-    assert_eq!(custody(&mut ctx), before, "nothing written, the spot debit included");
-    let input = withdrawCall { amount: U256::from(1) }.abi_encode();
-    refused_before_any_write(&mut ctx, |c| run_withdraw(&input, ALICE, c), &reason);
+    refused_before_any_write(&mut ctx, |c| run_vault_deposit(&input, TEST_VAULT, c), &reason);
 }
 
 // ── Signed inter-wallet transfers ────────────────────────────────────────────────
@@ -858,9 +761,8 @@ mod signed_transfers {
 
     /// ALICE with `spot` USDC already inside the DEX and a registered ed25519 key.
     fn fixture(spot: u64) -> (TestCtx, SigningKey) {
-        let amount = U256::from(spot);
-        let mut ctx = make_ctx(amount);
-        run_deposit(&depositCall { amount }.abi_encode(), ALICE, &mut ctx).unwrap();
+        let mut ctx = make_ctx();
+        deposit(&mut ctx, U256::from(spot)).unwrap();
         let sk = SigningKey::from_bytes(&[7u8; 32]);
         storage::save_api_key(
             &mut ctx,
@@ -981,12 +883,12 @@ mod signed_transfers {
         );
     }
 
-    /// **T2, decision 6: `transferFromPerp` enforces the spot cap**, like `deposit` and
+    /// **T2, decision 6: `transferFromPerp` enforces the spot cap**, like `vaultDeposit` and
     /// `internalTransfer`. ALICE: spot `i64::MAX − 5`, perp wallet `1e9`. A move of 10 would take the
     /// spot past `i64::MAX`: refused before anything is written, on the direct path and the signed
     /// one (whose signature burn stays sticky, T3). So is a move of 6, which would land it ONE past
     /// the cap (`2^63`, the boundary). A move of 5 lands the spot exactly on the cap. It used to
-    /// credit the spot past `i64::MAX` — a balance no `withdraw` could take whole.
+    /// credit the spot past `i64::MAX` — a balance no vault withdrawal could take whole.
     #[test]
     fn transfer_from_perp_refuses_a_spot_balance_past_i64_max() {
         use crate::account::deposit_withdraw::TRANSFER_FROM_PERP_SPOT_CAP_REJECT;
@@ -1020,8 +922,8 @@ mod signed_transfers {
         let (reverted, reason) =
             super::shell(&mut ctx, ALICE, &transferFromPerpCall { amount: 5 }.abi_encode());
         assert!(!reverted, "{reason}");
-        assert_eq!(custody(&mut ctx).2, cap, "the spot lands exactly on the cap");
-        assert_eq!(custody(&mut ctx).3, 1_000_000_000 - 5);
+        assert_eq!(custody(&mut ctx).0, cap, "the spot lands exactly on the cap");
+        assert_eq!(custody(&mut ctx).1, 1_000_000_000 - 5);
     }
 
     /// The signed path must reject for the same reasons and with the same words as the direct one —

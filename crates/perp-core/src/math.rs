@@ -1211,8 +1211,9 @@ pub fn calc_entry_price(
 /// `0 ≤ S ≤ ⌈x⌉ − 1` for a long, `0 ≤ S ≤ ⌈x⌉` for a short — so `S ≤ calc_value(1, |amount|)`,
 /// one more on a short — and `S ≤ calc_value(1, |amount|) − 1` on any market with `pd + bd ≤ 6`
 /// (`x` integral), which is attained: 0.01 BTC at 3 / 2 decimals keeps up to 99. The liquidation
-/// clearance fee is capped at what the close returns, so a bankrupt liquidation pays `S` (up to the
-/// fee due) to the insurance fund — see `perp_engine::risk::charge_clearance_fee`.
+/// clearance fee is a fraction (`liquidationFeeRateBps / 10_000`) of what the close returns, so a
+/// bankrupt liquidation pays that fraction of `S` to the insurance fund (49 of 99 at 5000 bps) —
+/// see `perp_engine::risk::charge_clearance_fee`.
 #[inline]
 pub fn calc_bankruptcy_price(
     amount: i64,

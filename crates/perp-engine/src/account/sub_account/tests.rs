@@ -17,8 +17,9 @@ use crate::{
         transferToPerpSignedCall, InternalTransfer, SubAccountCreated, UserFeeRatesUpdated,
     },
     run_perp_dex_call,
+    tests::test_vault::{install_test_vault, vault_deposit_input, vault_withdraw_input, TEST_VAULT},
     types::{ApiKey, MarginTiers, Market},
-    PerpOutput, CANCEL_ORDER_GAS, PLACE_ORDER_GAS, USDC_ADDRESS,
+    PerpOutput, CANCEL_ORDER_GAS, PLACE_ORDER_GAS,
 };
 
 const MASTER: Address = address!("1111111111111111111111111111111111111111");
@@ -43,7 +44,7 @@ fn make_ctx() -> TestCtx {
     // switches it (`margin_type::test_gate::isolated_by_default`), under the real gate.
     crate::margin::margin_type::test_gate::isolated_by_default();
     let mut ctx: TestCtx = Context::new(InMemoryDB::default(), SpecId::CANCUN);
-    for addr in [USDC_ADDRESS, PERP_DEX_ADDRESS, MASTER, OTHER, ADMIN] {
+    for addr in [PERP_DEX_ADDRESS, MASTER, OTHER, ADMIN] {
         JournalTr::load_account(ctx.journal_mut(), addr).unwrap();
     }
     storage::save_admin(&mut ctx, ADMIN).unwrap();
@@ -415,12 +416,8 @@ fn as_sub_account_authorization_and_whitelist() {
     for &sel in table.keys().filter(|s| !sub_account_selector_allowed(**s)) {
         let mut inner = sel.to_vec();
         inner.extend_from_slice(&[0u8; 32 * 4]);
-        let expect = if sel == depositCall::SELECTOR || sel == withdrawCall::SELECTOR {
-            "cannot deposit or withdraw"
-        } else {
-            "inner selector is not allowed"
-        };
-        rejects(&mut ctx, MASTER, &as_sub(sub, inner), expect);
+        // The custody calls too (they take the vault as caller, never a user): the generic text.
+        rejects(&mut ctx, MASTER, &as_sub(sub, inner), "inner selector is not allowed");
         denied += 1;
     }
     assert_eq!(denied, table.len() - 15);
@@ -475,7 +472,7 @@ fn as_sub_account_gas_is_inner_plus_overhead_and_short_gas_is_a_clean_out_of_gas
     let out = call(
         &mut ctx,
         MASTER,
-        &as_sub(sub, depositCall { amount: U256::from(1u64) }.abi_encode()),
+        &as_sub(sub, vault_deposit_input(sub, 1u64)),
     );
     assert!(out.reverted);
     assert_eq!(out.gas_used, AS_SUB_ACCOUNT_OVERHEAD_GAS);
@@ -602,6 +599,7 @@ fn internal_transfer_events_are_the_transfer_then_both_after_images_in_address_o
 #[test]
 fn internal_transfer_external_rules() {
     let mut ctx = make_ctx();
+    install_test_vault(&mut ctx);
     let sub = create(&mut ctx, MASTER, "a");
     let others_sub = create(&mut ctx, OTHER, "b");
     seed(&mut ctx, MASTER, 10 * USDC, 10 * USDC);
@@ -638,18 +636,15 @@ fn internal_transfer_external_rules() {
     );
     r(&mut ctx, MASTER, transfer(Address::ZERO, 0, 0, USDC), "zero address");
     r(&mut ctx, MASTER, transfer(PERP_DEX_ADDRESS, 0, 0, USDC), "PerpDEX itself");
-    r(&mut ctx, MASTER, transfer(USDC_ADDRESS, 0, 0, USDC), "USDC token contract");
+    // Q18: the CURRENT custody vault can never use a balance.
+    r(&mut ctx, MASTER, transfer(TEST_VAULT, 0, 0, USDC), "recipient is the vault contract");
     r(&mut ctx, MASTER, transfer(MASTER, 1, 1, USDC), "same wallet");
     r(&mut ctx, MASTER, transfer(sub, 2, 0, USDC), "unknown wallet");
     r(&mut ctx, MASTER, transfer(sub, 0, 0, 0), "amount must be > 0");
     r(&mut ctx, MASTER, transfer(OTHER, 0, 0, 100 * USDC), "insufficient spot balance");
-    // Deposit / withdraw through the wrapper (decision 4).
-    r(
-        &mut ctx,
-        MASTER,
-        as_sub(sub, withdrawCall { amount: U256::from(1u64) }.abi_encode()),
-        "cannot deposit or withdraw",
-    );
+    // The custody calls through the wrapper (decision 4): not whitelisted.
+    let wrapped = as_sub(sub, vault_withdraw_input(sub, 1u64));
+    r(&mut ctx, MASTER, wrapped, "inner selector is not allowed");
     assert_eq!(total(&mut ctx, &everyone), sum, "rejected calls moved nothing");
 }
 
@@ -694,7 +689,7 @@ mod mutation_killers {
     use crate::types::{OrderEntry, PerpPosition};
 
     /// `credit_wallet`'s SPOT cap (removing it passed every test). `internalTransfer` may not push
-    /// the recipient's SPOT balance past `i64::MAX` (the cap `deposit` enforces), on a family move
+    /// the recipient's SPOT balance past `i64::MAX` (the cap `vaultDeposit` enforces), on a family move
     /// and on an external one alike; up to the cap exactly is fine. The PERP destination has the
     /// same ceiling through `credit_perp`.
     #[test]

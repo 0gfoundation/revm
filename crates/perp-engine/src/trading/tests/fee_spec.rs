@@ -28,7 +28,7 @@ use crate::interface::IPerpDex::{
     PlaceItem, Trade, UserFeeRatesUpdated,
 };
 use crate::types::{derive_sub_account, AccountUpdateReason, MarginTiers, Market, PerpPosition};
-use crate::{run_perp_dex_call, storage, PERP_DEX_ADDRESS, USDC_ADDRESS};
+use crate::{run_perp_dex_call, storage, PERP_DEX_ADDRESS};
 
 type TestCtx = Context<BlockEnv, TxEnv, CfgEnv, InMemoryDB, Journal<InMemoryDB>, ()>;
 
@@ -61,7 +61,7 @@ fn make_ctx() -> TestCtx {
     // switches it (`margin_type::test_gate::isolated_by_default`), under the real gate.
     crate::margin::margin_type::test_gate::isolated_by_default();
     let mut ctx: TestCtx = Context::new(db, SpecId::CANCUN);
-    for addr in [USDC_ADDRESS, PERP_DEX_ADDRESS, ALICE, BOB, CAROL, DAVE, ADMIN] {
+    for addr in [PERP_DEX_ADDRESS, ALICE, BOB, CAROL, DAVE, ADMIN] {
         JournalTr::load_account(ctx.journal_mut(), addr).unwrap();
     }
     ctx
@@ -262,7 +262,7 @@ fn money(ctx: &mut TestCtx) -> i128 {
         .into_iter()
         .map(|u| wb(ctx, u) as i128)
         .sum::<i128>()
-        + storage::load_insurance_fund(ctx).unwrap() as i128
+        + storage::load_insurance_fund(ctx).unwrap()
 }
 
 /// Sets the rebate bound `R` through the shell; returns the call's logs.
@@ -1072,7 +1072,7 @@ fn a_fee_recipient_past_u64_is_credited_exactly_on_every_route() {
     let total = |ctx: &mut TestCtx| storage::load_market_fee_total(ctx, MARKET_ID).unwrap();
     let money128 = |ctx: &mut TestCtx| {
         PARTIES.map(|u| gross(ctx, u)).into_iter().sum::<i128>()
-            + i128::try_from(storage::load_insurance_fund(ctx).unwrap()).unwrap()
+            + storage::load_insurance_fund(ctx).unwrap()
     };
     for side in [BUY, SELL] {
         let lv = levels(side);

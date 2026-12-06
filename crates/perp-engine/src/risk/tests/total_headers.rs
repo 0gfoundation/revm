@@ -8,7 +8,8 @@
 //! * **the drain leak** — `transferToPerp` beside a silo: the credit fit the wallet, the end-of-call
 //!   `W + Σ` fold did not, so the call reverted with its writes already landed — and, through the
 //!   call shell, the custody theft that poisoned account enabled (a reverted `deposit` whose spot
-//!   credit stayed while its ERC-20 legs rolled back, then `withdraw`);
+//!   credit stayed while its ERC-20 legs rolled back, then `withdraw` — today the custody vault's
+//!   `vaultDeposit` / `vaultWithdraw`);
 //! * **the `Σ` mint** — `addPositionMargin` with `Σ` near `i64::MAX`: `save_position`'s `Σ` add
 //!   failed after the position write;
 //! * **the fee sink** — the fee recipient near `i64::MAX`: its credit refused every fee-bearing
@@ -165,62 +166,74 @@ fn revert_reason(out: &crate::PerpOutput) -> String {
 ///     with the EVM frame, while the off-trie spot credit `+X` stayed;
 ///  3. `transferFromPerp(m)` un-poisoned it, and `withdraw(X)` paid `X` out of custody for free.
 ///
-/// Every step now SUCCEEDS (or, past a ceiling, is refused before it writes anything), so the
-/// ERC-20 legs and the perp ledger always move together. Asserted at every step: the DEX's ERC-20
-/// custody equals ALICE's claims `spot + W + Σ` to the unit (she is the only depositor), and her
-/// ERC-20 balance plus the custody is the supply. No call here may revert except the three
-/// refusals, each write-free; in a test build a revert over writes would trip the shell's strict
-/// backstop check.
+/// The money now enters and leaves through the custody vault (`vaultDeposit` / `vaultWithdraw`,
+/// called by the test vault), and the engine no longer sees the token, so the custody is the test's
+/// own record: Σ vault deposits − Σ vault withdrawals. Every step SUCCEEDS (or, past a ceiling, is
+/// refused before it writes anything), so the vault's custody and the perp ledger always move
+/// together. Asserted at every step: the custody equals ALICE's claims `spot + W + Σ` to the unit
+/// (she is the only depositor). No call here may revert except the three refusals, each
+/// write-free; in a test build a revert over writes would trip the shell's strict backstop check.
 #[test]
 fn the_drain_leak_custody_chain_moves_ledger_and_custody_together() {
-    use crate::interface::IPerpDex::{depositCall, withdrawCall};
+    use crate::tests::test_vault::{
+        install_test_vault, vault_deposit_input, vault_withdraw_input, TEST_VAULT,
+    };
     use crate::PerpHost;
     /// A wallet's worth: the spot cap is `i64::MAX`, and so is the wallet's user money-in ceiling.
     const CAP: u64 = i64::MAX.unsigned_abs();
     /// The deposit the probe stole.
     const X: u64 = 5_000_000;
-    let supply = U256::from(u64::MAX);
     let mut ctx = make_ctx();
     setup_market(&mut ctx);
-    // ALICE's money arrives only through `deposit`: no seeded wallet.
+    install_test_vault(&mut ctx);
+    // ALICE's money arrives only through the vault: no seeded wallet.
     let fresh = UserAccount::default();
     storage::save_account(&mut ctx, ALICE, fresh, AccountUpdateReason::Adjustment).unwrap();
-    storage::save_erc20_balance(&mut ctx, USDC_ADDRESS, ALICE, supply).unwrap();
     storage::flush_account_snapshots(&mut ctx).unwrap();
 
-    let erc20 = |ctx: &mut TestCtx, who: Address| {
-        storage::load_erc20_balance(ctx, USDC_ADDRESS, who).unwrap()
-    };
-    // Custody == claims, and the token is conserved: checked after every call.
+    // The vault's custody — what it took in less what it paid out (the test's record).
+    let custody = std::cell::Cell::new(0i128);
+    // Custody == claims: checked after every call.
     let conserved = |ctx: &mut TestCtx, step: &str| {
-        let custody = i128::try_from(erc20(ctx, PERP_DEX_ADDRESS)).unwrap();
-        assert_eq!(custody, money(ctx, ALICE), "{step}: custody == spot + W + Σ");
-        assert_eq!(erc20(ctx, ALICE) + erc20(ctx, PERP_DEX_ADDRESS), supply, "{step}: supply");
+        assert_eq!(custody.get(), money(ctx, ALICE), "{step}: custody == spot + W + Σ");
     };
-    let call = |ctx: &mut TestCtx, input: Vec<u8>, step: &str| {
+    let call_as = |ctx: &mut TestCtx, caller: Address, input: Vec<u8>, step: &str| {
         let _ = JournalTr::take_logs(ctx.journal_mut());
-        let out = run_perp_dex_call(&input, 30_000_000, ALICE, U256::ZERO, false, ctx).unwrap();
+        let out = run_perp_dex_call(&input, 30_000_000, caller, U256::ZERO, false, ctx).unwrap();
         assert!(!out.reverted, "{step}: reverted `{}`", revert_reason(&out));
         conserved(ctx, step);
         JournalTr::take_logs(ctx.journal_mut())
     };
-    let refused = |ctx: &mut TestCtx, input: Vec<u8>, expect: &str| {
+    let call = |ctx: &mut TestCtx, input: Vec<u8>, step: &str| call_as(ctx, ALICE, input, step);
+    // The vault took `amount` in (custody first: `call_as` checks it after the call).
+    let deposit = |ctx: &mut TestCtx, amount: u64, step: &str| {
+        custody.set(custody.get() + i128::from(amount));
+        call_as(ctx, TEST_VAULT, vault_deposit_input(ALICE, amount), step);
+    };
+    let withdraw = |ctx: &mut TestCtx, amount: u64, step: &str| {
+        custody.set(custody.get() - i128::from(amount));
+        call_as(ctx, TEST_VAULT, vault_withdraw_input(ALICE, amount), step);
+    };
+    let refused_as = |ctx: &mut TestCtx, caller: Address, input: Vec<u8>, expect: &str| {
         let writes = ctx.perp_write_count();
-        let before = (storage::load_account(ctx, ALICE).unwrap(), erc20(ctx, ALICE));
-        let out = run_perp_dex_call(&input, 30_000_000, ALICE, U256::ZERO, false, ctx).unwrap();
+        let before = storage::load_account(ctx, ALICE).unwrap();
+        let out = run_perp_dex_call(&input, 30_000_000, caller, U256::ZERO, false, ctx).unwrap();
         assert_eq!(revert_reason(&out), expect);
         assert_eq!(ctx.perp_write_count(), writes, "[{expect}] wrote perp state");
-        let after = (storage::load_account(ctx, ALICE).unwrap(), erc20(ctx, ALICE));
-        assert_eq!(after, before, "[{expect}] moved the account or the token");
+        let after = storage::load_account(ctx, ALICE).unwrap();
+        assert_eq!(after, before, "[{expect}] moved the account");
         conserved(ctx, expect);
     };
+    let refused =
+        |ctx: &mut TestCtx, input: Vec<u8>, expect: &str| refused_as(ctx, ALICE, input, expect);
 
     // To the spot cap, and all of it into the wallet: `W` at its own ceiling.
-    call(&mut ctx, depositCall { amount: U256::from(CAP) }.abi_encode(), "deposit to the cap");
-    refused(
+    deposit(&mut ctx, CAP, "deposit to the cap");
+    refused_as(
         &mut ctx,
-        depositCall { amount: U256::from(1) }.abi_encode(),
-        "deposit: total balance would exceed i64::MAX",
+        TEST_VAULT,
+        vault_deposit_input(ALICE, 1u64),
+        "vaultDeposit: total balance would exceed i64::MAX",
     );
     call(&mut ctx, transferToPerpCall { amount: CAP }.abi_encode(), "transferToPerp the cap");
     // An isolated open's money-neutral half — `m` from the wallet into a silo, as an open at the
@@ -249,7 +262,7 @@ fn the_drain_leak_custody_chain_moves_ledger_and_custody_together() {
     let m_u64 = m.unsigned_abs();
 
     // 1. The poisoning transfer: now a success, its drain row published past `i64`.
-    call(&mut ctx, depositCall { amount: U256::from(m_u64) }.abi_encode(), "deposit m");
+    deposit(&mut ctx, m_u64, "deposit m");
     let poison = transferToPerpCall { amount: m_u64 }.abi_encode();
     let logs = call(&mut ctx, poison, "transferToPerp m");
     let cap = i128::from(i64::MAX);
@@ -259,28 +272,27 @@ fn the_drain_leak_custody_chain_moves_ledger_and_custody_together() {
         "the drain row: W + Σ = i64::MAX + m, unclamped"
     );
     // Past the wallet's own ceiling a credit is still refused — before it writes anything.
-    call(&mut ctx, depositCall { amount: U256::from(1) }.abi_encode(), "deposit 1");
+    deposit(&mut ctx, 1, "deposit 1");
     let past = transferToPerpCall { amount: 1 }.abi_encode();
     refused(&mut ctx, past, "perp wallet: balance overflow");
 
-    // 2. The deposit lands whole: the ERC-20 legs AND the spot credit, together.
-    let alice_before = erc20(&mut ctx, ALICE);
-    call(&mut ctx, depositCall { amount: U256::from(X) }.abi_encode(), "deposit X");
-    assert_eq!(erc20(&mut ctx, ALICE), alice_before - U256::from(X), "the deposit was paid for");
+    // 2. The deposit lands whole: the vault's custody AND the spot credit, together.
+    deposit(&mut ctx, X, "deposit X");
 
     // 3. Out again: what comes back is exactly what went in.
     call(&mut ctx, transferFromPerpCall { amount: m_u64 }.abi_encode(), "transferFromPerp m");
     let spot = 1 + X + m_u64;
-    call(&mut ctx, withdrawCall { amount: U256::from(spot) }.abi_encode(), "withdraw");
-    assert_eq!(erc20(&mut ctx, ALICE), supply - U256::from(CAP), "her token, less the wallet");
+    withdraw(&mut ctx, spot, "withdraw");
+    assert_eq!(custody.get(), i128::from(CAP), "the vault keeps exactly the wallet's worth");
     let after = storage::load_account(&mut ctx, ALICE).unwrap();
     let spot_after: U256 = after.usdc_balance.clone().into();
     assert_eq!(spot_after, U256::ZERO, "all of the spot withdrawn");
     assert_eq!(after.perp_wallet_balance + after.total_position_margin, cap, "W + Σ unchanged");
-    refused(
+    refused_as(
         &mut ctx,
-        withdrawCall { amount: U256::from(1) }.abi_encode(),
-        "withdraw: insufficient internal balance",
+        TEST_VAULT,
+        vault_withdraw_input(ALICE, 1u64),
+        "vaultWithdraw: insufficient internal balance",
     );
 }
 

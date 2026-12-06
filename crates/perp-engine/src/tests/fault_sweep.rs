@@ -10,7 +10,7 @@
 //! scenario still ends at its pinned values — which every sweep test asserts.
 //!
 //! What a trial must give, against the copy's state before the call ([`Print`]: the block's net
-//! perp delta on both tiers, the ERC-20 balances, the logs, the batch working set, the depth —
+//! perp delta on both tiers, the logs, the batch working set, the depth —
 //! and the typed store's non-dirty cache, which must agree wherever both sides hold an entry):
 //!
 //! * **`Reject`** → `Ok(reverted)`, and the state exactly as before — except that a SIGNED call may
@@ -71,7 +71,7 @@ use crate::{
     fault::{self, FaultKind},
     host::{InMemoryHost, PerpHost},
     interface::IPerpDex,
-    run_perp_dex_call, PerpError, PerpOutput, USDC_ADDRESS,
+    run_perp_dex_call, PerpError, PerpOutput,
 };
 
 /// The concrete revm context the golden scenarios run on.
@@ -85,9 +85,6 @@ pub(crate) type TestCtx = Context<BlockEnv, TxEnv, CfgEnv, InMemoryDB, Journal<I
 pub(crate) struct Print {
     /// The block's net perp delta so far (both tiers), sorted by key.
     delta: Vec<(B256, Vec<u8>)>,
-    /// The external ERC-20 balances, sorted: the journal's USDC slots that differ from the
-    /// database, the standalone host's whole balance map.
-    erc20: Vec<(B256, U256)>,
     /// Logs of the current transaction (the journal clears them at its tx boundary; the standalone
     /// host keeps a block-long stream, which only ever grows or is truncated).
     logs: usize,
@@ -112,8 +109,8 @@ impl std::fmt::Debug for Cache {
 
 impl PartialEq for Print {
     fn eq(&self, o: &Print) -> bool {
-        (&self.delta, &self.erc20, self.logs, self.attached, self.depth)
-            == (&o.delta, &o.erc20, o.logs, o.attached, o.depth)
+        (&self.delta, self.logs, self.attached, self.depth)
+            == (&o.delta, o.logs, o.attached, o.depth)
     }
 }
 
@@ -139,8 +136,7 @@ impl Print {
     /// Equal except in the signed-call replay guard's keys (`keys::is_replay_guard_key`) — the
     /// sticky writes.
     fn eq_but_replay_guard(&self, other: &Print) -> bool {
-        self.erc20 == other.erc20
-            && self.logs == other.logs
+        self.logs == other.logs
             && self.attached == other.attached
             && self.depth == other.depth
             && self.delta_diff(other).iter().all(is_replay_guard_key)
@@ -181,19 +177,7 @@ impl SweepHost for TestCtx {
             c.journal_mut().take_perp_delta().into_iter().map(|(k, e)| (k, e.bytes)).collect();
         delta.sort();
         let j = self.journal_ref();
-        let mut erc20: Vec<(B256, U256)> = j
-            .state
-            .get(&USDC_ADDRESS)
-            .map(|a| {
-                a.storage
-                    .iter()
-                    .filter(|(_, s)| s.present_value != s.original_value)
-                    .map(|(k, s)| (B256::from(k.to_be_bytes::<32>()), s.present_value))
-                    .collect()
-            })
-            .unwrap_or_default();
-        erc20.sort();
-        Print { delta, erc20, logs: j.logs.len(), attached, depth: j.depth, cache }
+        Print { delta, logs: j.logs.len(), attached, depth: j.depth, cache }
     }
     fn logs(&self) -> &[Log] {
         &self.journal_ref().logs
@@ -220,19 +204,8 @@ impl SweepHost for InMemoryHost {
         let attached = c.live.batch_attached();
         let mut delta: Vec<_> = c.end_block().into_iter().map(|(k, e)| (k, e.bytes)).collect();
         delta.sort();
-        let mut erc20: Vec<(B256, U256)> = self
-            .balances
-            .iter()
-            .map(|((token, owner), v)| {
-                let mut k = [0u8; 32];
-                k[..20].copy_from_slice(owner.as_slice());
-                k[20..].copy_from_slice(&token.as_slice()[..12]);
-                (B256::new(k), *v)
-            })
-            .collect();
-        erc20.sort();
         let cache = Cache(self.live.clone());
-        Print { delta, erc20, logs: self.logs.len(), attached, depth: self.call_depth(), cache }
+        Print { delta, logs: self.logs.len(), attached, depth: self.call_depth(), cache }
     }
     fn logs(&self) -> &[Log] {
         &self.logs

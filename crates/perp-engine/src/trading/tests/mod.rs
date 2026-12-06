@@ -14,7 +14,7 @@ use crate::{
         AccountUpdateReason, FundingState, MarginTiers, Market, OrderStatus, PerpPosition,
         UserFeeRates,
     },
-    PERP_DEX_ADDRESS, USDC_ADDRESS,
+    PERP_DEX_ADDRESS,
 };
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -57,7 +57,7 @@ fn make_ctx() -> TestCtx {
     // switches it (`margin_type::test_gate::isolated_by_default`), under the real gate.
     crate::margin::margin_type::test_gate::isolated_by_default();
     let mut ctx: TestCtx = Context::new(db, SpecId::CANCUN);
-    for addr in [USDC_ADDRESS, PERP_DEX_ADDRESS, ALICE, BOB, CAROL, ADMIN] {
+    for addr in [PERP_DEX_ADDRESS, ALICE, BOB, CAROL, ADMIN] {
         JournalTr::load_account(ctx.journal_mut(), addr).unwrap();
     }
     ctx
@@ -1483,7 +1483,7 @@ mod pre_walk_early_out;
 /// `batch_place::arm_post_write_place_failure` uses: a non-zero taker fee with the fee recipient
 /// UNSET, so `credit_fee_recipient` fails INSIDE `MatchOutcome::apply`, after
 /// `MatchRegistry::flush`. (It is unreachable on a live chain — a market cannot be added without a
-/// non-zero admin and neither `initAdmin` nor `transferAdmin` can zero one — which is exactly why
+/// non-zero admin and neither `initAdmin` nor `acceptAdmin` can zero one — which is exactly why
 /// it is the right thing to point the backstop at in a test.)
 ///
 /// In BOTH profiles: no panic (the strict check is opted out of with `call::allow_backstop()`),
@@ -2497,8 +2497,8 @@ fn an_unfundable_maker_fill_still_fills_and_the_silo_is_short_not_the_wallet() {
     assert_eq!(pos(&mut ctx, CAROL).amount, 0);
 
     // The shortfall is still a real constraint, it just sits in the silo now: BOB's AVAILABLE is
-    // exactly zero, so every money-out gate (`transferFromPerp`, `withdraw`, `addPositionMargin`,
-    // any new order with a positive requirement) still refuses him. What changed is that he is not
+    // exactly zero, so every money-out gate (`transferFromPerp`, `vaultWithdraw`,
+    // `addPositionMargin`, any new order with a positive requirement) still refuses him. What changed is that he is not
     // in DEBT — a unit credited to him is spendable rather than swallowed by a deficit.
     assert_eq!(available(&mut ctx, BOB), 0);
     assert!(!crate::margin::view::derived_can_afford(
@@ -2752,7 +2752,7 @@ fn a_maker_close_fee_is_the_only_remaining_way_to_a_negative_wallet() {
     assert_eq!(wallet(&mut ctx, ADMIN), maker_fee as u64);
     assert_eq!(
         if_before - storage::load_insurance_fund(&mut ctx).unwrap(),
-        u128::from(66_667 + maker_fee as u64),
+        i128::from(66_667 + maker_fee as u64),
         "loss 400_000 − released margin 333_333, plus the cleared commission"
     );
     // Money-out stays shut on the cleared (zero) wallet.
@@ -5710,7 +5710,7 @@ fn fill_settles_funding_for_taker_and_maker() {
 // sell-side cancelOrder of a resting ask; liquidate cancel-all sell-side loop;
 // matcher early-exit with surviving queue tail (both book sides); setLeverage
 // resting-order margin rebalance (debit + credit) incl. setLeverageSigned;
-// transferAdmin; user-facing Market orders (filled + expired remainder);
+// transferAdmin + acceptAdmin; user-facing Market orders (filled + expired remainder);
 // liquidation residual settle at mark price; getBookPrices / getBookLevel.
 pub(crate) mod golden;
 

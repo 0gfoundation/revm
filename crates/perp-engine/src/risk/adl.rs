@@ -26,8 +26,9 @@ use crate::{
 /// unconditional invariant. As a rule the loser closes at a price where it realizes no bad
 /// debt — the mark while it has equity there, its bankruptcy price otherwise — and each
 /// opposite holder that can absorb at that price without going insolvent gives up exactly its
-/// share of the shortfall. The exceptions are billed to the insurance fund (and what the fund
-/// cannot cover is `InsuranceFundDepleted`, as for any bankruptcy deficit): what no
+/// share of the shortfall. The exceptions are billed to the insurance fund (in full: what the fund
+/// cannot cover takes it below zero and is reported by `InsuranceFundDepleted`, as for any
+/// bankruptcy deficit — O15): what no
 /// representable price can push onto the opposite side (`p_b == 0`, a short); what an ISOLATED
 /// long loses below its own price when that price is held at `maxPrice` — an ordinary case after
 /// `updateMarket` lowers it under a long's `p_b` (no ADL fill executes above it, owner decisions
@@ -324,8 +325,8 @@ fn isolated_adl_price(
     // the mark in the window, whatever its equity at `maxPrice` falls below zero, if it does — is the
     // LOSER's shortfall: it fills under `LoserOnly`, `adl_fill` reports the shortfall as its bad debt,
     // and the end of `run_adl_fills` routes that like every isolated close's deficit
-    // (`absorb_bad_debt_into_insurance_fund`: the fund, then `InsuranceFundDepleted` for what it
-    // cannot cover). Before the cap the winner absorbed that gap by paying `p_b` (second-round review
+    // (`absorb_bad_debt_into_insurance_fund`: the fund, in full, then `InsuranceFundDepleted` for
+    // what took it below zero). Before the cap the winner absorbed that gap by paying `p_b` (second-round review
     // band-iso-adl-4). Decided here, before `run_adl_fills` writes anything; every winner's screening
     // (`eq_fill`, a CROSSED winner's slippage) then judges it at this capped price.
     //

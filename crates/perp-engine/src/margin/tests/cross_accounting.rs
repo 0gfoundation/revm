@@ -26,7 +26,7 @@ use crate::{
         AccountUpdateReason, FundingState, MarginTiers, MarginType, Market, PerpPosition,
         UserAccount, LIQ_FLAG_IN_LIQUIDATION,
     },
-    PerpOutput, PERP_DEX_ADDRESS, USDC_ADDRESS,
+    PerpOutput, PERP_DEX_ADDRESS,
 };
 
 // ── Fixture ───────────────────────────────────────────────────────────────────
@@ -79,7 +79,7 @@ fn market(id: u64) -> Market {
 
 fn make_ctx() -> TestCtx {
     let mut ctx: TestCtx = Context::new(InMemoryDB::default(), SpecId::CANCUN);
-    for a in [USDC_ADDRESS, PERP_DEX_ADDRESS, ALICE, BOB, ADMIN] {
+    for a in [PERP_DEX_ADDRESS, ALICE, BOB, ADMIN] {
         JournalTr::load_account(ctx.journal_mut(), a).unwrap();
     }
     storage::save_admin(&mut ctx, ADMIN).unwrap();

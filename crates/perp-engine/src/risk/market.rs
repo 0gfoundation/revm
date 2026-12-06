@@ -552,10 +552,12 @@ pub const MAX_MARKET_INTERVAL_SECS: u64 = 365 * 24 * 3_600;
 /// (`math::calc_funding_rate`, now total either way).
 pub const MAX_INTEREST_RATE_ABS: u64 = 500;
 
-/// The largest `liquidationFeeRateBps` a market may be configured with (T2): 100% of the closed
-/// notional. With it the clearance fee DUE is at most the closed notional at the mark, which the
-/// liquidation has just valued in `i64` (Q7), so `liquidation::charge_clearance_fee`'s `i64::MAX`
-/// bound can never bind. `addMarket` and `updateMarket` refuse a value past it before any write.
+/// The largest `liquidationFeeRateBps` a market may be configured with (T2): 100% of the value
+/// left after the close (O17, `docs/perpdex-vault-custody-spec.md` §13 — it was 100% of the closed
+/// notional under the former meaning). With it the clearance fee is at most what the close left
+/// (isolated: the close credit; cross: `max(0, E_after)`), so it never creates or deepens a
+/// deficit, and `liquidation::charge_clearance_fee`'s `i64::MAX` clamp binds only on a state past
+/// Q7. `addMarket` and `updateMarket` refuse a value past it before any write.
 pub const MAX_LIQUIDATION_FEE_RATE_BPS: u32 = 10_000;
 
 // `math::PI_CAP`'s rate-preservation proof (T2) counts the premium samples of ONE funding epoch,

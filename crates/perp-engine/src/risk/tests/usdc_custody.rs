@@ -1,16 +1,31 @@
+//! The custody identity through real calls. The engine no longer holds or sees the token: USDC sits
+//! in the custody vault, so the custodied amount `D` is this suite's own record of what the vault
+//! took in and paid out (Σ `vaultDeposit` − Σ `vaultWithdraw`, [`custodied_usdc`]) — the same
+//! formula the off-chain monitor checks against `token.balanceOf(vault)` (spec §6.2).
+
 use super::*;
 use crate::{
     account::{
-        run_deposit, run_get_account, run_transfer_from_perp, run_transfer_to_perp,
-        run_withdraw,
+        run_get_account, run_transfer_from_perp, run_transfer_to_perp, run_vault_deposit,
+        run_vault_withdraw,
     },
     interface::IPerpDex::{
-        depositCall, getAccountCall, getAccountMarginCall, transferFromPerpCall,
-        transferToPerpCall, withdrawCall,
+        getAccountCall, getAccountMarginCall, transferFromPerpCall, transferToPerpCall,
     },
     margin::view::run_get_account_margin,
-    storage::keys::erc20_balance_slot,
+    tests::test_vault::{install_test_vault, vault_deposit_input, vault_withdraw_input, TEST_VAULT},
 };
+
+std::thread_local! {
+    /// The vault's custody in this test thread: Σ `vaultDeposit` − Σ `vaultWithdraw` (reset by
+    /// every scenario's context builder, [`reset_custody`]).
+    static VAULT_CUSTODY: core::cell::Cell<i128> = const { core::cell::Cell::new(0) };
+}
+
+/// Starts a scenario: the vault holds nothing yet.
+fn reset_custody() {
+    VAULT_CUSTODY.with(|c| c.set(0));
+}
 
 /// The maker whose position ends up carrying the deficit.
 const MK: Address = address!("00000000000000000000000000000000000000d1");
@@ -39,33 +54,22 @@ const SELL: u8 = 1;
 const TOTAL_DEPOSITED: i128 =
     (MK_DEPOSIT + MK_TOP_UP + T1_DEPOSIT + T2_DEPOSIT + LQ_DEPOSIT + IF_SEED) as i128;
 
-fn make_ctx_with_usdc(seeds: &[(Address, u64)]) -> TestCtx {
-    let mut db = InMemoryDB::default();
-    for (addr, amount) in seeds {
-        db.insert_account_storage(
-            USDC_ADDRESS,
-            erc20_balance_slot(*addr).into(),
-            U256::from(*amount),
-        )
-        .unwrap();
-    }
+fn make_custody_ctx() -> TestCtx {
+    reset_custody();
     // Isolated margin, explicitly: every position this suite opens is ISOLATED unless a test
     // switches it (`margin_type::test_gate::isolated_by_default`), under the real gate.
     crate::margin::margin_type::test_gate::isolated_by_default();
-    let mut ctx: TestCtx = Context::new(db, SpecId::CANCUN);
-    for addr in [USDC_ADDRESS, PERP_DEX_ADDRESS]
-        .iter()
-        .copied()
-        .chain(HOLDERS)
-    {
+    let mut ctx: TestCtx = Context::new(InMemoryDB::default(), SpecId::CANCUN);
+    for addr in [PERP_DEX_ADDRESS].iter().copied().chain(HOLDERS) {
         JournalTr::load_account(ctx.journal_mut(), addr).unwrap();
     }
+    install_test_vault(&mut ctx);
     ctx
 }
 
 /// The test market. Deliberately NOT `setup_market`: that one seeds two wallets by direct
 /// write, which is money from nowhere and would make the custody identity meaningless. Here
-/// every unit of collateral arrives through `deposit`.
+/// every unit of collateral arrives through the vault's `vaultDeposit`.
 fn setup_market_no_funding(ctx: &mut TestCtx) {
     storage::save_admin(ctx, ADMIN).unwrap();
     storage::save_market(
@@ -89,14 +93,15 @@ fn setup_market_no_funding(ctx: &mut TestCtx) {
             // `funding_rounding_burns_dust_into_custody_and_never_mints` below.
             funding_interval: 0,
             interest_rate: 0,
-            // LIVE clearance fee, so the liquidation charges one. It also pins
-            // `risk/liquidation.rs`'s `.min(account.perp_wallet_balance.max(0))`: MK's wallet is
-            // EMPTY when the liquidation lands (the fill drained it into the silo), so the fee must
-            // come out as ZERO rather than pushing him under water. Under M1′ this pinned the same
+            // LIVE clearance fee at the testnet rate (5000 bps of what the close left, O17), so the
+            // liquidation would charge one. It also pins `risk/liquidation.rs`'s
+            // `min(close credit, max(0, W_post))` base: MK's wallet is EMPTY when the liquidation
+            // lands (the fill drained it into the silo) and the insolvent close returns nothing, so
+            // the fee must come out as ZERO rather than pushing him under water. Under M1′ this pinned the same
             // clamp against an already-NEGATIVE wallet; the `max(0)` half of it is now covered by
             // `a_maker_close_fee_is_the_only_remaining_way_to_a_negative_wallet` plus the unit
             // tests in `types::account`.
-            liquidation_fee_rate_bps: 50,
+            liquidation_fee_rate_bps: 5_000,
             // ±50%. Wide, and it has to be: the liquidation close below must reach a bid
             // well under the new mark. Note WHY the default (`0` → ±10%) is not enough —
             // `run_update_index_price` threads the `Market` it loaded BEFORE `save_mark_price`
@@ -116,17 +121,11 @@ fn setup_market_no_funding(ctx: &mut TestCtx) {
     storage::save_mark_price(ctx, MARKET_ID, ENTRY_PRICE).unwrap();
 }
 
-/// `deposit` then `transferToPerp` — the only route collateral has into the perp layer.
+/// The vault's `vaultDeposit` then the user's `transferToPerp` — the only route collateral has into
+/// the perp layer. The vault took `amount` in: the custody grows by it.
 fn fund_perp_wallet(ctx: &mut TestCtx, user: Address, amount: u64) {
-    run_deposit(
-        &depositCall {
-            amount: U256::from(amount),
-        }
-        .abi_encode(),
-        user,
-        ctx,
-    )
-    .unwrap();
+    run_vault_deposit(&vault_deposit_input(user, amount), TEST_VAULT, ctx).unwrap();
+    VAULT_CUSTODY.with(|c| c.set(c.get() + i128::from(amount)));
     run_transfer_to_perp(&transferToPerpCall { amount }.abi_encode(), user, ctx).unwrap();
 }
 
@@ -170,7 +169,7 @@ fn claims(ctx: &mut TestCtx, clamp_wallets: bool) -> Claims {
 /// [`claims`] over an explicit holder set (every account of the closed system, ADMIN included).
 fn claims_of(ctx: &mut TestCtx, holders: &[Address], clamp_wallets: bool) -> Claims {
     let mut c = Claims {
-        insurance: storage::load_insurance_fund(ctx).unwrap() as i128,
+        insurance: storage::load_insurance_fund(ctx).unwrap(),
         ..Claims::default()
     };
     for &user in holders {
@@ -190,11 +189,10 @@ fn claims_of(ctx: &mut TestCtx, holders: &[Address], clamp_wallets: bool) -> Cla
     c
 }
 
-/// The USDC the precompile really holds, on-trie.
-fn custodied_usdc(ctx: &mut TestCtx) -> i128 {
-    storage::load_erc20_balance(ctx, USDC_ADDRESS, PERP_DEX_ADDRESS)
-        .unwrap()
-        .to::<u128>() as i128
+/// The USDC the custody vault holds: what it took in less what it paid out (this suite's record —
+/// the engine no longer sees the token). `_ctx` is kept so every checkpoint reads as before.
+fn custodied_usdc(_ctx: &mut TestCtx) -> i128 {
+    VAULT_CUSTODY.with(|c| c.get())
 }
 
 /// Assert the custody identity at the current mark, and return the buckets.
@@ -280,7 +278,7 @@ fn mk_realized_pnl(ctx: &mut TestCtx) -> i128 {
 ///
 /// Every checkpoint is kept verbatim, and the identity is EXERCISED THE SAME WAY — it is still
 /// asserted across an underfunded maker fill, an insolvent liquidation and a later deposit, and
-/// it still has to close against real on-trie USDC. What it no longer *contains* is a negative
+/// it still has to close against the custody the vault really took in. What it no longer *contains* is a negative
 /// `wallet` term, because this path no longer produces one. That leg has not been deleted, it has
 /// MOVED: the only remaining producer of a negative `perp_wallet_balance` is a maker fee the
 /// capped opening margin could not absorb (chiefly a pure close whose proceeds an insolvent close
@@ -298,16 +296,10 @@ fn mk_realized_pnl(ctx: &mut TestCtx) -> i128 {
 /// more) fails if anyone wires that up. That is on purpose.
 #[test]
 fn custodied_usdc_still_equals_all_claims_when_a_short_silo_position_is_liquidated_insolvent() {
-    let mut ctx = make_ctx_with_usdc(&[
-        (MK, MK_DEPOSIT + MK_TOP_UP),
-        (T1, T1_DEPOSIT),
-        (T2, T2_DEPOSIT),
-        (LQ, LQ_DEPOSIT),
-        (ADMIN, IF_SEED),
-    ]);
+    let mut ctx = make_custody_ctx();
     setup_market_no_funding(&mut ctx);
 
-    // ── 1. All collateral enters through `deposit`, so custody is a MEASURED number ──
+    // ── 1. All collateral enters through the vault, so custody is a MEASURED number ──
     for (user, amount) in [
         (MK, MK_DEPOSIT),
         (T1, T1_DEPOSIT),
@@ -480,10 +472,9 @@ fn custodied_usdc_still_equals_all_claims_when_a_short_silo_position_is_liquidat
         SILO_SHORTFALL as i128,
         "and the extra the IF takes vs the full-silo case IS the shortfall, to the unit"
     );
-    assert!(
-        if_after_liq > 0,
-        "no socialised write-off: the identity must stay comparable"
-    );
+    // (A short fund would NOT break the identity any more: the signed fund takes every deficit in
+    // full and goes below zero by what it cannot cover — O15, nothing socialised. That case is
+    // `custodied_usdc_still_equals_all_claims_when_the_insurance_fund_goes_negative` below.)
 
     // MK ends with NOTHING STRANDED: no position, no silo, and a wallet at exactly zero. The
     // wallet is untouched by the liquidation itself — isolated margin never debits it, and the
@@ -564,15 +555,8 @@ fn custodied_usdc_still_equals_all_claims_when_a_short_silo_position_is_liquidat
             ),
         ),
         (
-            "withdraw",
-            run_withdraw(
-                &withdrawCall {
-                    amount: U256::from(1u64),
-                }
-                .abi_encode(),
-                MK,
-                &mut ctx,
-            ),
+            "vaultWithdraw",
+            run_vault_withdraw(&vault_withdraw_input(MK, 1u64), TEST_VAULT, &mut ctx),
         ),
     ] {
         assert!(
@@ -643,6 +627,134 @@ fn custodied_usdc_still_equals_all_claims_when_a_short_silo_position_is_liquidat
     );
 }
 
+/// **O15 — the identity holds THROUGH a deficit the fund cannot cover, with no correction.** The
+/// scenario above with the fund seeded at only $100: the insolvent liquidation's $160 of bad debt
+/// takes it to −$60 (`InsuranceFundChanged(−160, −60)`, `InsuranceFundDepleted(MARKET_ID, 60)`),
+/// and the custody identity — the same full formula, the fund a SIGNED term — still closes to the
+/// unit. Before O15 the $60 was socialised: the counterparty was paid in full with nothing behind
+/// it, and the identity opened by exactly that (this suite asserted it never happened). Then a
+/// deposit fills the hole first: $100 more takes the fund to +$40.
+#[test]
+fn custodied_usdc_still_equals_all_claims_when_the_insurance_fund_goes_negative() {
+    use crate::interface::IPerpDex::{InsuranceFundChanged, InsuranceFundDepleted};
+    const SEED: u64 = 100_000_000;
+    let mut ctx = make_custody_ctx();
+    setup_market_no_funding(&mut ctx);
+    for (user, amount) in [
+        (MK, MK_DEPOSIT),
+        (T1, T1_DEPOSIT),
+        (T2, T2_DEPOSIT),
+        (LQ, LQ_DEPOSIT),
+        (ADMIN, IF_SEED),
+    ] {
+        fund_perp_wallet(&mut ctx, user, amount);
+    }
+    let custody = (MK_DEPOSIT + T1_DEPOSIT + T2_DEPOSIT + LQ_DEPOSIT + IF_SEED) as i128;
+    let seed = depositInsuranceFundCall { amount: SEED }.abi_encode();
+    run_deposit_insurance_fund(&seed, ADMIN, &mut ctx).unwrap();
+    assert_custody_closes(&mut ctx, custody, "after funding");
+    let lev = setLeverageCall { marketId: MARKET_ID, leverage: 3 }.abi_encode();
+    run_set_leverage(&lev, MK, &mut ctx).unwrap();
+    place_order(&mut ctx, MK, SELL, ENTRY_PRICE, QTY as u64);
+    place_order(&mut ctx, T1, BUY, ENTRY_PRICE, QTY as u64);
+    update_index(&mut ctx, 11_000, 31);
+    place_order(&mut ctx, MK, BUY, 11_000, 2 * QTY as u64);
+    place_order(&mut ctx, T2, SELL, 11_000, 2 * QTY as u64);
+    place_order(&mut ctx, LQ, BUY, 6_400, QTY as u64);
+    assert_custody_closes(&mut ctx, custody, "before the crash");
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+
+    update_index(&mut ctx, 7_000, 60);
+    let logs = JournalTr::take_logs(ctx.journal_mut());
+    assert_eq!(storage::load_position(&mut ctx, MK, MARKET_ID).unwrap().amount, 0);
+    let changed: Vec<(i64, i128)> = decode_events::<InsuranceFundChanged>(&logs)
+        .iter()
+        .map(|e| (e.delta, e.newBalance))
+        .collect();
+    assert_eq!(changed, [(-160_000_000, -60_000_000)], "the whole $160, the fund to −$60");
+    let depleted: Vec<(u64, u64)> = decode_events::<InsuranceFundDepleted>(&logs)
+        .iter()
+        .map(|e| (e.marketId, e.badDebt))
+        .collect();
+    assert_eq!(depleted, [(MARKET_ID, 60_000_000)], "what the $100 did not cover");
+    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), -60_000_000);
+    // THE VERDICT: no socialisation term — the identity closes as it stands.
+    let c = assert_custody_closes(&mut ctx, custody, "after the fund went negative");
+    assert_eq!(c.insurance, -60_000_000);
+
+    // An inflow fills the hole first.
+    run_deposit_insurance_fund(&seed, ADMIN, &mut ctx).unwrap();
+    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), 40_000_000);
+    assert_custody_closes(&mut ctx, custody, "after the refill");
+}
+
+/// **O15 / A-4 — a negative insurance fund stops NOTHING** (vault spec §11.5 "不停任何东西"). The
+/// same scenario run from a fund of +$1,000 and of −$1,000: an order and its fill, an isolated
+/// liquidation that closes half into the book and ADLs the rest, a `transferFromPerp` and a
+/// `vaultWithdraw`. No trade, liquidation, ADL or money-out reads the fund, so both runs publish
+/// the same logs — `InsuranceFundChanged` / `InsuranceFundDepleted` aside, which carry the fund —
+/// and end with every position and account identical; only the fund differs, by exactly the
+/// $2,000 it started apart. The custody identity closes in both.
+#[test]
+fn a_negative_insurance_fund_stops_nothing() {
+    use crate::interface::IPerpDex::{Adl, InsuranceFundChanged, InsuranceFundDepleted};
+    type Run = (Vec<Log>, Vec<(UserAccount, PerpPosition)>, i128);
+    fn run(fund0: i128) -> Run {
+        let mut ctx = make_custody_ctx();
+        setup_market_no_funding(&mut ctx);
+        for (user, amount) in [(MK, MK_DEPOSIT), (T1, T1_DEPOSIT), (LQ, LQ_DEPOSIT)] {
+            fund_perp_wallet(&mut ctx, user, amount);
+        }
+        // A fixture write: new money (or debt) for the identity, so the custody total moves by it.
+        storage::save_insurance_fund(&mut ctx, fund0).unwrap();
+        let custody = (MK_DEPOSIT + T1_DEPOSIT + LQ_DEPOSIT) as i128;
+        let _ = JournalTr::take_logs(ctx.journal_mut());
+
+        let lev = setLeverageCall { marketId: MARKET_ID, leverage: 3 }.abi_encode();
+        run_set_leverage(&lev, MK, &mut ctx).unwrap();
+        place_order(&mut ctx, MK, BUY, ENTRY_PRICE, QTY as u64);
+        place_order(&mut ctx, T1, SELL, ENTRY_PRICE, QTY as u64);
+        place_order(&mut ctx, LQ, BUY, 7_500, QTY as u64 / 2);
+        // $70: MK's 3x long is under maintenance; half closes into LQ's $75 bid, the rest is ADL'd
+        // against T1's short.
+        update_index(&mut ctx, 7_000, 31);
+        assert_eq!(storage::load_position(&mut ctx, MK, MARKET_ID).unwrap().amount, 0);
+        let out = transferFromPerpCall { amount: 100_000_000 }.abi_encode();
+        run_transfer_from_perp(&out, T1, &mut ctx).unwrap();
+        run_vault_withdraw(&vault_withdraw_input(T1, 50_000_000u64), TEST_VAULT, &mut ctx).unwrap();
+        VAULT_CUSTODY.with(|c| c.set(c.get() - 50_000_000));
+        let logs: Vec<Log> = JournalTr::take_logs(ctx.journal_mut())
+            .into_iter()
+            .filter(|l| {
+                let t = l.data.topics()[0];
+                t != InsuranceFundChanged::SIGNATURE_HASH
+                    && t != InsuranceFundDepleted::SIGNATURE_HASH
+            })
+            .collect();
+        assert!(
+            logs.iter().any(|l| l.data.topics()[0] == Adl::SIGNATURE_HASH),
+            "the residual reached ADL"
+        );
+        // The identity, with the fixture's fund folded into the custody it is measured against.
+        let mark = storage::load_mark_price(&mut ctx, MARKET_ID).unwrap();
+        let c = claims(&mut ctx, false);
+        assert_eq!(c.total_at(mark), custody - 50_000_000 + fund0, "fund {fund0}: custody");
+        let state = HOLDERS
+            .iter()
+            .map(|&u| {
+                let a = storage::load_account(&mut ctx, u).unwrap();
+                (a, storage::load_position(&mut ctx, u, MARKET_ID).unwrap())
+            })
+            .collect();
+        (logs, state, storage::load_insurance_fund(&mut ctx).unwrap())
+    }
+    let (logs_pos, state_pos, fund_pos) = run(1_000_000_000);
+    let (logs_neg, state_neg, fund_neg) = run(-1_000_000_000);
+    assert_eq!(logs_neg, logs_pos, "a negative fund changed what the calls published");
+    assert_eq!(state_neg, state_pos, "a negative fund changed a position or an account");
+    assert_eq!(fund_pos - fund_neg, 2_000_000_000, "only the fund differs, by its start");
+}
+
 // ── Funding rounding: dust is BURNED into custody, never minted (review Q5) ─────────────────────
 
 /// Longs of 0.001 / 0.001 / 0.001 / 0.002 / 0.003 and shorts of 0.003 / 0.005 on the funding grid.
@@ -670,7 +782,7 @@ const F_SCALE: i128 = 100_000;
 
 /// A 3 / 2-decimal market at $100.00 with an epoch every 60 s at a 6 ppm rate, so no funding
 /// payment on it is a whole number of units unless the size makes it one. Fixture, not money:
-/// every unit of collateral arrives through `deposit`.
+/// every unit of collateral arrives through the vault's `vaultDeposit`.
 fn setup_funding_market(ctx: &mut TestCtx) {
     storage::save_admin(ctx, ADMIN).unwrap();
     storage::save_market(
@@ -874,7 +986,7 @@ fn funding_checkpoint_of(
 /// Five longs and two shorts of uneven sizes on a 3 / 2-decimal market, at a 6 ppm rate: one
 /// epoch makes 0.001 base owe exactly 0.6 quote units, so almost no settlement is a whole number
 /// of units. Every action is a public call, driven through its per-selector handler —
-/// `run_deposit` + `run_transfer_to_perp`, `run_place_order`, `run_update_index_price` (five
+/// `run_vault_deposit` + `run_transfer_to_perp`, `run_place_order`, `run_update_index_price` (five
 /// epochs), and settlement by touch: `run_add_position_margin(1)` or a fill — not through
 /// `run_perp_dex_call`'s shell, which adds only the gas / depth gate, the revert and the snapshot
 /// flush (every call here succeeds). The positions are ISOLATED; the CROSSED default has its own
@@ -900,17 +1012,13 @@ fn funding_checkpoint_of(
 /// at A / B / C — `custody − claims` = −2, −4, −5, i.e. 5 µUSDC minted out of nothing.
 #[test]
 fn funding_rounding_burns_dust_into_custody_and_never_mints() {
-    let seeds: Vec<(Address, u64)> = TRADERS.iter().map(|&u| (u, FUNDING_DEPOSIT)).collect();
-    let mut db = InMemoryDB::default();
-    for (addr, amount) in &seeds {
-        db.insert_account_storage(USDC_ADDRESS, erc20_balance_slot(*addr).into(), U256::from(*amount))
-            .unwrap();
-    }
+    reset_custody();
     crate::margin::margin_type::test_gate::isolated_by_default();
-    let mut ctx: TestCtx = Context::new(db, SpecId::CANCUN);
-    for addr in [USDC_ADDRESS, PERP_DEX_ADDRESS].into_iter().chain(FUNDING_HOLDERS) {
+    let mut ctx: TestCtx = Context::new(InMemoryDB::default(), SpecId::CANCUN);
+    for addr in [PERP_DEX_ADDRESS].into_iter().chain(FUNDING_HOLDERS) {
         JournalTr::load_account(ctx.journal_mut(), addr).unwrap();
     }
+    install_test_vault(&mut ctx);
     setup_funding_market(&mut ctx);
     for user in TRADERS {
         fund_perp_wallet(&mut ctx, user, FUNDING_DEPOSIT);
@@ -1036,19 +1144,12 @@ fn cross_funding_rounding_burns_dust_and_the_view_prices_what_settles() {
         types::MarginType,
     };
     let _cross = crate::margin::margin_type::test_gate::enable();
-    let mut db = InMemoryDB::default();
-    for user in CROSS_TRADERS {
-        db.insert_account_storage(
-            USDC_ADDRESS,
-            erc20_balance_slot(user).into(),
-            U256::from(FUNDING_DEPOSIT),
-        )
-        .unwrap();
-    }
-    let mut ctx: TestCtx = Context::new(db, SpecId::CANCUN);
-    for addr in [USDC_ADDRESS, PERP_DEX_ADDRESS].into_iter().chain(CROSS_FUNDING_HOLDERS) {
+    reset_custody();
+    let mut ctx: TestCtx = Context::new(InMemoryDB::default(), SpecId::CANCUN);
+    for addr in [PERP_DEX_ADDRESS].into_iter().chain(CROSS_FUNDING_HOLDERS) {
         JournalTr::load_account(ctx.journal_mut(), addr).unwrap();
     }
+    install_test_vault(&mut ctx);
     setup_funding_market(&mut ctx);
     for user in CROSS_TRADERS {
         fund_perp_wallet(&mut ctx, user, FUNDING_DEPOSIT);

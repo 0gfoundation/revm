@@ -90,7 +90,7 @@ pub struct GlobalTradingState {
     /// The global trading status, a [`TradingStatus`] code, applied to every market on top of
     /// its own ([`TradingStatus::effective`]).
     pub global_status: u8,
-    /// `withdraw` is refused while this is set. Independent of the trading status.
+    /// `vaultWithdraw` is refused while this is set. Independent of the trading status.
     pub withdrawals_paused: bool,
 }
 

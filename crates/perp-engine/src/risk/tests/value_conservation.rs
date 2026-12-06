@@ -2,7 +2,7 @@ use super::*;
 
 const N: u64 = 8;
 const SEED_WALLET: i64 = 400_000_000; // $400 each
-const SEED_IF: u128 = 10_000_000_000; // deep enough that bad debt is always covered
+const SEED_IF: i128 = 10_000_000_000; // deep enough that bad debt is always covered
 /// Coverage floor on self-trade-prevention cancels in the randomised pass — about half of the
 /// 41 the seeded pass reaches.
 const STP_FLOOR: u32 = 20;
@@ -17,7 +17,7 @@ fn user(i: u64) -> Address {
 /// `(C, A)`: the price-independent part of the identity, and the net open interest.
 /// `C = Σ(wallet + margin + v_quote) + insurance_fund`, `A = Σ amount`.
 fn state(ctx: &mut TestCtx) -> (i128, i128) {
-    let mut c = storage::load_insurance_fund(ctx).unwrap() as i128;
+    let mut c = storage::load_insurance_fund(ctx).unwrap();
     let mut a: i128 = 0;
     for i in 0..N {
         let u = user(i);
@@ -81,7 +81,7 @@ fn a_randomised_operation_sequence_conserves_total_system_value() {
     // A live clearance fee, so the liquidation → insurance-fund leg is exercised (it is a
     // transfer inside the identity, not an inflow).
     let mut m = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
-    m.liquidation_fee_rate_bps = 50;
+    m.liquidation_fee_rate_bps = 5_000; // the testnet rate: 50% of what a close leaves (O17)
     m.price_band_bps = 2_000; // ±20%, wide enough for the mark walk below
     storage::save_market(&mut ctx, &m).unwrap();
     storage::save_insurance_fund(&mut ctx, SEED_IF).unwrap();
@@ -234,14 +234,9 @@ fn a_randomised_operation_sequence_conserves_total_system_value() {
             "value leaked at op {op}: {} (mark {mark})",
             equity(c1, a1, mark) - equity(c0, a0, mark)
         );
-        // Socialised bad debt would make `E` rise LEGITIMATELY, so the gate above would stop
-        // meaning anything. `absorb_from_insurance_fund` can only leave a remainder once the
-        // fund is exhausted, so a strictly-positive fund proves no write-off happened. (The
-        // events themselves are unreadable here: `commit_tx` drains the journal's log buffer.)
-        assert!(
-            storage::load_insurance_fund(&mut ctx).unwrap() > 0,
-            "insurance fund exhausted at op {op} — E is no longer comparable"
-        );
+        // No exception for an exhausted fund any more (O15): the insurance fund is SIGNED and
+        // takes every deficit in full, so nothing is ever socialised and `E` stays comparable
+        // whatever the fund's sign. (This used to require a strictly-positive fund.)
         // ── A negative wallet is NO LONGER an invariant violation ──
         // This used to assert `w >= 0` on the grounds that an underfunded maker fill was
         // REFUSED. It is not any more: the fill happens and the wallet absorbs the shortfall
@@ -362,18 +357,9 @@ fn an_adl_forced_close_conserves_total_system_value() {
             l.data.topics().first() == Some(&crate::interface::IPerpDex::Adl::SIGNATURE_HASH)
         })
         .count();
-    let depleted = logs
-        .iter()
-        .filter(|l| {
-            l.data.topics().first()
-                == Some(&crate::interface::IPerpDex::InsuranceFundDepleted::SIGNATURE_HASH)
-        })
-        .count();
+    // No `InsuranceFundDepleted` exception (O15): a depletion no longer socialises anything, so
+    // `E` is comparable across it too.
     assert!(adls > 0, "the residual did not reach ADL");
-    assert_eq!(
-        depleted, 0,
-        "no socialised write-off — E must be comparable"
-    );
 
     let mark = storage::load_mark_price(&mut ctx, MARKET_ID).unwrap();
     let (c1, a1) = state(&mut ctx);

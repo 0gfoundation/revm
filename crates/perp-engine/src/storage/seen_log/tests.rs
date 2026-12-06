@@ -380,11 +380,8 @@ impl PerpHost for Rec {
     fn chain_id(&self) -> u64 {
         self.h.chain_id()
     }
-    fn external_balance(&mut self, token: Address, owner: Address) -> Result<U256, PerpError> {
-        self.h.external_balance(token, owner)
-    }
-    fn set_external_balance(&mut self, t: Address, o: Address, v: U256) -> Result<(), PerpError> {
-        self.h.set_external_balance(t, o, v)
+    fn code_kind(&mut self, addr: Address) -> Result<crate::host::CodeKind, PerpError> {
+        self.h.code_kind(addr)
     }
     fn checkpoint(&mut self) -> Self::Checkpoint {
         self.h.checkpoint()

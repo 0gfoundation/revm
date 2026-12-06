@@ -3,7 +3,7 @@
 //! behind (a `Reject` → a clean revert, a `Fatal` → `Err(Fatal)` and a discarded transaction).
 //!
 //! The hooks sit in `storage.rs`, right after every typed-store mutator and every host write
-//! (byte overlay, sticky overlay, ERC-20), and in the call shell after the success-path drain
+//! (byte overlay, sticky overlay), and in the call shell after the success-path drain
 //! ([`check`]), so a fault after a call's LAST write is covered too.
 //!
 //! # Gating — the `fault-inject` cargo feature, and nothing else
@@ -35,7 +35,7 @@
 //! # The READ failpoint (T4 P0, amendment A10)
 //!
 //! A separate, independent failpoint sits at the host's read boundary: with `arm_read(k)` the
-//! `k`-th host read — `perp_load`, `perp_load_arc` or `external_balance`, on either host — fails
+//! `k`-th host read — `perp_load`, `perp_load_arc` or `code_kind`, on either host — fails
 //! with a storage error (`host::db_err`, the very path a real node-local read failure takes). A
 //! storage error is `Fatal`: whatever handler it passes through, the call must come back
 //! `Err(Fatal)` — never a revert, a skipped sweep item, a per-item batch `Rejected` or a
@@ -76,7 +76,7 @@ pub const FAULT_REASON: &str = "perpdex: fault-inject";
 pub const READ_FAULT: &str = "perpdex: fault-inject read";
 
 /// The READ failpoint, before every host read (`perp_load`, `perp_load_arc`,
-/// `external_balance`): `Err` — a storage error, `Fatal` — when the armed read failpoint fires
+/// `code_kind`): `Err` — a storage error, `Fatal` — when the armed read failpoint fires
 /// here. A no-op `Ok(())` without the `fault-inject` feature.
 #[inline(always)]
 pub(crate) fn before_read() -> Result<(), PerpError> {
@@ -224,7 +224,6 @@ mod hook_coverage {
             typed == Some(true)
                 || l.contains("context.perp_store(")
                 || l.contains("context.perp_store_sticky(")
-                || l.contains("context.set_external_balance(")
         };
         let indent = |s: &str| s.len() - s.trim_start().len();
         let mut sites = 0;

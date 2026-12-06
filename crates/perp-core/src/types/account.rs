@@ -46,7 +46,7 @@ pub fn derive_sub_account(master: Address, index: u8) -> Address {
 }
 
 /// The ceiling of the USER money-in credits: [`UserAccount::credit_perp`] (and the spot balance's
-/// own cap at `deposit` / `internalTransfer`) refuse a credit that would take the balance past it.
+/// own cap at `vaultDeposit` / `internalTransfer`) refuse a credit that would take the balance past it.
 ///
 /// It is NOT a bound on [`UserAccount::perp_wallet_balance`] itself, which is `i128`: the fee sink
 /// ([`UserAccount::credit_perp_total`]) and the settlement paths (realized PnL, funding, ADL) are
@@ -76,7 +76,7 @@ pub const MAX_USER_MARKETS: usize = 16;
 
 /// On-chain record for a single user's DEX account.
 ///
-/// * `usdc_balance`        – U256 USDC units held in the DEX (deposit/withdraw layer).
+/// * `usdc_balance`        – U256 USDC units held in the DEX (the vault deposit/withdraw layer).
 /// * `perp_wallet_balance` – signed USDC units available for trading (6-decimal fixed-point).
 ///
 /// Serialised as a MessagePack struct-map so future fields can be added without
@@ -146,30 +146,33 @@ pub struct UserAccount {
     /// It is cleared at the end of the call whose close took the count to 0, by whatever route that
     /// close came (`perp_engine::risk::negative_balance`, recorded by `storage::save_position`,
     /// settled by `storage::flush_account_snapshots`): the fund pays `−W`, the wallet becomes
-    /// exactly 0, and the account publishes an `INSURANCE_CLEAR` row. A fund that holds less pays
-    /// what it has and the rest is socialised (`InsuranceFundDepleted`), the convention of every
-    /// deficit the fund cannot absorb (R4); the wallet still ends at 0.
+    /// exactly 0, and the account publishes an `INSURANCE_CLEAR` row. The fund pays the WHOLE `−W`
+    /// whatever it holds: it is signed (owner decision O15), so a fund that holds less goes
+    /// negative by the rest — the on-chain record of the uncovered shortfall, which later
+    /// inflows fill first — and `InsuranceFundDepleted` reports the part its positive balance did
+    /// not cover. Nothing is socialised any more; the wallet still ends at 0.
     ///
     /// ## ⛔ Do NOT "fix" a negative value by absorbing it from the Insurance Fund any earlier
     ///
     /// It is the change this shape invites, and it is strictly worse than leaving it alone. Custody
     /// would still balance (the fund falls, the wallet rises), so the conservation gates would not
     /// object — but it FORGIVES a debt the protocol can still collect, turning a receivable into a
-    /// socialised write-off, and while the account still holds an isolated silo it hands the user
-    /// the fund's money to keep (cross report J3). The same applies to the fill-time silo shortfall
-    /// of an isolated maker: the position may yet close in profit, and the fund already absorbs the
-    /// beyond-silo slice if it does not. Assertions in `usdc_custody` fail on purpose if anyone wires
-    /// up the latter. Leave them failing.
+    /// write-off on the insurance fund, and while the account still holds an isolated silo it
+    /// hands the user the fund's money to keep (cross report J3). The same applies to the
+    /// fill-time silo shortfall of an isolated maker: the position may yet close in profit, and the
+    /// fund already absorbs the beyond-silo slice if it does not. Assertions in `usdc_custody`
+    /// fail on purpose if anyone wires up the latter. Leave them failing.
     ///
     /// # The custody identity
     ///
     /// `risk::tests::usdc_custody` asserts, through real calls and across an underfunded maker fill,
-    /// an insolvent liquidation and a later deposit, that the on-trie ERC-20 USDC the precompile
-    /// really holds equals the sum of every internal claim:
+    /// an insolvent liquidation and a later deposit, that the USDC the custody vault took in (the
+    /// test's own record of Σ `vaultDeposit` − Σ `vaultWithdraw`: the engine no longer sees the
+    /// token) equals the sum of every internal claim:
     ///
     /// ```text
-    /// erc20(USDC, PERP_DEX) == Σ usdc_balance + Σ perp_wallet_balance + Σ position.margin
-    ///                          + insurance_fund + Σ (v_quote + signed_value(mark, amount))
+    /// D (vault custody) == Σ usdc_balance + Σ perp_wallet_balance + Σ position.margin
+    ///                      + insurance_fund + Σ (v_quote + signed_value(mark, amount))
     /// ```
     ///
     /// Cross margin needed NO new term in it: a cross close moves value between `v_quote` and this
@@ -513,7 +516,8 @@ impl UserAccount {
     }
 
     /// Adds positive perp wallet balance — the USER money-in credit (`transferToPerp`,
-    /// `internalTransfer` to the perp wallet, `removePositionMargin`, `withdrawInsuranceFund`).
+    /// `internalTransfer` to the perp wallet, `removePositionMargin`,
+    /// `executeInsuranceFundWithdrawal`).
     ///
     /// Refused, before anything is written, when `amount` exceeds `i64::MAX` (a per-operation amount
     /// cap) or when the credit would take the wallet past [`MAX_PERP_WALLET_BALANCE`] — the ceiling
@@ -597,12 +601,12 @@ impl UserAccount {
 /// |---|---|---|
 /// | [`Self::Order`] | `ORDER` | a matched order moved money: the taker's settlement, each maker fill, the trading fee credited to the fee recipient, and the book leg of a liquidation close (which really is an order — it goes through `match_order`). |
 /// | [`Self::FundingFee`] | `FUNDING_FEE` | a funding settlement moved `pos.margin`. |
-/// | [`Self::Deposit`] | `DEPOSIT` | value entered the venue: ERC-20 USDC pulled into custody. |
-/// | [`Self::Withdraw`] | `WITHDRAW` | value left the venue: USDC returned to the caller. |
+/// | [`Self::Deposit`] | `DEPOSIT` | value entered the venue: the custody vault took USDC in and credited the account (`vaultDeposit`). |
+/// | [`Self::Withdraw`] | `WITHDRAW` | value left the venue: the custody vault debited the account and pays the USDC out (`vaultWithdraw`). |
 /// | [`Self::MarginTransfer`] | `MARGIN_TRANSFER` | an ISOLATED POSITION's margin moved against the wallet — `addPositionMargin` / `removePositionMargin`. This is what the Binance value means (their *Modify Isolated Position Margin*), and we have exactly that operation, so it is reserved for it. |
 /// | [`Self::AssetTransfer`] | `ASSET_TRANSFER` | an internal wallet-to-wallet move of the same asset that touches no position: `transferToPerp` / `transferFromPerp` (spot USDC ledger ↔ perp wallet). |
 /// | [`Self::Adjustment`] | `ADJUSTMENT` | the protocol moved a position or a balance with NO order of the user's and no transfer: the liquidation residual closed at mark, both ADL legs, and the post-close dust write-off. |
-/// | [`Self::InsuranceClear`] | `INSURANCE_CLEAR` | the counterparty of the wallet move is the INSURANCE FUND: the liquidation clearance fee, the admin's `depositInsuranceFund` / `withdrawInsuranceFund`, and the clearance of a negative wallet once the account holds no position (owner decision Q8 — its own row, after the one that published the deficit). |
+/// | [`Self::InsuranceClear`] | `INSURANCE_CLEAR` | the counterparty of the wallet move is the INSURANCE FUND: the liquidation clearance fee, the admin's `depositInsuranceFund` / `executeInsuranceFundWithdrawal`, and the clearance of a negative wallet once the account holds no position (owner decision Q8 — its own row, after the one that published the deficit). |
 /// | [`Self::InternalTransfer`] | — (none; ours) | `internalTransfer`: value moved between TWO accounts (family or external) — both legs, sender and receiver, carry it. |
 /// | [`Self::MarginTypeChange`] | `MARGIN_TYPE_CHANGE` | **nothing — no `AccountBalanceChanged` row carries it.** See below. |
 ///

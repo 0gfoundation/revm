@@ -3,6 +3,51 @@ use alloy_sol_types::sol;
 
 sol! {
     interface IPerpDex {
+        // ⚠️ ABI CHANGE (custody vault, `docs/perpdex-vault-custody-spec.md`; the whole round ships
+        // as ONE `BLOCK_COMMITMENT_VERSION` 42 wipe, v42): the engine no longer moves tokens.
+        // `deposit(uint256)` (0xb6b55f25) and `withdraw(uint256)` (0x2e1a7d4d) are
+        // DELETED with no tombstone — a call to either is now an unknown selector (an empty revert)
+        // — and so is the engine's `USDC_ADDRESS`. User USDC sits in the PerpDexVault contract,
+        // which calls `vaultDeposit` / `vaultWithdraw` (only the CURRENT vault may; each returns
+        // its own selector as a magic value) and moves the tokens itself. The admin sets the first
+        // vault with `initVault` (once, immediate; the target must hold contract code that is not
+        // an EIP-7702 delegation, created in an earlier transaction) and anyone reads it with
+        // `getVaultAddress`. `Deposit` /
+        // `Withdraw` keep their topic0 and are emitted by `vaultDeposit` / `vaultWithdraw`; their
+        // `user` is now the CREDITED account (with the vault's `depositFor`, not the payer — the
+        // payer is only in the vault's own `Deposited` event). The withdrawal pause refuses
+        // `vaultWithdraw` (`vaultWithdraw: withdrawals are paused`, was `withdraw: …`).
+        // `internalTransfer` refuses the current vault as recipient (was: the USDC token).
+        //
+        // ⚠️ ABI CHANGE (vault change timelock + two-step admin, same spec §3 / §5): the vault is
+        // CHANGED through a 72-hour timelock — `proposeVaultChange` (admin), then, from
+        // `executableAt` through `expiresAt` (7 days later), the CURRENT vault's `migrate()` calls
+        // `executeVaultChange`, which switches the vault and returns `(magic, newVault)`; the admin
+        // or the guardian may `cancelVaultChange` meanwhile, and `getPendingVaultChange` reads it.
+        // New events `VaultChangeProposed`, `VaultChangeCancelled`. The withdrawal pause refuses a
+        // proposal and an execution, and PAUSING cancels a pending change (`VaultChangeCancelled`
+        // in the same call). `transferAdmin` keeps its selector but now only NOMINATES (emitting
+        // the new `AdminTransferStarted`; a nomination of zero cancels, so `transferAdmin: new
+        // admin cannot be zero address` is gone); the nominee takes over with the new
+        // `acceptAdmin`, and `AdminTransferred` moved there. `getPendingAdmin` reads the
+        // nomination.
+        //
+        // ⚠️ ABI CHANGE (insurance fund + clearance fee, same spec §11–§13; v42): the INSURANCE
+        // FUND IS SIGNED — `getInsuranceFund` returns `int128` (same selector) and
+        // `InsuranceFundChanged(int64 delta, int128 newBalance)` has a NEW topic0 (0xfd87ccdf…). A
+        // deficit the fund cannot cover takes it below zero instead of being socialised, every
+        // absorption is published in full, and `InsuranceFundDepleted` (unchanged signature) now
+        // reports the part the fund's positive balance did not cover — already in the negative
+        // balance, never to be added to conservation again. An old `uint128` binding decodes a
+        // negative balance as `2^128 − x` with no error. `withdrawInsuranceFund(uint64)`
+        // (0x53b0f02a) is DELETED with no tombstone; a withdrawal waits 72 hours:
+        // `proposeInsuranceFundWithdrawal` → `executeInsuranceFundWithdrawal` (admin, who receives
+        // it), `cancelInsuranceFundWithdrawal` (admin or guardian),
+        // `getPendingInsuranceFundWithdrawal`, and the events `InsuranceFundWithdrawalProposed` /
+        // `…Cancelled` / `…Executed`. `liquidationFeeRateBps` keeps its type and bound but now
+        // means a share of the value left after the close (5000 = 50%, the testnet setting) — see
+        // `addMarket`.
+        //
         // ⚠️ ABI CHANGE (cross P3): THE DEFAULT MARGIN TYPE IS CROSSED. Cross margin is live
         // (`types::CROSS_MARGIN_ENABLED = true`). A `(user, marketId)` whose owner never called
         // `setMarginType` is CROSSED — Binance's default ("All contracts and positions are
@@ -52,28 +97,141 @@ sol! {
         // ── Admin ─────────────────────────────────────────────────────────────
         /// Initialise the admin address. Can only be called once (when no admin is set).
         function initAdmin(address admin) external;
-        /// Transfer admin role to a new address. Only callable by current admin.
+        /// NOMINATE `newAdmin` as the next admin — step one of a two-step transfer. Only the
+        /// current admin may call. The current admin keeps every power until the nominee accepts,
+        /// and may nominate again (replacing the nomination) or cancel it with `transferAdmin(0)`;
+        /// a nomination never expires. Nominating oneself is allowed (accepting it changes nothing).
+        /// Records the nomination (`getPendingAdmin`) and emits `AdminTransferStarted(admin,
+        /// newAdmin)` — `newAdmin` zero for a cancel.
+        /// Reverts, nothing written, in this order: `transferAdmin: invalid calldata`,
+        /// `transferAdmin: admin not yet initialised`, `transferAdmin: caller is not admin`.
+        /// ⚠️ BEHAVIOUR CHANGE (two-step admin): this used to hand the role over at once and refuse
+        /// zero (`transferAdmin: new admin cannot be zero address`, gone); `AdminTransferred` is
+        /// now emitted by `acceptAdmin`.
         function transferAdmin(address newAdmin) external;
+        /// Step two of the transfer: the NOMINEE (`getPendingAdmin`) takes the admin role, from its
+        /// own address. Clears the nomination and emits `AdminTransferred(previousAdmin, caller)`.
+        /// The fee recipient is the admin, so it moves at this moment too. A pending vault change
+        /// (and anything else the previous admin set up) is NOT cancelled by the handover.
+        /// Reverts, nothing written, in this order: `acceptAdmin: invalid calldata`, `acceptAdmin:
+        /// no admin transfer pending` (checked FIRST, so a zero caller — an `eth_call` without
+        /// `from` — can never become the admin), `acceptAdmin: caller is not the pending admin`.
+        function acceptAdmin() external;
+        /// The nominated admin (`transferAdmin`); the zero address while none is nominated.
+        function getPendingAdmin() external view returns (address pendingAdmin);
         /// Query the current admin address. Returns zero if not yet initialised.
         function getAdmin() external view returns (address admin);
 
+        // ── Custody vault ───────────────────────────────────────────────────
+        // User USDC is held by the PerpDexVault contract, never by this precompile: the engine
+        // only keeps the ledger. Money enters and leaves the exchange ONLY through the current
+        // vault, which pulls / pays the tokens itself and tells the engine to credit / debit the
+        // SPOT balance (`usdcBalance`) of an account. The vault calls with a plain CALL (it is a
+        // contract; DELEGATECALL / CALLCODE into this precompile are refused for every caller).
+        // Both custody calls are atomic with the vault's transaction: if the vault reverts after
+        // the engine returned (its token transfer failed, say), the engine's ledger write is
+        // undone with it.
+
+        /// Credit `amount` (6 dp) to `account`'s SPOT balance — called by the vault after it has
+        /// taken the tokens in (`deposit` / `depositFor`). Only the CURRENT vault
+        /// (`getVaultAddress`) may call. Returns this function's own selector as a magic value
+        /// (the vault checks it, so an empty return — a call that never reached the precompile —
+        /// cannot pass). Emits `Deposit(account, amount)`, then (at the end of the call) the
+        /// account's `AccountBalanceChanged` (reason 2, `DEPOSIT`).
+        /// Reverts, nothing written, in this order: `vaultDeposit: invalid calldata`,
+        /// `vaultDeposit: caller is not the current vault` (also while no vault is set — a zero
+        /// caller never passes), `vaultDeposit: amount must be > 0`, `vaultDeposit: invalid
+        /// account` (the zero address, this precompile, or the current vault itself),
+        /// `vaultDeposit: total balance would exceed i64::MAX` (the spot cap every spot credit
+        /// holds), `arithmetic overflow (vaultDeposit: spot balance)`.
+        /// Not refused by any trading status or by the withdrawal pause. A sub-account may be
+        /// credited (the vault's `depositFor(sub, x)`): the money then belongs to its master's
+        /// family; the engine does not check `master` here.
+        function vaultDeposit(address account, uint256 amount) external returns (bytes4 magic);
+        /// Debit `amount` (6 dp) from `account`'s SPOT balance — called by the vault before it pays
+        /// the tokens out (`withdraw` / `withdrawTo`, with `account` = the vault's `msg.sender`).
+        /// Only the CURRENT vault may call. Returns this function's own selector as a magic value.
+        /// Emits `Withdraw(account, amount)`, then the account's `AccountBalanceChanged` (reason 3,
+        /// `WITHDRAW`).
+        /// Reverts, nothing written, in this order: `vaultWithdraw: invalid calldata`,
+        /// `vaultWithdraw: caller is not the current vault`, `vaultWithdraw: withdrawals are paused`
+        /// (`setWithdrawalsPaused`, "Emergency stop" — the vault bubbles the reason up to the
+        /// user), `vaultWithdraw: amount must be > 0`, `vaultWithdraw: insufficient internal
+        /// balance`. No trading status refuses it.
+        function vaultWithdraw(address account, uint256 amount) external returns (bytes4 magic);
+        /// Set the FIRST custody vault. Admin only; usable ONCE — while no vault is set — and
+        /// effective immediately (a vault once set never returns to zero). Emits
+        /// `VaultChanged(0, vault)`.
+        /// Reverts, nothing written, in this order: `initVault: invalid calldata`, `not authorised:
+        /// admin not initialised` / `not authorised: caller is not admin`, `initVault: vault
+        /// already set`, `initVault: invalid vault address` (zero, or this precompile),
+        /// `initVault: vault created in this transaction` (its code is not final yet: EIP-6780
+        /// lets a SELFDESTRUCT in the same transaction delete it — deploy in an earlier
+        /// transaction) / `initVault: vault is not a contract` (the address holds no code, or an
+        /// EIP-7702 delegation designator — an EOA whose key can re-point it at any time).
+        /// ⚠️ The current vault can credit ANY account out of thin air: the engine checks only
+        /// that it is a contract. Verify its bytecode (audited source, same `token` / `engine`
+        /// constructor arguments) before and after the call; a wrong vault can only be undone by
+        /// wiping the chain.
+        function initVault(address vault) external;
+        /// The current custody vault; the zero address while none is set.
+        function getVaultAddress() external view returns (address vault);
+        /// PROPOSE changing the custody vault to `newVault` — the 72-hour timelock. Admin only.
+        /// Records `{newVault, executableAt = now + 259_200}` (`getPendingVaultChange`) and emits
+        /// `VaultChangeProposed(currentVault, newVault, executableAt, executableAt + 604_800)`. A
+        /// proposal while another is pending REPLACES it and restarts the clock: the old one's
+        /// `VaultChangeCancelled(oldNewVault, caller)` comes first. Until the change executes the
+        /// current vault keeps working, and anyone who distrusts `newVault` can withdraw.
+        /// Reverts, nothing written, in this order: `proposeVaultChange: invalid calldata`,
+        /// `not authorised: admin not initialised` / `not authorised: caller is not admin`,
+        /// `proposeVaultChange: no vault is set; use initVault`, `proposeVaultChange: invalid vault
+        /// address` (zero, or this precompile), `proposeVaultChange: new vault is the current
+        /// vault`, `proposeVaultChange: withdrawals are paused` (a change and the withdrawal pause
+        /// exclude each other — see `setWithdrawalsPaused`), `proposeVaultChange: new vault
+        /// created in this transaction` / `proposeVaultChange: new vault is not a contract` (no
+        /// code, or an EIP-7702 delegation designator).
+        /// The code is checked at proposal time, and a `newVault` created in the proposing
+        /// transaction is refused: under EIP-6780 a contract created and self-destructed in ONE
+        /// transaction is still deleted, so one deployed, proposed and destroyed in one batch would
+        /// be empty for the whole delay and could be re-created with any code before `migrate()`.
+        /// Code present between transactions is permanent, so the code at `newVault` when the
+        /// proposal lands is the code that receives the tokens. Deploy it in an earlier
+        /// transaction; the runbook still cancels if it is ever found empty.
+        function proposeVaultChange(address newVault) external;
+        /// Cancel the pending vault change. Admin or guardian. Clears it and emits
+        /// `VaultChangeCancelled(newVault, caller)`; with none pending (an expired one still counts
+        /// as pending) it is a success that writes and logs nothing, so pressing it twice never
+        /// reverts. A cancel must land BEFORE `executableAt`: from then on anyone may run the
+        /// current vault's `migrate()`.
+        /// Reverts, nothing written: `cancelVaultChange: invalid calldata`, `not authorised: admin
+        /// not initialised` / `not authorised: caller is not admin or guardian`.
+        function cancelVaultChange() external;
+        /// EXECUTE the pending vault change — callable by the CURRENT vault only (its `migrate()`,
+        /// which then moves all its tokens to `newVault` in the same transaction), from
+        /// `executableAt` through `expiresAt` inclusive. Switches the vault, clears the pending
+        /// change, emits `VaultChanged(oldVault, newVault)` and returns this function's selector as
+        /// `magic` with the vault switched to (the vault pays out to exactly that address).
+        /// Reverts, nothing written, in this order: `executeVaultChange: invalid calldata`,
+        /// `executeVaultChange: caller is not the current vault` (also while no vault is set),
+        /// `executeVaultChange: withdrawals are paused`, `executeVaultChange: no vault change
+        /// pending`, `executeVaultChange: the 72-hour delay has not passed`, `executeVaultChange:
+        /// the vault change has expired` (propose it again).
+        function executeVaultChange() external returns (bytes4 magic, address newVault);
+        /// The pending vault change; `(0, 0, 0)` while none is pending. A change past `expiresAt`
+        /// that nobody cleared is STILL returned — compare `expiresAt` with the block time.
+        function getPendingVaultChange() external view returns (address newVault, uint64 executableAt, uint64 expiresAt);
+
         // ── Account ────────────────────────────────────────────────────────
-        /// Deposit USDC into the user's spot balance inside the DEX.
-        function deposit(uint256 amount) external;
-        /// Withdraw USDC from the user's spot balance back to their wallet.
-        /// Refused while withdrawals are paused (`setWithdrawalsPaused`, "Emergency stop"):
-        /// `withdraw: withdrawals are paused`, nothing written. No trading status refuses it.
-        function withdraw(uint256 amount) external;
         /// Move USDC from spot balance into the perp trading wallet.
         function transferToPerp(uint64 amount) external;
         /// Move USDC from the perp trading wallet back to spot balance.
         ///
         /// Gated on the withdrawable balance `getAccount.maxWithdrawAmount` (see
         /// `transferFromPerpSigned`). The SPOT balance is held to `int64` max (2^63 − 1), like
-        /// every other spot credit (`deposit`, `internalTransfer`): a move that would pass it
+        /// every other spot credit (`vaultDeposit`, `internalTransfer`): a move that would pass it
         /// reverts `transferFromPerp: spot balance would exceed i64::MAX`, nothing written. A perp wallet
         /// past that bound (the fee recipient's, a large realised profit) leaves in steps —
-        /// `transferFromPerp` then `withdraw`, each keeping the spot balance within it.
+        /// `transferFromPerp` then a vault withdrawal, each keeping the spot balance within it.
         /// ⚠️ BEHAVIOUR CHANGE (T2): the spot balance used to be credited past `int64` max.
         function transferFromPerp(uint64 amount) external;
         /// Move USDC from spot balance into `account`'s perp trading wallet, authenticated by
@@ -424,7 +582,7 @@ sol! {
         ///
         ///   usdcBalance                 spot / withdrawal-layer USDC held inside the DEX. This is
         ///                               the SPOT side and is NOT part of any total below — it is
-        ///                               also the balance `withdraw` actually gates on.
+        ///                               also the balance `vaultWithdraw` actually gates on.
         ///   totalWalletBalance          Binance `totalWalletBalance` — the GROSS perp wallet:
         ///                               `totalCrossWalletBalance + Σ isolatedWallet`. THIS call
         ///                               walks the index for it (it is loading every position blob
@@ -576,7 +734,7 @@ sol! {
         ///   maintenance margin stays behind. For an account with no CROSSED position it is
         ///   `max(0, availableBalance)`, i.e. the most that `transferFromPerp` lets out of the PERP
         ///   wallet right now.
-        ///   ⚠️ **THE NAME IS WRONG FOR OUR TWO-LAYER MODEL AND WE KEPT IT ANYWAY.** `withdraw()`
+        ///   ⚠️ **THE NAME IS WRONG FOR OUR TWO-LAYER MODEL AND WE KEPT IT ANYWAY.** `vaultWithdraw`
         ///   gates on `usdcBalance` — the SPOT layer — not on this number. So "max withdraw" here
         ///   does NOT tell you how much you can withdraw from the protocol; it tells you how much
         ///   you can move perp → spot. To actually withdraw you then need a second step whose
@@ -729,17 +887,19 @@ sol! {
         /// addPositionMargin, removePositionMargin, transferToPerp, transferFromPerp,
         /// registerApiKey, revokeApiKey, internalTransfer — which then runs exactly as if
         /// `subAccount` had called it directly.
-        /// Everything else is rejected: deposit / withdraw (a sub's money enters and leaves through
-        /// its master via `internalTransfer`), createSubAccount, asSubAccount, every `*Signed`
+        /// Everything else is rejected: the custody calls (`vaultDeposit` / `vaultWithdraw` take the
+        /// vault as their caller, never a user; a sub's money leaves through its master via
+        /// `internalTransfer`), createSubAccount, asSubAccount, every `*Signed`
         /// selector (those authenticate an `account` argument, not the caller), every admin / role
         /// / market / oracle / insurance-fund selector (`updateIndexPriceFromBook` among them: it
         /// is admin / oracle only, like `updateIndexPrice`), the permissionless protocol-work
         /// selectors (`liquidate`, `drainDeferredWork` — call them directly), and every view.
         ///
         /// ⚠️ NEVER send ERC-20 USDC to a sub-account address (e.g. as an exchange withdrawal
-        /// destination): it has no private key, and `deposit` — the only thing that could sweep
-        /// it in — is not available to a sub, so that USDC is unrecoverable. Clients must never
-        /// offer a sub address as an ERC-20 destination.
+        /// destination): it has no private key, so it can neither approve the vault nor call it,
+        /// and that USDC is unrecoverable. Clients must never offer a sub address as an ERC-20
+        /// destination. (The vault's `depositFor(sub, x)` IS accepted: it credits the sub's SPOT
+        /// balance, which its master then moves with `internalTransfer`.)
         ///
         /// The return data is the inner call's return data VERBATIM — not wrapped in a `bytes` —
         /// so decode it with the INNER function's ABI (e.g. `placeOrder`'s `bytes32 orderId`). That
@@ -751,7 +911,7 @@ sol! {
         /// visible in the calldata alone — pays just the 5_000.
         function asSubAccount(address subAccount, bytes calldata data) external;
         /// Move `amount` (quote units, 6 dp) from the caller's `fromWallet` to `to`'s `toWallet`.
-        /// Wallets: 0 = SPOT (the deposit/withdraw balance, `usdcBalance`), 1 = PERP (the perp
+        /// Wallets: 0 = SPOT (the vault deposit/withdraw balance, `usdcBalance`), 1 = PERP (the perp
         /// wallet). A sub-account reaches this through `asSubAccount`. Not signable.
         ///
         /// * Within a FAMILY (master ↔ its sub, sub ↔ sibling sub, or one account between its own
@@ -764,8 +924,11 @@ sol! {
         ///
         /// A PERP source is gated on the withdrawable balance `getAccount.maxWithdrawAmount` (`X` —
         /// `perp_wallet_balance − Σ ooIM` for an account with no CROSSED position; never cross
-        /// unrealised profit), the same gate as `transferFromPerp`. No ERC-20 moves; the sum of
-        /// internal balances is unchanged. Emits `InternalTransfer`, then one
+        /// unrealised profit), the same gate as `transferFromPerp`. No token moves; the sum of
+        /// internal balances is unchanged. The CURRENT custody vault is refused as recipient
+        /// (`internalTransfer: recipient is the vault contract, which can never use its balance`):
+        /// the vault never calls `internalTransfer` or withdraws for itself, so a credit to it would
+        /// be stranded for good. Emits `InternalTransfer`, then one
         /// `AccountBalanceChanged` (reason 8) per account touched, in ascending address order.
         function internalTransfer(address to, uint8 fromWallet, uint8 toWallet, uint64 amount) external;
         /// The sub-accounts of `master`, in index order (empty if none). Derived from the stored
@@ -777,23 +940,31 @@ sol! {
         // ── Market management (admin only) ─────────────────────────────────
         /// Register a new perpetual market.
         ///
-        /// `liquidationFeeRateBps` — ⚠️ ABI CHANGE (cross P3, owner decision Q3 / R7): the
-        /// liquidation CLEARANCE FEE as a rate on the NOTIONAL a liquidation closes, valued at the
-        /// mark, for both margin types — Binance's `liquidationFee` (125 = 1.25%, BTCUSDT /
-        /// ETHUSDT). It used to be a rate on the isolated silo margin the close consumed, so at
-        /// leverage `L` the same number now charges about `L×` as much: a pre-P3 calibration must
-        /// be divided by the leverage it assumed, not carried over. Charged from the liquidated
-        /// wallet to the insurance fund, capped at what the close returned to the wallet
-        /// (isolated, J5) or at `max(0, crossMarginBalance after)` (cross), so a bankrupt
-        /// liquidation pays at most DUST — not 0 by rule: its close at the bankruptcy price,
-        /// rounded in the account's favour, leaves up to one price unit's worth of the closed
-        /// size (at most `|amount| · 10^(6 − priceDecimals − baseDecimals) − 1` quote units where
-        /// `priceDecimals + baseDecimals ≤ 6`: 99 for 0.01 at 3 / 2 decimals — for one ADL fill
-        /// or a full close; a partial close over `n` fills can add up to `n` units of proration),
-        /// and the fee takes that dust, never more than the fee due. At most 10,000 (the whole
-        /// notional): more reverts `addMarket: liquidationFeeRateBps must be <= 10000` (and
-        /// `updateMarket: …`), nothing written (T2 — it bounds the fee a close can be charged, so
-        /// the fee's own arithmetic cannot fail inside a liquidation).
+        /// `liquidationFeeRateBps` — ⚠️ MEANING CHANGED (owner decision O17,
+        /// `docs/perpdex-vault-custody-spec.md` §13; type and bound unchanged): the liquidation
+        /// CLEARANCE FEE as a share of the VALUE LEFT AFTER THE CLOSE, in basis points — 5000 =
+        /// 50% (the testnet setting), 10_000 = all of it, 0 = no fee. It used to be a rate on the
+        /// NOTIONAL closed (Binance's `liquidationFee`, 125 = 1.25%); a calibration on that basis
+        /// must not be carried over. Charged from the liquidated wallet to the insurance fund:
+        /// * ISOLATED: `⌊min(closeCredit, max(0, wallet after)) × bps / 10_000⌋` — `closeCredit`
+        ///   is the silo margin plus PnL the close returned to the wallet. A pass that closed
+        ///   nothing pays nothing.
+        /// * CROSSED: per close phase of an episode (each market's IOC, then its ADL), the
+        ///   phase's share of the post-close equity by maintenance margin,
+        ///   `due = ⌊max(0, E_after) × ΔMM × bps / (ΣMM_before × 10_000)⌋`, capped at the same
+        ///   fraction of what the account then holds above maintenance,
+        ///   `⌊max(0, E_after − ΣMM_after) × bps / 10_000⌋` (0 while it is still below it). So
+        ///   an account closed out in full pays exactly `⌊E_final × bps / 10_000⌋` whatever its
+        ///   number of legs, a phase that does not restore it pays nothing, and the fee never
+        ///   changes which positions an episode closes. A phase whose post-close health check has
+        ///   a leg it cannot evaluate pays nothing.
+        /// A bankrupt liquidation pays that fraction of DUST — not 0 by rule: its close at the
+        /// bankruptcy price, rounded in the account's favour, leaves up to one price unit's worth
+        /// of the closed size (at most `|amount| · 10^(6 − priceDecimals − baseDecimals) − 1`
+        /// quote units where `priceDecimals + baseDecimals ≤ 6`: 99 for 0.01 at 3 / 2 decimals,
+        /// of which 5000 bps takes 49). At most 10,000: more reverts `addMarket:
+        /// liquidationFeeRateBps must be <= 10000` (and `updateMarket: …`), nothing written (T2 —
+        /// it bounds the fee, so the fee's own arithmetic cannot fail inside a liquidation).
         /// Same meaning on `updateMarket`, `getMarket`, `MarketAdded` and `MarketUpdated`.
         ///
         /// `interestRate` (FUNDING_RATE_ONE = 1e6 units, per funding interval) is at most 500 in
@@ -821,8 +992,8 @@ sol! {
         /// so this selector moved).
         /// baseDecimals and priceDecimals cannot be changed after creation (the bounds `addMarket`
         /// lists are re-checked on the stored pair, which only a market stored before them can fail).
-        /// `liquidationFeeRateBps`: a rate on the NOTIONAL closed (⚠️ ABI CHANGE, cross P3 — see
-        /// `addMarket`).
+        /// `liquidationFeeRateBps`: a share of the value left after the close (⚠️ MEANING CHANGED,
+        /// O17 — see `addMarket`).
         ///
         /// `maxPrice` bounds positions as well as prices: every opening fill keeps the position
         /// worth at most `int64` max quote units at `max(maxPrice, mark)` (`placeOrder`'s `-2027`;
@@ -839,7 +1010,8 @@ sol! {
         /// price is the mark while it still has equity there, its bankruptcy price otherwise, so a
         /// long whose bankruptcy price a lowering left above `maxPrice` is ADL'd AT `maxPrice`, its
         /// winner pays no more, and the gap is the liquidated position's bad debt
-        /// (`InsuranceFundChanged`, and `InsuranceFundDepleted` for what the fund cannot cover). A
+        /// (`InsuranceFundChanged`, and `InsuranceFundDepleted` for what takes the fund below
+        /// zero). A
         /// cross account's is the stored mark while its `crossMarginBalance >= 0` (or a leg is
         /// unpriced), its bankruptcy price clamped into the price band (upper edge `maxPrice`)
         /// otherwise; at a stored mark above a lowered `maxPrice` a long sells at `maxPrice`, and
@@ -909,8 +1081,8 @@ sol! {
         /// Read the current mark price for a market.
         function getMarkPrice(uint64 marketId) external view returns (uint64 price);
         /// Read the configuration of a registered market. Reverts if the market does not exist.
-        /// `liquidationFeeRateBps`: a rate on the NOTIONAL closed (⚠️ ABI CHANGE, cross P3 — see
-        /// `addMarket`).
+        /// `liquidationFeeRateBps`: a share of the value left after the close (⚠️ MEANING CHANGED,
+        /// O17 — see `addMarket`).
         /// `status`: the market's OWN trading status (0 normal, 1 reduce-only, 2 halted), not the
         /// one in force — that also depends on the global status (`getTradingStatus`). ⚠️ ABI
         /// CHANGE (emergency stop): it replaced `bool active` at the same position, and the
@@ -2352,18 +2524,77 @@ sol! {
         function liquidate(address user, uint64 marketId) external;
 
         // ── Insurance Fund ────────────────────────────────────────────────
+        // The fund is SIGNED (owner decision O15): a deficit it cannot cover takes it below zero
+        // instead of being socialised, and the negative balance is the on-chain record of that
+        // shortfall. Every inflow (`depositInsuranceFund`, the liquidation clearance fee) fills it
+        // first. A negative fund stops NOTHING — no trade, liquidation, ADL, transfer or
+        // `vaultWithdraw` reads it; withdrawals stay first come, first served. The one thing that
+        // reads the balance to decide is the withdrawal below (refused at `≤ 0` or short).
+        //
+        // ⚠️ ABI CHANGE (insurance fund, `docs/perpdex-vault-custody-spec.md` §11–§12):
+        // `withdrawInsuranceFund(uint64)` (0x53b0f02a) is DELETED with no tombstone (an unknown
+        // selector now: an empty revert). A withdrawal waits 72 hours:
+        // `proposeInsuranceFundWithdrawal` → `executeInsuranceFundWithdrawal`, cancellable by the
+        // admin or the guardian.
+
         /// Deposit USDC from the caller's perp wallet into the global insurance fund. Admin only.
+        /// Immediate. A negative fund is filled first: `InsuranceFundChanged.newBalance` may still
+        /// be negative after it.
         function depositInsuranceFund(uint64 amount) external;
-        /// Withdraw USDC from the insurance fund back to the admin's perp wallet. Admin only.
-        function withdrawInsuranceFund(uint64 amount) external;
-        /// Query the current insurance fund balance (USDC micro-units).
+        /// PROPOSE moving `amount` (6 dp) from the insurance fund to the admin's perp wallet — step
+        /// one of the 72-hour withdrawal (owner decision O16). Admin only. The withdrawal may be
+        /// executed from `executableAt = now + 259_200` through `expiresAt = executableAt +
+        /// 604_800` (7 days) by the admin AT THAT TIME, who receives it. One withdrawal is pending
+        /// at a time: a new proposal REPLACES the pending one (an expired one included) and
+        /// restarts the clock, emitting `InsuranceFundWithdrawalCancelled(oldAmount, caller)`
+        /// first, then `InsuranceFundWithdrawalProposed(amount, executableAt, expiresAt)`.
+        /// Not affected by the withdrawal pause or any trading status; not cancelled by an admin
+        /// handover (`acceptAdmin`) — the new admin executes it, or cancels it.
+        /// Reverts, nothing written (the pending one untouched), in this order:
+        /// `proposeInsuranceFundWithdrawal: invalid calldata`, `not authorised: admin not
+        /// initialised` / `not authorised: caller is not admin`,
+        /// `proposeInsuranceFundWithdrawal: amount must be > 0`,
+        /// `proposeInsuranceFundWithdrawal: amount must be <= i64::MAX`,
+        /// `proposeInsuranceFundWithdrawal: fund balance is not positive`,
+        /// `proposeInsuranceFundWithdrawal: amount exceeds fund balance`.
+        function proposeInsuranceFundWithdrawal(uint64 amount) external;
+        /// Cancel the pending insurance-fund withdrawal. Admin or guardian (a zero caller never
+        /// passes, even with no guardian set). Clears it and emits
+        /// `InsuranceFundWithdrawalCancelled(amount, caller)`; with none pending it is a success
+        /// that writes and logs nothing (the admin and the guardian may both press it).
+        /// A cancel must land BEFORE `executableAt`: from then on the admin may execute at once.
+        /// Reverts, nothing written: `cancelInsuranceFundWithdrawal: invalid calldata`,
+        /// `not authorised: admin not initialised` / `not authorised: caller is not admin or
+        /// guardian`.
+        function cancelInsuranceFundWithdrawal() external;
+        /// Execute the pending insurance-fund withdrawal: the fund falls by its amount, the
+        /// CALLER's (the admin's) perp wallet rises by it, and the pending withdrawal is cleared.
+        /// Admin only, from `executableAt` through `expiresAt` inclusive. Events, in this fixed
+        /// order: `InsuranceFundChanged(−amount, newBalance)`,
+        /// `InsuranceFundWithdrawalExecuted(admin, amount)`, then (at the end of the call) the
+        /// admin's `AccountBalanceChanged` (reason 7, `INSURANCE_CLEAR`).
+        /// Reverts, nothing written (the pending withdrawal KEPT), in this order:
+        /// `executeInsuranceFundWithdrawal: invalid calldata`, `not authorised: admin not
+        /// initialised` / `not authorised: caller is not admin`,
+        /// `executeInsuranceFundWithdrawal: no withdrawal pending`,
+        /// `executeInsuranceFundWithdrawal: the 72-hour delay has not passed`,
+        /// `executeInsuranceFundWithdrawal: the withdrawal has expired`,
+        /// `executeInsuranceFundWithdrawal: amount exceeds fund balance` (the fund fell — an
+        /// absorption — since the proposal, a fund at or below zero included),
+        /// `perp wallet: balance overflow` (the admin wallet's credit, checked before any write).
+        function executeInsuranceFundWithdrawal() external;
+        /// The pending insurance-fund withdrawal; `(0, 0, 0)` while none is pending. One that
+        /// expired untouched is still returned — compare `expiresAt` with the block time.
+        function getPendingInsuranceFundWithdrawal() external view
+            returns (uint64 amount, uint64 executableAt, uint64 expiresAt);
+        /// Query the current insurance fund balance (USDC micro-units). NEGATIVE when the fund has
+        /// absorbed more than it held: the uncovered shortfall (O15).
         ///
-        /// ⚠️ ABI CHANGE (overflow → tx fails, never halt; T1): `uint128` (was `uint64`). The
-        /// stored fund is a `u128`, so every credit to it is exact. As a `u64` the liquidation
-        /// clearance fee was silently clamped to `uint64.max − fund` (waived once the fund neared
-        /// it), and a deposit could refuse after its wallet write. The selector and, for every
-        /// value that fits `uint64`, the return word are unchanged.
-        function getInsuranceFund() external view returns (uint128 balance);
+        /// ⚠️ ABI CHANGE (signed insurance fund, spec §11): `int128` (was `uint128`). The selector
+        /// and, for every balance `≥ 0`, the return word are unchanged; a negative balance is the
+        /// sign-extended `int128` word, which an old `uint128` binding SILENTLY decodes as
+        /// `2^128 − x`. (T1 had widened it from `uint64`.)
+        function getInsuranceFund() external view returns (int128 balance);
 
         // ── Oracle & mark price ───────────────────────────────────────────
         // ── Roles ─────────────────────────────────────────────────────────────
@@ -2383,8 +2614,11 @@ sol! {
         /// Emits `GuardianUpdated` (also when the address is unchanged, like `setOracleAddress`).
         /// The guardian may call exactly the emergency switches — `setMarketStatus`,
         /// `setGlobalStatus` and `setWithdrawalsPaused`, in either direction (stricter, or back to
-        /// normal) — and no other admin selector. It may be a contract (a multisig): see the
-        /// caller gate on contract callers.
+        /// normal) — and `cancelVaultChange` and `cancelInsuranceFundWithdrawal`, and no other
+        /// admin selector. It may be a contract (a multisig): see the caller gate on contract
+        /// callers. ⚠️ The admin can replace the guardian at once, so its cancels guard against a
+        /// mistaken proposal, or an attacker who did not replace it first — alert on
+        /// `GuardianUpdated` too.
         function setGuardianAddress(address guardian) external;
         /// Query the current guardian address (zero if not set).
         function getGuardianAddress() external view returns (address guardian);
@@ -2462,12 +2696,16 @@ sol! {
         // market's.
         // A signed call refused by a status has SPENT its signature, like every refusal that can
         // lift later: resubmitting it is `duplicate signature`; sign again once the market resumes.
-        // The withdrawal pause refuses `withdraw` alone (`withdraw: withdrawals are paused`): money
-        // moved inside the exchange (`transferToPerp`, `transferFromPerp`, `internalTransfer`) is
-        // not paused, and no trading status refuses a withdrawal. Unaffected by every switch:
-        // `deposit`, the transfers, `createSubAccount`, `registerApiKey` / `revokeApiKey`, and
-        // every admin and view selector — the switches themselves included, so any holder can
-        // always lift one. `asSubAccount` applies the rules of the call it wraps.
+        // The withdrawal pause refuses `vaultWithdraw` (`vaultWithdraw: withdrawals are paused`):
+        // money moved inside the exchange (`transferToPerp`, `transferFromPerp`,
+        // `internalTransfer`) is not paused, and no trading status refuses a withdrawal. It also
+        // keeps a vault change from completing while users cannot withdraw: `proposeVaultChange`
+        // and `executeVaultChange` are refused while it is on, and turning it on cancels a pending
+        // change. Unaffected by every switch: `vaultDeposit`, `initVault`, `cancelVaultChange`, the
+        // whole 72-hour insurance-fund withdrawal (propose / cancel / execute — and the pause does
+        // not cancel a pending one), the transfers, `createSubAccount`, `registerApiKey` / `revokeApiKey`, and every other admin
+        // and view selector — the switches themselves included, so any holder can always lift one.
+        // `asSubAccount` applies the rules of the call it wraps.
         //
         // Every status refusal (reason strings are not ABI, but a backend maps them):
         //   `placeOrder: market halted`              placeOrder, placeOrderSigned (after the burn),
@@ -2484,7 +2722,11 @@ sol! {
         //   `setMarginType: market halted`           setMarginType, setMarginTypeSigned (after the
         //                                            burn)
         //   `liquidate: market halted`               liquidate
-        //   `withdraw: withdrawals are paused`       withdraw
+        //   `vaultWithdraw: withdrawals are paused`  vaultWithdraw
+        //   `proposeVaultChange: withdrawals are paused`
+        //                                            proposeVaultChange
+        //   `executeVaultChange: withdrawals are paused`
+        //                                            executeVaultChange
         // and the switches' own: `not authorised: caller is not admin` (`setGuardianAddress`),
         // `not authorised: caller is not admin, guardian or market manager` (`setMarketStatus`),
         // `not authorised: caller is not admin or guardian` (`setGlobalStatus`,
@@ -2508,7 +2750,9 @@ sol! {
         function setGlobalStatus(uint8 status) external;
         /// Pause (`true`) or resume (`false`) withdrawals. Admin or guardian (`not authorised:
         /// caller is not admin or guardian`). The same value again is a success with no write and
-        /// no event; otherwise emits `WithdrawalsPausedChanged`.
+        /// no event; otherwise emits `WithdrawalsPausedChanged`. PAUSING also cancels a pending
+        /// vault change in the same call (then `VaultChangeCancelled(newVault, caller)`): a change
+        /// may only execute after 72 hours in which withdrawals stayed open.
         function setWithdrawalsPaused(bool paused) external;
         /// Read a market's trading status: its OWN status (also `getMarket.status`), the global
         /// status, the EFFECTIVE status (`max` of the two — the stricter, the one every rule
@@ -2795,14 +3039,34 @@ sol! {
 
         // ── Events ───────────────────────────────────────────────────────
         event AdminInitialized(address indexed admin);
+        // Emitted by `acceptAdmin` (two-step admin): `newAdmin` took the role from `previousAdmin`.
         event AdminTransferred(address indexed previousAdmin, address indexed newAdmin);
         event ApiKeyRegistered(address indexed user, uint8 keyId, bytes32 pubkey, uint64 expiry);
         event ApiKeyRevoked(address indexed user, uint8 keyId);
 
-        // Feeds: /income (TRANSFER type), balance history
+        // Feeds: /income (TRANSFER type), balance history. Emitted by `vaultDeposit`: `user` is
+        // the CREDITED account (with the vault's `depositFor` it is not the payer — the payer is
+        // only in the vault's own `Deposited` event).
         event Deposit(address indexed user, uint256 amount);
-        // Feeds: /income (TRANSFER type), balance history
+        // Feeds: /income (TRANSFER type), balance history. Emitted by `vaultWithdraw`: `user` is
+        // the debited account (the recipient of the tokens is in the vault's `Withdrawn` event).
         event Withdraw(address indexed user, uint256 amount);
+
+        // Feeds: custody vault changes. `initVault` emits `VaultChanged(0, vault)`;
+        // `executeVaultChange` emits `VaultChanged(oldVault, newVault)`.
+        event VaultChanged(address indexed previousVault, address indexed newVault);
+        // Feeds: the vault-change timelock (alert on every one). `proposeVaultChange`: the change
+        // from `currentVault` to `newVault` may execute from `executableAt` through `expiresAt`.
+        event VaultChangeProposed(address indexed currentVault, address indexed newVault, uint64 executableAt, uint64 expiresAt);
+        // A pending change to `newVault` is gone without executing: `cancelVaultChange`, a new
+        // proposal replacing it, or `setWithdrawalsPaused(true)` — `by` is that call's caller. Each
+        // proposal ends in at most one `VaultChangeCancelled` or `VaultChanged` (one that expired
+        // untouched ends in neither until it is replaced or cancelled).
+        event VaultChangeCancelled(address indexed newVault, address indexed by);
+        // Feeds: the two-step admin transfer. `transferAdmin`: `currentAdmin` nominated
+        // `pendingAdmin` (zero = the nomination is cancelled). `AdminTransferred` follows only when
+        // the nominee calls `acceptAdmin`.
+        event AdminTransferStarted(address indexed currentAdmin, address indexed pendingAdmin);
 
         // Feeds: internal wallet movement history
         event TransferToPerp(address indexed user, uint64 amount);
@@ -2855,7 +3119,7 @@ sol! {
         /// ## `usdcBalance` is a deliberate EXTENSION, not a Binance field
         ///
         /// Binance's futures user stream carries no spot balance at all — the futures wallet is the
-        /// only asset it reports. We keep `usdcBalance` anyway because `deposit` / `withdraw` /
+        /// only asset it reports. We keep `usdcBalance` anyway because `vaultDeposit` / `vaultWithdraw` /
         /// `transferToPerp` / `transferFromPerp` move it and every one of them is a trigger site
         /// (they all write the account), so publishing it costs one field on a snapshot that is
         /// already being emitted and saves the consumer a poll it would otherwise have to make on
@@ -2939,7 +3203,7 @@ sol! {
         ///   wallet and nothing on the position changes, so its group has NO position row — a
         ///   0-position `FUNDING_FEE` group right after its `FundingSettled` (Binance's B-only
         ///   push, F32).
-        /// * **everything else** — deposit / withdraw / transferToPerp / transferFromPerp,
+        /// * **everything else** — vaultDeposit / vaultWithdraw / transferToPerp / transferFromPerp,
         ///   `setLeverage`, the fee recipient, and the settled end state after a multi-leg
         ///   liquidation — **one per user per transaction**, drained at the end of the call in
         ///   ascending address order, always as a 0-position group. The fee recipient's row
@@ -2987,7 +3251,8 @@ sol! {
         /// `ASSET_TRANSFER` (`transferToPerp` / `transferFromPerp`, wallet ↔ wallet), 6 =
         /// `ADJUSTMENT` (protocol-forced, no order: the liquidation residual closed at mark, both
         /// ADL legs, the post-close dust write-off), 7 = `INSURANCE_CLEAR` (the move settles against
-        /// the insurance fund: the liquidation clearance fee, `deposit`/`withdrawInsuranceFund`,
+        /// the insurance fund: the liquidation clearance fee, `depositInsuranceFund` /
+        /// `executeInsuranceFundWithdrawal`,
         /// and — ⚠️ ABI CHANGE (cross P3), owner decision Q8 — the clearance of a negative wallet
         /// at the end of the call that closed the account's last position, WHATEVER the call (a
         /// user close, a maker fill, a fired stop, a liquidation): a 0-position row at the
@@ -3451,14 +3716,19 @@ sol! {
 
         // Feeds: /income (LIQUIDATION_FEE for liquidator)
         // One per liquidation PASS over a (user, market): `amount` the signed position that pass
-        // started from, `reward` the clearance fee on what that pass closed, credited to the
-        // insurance fund (cross P3: a rate on the NOTIONAL closed, both margin types, capped as
-        // `addMarket` says — a bankrupt close pays 0 or the bankruptcy price's rounding dust, NOT
-        // 0 by rule), `marginType` the position's type in force (0 = CROSSED — one row per market
-        // an account-level cross episode closed; 1 = ISOLATED). A position can take more than one
-        // pass — its close stopped on the 128-maker cap or the ADL budget (see `liquidate`) — and
-        // then has one row per pass, each charged only on what it closed (never twice for the same
-        // contracts); only the first row's `amount` is the size it had when liquidation began.
+        // started from, `reward` the clearance fee that pass charged, credited to the insurance
+        // fund (O17: a share of the value left after the close — see `addMarket`'s
+        // `liquidationFeeRateBps`; a bankrupt close pays 0 or a share of the bankruptcy price's
+        // rounding dust, NOT 0 by rule; a CROSSED pass that only partly restored the account, or
+        // an intermediate leg of one closed out, typically pays 0), `marginType` the position's
+        // type in force (0 = CROSSED — one row per market an account-level cross episode closed;
+        // 1 = ISOLATED). A position can take more than one pass — its close stopped on the
+        // 128-maker cap or the ADL budget (see `liquidate`) — and then has one row per pass, each
+        // charged only on what it closed (never twice for the same contracts — though a CROSSED
+        // close split over passes pays no more, and usually less, than one pass would; an account
+        // partly liquidated and later closed out pays more than half of its first remainder in
+        // total, the price of a stateless rule); only the first row's `amount` is the size it had
+        // when liquidation began.
         // ⚠️ ABI CHANGE (cross P3): `marginType` APPENDED, so the event signature and topic0 moved.
         // An indexer filtering on the old topic0 sees NO liquidations at all, and gets no error.
         // Regenerate the binding.
@@ -3562,8 +3832,8 @@ sol! {
         event Adl(address indexed liquidatedUser, address indexed adlUser, uint64 indexed marketId, uint64 qty, uint64 price);
 
         // Feeds: market metadata bootstrap for indexer
-        // `liquidationFeeRateBps`: a rate on the NOTIONAL closed (⚠️ ABI CHANGE, cross P3 — see
-        // `addMarket`).
+        // `liquidationFeeRateBps`: a share of the value left after the close (⚠️ MEANING CHANGED,
+        // O17 — see `addMarket`).
         event MarketAdded(uint64 indexed marketId, uint32 baseDecimals, uint32 priceDecimals, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps, uint64 initialMarkPrice, uint32 priceBandBps);
         // Feeds: market risk-table updates for indexer / risk UI.
         // Index-aligned parallel arrays as `setMarginTiers` took them (`maintMarginRatesPpm` 0 =
@@ -3575,8 +3845,8 @@ sol! {
         // the binding.
         event MarginTiersUpdated(uint64 indexed marketId, uint64[] lowerBounds, uint32[] maxLeverages, uint32[] maintMarginRatesPpm, uint64 notionalCap);
         // Feeds: market metadata updates for indexer
-        // `liquidationFeeRateBps`: a rate on the NOTIONAL closed (⚠️ ABI CHANGE, cross P3 — see
-        // `addMarket`).
+        // `liquidationFeeRateBps`: a share of the value left after the close (⚠️ MEANING CHANGED,
+        // O17 — see `addMarket`).
         // ⚠️ ABI CHANGE (emergency stop): `bool active` removed, so the TOPIC0 MOVED. A market's
         // trading status changes through `MarketStatusChanged`, never here.
         event MarketUpdated(uint64 indexed marketId, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps, uint32 priceBandBps);
@@ -3759,12 +4029,14 @@ sol! {
         event FundingSettled(uint64 indexed marketId, address indexed user, int64 fundingRate, int128 amount, uint64 markPrice);
 
         // Feeds: insurance fund balance history
-        // delta > 0 = deposit or liquidation surplus credited; delta < 0 = deficit absorbed (bad
-        // debt — an ADL fallback-tier winner's included, a CROSSED one's since the P3 review, and
+        // delta > 0 = deposit or liquidation clearance fee credited (a negative fund is filled
+        // first); delta < 0 = an executed withdrawal (`executeInsuranceFundWithdrawal`, the first
+        // row of that call), or a deficit absorbed IN FULL, the fund going below zero by what it
+        // could not cover (bad debt — an ADL fallback-tier winner's included, a CROSSED one's since the P3 review, and
         // an ISOLATED ADL loser's gap when its price is held at `maxPrice` (see `Adl`) — or,
         // cross P3, a negative wallet cleared once its account holds no position).
-        // ⚠️ ABI CHANGE (cross P3): the clearance makes a NEGATIVE delta (and, with a short fund,
-        // `InsuranceFundDepleted`) appear on ORDINARY calls — a user's own close, a maker fill, a
+        // ⚠️ ABI CHANGE (cross P3): the clearance makes a NEGATIVE delta (and, with a fund it takes
+        // below zero, `InsuranceFundDepleted`) appear on ORDINARY calls — a user's own close, a maker fill, a
         // fired stop, any call that closes an account's last position below zero — not only on
         // liquidations; each comes with the account's `AccountBalanceChanged` reason 7.
         // An absorption of more than 2^63 (the bad debt of an ISOLATED close whose credit is past
@@ -3774,19 +4046,40 @@ sol! {
         // reduce the position — the debt an ISOLATED silo cannot hold below −(2^63 − 1), absorbed
         // between `FundingSettled` and its group header (see `FundingSettled`); past uint64 it
         // comes in uint64 pieces, each with its own rows.
-        // ⚠️ ABI CHANGE (overflow → tx fails, never halt; T1): `newBalance` is `uint128` (was
-        // `uint64`), so topic0 moved; `delta` stays `int64` (one row moves at most 2^63). The
-        // stored fund is a `u128`, the same number `getInsuranceFund` returns. The data words are
-        // unchanged for every balance that fits `uint64`.
-        event InsuranceFundChanged(int64 delta, uint128 newBalance);
-        // Emitted when the insurance fund cannot fully cover a deficit.
-        // badDebt = the uncovered amount absorbed by the protocol. For a negative-wallet clearance
+        // Every absorption is published IN FULL, whatever the fund held — a fund already at or
+        // below zero included (it used to publish nothing there): the fund takes the whole deficit
+        // and goes below zero by what it could not cover (O15). `newBalance` may be negative.
+        // ⚠️ ABI CHANGE (signed insurance fund, spec §11): `newBalance` is `int128` (was
+        // `uint128`), so topic0 moved (0x97a40c1d… → 0xfd87ccdf…); `delta` stays `int64`. The
+        // data words are unchanged for every balance `≥ 0`. (T1 had widened it from `uint64`.)
+        event InsuranceFundChanged(int64 delta, int128 newBalance);
+        // Emitted when an absorption takes the insurance fund below zero, or deeper below it — an
+        // ALERT source (it names the market the shortfall came from).
+        // ⚠️ MEANING CHANGED (signed insurance fund, spec Q22; signature and topic0 unchanged):
+        // `badDebt` is the part of this absorption the fund's POSITIVE balance before it did not
+        // cover — `d − min(d, max(0, before))` — and it is NOT socialised any more: the fund
+        // already went negative by it, in the `InsuranceFundChanged` row(s) just before this one.
+        // A consumer must not add it to conservation a second time. For a negative-wallet clearance
         // `marketId` is the market whose close left the account flat. ⚠️ ABI CHANGE (cross P3): see
         // `InsuranceFundChanged` — it can appear on an ordinary call. An ADL whose shortfalls
         // together pass uint64 absorbs them in pieces of at most uint64 max, each with its own
         // `InsuranceFundChanged` / `InsuranceFundDepleted` rows; so does a liquidation's funding
         // floor (T2, see `FundingSettled`), right after the `FundingSettled` it belongs to.
         event InsuranceFundDepleted(uint64 indexed marketId, uint64 badDebt);
+        // Feeds: the insurance-fund withdrawal timelock (alert on every one).
+        // `proposeInsuranceFundWithdrawal`: `amount` may be executed from `executableAt` through
+        // `expiresAt`.
+        event InsuranceFundWithdrawalProposed(uint64 amount, uint64 executableAt, uint64 expiresAt);
+        // A pending withdrawal of `amount` is gone without executing:
+        // `cancelInsuranceFundWithdrawal`, or a new proposal replacing it — `by` is that call's
+        // caller. Each proposal ends in at most one `InsuranceFundWithdrawalCancelled` or
+        // `InsuranceFundWithdrawalExecuted` (one that expired untouched ends in neither until it is
+        // replaced or cancelled).
+        event InsuranceFundWithdrawalCancelled(uint64 amount, address indexed by);
+        // `executeInsuranceFundWithdrawal`: `amount` left the fund for `admin`'s perp wallet. It
+        // follows that call's `InsuranceFundChanged(−amount, …)` row and precedes the admin's
+        // `AccountBalanceChanged` (reason 7).
+        event InsuranceFundWithdrawalExecuted(address indexed admin, uint64 amount);
 
         // Feeds: role address changes
         event MarketManagerUpdated(address indexed previousManager, address indexed newManager);
@@ -3806,7 +4099,7 @@ sol! {
         // `GlobalStatusChanged`: the global status moved, for every market at once (each keeps
         // its own status; the stricter of the two is in force).
         event GlobalStatusChanged(uint8 previousStatus, uint8 newStatus, address indexed by);
-        // `WithdrawalsPausedChanged`: `paused` is the NEW value (`withdraw` refused while true).
+        // `WithdrawalsPausedChanged`: `paused` is the NEW value (`vaultWithdraw` refused while true).
         event WithdrawalsPausedChanged(bool paused, address indexed by);
 
         // (`IndexPriceUpdated` used to live here. It was merged into `MarkPriceUpdated` above —

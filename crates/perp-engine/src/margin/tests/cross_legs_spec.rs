@@ -7,7 +7,7 @@
 //! NOT from the implementation's tests (`margin::tests::cross_legs`) nor from its internals. Every
 //! state change goes through the call entry point (`run_perp_dex_call`) on an [`InMemoryHost`]
 //! whose blocks are ended explicitly, so the legs also travel through the committed store. The only
-//! fixture writes are the ERC-20 balance a `deposit` pulls from, the block clock, and the last
+//! fixture writes are the test custody vault (`vaultDeposit`'s caller), the block clock, and the last
 //! traded price cleared before an oracle tick so that the mark is exactly the published index.
 //!
 //! # The model — the spec's terms, recomputed from the position records
@@ -63,7 +63,7 @@ use crate::call::PerpOutput;
 use crate::host::{InMemoryHost, PerpHost};
 use crate::interface::IPerpDex::{
     addMarketCall, addPositionMarginCall, asSubAccountCall, batchPlaceOrdersCall, cancelOrderCall,
-    createSubAccountCall, depositCall, depositInsuranceFundCall, drainDeferredWorkCall,
+    createSubAccountCall, depositInsuranceFundCall, drainDeferredWorkCall,
     getAccountCall, getAccountReturn, initAdminCall, internalTransferCall, liquidateCall,
     placeAlgoOrderCall, placeOrderCall, removePositionMarginCall, setLeverageCall,
     setMarginTiersCall, setMarginTypeCall, setUserFeeRatesCall, transferFromPerpCall,
@@ -73,7 +73,10 @@ use crate::interface::IPerpDex::{
 };
 use crate::typed_store::Resident;
 use crate::types::{CrossLegState, CrossLegs};
-use crate::{run_perp_dex_call, storage, USDC_ADDRESS};
+use crate::{
+    run_perp_dex_call, storage,
+    tests::test_vault::{vault_deposit_input, TEST_VAULT},
+};
 
 // ── Fixture ──────────────────────────────────────────────────────────────────────────────────
 
@@ -417,8 +420,8 @@ impl World {
         self.specs.iter().map(|s| s.id).collect()
     }
 
-    /// `u` joins the checked set with `wallet` in its perp wallet: the ERC-20 balance a `deposit`
-    /// pulls from is the fixture; `deposit` and `transferToPerp` go through the shell.
+    /// `u` joins the checked set with `wallet` in its perp wallet: the test vault's `vaultDeposit`
+    /// and the user's `transferToPerp` go through the shell.
     fn enroll(&mut self, u: Address, wallet: i128) {
         if !self.users.contains(&u) {
             self.users.push(u);
@@ -429,9 +432,8 @@ impl World {
     }
 
     fn fund(&mut self, u: Address, amount: i128) {
-        let held = self.h.external_balance(USDC_ADDRESS, u).unwrap();
-        self.h.set_external_balance(USDC_ADDRESS, u, held + U256::from(amount as u128)).unwrap();
-        self.ok(u, &depositCall { amount: U256::from(amount as u128) }.abi_encode());
+        crate::tests::test_vault::install_test_vault(&mut self.h);
+        self.ok(TEST_VAULT, &vault_deposit_input(u, U256::from(amount as u128)));
         self.ok(u, &transferToPerpCall { amount: amount as u64 }.abi_encode());
     }
 
@@ -1207,15 +1209,20 @@ fn route_adl_ranks_each_cross_winner_on_its_own_leg() {
     w.end_block();
 }
 
-/// **The partial stop is judged AFTER the clearance fee** (Q6: "after deducting realized losses
-/// and the Liquidation Clearance Fee"; Q3: 5 % of the notional closed). ALICE's cross long of 10 @
-/// 1,000 on a $1,000 wallet is caught at 940 (`E = $400 < MM = $470`). Her IOC (limit = BP 900)
-/// sells 2 into BOB's bid at the mark: `E` stays $400 against `MM = $376` on the 8 left — healthy
-/// BEFORE the $94 fee, under it AFTER ($306). So the episode goes on and ADLs the 8 at the mark.
+/// **The partial stop is judged AFTER the clearance fee — and the fee can no longer undo it** (Q6:
+/// "after deducting realized losses and the Liquidation Clearance Fee"; vault spec Q34: the fee is
+/// capped at `bps / 10_000` of the headroom above maintenance). ALICE's cross long of 10 @ 1,000 on
+/// a $1,000 wallet is caught at 940 (`E = $400 < MM = $470`). Her IOC (limit = BP 900) sells 2 into
+/// BOB's bid at the mark: `E` stays $400 against `MM = $376` on the 8 left — restored. At the
+/// testnet 5000 bps the phase's share is `$400 × 94/470 / 2 = $40`, but the fee is capped at half
+/// the $24 headroom: $12, leaving `E = $388 ≥ $376`. So the episode STOPS with the 8 still open and
+/// nothing ADL'd. (Under the former notional rule the uncapped $94 fee took her back under and the
+/// 8 went to ADL at the mark — the cascade Q34 removes: within an episode the fee never changes
+/// what is closed, P1.)
 #[test]
 fn route_episode_partial_stop_is_judged_after_the_fee() {
     let mut fee_market = Spec::whole(M1, 1_000, &T10);
-    fee_market.fee_bps = 500;
+    fee_market.fee_bps = 5_000;
     let mut w = World::new(vec![fee_market]);
     for u in [ALICE, BOB] {
         w.enroll(u, d(1_000_000));
@@ -1230,10 +1237,11 @@ fn route_episode_partial_stop_is_judged_after_the_fee() {
     let logs = w.tick(M1, 940);
     let liq = evs::<Liquidation>(&logs);
     assert_eq!(liq.len(), 1, "one close step");
-    assert_eq!(liq[0].amount, 10, "the IOC's 2 and the ADL's 8: the whole position");
-    let adl: Vec<(u64, u64)> = evs::<Adl>(&logs).iter().map(|a| (a.qty, a.price)).collect();
-    assert_eq!(adl, vec![(8, 940)], "the remainder, at the mark (E ≥ 0)");
-    assert!(w.stored_legs(ALICE).is_empty());
+    assert_eq!((liq[0].amount, liq[0].reward as i128), (10, d(12)), "half the $24 headroom");
+    assert!(evs::<Adl>(&logs).is_empty(), "restored by the IOC, and the fee keeps it restored");
+    let a = w.model_health(ALICE);
+    assert_eq!((a.e, a.cmm), (d(388), d(376)));
+    assert_eq!(w.stored_legs(ALICE).len(), 1, "the 8 stay open");
     assert!(!w.flagged(ALICE), "the episode ended");
     w.end_block();
 }
@@ -1439,7 +1447,7 @@ fn fuzz_specs(n: u64) -> Vec<Spec> {
     let tiers: [&[Band]; 4] = [&T3, &T10, &TB, &[Band { lb: 0, lev: 5, ppm: 0 }]];
     let marks = [1_000, 500, 200, 100];
     let bands = [10_000, 500, 1_000, 300];
-    let fees = [125, 0, 500, 0];
+    let fees = [5_000, 0, 5_000, 0];
     let funding = [Some(300), Some(-200), None, Some(100)];
     (0..n)
         .map(|i| {

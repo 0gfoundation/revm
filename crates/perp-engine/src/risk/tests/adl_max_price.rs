@@ -97,7 +97,7 @@ fn opened(alice_side: Side, fund: u64) -> TestCtx {
         assert_eq!((p.amount, p.v_quote_balance, p.margin), (s * QTY, -s * ENTRY_VALUE, 500_000_000));
         assert_eq!(wallet(&mut ctx, user), 500_000_000);
     }
-    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), u128::from(fund));
+    assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), i128::from(fund));
     let _ = JournalTr::take_logs(ctx.journal_mut());
     ctx
 }
@@ -127,7 +127,7 @@ struct Outcome {
     keeper_wallet: u64,
     alice_amount: i64,
     keeper_amount: i64,
-    fund: u64,
+    fund: i128,
     /// `realizedPnl` of the two ADL legs' `PositionChanged` rows, loser first.
     realized: Vec<(Address, i64)>,
 }
@@ -148,7 +148,7 @@ fn outcome(ctx: &mut TestCtx) -> Outcome {
         keeper_wallet: wallet(ctx, KEEPER),
         alice_amount: position(ctx, ALICE).amount,
         keeper_amount: position(ctx, KEEPER).amount,
-        fund: u64::try_from(storage::load_insurance_fund(ctx).unwrap()).unwrap(),
+        fund: storage::load_insurance_fund(ctx).unwrap(),
         realized: decode_events::<crate::interface::IPerpDex::PositionChanged>(&logs)
             .iter()
             .filter(|p| p.closedQuantity > 0)
@@ -189,25 +189,29 @@ fn an_insolvent_long_past_a_lowered_max_price_is_adld_there_and_the_fund_takes_t
             keeper_wallet: 1_600_000_000,
             alice_amount: 0,
             keeper_amount: 0,
-            fund: FUND - 100_000_000,
+            fund: i128::from(FUND - 100_000_000),
             realized: vec![(ALICE, -600_000_000), (KEEPER, 600_000_000)],
         }
     );
     assert_eq!(conservation_sum(&mut ctx, &[ALICE, KEEPER]), before, "value conserved");
 
-    // A fund too shallow for the gap: it covers $30, and the $70 left is socialized.
+    // A fund too shallow for the gap: it takes all $100 and goes $70 below zero (O15) — the $70 its
+    // balance did not cover is reported `InsuranceFundDepleted`, not socialised.
     let mut ctx = opened(Side::Buy, 30_000_000);
     update_market(&mut ctx, 4_000);
     let before = conservation_sum(&mut ctx, &[ALICE, KEEPER]);
     tick(&mut ctx, 3_500);
     let o = outcome(&mut ctx);
     assert_eq!(o.adls, vec![(ALICE, KEEPER, 10, 4_000)]);
-    assert_eq!((o.fund_moves, o.depleted, o.fund), (vec![-30_000_000], vec![70_000_000], 0));
+    assert_eq!(
+        (o.fund_moves, o.depleted, o.fund),
+        (vec![-100_000_000], vec![70_000_000], -70_000_000)
+    );
     assert_eq!((o.alice_wallet, o.keeper_wallet), (500_000_000, 1_600_000_000));
     assert_eq!(
         conservation_sum(&mut ctx, &[ALICE, KEEPER]),
-        before + 70_000_000,
-        "the socialized $70 is paid to KEEPER with nothing behind it — the only imbalance"
+        before,
+        "value conserved: the $70 KEEPER is paid is backed by the negative fund, not minted"
     );
 }
 
@@ -234,7 +238,7 @@ fn a_bankruptcy_price_at_or_below_max_price_is_not_capped() {
                 keeper_wallet: 1_500_000_000,
                 alice_amount: 0,
                 keeper_amount: 0,
-                fund: FUND,
+                fund: i128::from(FUND),
                 realized: vec![(ALICE, -500_000_000), (KEEPER, 500_000_000)],
             },
             "maxPrice {max_price}"
@@ -290,7 +294,7 @@ fn in_the_window_after_a_lowering_a_residual_at_the_stored_mark_is_held_at_max_p
                 keeper_wallet,
                 alice_amount: 0,
                 keeper_amount: 0,
-                fund: (FUND as i64 + absorbed) as u64,
+                fund: i128::from(FUND) + i128::from(absorbed),
                 realized: vec![(ALICE, alice_realized), (KEEPER, -alice_realized)],
             },
             "{side:?} at maxPrice {max_price}"
@@ -324,7 +328,7 @@ fn outside_the_window_an_isolated_short_is_never_capped() {
                 keeper_wallet: 1_500_000_000,
                 alice_amount: 0,
                 keeper_amount: 0,
-                fund: FUND,
+                fund: i128::from(FUND),
                 realized: vec![(ALICE, -500_000_000), (KEEPER, 500_000_000)],
             },
             "maxPrice {max_price}"
@@ -336,7 +340,10 @@ fn outside_the_window_an_isolated_short_is_never_capped() {
     let o = outcome(&mut ctx);
     assert_eq!(o.adls, vec![(ALICE, KEEPER, 10, 13_000)]);
     assert_eq!(o.realized, vec![(ALICE, -300_000_000), (KEEPER, 300_000_000)]);
-    assert_eq!((o.alice_wallet, o.keeper_wallet, o.fund), (700_000_000, 1_300_000_000, FUND));
+    assert_eq!(
+        (o.alice_wallet, o.keeper_wallet, o.fund),
+        (700_000_000, 1_300_000_000, i128::from(FUND))
+    );
 }
 
 
@@ -449,7 +456,7 @@ fn a_capped_long_adl_cut_short_draws_its_rest_silo_first_so_a_raise_reprices_the
         let (pass2_fund, fund_total) =
             if raise { (vec![], 1_180_000_000) } else { (vec![-120_000_000], 1_300_000_000) };
         assert_eq!(fund_moves, pass2_fund, "raise {raise}");
-        let fund_after = u128::from(BIG_FUND - fund_total);
+        let fund_after = i128::from(BIG_FUND - fund_total);
         assert_eq!(storage::load_insurance_fund(&mut ctx).unwrap(), fund_after);
         assert_eq!(position(&mut ctx, ALICE).amount, 0);
         let last_two = if raise { 50_000_000 } else { 110_000_000 };

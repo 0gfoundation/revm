@@ -40,7 +40,7 @@ pub mod sweep_skip;
 pub mod trading;
 
 pub use call::{run_perp_dex_call, PerpOutput};
-pub use host::{InMemoryHost, MemCheckpoint, PerpHost};
+pub use host::{CodeKind, InMemoryHost, MemCheckpoint, PerpHost};
 pub use perp_core::PerpError;
 
 // The state core, re-exported at the historical module paths so engine-internal
@@ -59,9 +59,6 @@ use primitives::{address, Address};
 
 /// PerpDEX precompile address (the engine emits its events from this address).
 pub const PERP_DEX_ADDRESS: Address = address!("0000000000000000000000000000000000001003");
-
-/// USDC token address on this chain (the deposit/withdraw external-balance bridge).
-pub const USDC_ADDRESS: Address = address!("5ddA922Df9244b87635144e59D26f5A6e9FD90c3");
 
 /// Flat gas of a single `cancelOrder` / `cancelOrderSigned`.
 ///

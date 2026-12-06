@@ -28,7 +28,7 @@ fn total_equity(ctx: &mut TestCtx) -> i128 {
         s += if p.amount >= 0 { mv } else { -mv };
         s += p.v_quote_balance as i128;
     }
-    s += storage::load_insurance_fund(ctx).unwrap() as i128;
+    s += storage::load_insurance_fund(ctx).unwrap();
     s += market_fee_total(ctx) as i128;
     s += storage::load_account(ctx, ADMIN)
         .unwrap()

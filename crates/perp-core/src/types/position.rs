@@ -701,14 +701,19 @@ pub struct Market {
     /// Per-epoch interest rate in FUNDING_RATE_ONE units (1e6 = 100%). Default: 100 = 0.01%.
     #[serde(default)]
     pub interest_rate: i64,
-    /// Liquidation clearance fee in basis points (1 bps = 0.01%) of the NOTIONAL a liquidation
-    /// closes (valued at the mark), for both margin types — Binance's `liquidationFee` (125 bps on
-    /// BTCUSDT; cross margin P3, owner decision Q3). Charged from the liquidated wallet, capped at
-    /// what the close returned to it (isolated) or at `max(0, E_after)` (cross), so a bankrupt
-    /// liquidation pays at most the rounding dust its close at the bankruptcy price leaves (see
-    /// `math::calc_bankruptcy_price`: `≤ calc_value(1, |amount|) − 1` where `pd + bd ≤ 6`, for one
-    /// ADL fill or a full close; a partial close over `n` fills can add up to `n` units), not 0
-    /// by rule; credited to the Insurance Fund. 0 = no fee.
+    /// Liquidation clearance fee in basis points of the VALUE LEFT AFTER THE CLOSE (owner decision
+    /// O17, `docs/perpdex-vault-custody-spec.md` §13): 5000 = 50% (the testnet setting), 10_000 =
+    /// all of it, 0 = no fee. ISOLATED: `⌊min(close credit, max(0, W_post)) × bps / 10_000⌋` — the
+    /// silo margin and PnL the close returned to the wallet. CROSS: per close phase,
+    /// `min(⌊max(0, E_after) × ΔMM / ΣMM_before × bps / 10_000⌋, ⌊headroom × bps / 10_000⌋)` —
+    /// the closed leg's maintenance-margin share of the post-close equity, capped at the same
+    /// fraction of what the account holds above maintenance, so a full close pays exactly
+    /// `⌊E_final × bps / 10_000⌋` and a partial one never takes the account back under
+    /// maintenance. Charged from the liquidated wallet, credited to the Insurance Fund. A bankrupt
+    /// liquidation pays at most that fraction of the rounding dust its close at the bankruptcy
+    /// price leaves (see `math::calc_bankruptcy_price`). It used to be a rate on the closed
+    /// NOTIONAL (Binance's `liquidationFee`, 125 bps on BTCUSDT); the type and the 10_000 bound
+    /// are unchanged.
     #[serde(default, rename = "lf")]
     pub liquidation_fee_rate_bps: u32,
     /// Price band half-width in basis points (1 bps = 0.01%). A limit order is

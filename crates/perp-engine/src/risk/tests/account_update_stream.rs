@@ -68,15 +68,16 @@ fn a_liquidation_close_publishes_the_liquidated_users_group_not_an_orphan_row() 
 ///
 /// `INSURANCE_CLEAR` is assigned by a rule that is checkable rather than a vibe — *the
 /// counterparty of this wallet move is the insurance fund* — which is why the same value covers
-/// both directions (`depositInsuranceFund` / `withdrawInsuranceFund` move the admin's wallet
-/// against the same pot).
+/// both directions (`depositInsuranceFund` / `executeInsuranceFundWithdrawal` move the admin's
+/// wallet against the same pot).
 #[test]
 fn the_liquidation_clearance_fee_reports_insurance_clear() {
     let mut ctx = make_ctx();
     setup_market(&mut ctx);
-    // 5% of the notional closed, charged out of ALICE's wallet to the fund.
+    // The testnet rate: 50% of what the close returned to ALICE's wallet (O17), charged out of it
+    // to the fund.
     let mut m = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
-    m.liquidation_fee_rate_bps = 500;
+    m.liquidation_fee_rate_bps = 5_000;
     storage::save_market(&mut ctx, &m).unwrap();
     save_position(&mut ctx, QTY, -ENTRY_VALUE);
     storage::save_mark_price(&mut ctx, MARKET_ID, LONG_LIQ_PRICE).unwrap();
@@ -103,13 +104,12 @@ fn the_liquidation_clearance_fee_reports_insurance_clear() {
         ],
         "the fee leg is its own push, and it names the insurance fund as the counterparty"
     );
-    // …and the fee was real, so the row is not an artefact of a zero move: 5% of the $900
-    // NOTIONAL closed (10 @ $90 — cross P3, Q3: the rate is on the notional, no longer on the
-    // $200 silo), under its J5 cap (the $100 the close returned to the wallet), credited to
-    // the fund.
+    // …and the fee was real, so the row is not an artefact of a zero move: 50% of the $100 the
+    // close returned to the wallet (10 @ $90 against the $200 silo — O17, the value left after the
+    // close; it used to be a rate on the $900 notional), credited to the fund.
     assert_eq!(
         storage::load_insurance_fund(&mut ctx).unwrap() - if_before,
-        900_000_000u128 * 500 / 10_000,
+        100_000_000i128 * 5_000 / 10_000,
         "the fund really was credited the clearance fee"
     );
     assert!(
@@ -239,15 +239,19 @@ fn an_adl_fill_publishes_two_groups_one_per_party() {
     );
 }
 
-/// The admin's own two insurance-fund selectors report `INSURANCE_CLEAR` as well — the same rule
+/// The admin's own two insurance-fund money moves report `INSURANCE_CLEAR` as well — the same rule
 /// the clearance fee is assigned by (*the counterparty of this wallet move is the fund*), just
-/// with the admin on the other end and both directions of it.
+/// with the admin on the other end and both directions of it: the deposit, and the 72-hour
+/// withdrawal's EXECUTION (its proposal moves no wallet and publishes no row).
 ///
 /// Driven directly rather than through the shell, so the call boundary that drains the coalescing
 /// set is explicit; both selectors produce a plain 0-position group.
 #[test]
 fn the_insurance_fund_selectors_report_insurance_clear() {
-    use crate::interface::IPerpDex::{depositInsuranceFundCall, withdrawInsuranceFundCall};
+    use crate::interface::IPerpDex::{
+        depositInsuranceFundCall, executeInsuranceFundWithdrawalCall,
+        proposeInsuranceFundWithdrawalCall,
+    };
     let mut ctx = make_ctx();
     setup_market(&mut ctx);
     // The fund is never written directly (that would be a mint); it is seeded out of the admin's
@@ -265,25 +269,32 @@ fn the_insurance_fund_selectors_report_insurance_clear() {
 
     for (call, label) in [
         (depositInsuranceFundCall { amount: 400_000 }.abi_encode(), "deposit"),
-        (
-            withdrawInsuranceFundCall { amount: 400_000 }.abi_encode(),
-            "withdraw",
-        ),
+        (proposeInsuranceFundWithdrawalCall { amount: 400_000 }.abi_encode(), "propose"),
+        (executeInsuranceFundWithdrawalCall {}.abi_encode(), "execute"),
     ] {
         let _ = JournalTr::take_logs(ctx.journal_mut());
         storage::begin_perp_call(&mut ctx);
-        if label == "deposit" {
-            run_deposit_insurance_fund(&call, ADMIN, &mut ctx).unwrap();
-        } else {
-            run_withdraw_insurance_fund(&call, ADMIN, &mut ctx).unwrap();
-        }
+        match label {
+            "deposit" => run_deposit_insurance_fund(&call, ADMIN, &mut ctx).unwrap(),
+            "propose" => {
+                run_propose_insurance_fund_withdrawal(&call, ADMIN, &mut ctx).unwrap();
+                storage::flush_account_snapshots(&mut ctx).unwrap();
+                let logs = JournalTr::take_logs(ctx.journal_mut());
+                assert!(account_update_reasons(&logs).is_empty(), "a proposal moves no wallet");
+                // Past the 72-hour delay, for the execution.
+                let now = ctx.block.timestamp;
+                ctx.block.timestamp = now + U256::from(crate::types::ADMIN_DELAY_SECS);
+                continue;
+            }
+            _ => run_execute_insurance_fund_withdrawal(&call, ADMIN, &mut ctx).unwrap(),
+        };
         storage::flush_account_snapshots(&mut ctx).unwrap();
         let logs = JournalTr::take_logs(ctx.journal_mut());
         assert_account_update_groups(&logs);
         assert_eq!(
             account_update_reasons(&logs),
             vec![(ADMIN, R::InsuranceClear)],
-            "{label}InsuranceFund moves the admin's wallet against the fund"
+            "{label}: the admin's wallet moves against the fund"
         );
     }
 }
@@ -315,7 +326,7 @@ fn a_liquidation_that_closes_nothing_charges_no_fee_and_reports_one_cause() {
     let mut ctx = make_ctx();
     setup_market(&mut ctx);
     let mut m = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
-    m.liquidation_fee_rate_bps = 500;
+    m.liquidation_fee_rate_bps = 5_000;
     storage::save_market(&mut ctx, &m).unwrap();
     // A long that is insolvent at $75 (bankruptcy price $80) with a positive wallet, so the
     // clearance fee has something to bite. No KEEPER position at all → no ADL candidate.

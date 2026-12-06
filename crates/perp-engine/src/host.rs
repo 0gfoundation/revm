@@ -2,10 +2,11 @@
 //!
 //! Everything the matching engine needs from its execution environment is behind
 //! [`PerpHost`]: the typed live store, the byte-tier off-trie overlay with committed
-//! fall-through, event emission, the block timestamp, the external (ERC20) balance
-//! bridge used by deposit/withdraw, scoped checkpoints (the call shell's undo backstop and the
-//! liquidation sweep's per-candidate scope) that roll back perp writes on both tiers, logs and
-//! the external balances, and the write witnesses.
+//! fall-through, event emission, the block timestamp, a read of an account's code kind (the
+//! custody-vault checks of `initVault` / `proposeVaultChange`), scoped checkpoints (the call
+//! shell's undo backstop and the liquidation sweep's per-candidate scope) that roll back perp
+//! writes on both tiers and logs, and the write witnesses. The engine moves no tokens: custody
+//! lives in the PerpDexVault contract.
 //!
 //! Two host implementations ship here:
 //!
@@ -24,12 +25,75 @@ use context_interface::{
     journaled_state::{JournalCheckpoint, PerpBlob, PerpByteOverlay, PerpDelta},
     Block, Cfg, ContextTr, JournalTr,
 };
-use perp_core::{
-    error::PerpError,
-    keys::erc20_balance_slot,
-    typed_store::TypedPerpStore,
-};
-use primitives::{Address, Log, B256, U256};
+use perp_core::{error::PerpError, typed_store::TypedPerpStore};
+use primitives::{Address, Log, B256};
+
+/// What an address holds as code, as [`PerpHost::code_kind`] reports it — the custody vault's
+/// "is it a contract, and is that code final" check (spec Q3).
+///
+/// # Assumptions
+///
+/// * **Cancun or later (EIP-6780).** "Code present between transactions is final" holds only
+///   while SELFDESTRUCT deletes nothing but same-transaction creations; before Cancun it deletes
+///   any contract, and [`Self::Contract`] would not mean final. The old stack's genesis has
+///   `cancunTime` 0, and the new chain enables Cancun from genesis too.
+/// * **The EVM journal is finalized per transaction**, as in production (the block executor runs
+///   `transact` = `transact_one` + `finalize` for every transaction, so the journal's
+///   `transaction_id` is always 0 and every account is loaded afresh in each transaction). In a
+///   long-lived journal advanced with `commit_tx` only (`transaction_id` > 0, as some tests run
+///   it), an account that already existed in the DATABASE (a pre-funded CREATE2 address, say)
+///   keeps `transaction_id` 0 from its database load; created in that transaction, it loses its
+///   `CreatedLocal` mark on its next load in the same transaction (the differing id reads as a
+///   cold load) and reads as [`Self::Contract`]. revm's own EIP-6780 SELFDESTRUCT reads the same
+///   mark and diverges the same way in that mode (it would no longer delete the account), so this
+///   check adds no divergence of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeKind {
+    /// No code: an EOA, or an address nothing was ever deployed to.
+    Empty,
+    /// An EIP-7702 delegation designator (`0xef0100 ‖ address`, 23 bytes): an EOA whose
+    /// delegation its key can change at any time — never a contract, whatever it delegates to.
+    Eip7702Delegation,
+    /// Any other code: a deployed contract, created in an EARLIER transaction. Its code is final:
+    /// since Cancun (EIP-6780) SELFDESTRUCT deletes only an account created in the same
+    /// transaction, and EIP-7702 never delegates an account that holds code.
+    Contract,
+    /// An account CREATED in the current transaction (revm's `CreatedLocal`), whatever it holds
+    /// now — a contract mid-construction holds nothing yet. Its code is NOT final: EIP-6780 still
+    /// lets a SELFDESTRUCT later in this same transaction delete it, after which CREATE2 can put
+    /// any other code at the same address. From the next transaction on it reads as
+    /// [`Self::Contract`] (or [`Self::Empty`]).
+    CreatedThisTx,
+}
+
+/// The first three bytes of an EIP-7702 delegation designator (`0xef01` magic + version `0x00`).
+pub const EIP7702_DESIGNATOR_PREFIX: [u8; 3] = [0xef, 0x01, 0x00];
+
+impl CodeKind {
+    /// The kind of an account: [`Self::CreatedThisTx`] if it was created in the current
+    /// transaction — first, whatever its code — otherwise [`Self::classify`] of its original code
+    /// bytes. The one classification both hosts use.
+    pub fn of(code: &[u8], created_this_tx: bool) -> Self {
+        if created_this_tx {
+            CodeKind::CreatedThisTx
+        } else {
+            Self::classify(code)
+        }
+    }
+
+    /// Classifies raw (original) code bytes alone: empty, a 7702 designator (any code starting
+    /// `0xef0100`, whatever its length — only a designator may, since EIP-3541 refuses new code
+    /// starting `0xef`), or a contract.
+    pub fn classify(code: &[u8]) -> Self {
+        if code.is_empty() {
+            CodeKind::Empty
+        } else if code.starts_with(&EIP7702_DESIGNATOR_PREFIX) {
+            CodeKind::Eip7702Delegation
+        } else {
+            CodeKind::Contract
+        }
+    }
+}
 
 /// Host services required by the PerpDEX matching engine.
 ///
@@ -80,21 +144,22 @@ pub trait PerpHost {
     /// byte-identically valid on every other — see `trading::signed_message_header`.
     fn chain_id(&self) -> u64;
 
-    /// External (ERC20) balance read for the deposit/withdraw bridge.
-    fn external_balance(&mut self, token: Address, owner: Address) -> Result<U256, PerpError>;
-
-    /// External (ERC20) balance write for the deposit/withdraw bridge.
-    fn set_external_balance(
-        &mut self,
-        token: Address,
-        owner: Address,
-        value: U256,
-    ) -> Result<(), PerpError>;
+    /// The kind of code `addr` holds (spec Q3): read for exactly one purpose, the check of
+    /// `initVault` / `proposeVaultChange` that the (new) vault is a contract, not an
+    /// EIP-7702-delegated EOA, and not created in the current transaction (whose code a
+    /// same-transaction SELFDESTRUCT could still delete — [`CodeKind::CreatedThisTx`]), and its
+    /// re-read by `executeVaultChange` (defence in depth). A host READ — it passes the read
+    /// failpoint, and a storage error is `Fatal` like every other read. Writes nothing (the
+    /// blanket host's account warm mark is EVM-journal state, reverted with the frame).
+    ///
+    /// Relies on Cancun (EIP-6780) semantics and, for [`CodeKind::CreatedThisTx`] on the blanket
+    /// host, on a journal finalized per transaction — see [`CodeKind`]'s assumptions.
+    fn code_kind(&mut self, addr: Address) -> Result<CodeKind, PerpError>;
 
     /// Opens a scoped checkpoint. Reverting to it ([`Self::checkpoint_revert`]) undoes every perp
     /// write made since on BOTH tiers (typed store and byte overlay, sticky writes re-applied),
-    /// truncates the logs, and reverts the external side: the EVM journal for the blanket host
-    /// (ERC-20 slots, warmed accounts), the external balances for [`InMemoryHost`].
+    /// truncates the logs, and — for the blanket host — reverts the EVM journal (warmed
+    /// accounts).
     ///
     /// Used by the call shell (its own savepoint, the undo backstop of every failed call) and the
     /// liquidation sweep (one per candidate; a no-write candidate is reverted, a no-op for perp
@@ -204,33 +269,18 @@ impl<CTX: ContextTr> PerpHost for CTX {
         self.cfg().chain_id()
     }
 
-    fn external_balance(&mut self, token: Address, owner: Address) -> Result<U256, PerpError> {
+    fn code_kind(&mut self, addr: Address) -> Result<CodeKind, PerpError> {
         crate::fault::before_read()?;
-        let slot = erc20_balance_slot(owner);
-        // Warm the token account first — sload panics on a journal-absent account.
-        self.journal_mut().warm_account(token).map_err(db_err)?;
-        Ok(self
-            .journal_mut()
-            .sload(token, slot.into())
-            .map_err(db_err)?
-            .data)
-    }
-
-    fn set_external_balance(
-        &mut self,
-        token: Address,
-        owner: Address,
-        value: U256,
-    ) -> Result<(), PerpError> {
-        let slot = erc20_balance_slot(owner);
-        self.journal_mut().warm_account(token).map_err(db_err)?;
-        self.journal_mut()
-            .sstore(token, slot.into(), value)
-            .map_err(db_err)?;
-        // Touch so the storage change enters the BundleState transition — untouched
-        // accounts are skipped by apply_account_state() and the sstore is silently lost.
-        self.journal_mut().touch_account(token);
-        Ok(())
+        // Loads (warms) the account and its code in the EVM journal — never touches it, so
+        // nothing reaches the state. `CreatedLocal` is set by this transaction's CREATE / CREATE2
+        // (unset again if that frame reverted) and cleared on the account's first load in a later
+        // transaction — exact with a journal finalized per transaction (production); in a
+        // `commit_tx`-only journal a pre-existing database account can lose it early (see
+        // `CodeKind`'s assumptions). The ORIGINAL bytes: a 7702 account reads as its 23-byte
+        // designator (`load_account_code` always fills `code`; none would read as empty).
+        let account = self.journal_mut().load_account_code(addr).map_err(db_err)?.data;
+        let code = account.info.code.as_ref().map_or(&[][..], |c| c.original_byte_slice());
+        Ok(CodeKind::of(code, account.is_created_locally()))
     }
 
     fn checkpoint(&mut self) -> JournalCheckpoint {
@@ -275,12 +325,12 @@ impl<CTX: ContextTr> PerpHost for CTX {
 /// [`InMemoryHost::discard_tx`].
 ///
 /// It rolls back like the journal: [`PerpHost::checkpoint`] returns a [`MemCheckpoint`] and a
-/// revert undoes the perp writes on both tiers, the logs and the external balances made since.
+/// revert undoes the perp writes on both tiers and the logs made since.
 /// One perp call is one transaction on chain, so a driver calls [`Self::commit_tx`] after every
 /// call; without it the undo logs only grow until [`Self::end_block`] (correct, just memory).
 ///
-/// ⚠️ The fields are public for drivers and tests, but mutating `logs`, `balances`, `overlay` or
-/// `live` directly bypasses the undo logs: do it only at a transaction boundary (right after
+/// ⚠️ The fields are public for drivers and tests, but mutating `logs`, `overlay` or `live`
+/// directly bypasses the undo logs: do it only at a transaction boundary (right after
 /// [`Self::commit_tx`] or on a fresh host), never while a checkpoint is open, and never shrink
 /// `logs` below the current transaction's start.
 #[derive(Debug, Default, Clone)]
@@ -292,17 +342,21 @@ pub struct InMemoryHost {
     pub overlay: PerpByteOverlay,
     /// Committed cross-block store: canonical bytes + optional decoded Arc.
     pub committed: std::collections::HashMap<B256, (Vec<u8>, Option<Arc<PerpBlob>>)>,
-    /// External (ERC20) balances keyed by (token, owner).
-    pub balances: std::collections::HashMap<(Address, Address), U256>,
+    /// The code each address holds, as [`PerpHost::code_kind`] classifies it (absent = no code).
+    /// Set by drivers and tests ([`Self::set_code`], [`Self::create_in_tx`]) — the engine never
+    /// writes code, so this has no undo log.
+    pub code: std::collections::HashMap<Address, primitives::Bytes>,
+    /// The addresses [`Self::create_in_tx`] created in the CURRENT transaction (revm's
+    /// `CreatedLocal`): [`PerpHost::code_kind`] reads them as [`CodeKind::CreatedThisTx`]. Emptied
+    /// at every transaction boundary ([`Self::commit_tx`] keeps their code, [`Self::discard_tx`]
+    /// removes it).
+    pub created_this_tx: std::collections::HashSet<Address>,
     /// Emitted events.
     pub logs: Vec<Log>,
     /// Block timestamp returned by [`PerpHost::timestamp`].
     pub now: u64,
     /// Chain id returned by [`PerpHost::chain_id`] — the domain a signed message is bound to.
     pub chain_id: u64,
-    /// Tx-scoped undo of [`PerpHost::set_external_balance`]: `(key, value before the write)`,
-    /// `None` = the key was absent.
-    balance_undo: Vec<((Address, Address), Option<U256>)>,
     /// `logs.len()` at the last transaction boundary — what [`Self::discard_tx`] truncates to.
     tx_log_start: usize,
 }
@@ -317,8 +371,6 @@ pub struct MemCheckpoint {
     pub overlay_undo: usize,
     /// The typed store's savepoint.
     pub live_undo: usize,
-    /// The external-balance undo position.
-    pub balance_undo: usize,
 }
 
 impl InMemoryHost {
@@ -334,9 +386,39 @@ impl InMemoryHost {
         self
     }
 
+    /// Sets the code `addr` holds (empty bytes = no code) — what [`PerpHost::code_kind`] reads.
+    /// A test/driver setup at a transaction boundary, like a contract deployed in an earlier
+    /// transaction (it clears a [`Self::create_in_tx`] mark).
+    pub fn set_code(&mut self, addr: Address, code: impl Into<primitives::Bytes>) {
+        let code = code.into();
+        self.created_this_tx.remove(&addr);
+        if code.is_empty() {
+            self.code.remove(&addr);
+        } else {
+            self.code.insert(addr, code);
+        }
+    }
+
+    /// CREATEs `addr` with `code` INSIDE the current transaction, as a factory contract would
+    /// before calling the engine in the same transaction: until the transaction ends,
+    /// [`PerpHost::code_kind`] reads it as [`CodeKind::CreatedThisTx`]. [`Self::commit_tx`] keeps
+    /// the code (from then on a [`CodeKind::Contract`]); [`Self::discard_tx`] undoes the creation.
+    ///
+    /// # Panics
+    ///
+    /// If `addr` already holds code — a CREATE collision.
+    pub fn create_in_tx(&mut self, addr: Address, code: impl Into<primitives::Bytes>) {
+        assert!(!self.code.contains_key(&addr), "CREATE collision at {addr}");
+        let code = code.into();
+        if !code.is_empty() {
+            self.code.insert(addr, code);
+        }
+        self.created_this_tx.insert(addr);
+    }
+
     /// Transaction boundary, like the journal's `commit_tx`: keeps every value and releases the
-    /// undo logs (byte overlay, typed store, external balances); the next transaction's logs start
-    /// here. One perp call is one transaction on chain, so a driver calls this after every call.
+    /// undo logs (byte overlay, typed store); the next transaction's logs start here. One perp call
+    /// is one transaction on chain, so a driver calls this after every call.
     ///
     /// The perf drivers (`hl_replay`, `cross_bench`) call it inside their timed regions: releasing
     /// the snapshotted pre-images is work the undo log moved from write time to the tx end.
@@ -344,35 +426,24 @@ impl InMemoryHost {
     pub fn commit_tx(&mut self) {
         self.overlay.release_tx();
         self.live.release_tx();
-        self.balance_undo.clear();
         self.tx_log_start = self.logs.len();
+        if !self.created_this_tx.is_empty() {
+            self.created_this_tx.clear();
+        }
     }
 
     /// Discards the current transaction, like the journal's `discard_tx`: every perp write since
     /// the last [`Self::commit_tx`] is undone (sticky writes included — only a discarded
-    /// transaction loses the signed-call replay burn), the external balances are restored, and the
-    /// transaction's logs are dropped. Idempotent.
+    /// transaction loses the signed-call replay burn), the transaction's logs are dropped, and its
+    /// [`Self::create_in_tx`] creations are undone. Idempotent.
     pub fn discard_tx(&mut self) {
         self.overlay.discard_tx();
         self.live.rollback_to(0);
         self.live.release_tx();
-        self.restore_balances(0);
         self.logs.truncate(self.tx_log_start);
         self.tx_log_start = self.logs.len();
-    }
-
-    /// Restores the external balances written at undo index `>= pos`, newest first.
-    fn restore_balances(&mut self, pos: usize) {
-        while self.balance_undo.len() > pos {
-            let (k, prev) = self.balance_undo.pop().expect("len > pos");
-            match prev {
-                Some(v) => {
-                    self.balances.insert(k, v);
-                }
-                None => {
-                    self.balances.remove(&k);
-                }
-            }
+        for addr in self.created_this_tx.drain() {
+            self.code.remove(&addr);
         }
     }
 
@@ -446,21 +517,10 @@ impl PerpHost for InMemoryHost {
         self.chain_id
     }
 
-    fn external_balance(&mut self, token: Address, owner: Address) -> Result<U256, PerpError> {
+    fn code_kind(&mut self, addr: Address) -> Result<CodeKind, PerpError> {
         crate::fault::before_read()?;
-        Ok(self.balances.get(&(token, owner)).copied().unwrap_or_default())
-    }
-
-    fn set_external_balance(
-        &mut self,
-        token: Address,
-        owner: Address,
-        value: U256,
-    ) -> Result<(), PerpError> {
-        let k = (token, owner);
-        let prev = self.balances.insert(k, value);
-        self.balance_undo.push((k, prev));
-        Ok(())
+        let code = self.code.get(&addr).map_or(&[][..], |c| &c[..]);
+        Ok(CodeKind::of(code, self.created_this_tx.contains(&addr)))
     }
 
     fn checkpoint(&mut self) -> MemCheckpoint {
@@ -468,7 +528,6 @@ impl PerpHost for InMemoryHost {
             logs: self.logs.len(),
             overlay_undo: self.overlay.undo_len(),
             live_undo: self.live.savepoint(),
-            balance_undo: self.balance_undo.len(),
         }
     }
 
@@ -476,7 +535,6 @@ impl PerpHost for InMemoryHost {
 
     fn checkpoint_revert(&mut self, cp: MemCheckpoint) {
         self.logs.truncate(cp.logs);
-        self.restore_balances(cp.balance_undo);
         // Undo, then re-apply the sticky writes made since `cp` (the replay burn survives).
         self.overlay.rollback_to(cp.overlay_undo);
         self.live.rollback_to(cp.live_undo);
@@ -513,5 +571,122 @@ mod tests {
         let e = db_err("x");
         assert!(matches!(e, PerpError::Fatal(_)), "a database error must be Fatal, got {e:?}");
         assert_eq!(e.to_string(), "Storage Error: \"x\"");
+    }
+
+    /// Q3: the one classification both hosts use — empty, a 7702 designator (any code starting
+    /// `0xef0100`), any other code a contract.
+    #[test]
+    fn code_kind_classifies_empty_designator_and_contract() {
+        assert_eq!(CodeKind::classify(&[]), CodeKind::Empty);
+        let mut designator = vec![0xef, 0x01, 0x00];
+        designator.extend_from_slice(&[0x42; 20]);
+        assert_eq!(designator.len(), 23);
+        assert_eq!(CodeKind::classify(&designator), CodeKind::Eip7702Delegation);
+        assert_eq!(CodeKind::classify(&[0xef, 0x01, 0x00]), CodeKind::Eip7702Delegation);
+        // `0xef01` with another version byte is not a designator this engine knows: a contract
+        // (unreachable on chain — EIP-3541 refuses any new code starting `0xef`).
+        assert_eq!(CodeKind::classify(&[0xef, 0x01, 0x01]), CodeKind::Contract);
+        assert_eq!(CodeKind::classify(&[0x60, 0x00]), CodeKind::Contract);
+        assert_eq!(CodeKind::classify(&[0x00]), CodeKind::Contract);
+
+        let a = Address::repeat_byte(0x11);
+        let mut h = InMemoryHost::new(0);
+        assert_eq!(h.code_kind(a).unwrap(), CodeKind::Empty);
+        h.set_code(a, designator.clone());
+        assert_eq!(h.code_kind(a).unwrap(), CodeKind::Eip7702Delegation);
+        h.set_code(a, vec![0x60, 0x00]);
+        assert_eq!(h.code_kind(a).unwrap(), CodeKind::Contract);
+        h.set_code(a, Vec::<u8>::new());
+        assert_eq!(h.code_kind(a).unwrap(), CodeKind::Empty);
+    }
+
+    /// Q3 (EIP-6780): an account created in the current transaction is `CreatedThisTx` whatever
+    /// its code — mid-construction it holds none — and only that transaction's end makes it a
+    /// `Contract` (kept) or nothing (discarded). `set_code` is a deployment at a boundary.
+    #[test]
+    fn code_kind_reads_a_creation_of_this_transaction_until_the_transaction_ends() {
+        for code in [&[][..], &[0x60, 0x00][..], &[0xef, 0x01, 0x00][..]] {
+            assert_eq!(CodeKind::of(code, true), CodeKind::CreatedThisTx);
+            assert_eq!(CodeKind::of(code, false), CodeKind::classify(code));
+        }
+
+        let (a, b, c) =
+            (Address::repeat_byte(0x11), Address::repeat_byte(0x22), Address::repeat_byte(0x33));
+        let mut h = InMemoryHost::new(0);
+        h.create_in_tx(a, vec![0x60, 0x00]);
+        h.create_in_tx(b, Vec::<u8>::new());
+        assert_eq!(h.code_kind(a).unwrap(), CodeKind::CreatedThisTx);
+        assert_eq!(h.code_kind(b).unwrap(), CodeKind::CreatedThisTx);
+        assert_eq!(h.code_kind(c).unwrap(), CodeKind::Empty, "only the created addresses");
+        h.commit_tx();
+        assert_eq!(h.code_kind(a).unwrap(), CodeKind::Contract, "kept: final from now on");
+        assert_eq!(h.code_kind(b).unwrap(), CodeKind::Empty);
+
+        h.create_in_tx(c, vec![0x60, 0x00]);
+        assert_eq!(h.code_kind(c).unwrap(), CodeKind::CreatedThisTx);
+        h.discard_tx();
+        assert_eq!(h.code_kind(c).unwrap(), CodeKind::Empty, "discarded: never created");
+        assert_eq!(h.code_kind(a).unwrap(), CodeKind::Contract, "an earlier creation stays");
+
+        h.create_in_tx(c, vec![0x60, 0x00]);
+        h.set_code(c, vec![0x60, 0x01]);
+        assert_eq!(h.code_kind(c).unwrap(), CodeKind::Contract, "set_code is a boundary deploy");
+    }
+
+    /// The blanket host reads revm's `CreatedLocal`: set by a CREATE in this transaction (kept
+    /// when its frame commits, cleared when it reverts) and cleared by the account's first load
+    /// in a later transaction — the code stays. Also a PRE-FUNDED target (an account already in
+    /// the database, as a CREATE2 address someone paid first is) at `transaction_id` 0, the
+    /// finalize-per-transaction mode of production: it reads as created too (see [`CodeKind`]'s
+    /// assumptions for the `commit_tx`-only mode).
+    #[test]
+    fn the_journal_host_reads_created_local_until_the_next_transaction() {
+        use context::{BlockEnv, CfgEnv, Context, Journal, TxEnv};
+        use database::InMemoryDB;
+        use primitives::{hardfork::SpecId, U256};
+        type Ctx = Context<BlockEnv, TxEnv, CfgEnv, InMemoryDB, Journal<InMemoryDB>, ()>;
+
+        let (factory, kept, reverted, old, prefunded) = (
+            Address::repeat_byte(0xfa),
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            Address::repeat_byte(0x33),
+            Address::repeat_byte(0x44),
+        );
+        let mut db = InMemoryDB::default();
+        let paid = state::AccountInfo { balance: U256::from(7), ..Default::default() };
+        db.insert_account_info(prefunded, paid);
+        let mut ctx: Ctx = Context::new(db, SpecId::PRAGUE);
+        assert_eq!(ctx.journal_ref().inner.transaction_id, 0, "finalize-per-transaction mode");
+        let code = state::Bytecode::new_raw(vec![0x60, 0x00].into());
+        let j = ctx.journal_mut();
+        j.load_account(factory).unwrap();
+        j.load_account(old).unwrap();
+        j.set_code(old, code.clone());
+        for (addr, commit) in [(kept, true), (reverted, false), (prefunded, true)] {
+            j.load_account(addr).unwrap();
+            let cp = j.create_account_checkpoint(factory, addr, U256::ZERO, SpecId::PRAGUE);
+            let cp = cp.unwrap();
+            j.set_code(addr, code.clone());
+            if commit {
+                j.checkpoint_commit();
+            } else {
+                j.checkpoint_revert(cp);
+            }
+        }
+        assert_eq!(ctx.code_kind(kept).unwrap(), CodeKind::CreatedThisTx);
+        assert_eq!(ctx.code_kind(reverted).unwrap(), CodeKind::Empty, "the CREATE reverted");
+        assert_eq!(ctx.code_kind(old).unwrap(), CodeKind::Contract);
+        // A second load in the same transaction keeps the mark too.
+        for _ in 0..2 {
+            assert_eq!(ctx.code_kind(prefunded).unwrap(), CodeKind::CreatedThisTx, "pre-funded");
+        }
+        let balance = ctx.journal_mut().load_account(prefunded).unwrap().data.info.balance;
+        assert_eq!(balance, U256::from(7), "the database account, created over its balance");
+
+        JournalTr::commit_tx(ctx.journal_mut());
+        assert_eq!(ctx.code_kind(kept).unwrap(), CodeKind::Contract, "final from the next tx");
+        assert_eq!(ctx.code_kind(old).unwrap(), CodeKind::Contract);
+        assert_eq!(ctx.code_kind(prefunded).unwrap(), CodeKind::Contract);
     }
 }

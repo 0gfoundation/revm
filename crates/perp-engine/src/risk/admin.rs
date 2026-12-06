@@ -29,7 +29,15 @@ pub fn run_init_admin<H: PerpHost>(
     Ok(Bytes::new())
 }
 
-/// `transferAdmin(address newAdmin)` — only callable by current admin.
+/// `transferAdmin(address newAdmin)` — step one of the two-step transfer (spec O12, Q7): the
+/// current admin NOMINATES `newAdmin`, who takes over with [`run_accept_admin`].
+///
+/// The admin keeps every power until then and may re-nominate (replacing the nomination) or cancel
+/// it with `transferAdmin(0)` — the zero address can never call `acceptAdmin`, so "nominated zero"
+/// IS "no nomination", stored as an absent `padm`. No address is refused: a self-nomination is
+/// harmless (accepting it changes nothing), and one that can never accept (this precompile, the
+/// vault, a derived sub-account) only leaves the current admin in place until it nominates again.
+/// Always records and always emits `AdminTransferStarted(admin, newAdmin)` (an alert source).
 pub fn run_transfer_admin<H: PerpHost>(
     input_bytes: &[u8],
     caller: Address,
@@ -38,9 +46,6 @@ pub fn run_transfer_admin<H: PerpHost>(
     let args = transferAdminCall::abi_decode_validate(input_bytes)
         .map_err(|_| perp_err("transferAdmin: invalid calldata"))?;
 
-    if args.newAdmin == Address::ZERO {
-        return Err(perp_err("transferAdmin: new admin cannot be zero address"));
-    }
     let current = storage::load_admin(context)?;
     if current == Address::ZERO {
         return Err(perp_err("transferAdmin: admin not yet initialised"));
@@ -48,17 +53,62 @@ pub fn run_transfer_admin<H: PerpHost>(
     if caller != current {
         return Err(perp_err("transferAdmin: caller is not admin"));
     }
-    storage::save_admin(context, args.newAdmin)?;
 
+    // ── APPLY ──
+    storage::save_pending_admin(context, args.newAdmin)?;
     context.log(Log {
         address: PERP_DEX_ADDRESS,
-        data: IPerpDex::AdminTransferred {
-            previousAdmin: current,
-            newAdmin: args.newAdmin,
-        }
-        .to_log_data(),
+        data: IPerpDex::AdminTransferStarted { currentAdmin: current, pendingAdmin: args.newAdmin }
+            .to_log_data(),
     });
     Ok(Bytes::new())
+}
+
+/// `acceptAdmin()` — step two: the nominee takes the admin role from its own address, the
+/// nomination is cleared, and `AdminTransferred(previous, caller)` is emitted. The fee recipient is
+/// the admin, so it moves here too. A pending vault change survives the handover (Q19).
+///
+/// THE ORDER OF THE TWO CHECKS IS LOAD-BEARING (Q7): "is anyone nominated" comes BEFORE "is it the
+/// caller". The other way round, an `eth_call` without `from` (caller = 0) while nobody is
+/// nominated (pending = 0) would match and set the admin to ZERO — and `initAdmin` only asks
+/// whether the admin is zero, so the role would be open to whoever calls it first.
+pub fn run_accept_admin<H: PerpHost>(
+    input_bytes: &[u8],
+    caller: Address,
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    acceptAdminCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("acceptAdmin: invalid calldata"))?;
+
+    let pending = storage::load_pending_admin(context)?;
+    if pending == Address::ZERO {
+        return Err(perp_err("acceptAdmin: no admin transfer pending"));
+    }
+    if caller != pending {
+        return Err(perp_err("acceptAdmin: caller is not the pending admin"));
+    }
+    let previous = storage::load_admin(context)?;
+
+    // ── APPLY ──
+    storage::save_admin(context, caller)?;
+    storage::save_pending_admin(context, Address::ZERO)?;
+    context.log(Log {
+        address: PERP_DEX_ADDRESS,
+        data: IPerpDex::AdminTransferred { previousAdmin: previous, newAdmin: caller }
+            .to_log_data(),
+    });
+    Ok(Bytes::new())
+}
+
+/// `getPendingAdmin() returns (address pendingAdmin)` — the nominee; zero while none.
+pub fn run_get_pending_admin<H: PerpHost>(
+    input_bytes: &[u8],
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    getPendingAdminCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("getPendingAdmin: invalid calldata"))?;
+    let pending = storage::load_pending_admin(context)?;
+    Ok(Bytes::from(getPendingAdminCall::abi_encode_returns(&pending)))
 }
 
 /// `getAdmin() returns (address admin)`
@@ -192,3 +242,6 @@ pub fn run_get_guardian_address<H: PerpHost>(
         &guardian,
     )))
 }
+
+#[cfg(test)]
+mod tests;

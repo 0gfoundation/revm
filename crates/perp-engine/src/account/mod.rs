@@ -1,13 +1,15 @@
 pub mod api_key;
+pub mod custody;
 pub mod deposit_withdraw;
 pub mod fee;
 pub(crate) mod signing;
 pub mod sub_account;
 
 pub use api_key::{run_get_api_key, run_get_api_keys, run_register_api_key, run_revoke_api_key};
+pub use custody::{run_vault_deposit, run_vault_withdraw};
 pub use deposit_withdraw::{
-    run_deposit, run_get_account, run_transfer_from_perp, run_transfer_from_perp_signed,
-    run_transfer_to_perp, run_transfer_to_perp_signed, run_withdraw,
+    run_get_account, run_transfer_from_perp, run_transfer_from_perp_signed, run_transfer_to_perp,
+    run_transfer_to_perp_signed,
 };
 pub use fee::{
     run_get_max_maker_rebate, run_get_user_fee_rates, run_set_max_maker_rebate,

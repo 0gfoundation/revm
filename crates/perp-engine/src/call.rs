@@ -12,19 +12,19 @@ use perp_core::PerpError;
 use crate::host::PerpHost;
 use crate::{
     account::{
-        run_as_sub_account, run_create_sub_account, run_deposit, run_get_account,
+        run_as_sub_account, run_create_sub_account, run_get_account,
         run_get_api_key, run_get_api_keys, run_get_master, run_get_sub_accounts,
         run_get_max_maker_rebate, run_get_user_fee_rates, run_internal_transfer,
         run_register_api_key, run_revoke_api_key, run_set_max_maker_rebate,
         run_set_user_fee_rates, run_transfer_from_perp, run_transfer_from_perp_signed,
-        run_transfer_to_perp, run_transfer_to_perp_signed, run_withdraw,
+        run_transfer_to_perp, run_transfer_to_perp_signed, run_vault_deposit, run_vault_withdraw,
         sub_account::{self, AS_SUB_ACCOUNT_OVERHEAD_GAS},
     },
     batch,
     interface::IPerpDex::{
         addMarketCall, addPositionMarginCall, asSubAccountCall, batchCancelOrdersCall,
         batchCancelOrdersSignedCall, batchPlaceOrdersCall, batchPlaceOrdersSignedCall,
-        cancelOrderCall, cancelOrderSignedCall, createSubAccountCall, depositCall,
+        cancelOrderCall, cancelOrderSignedCall, createSubAccountCall,
         depositInsuranceFundCall, getMasterCall, getSubAccountsCall, internalTransferCall,
         getAccountCall, getAccountMarginCall, getAdminCall, getApiKeyCall, getApiKeysCall,
         cancelAlgoOrderCall, cancelAlgoOrderSignedCall, drainDeferredWorkCall,
@@ -45,7 +45,12 @@ use crate::{
         setMaxMakerRebateCall, setUserFeeRatesCall,
         transferAdminCall, transferFromPerpCall, transferFromPerpSignedCall, transferToPerpCall,
         transferToPerpSignedCall, updateIndexPriceCall, updateIndexPriceFromBookCall,
-        updateMarketCall, withdrawCall, withdrawInsuranceFundCall,
+        updateMarketCall,
+        cancelInsuranceFundWithdrawalCall, executeInsuranceFundWithdrawalCall,
+        getPendingInsuranceFundWithdrawalCall, proposeInsuranceFundWithdrawalCall,
+        getVaultAddressCall, initVaultCall, vaultDepositCall, vaultWithdrawCall,
+        acceptAdminCall, cancelVaultChangeCall, executeVaultChangeCall, getPendingAdminCall,
+        getPendingVaultChangeCall, proposeVaultChangeCall,
     },
     margin::margin_type::{run_set_margin_type, run_set_margin_type_signed},
     margin::view::{run_get_account_margin, run_get_position_risk},
@@ -56,13 +61,17 @@ use crate::{
         run_get_index_mode, run_get_index_price,
         run_get_insurance_fund, run_get_margin_tiers, run_get_mark_price, run_get_market,
         run_get_market_manager, run_get_oracle_address, run_get_position, run_get_symbol_config,
-        run_get_trading_status, run_init_admin, run_liquidate, run_remove_position_margin,
+        run_get_trading_status, run_get_vault_address, run_init_admin, run_init_vault,
+        run_accept_admin, run_cancel_vault_change, run_execute_vault_change,
+        run_get_pending_admin, run_get_pending_vault_change, run_propose_vault_change,
+        run_liquidate, run_remove_position_margin,
         run_set_global_status, run_set_guardian_address, run_set_leverage,
         run_set_leverage_signed, run_set_margin_tiers, run_set_market_manager,
         run_set_market_status, run_set_withdrawals_paused,
         run_set_basis_mode, run_set_oracle_address, run_transfer_admin, run_update_index_price,
         run_update_index_price_from_book, run_update_market,
-        run_withdraw_insurance_fund,
+        run_cancel_insurance_fund_withdrawal, run_execute_insurance_fund_withdrawal,
+        run_get_pending_insurance_fund_withdrawal, run_propose_insurance_fund_withdrawal,
     },
     trading::{
         run_batch_cancel_orders, run_batch_cancel_orders_signed, run_batch_place_orders,
@@ -135,6 +144,10 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // Admin
         m.insert(initAdminCall::SELECTOR, (30_000, false));
         m.insert(transferAdminCall::SELECTOR, (30_000, false));
+        // Two-step admin (spec Q8): `acceptAdmin` is the admin-setter tier (two scalar writes, one
+        // log); `getPendingAdmin` the scalar-getter tier.
+        m.insert(acceptAdminCall::SELECTOR, (30_000, false));
+        m.insert(getPendingAdminCall::SELECTOR, (5_000, true));
         m.insert(getAdminCall::SELECTOR, (5_000, true));
         // Account
         //
@@ -166,9 +179,13 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // markets, which is the whole reason `getAccount` was moved out of that tier.
         //
         //     deposit               70_000 → 60_000    withdraw             70_000 → 60_000
+        //       (both since deleted: the custody vault's `vaultDeposit` / `vaultWithdraw` are 40_000,
+        //        see "Custody vault" below)
         //     transferToPerp        40_000 → 30_000    transferFromPerp     40_000 → 30_000
         //     addPositionMargin     50_000 → 40_000    removePositionMargin 50_000 → 40_000
         //     depositInsuranceFund  50_000 → 40_000    withdrawInsuranceFund 50_000 → 40_000
+        //       (`withdrawInsuranceFund` since deleted: its 72-hour successor
+        //        `executeInsuranceFundWithdrawal` keeps the 40_000, see "Insurance Fund" below)
         //     setLeverage           40_000 → 30_000    setLeverageSigned    40_000 → 30_000
         //
         // Every selector in this group is a NON-TRADING path, so it is still served by the coalescing
@@ -197,8 +214,6 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // NOTHING, because the maker's wallet is already in the registry working copy and the
         // `Σ pos.margin` leg is one `i64` captured when that maker joined. FLAT per selector
         // throughout — dynamic or per-event metering for this precompile was rejected outright.
-        m.insert(depositCall::SELECTOR, (60_000, false));
-        m.insert(withdrawCall::SELECTOR, (60_000, false));
         m.insert(transferToPerpCall::SELECTOR, (30_000, false));
         m.insert(transferFromPerpCall::SELECTOR, (30_000, false));
         // The signed variants are priced AT PARITY with their direct siblings, which is the
@@ -291,13 +306,33 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // `setOracleAddress`; the getter is the 5_000 scalar-read tier.
         m.insert(setMaxMakerRebateCall::SELECTOR, (30_000, false));
         m.insert(getMaxMakerRebateCall::SELECTOR, (5_000, true));
+        // Custody vault (spec Q8). `vaultDeposit` / `vaultWithdraw` are one account RMW + one
+        // snapshot — `transferToPerp`'s 30_000 work — plus one scalar read (the vault address; and
+        // the withdrawal pause for `vaultWithdraw`): the 40_000 tier of `addPositionMargin` /
+        // `depositInsuranceFund`. The retired `deposit` / `withdraw` (60_000) also paid for two
+        // ERC-20 slot read-modify-writes that no longer exist. Not static: both write. Called by
+        // the vault, a contract, with CALL — allowed by the caller gate (not a signed selector).
+        m.insert(vaultDepositCall::SELECTOR, (40_000, false));
+        m.insert(vaultWithdrawCall::SELECTOR, (40_000, false));
+        // `initVault`: the admin-setter tier (`setGuardianAddress`), one more cold account read
+        // (the code-kind check) inside it. `getVaultAddress`: the scalar-getter tier.
+        m.insert(initVaultCall::SELECTOR, (30_000, false));
+        m.insert(getVaultAddressCall::SELECTOR, (5_000, true));
+        // The vault change (spec Q8): propose / cancel / execute read and write a scalar or two
+        // and log — the admin-setter tier (`proposeVaultChange`'s cold code read inside it, like
+        // `initVault`'s). Not static: all three write. `executeVaultChange` is called by the vault,
+        // a contract, with CALL (not a signed selector). The read is the scalar-getter tier.
+        m.insert(proposeVaultChangeCall::SELECTOR, (30_000, false));
+        m.insert(cancelVaultChangeCall::SELECTOR, (30_000, false));
+        m.insert(executeVaultChangeCall::SELECTOR, (30_000, false));
+        m.insert(getPendingVaultChangeCall::SELECTOR, (5_000, true));
         // Sub-accounts (P1)
         //
         // `createSubAccount` 50_000: two account writes (the new sub's blob, the master's
         // `sub_count`) — the work `setUserFeeRates` priced at 30_000 for one — plus the three guard
         // loads on the derived address (account, market index, API-key ids) and a string-carrying
-        // log. Rounded UP to deposit's pre-surcharge base (its 60_000 less the 10_000 snapshot
-        // surcharge, which does not apply here) rather than down because every call creates a
+        // log. Rounded UP to the retired `deposit`'s pre-surcharge base (its 60_000 less the 10_000
+        // snapshot surcharge, which does not apply here) rather than down because every call creates a
         // PERMANENT account record (no delete), so this is the price of state growth, capped at 10
         // per master. It publishes no `AccountBalanceChanged` (no balance moves), so no snapshot
         // surcharge applies.
@@ -483,8 +518,16 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // Insurance Fund
         // +10_000 each for the single `AccountBalanceChanged` snapshot they emit (see "Account").
         m.insert(depositInsuranceFundCall::SELECTOR, (40_000, false));
-        m.insert(withdrawInsuranceFundCall::SELECTOR, (40_000, false));
         m.insert(getInsuranceFundCall::SELECTOR, (5_000, true));
+        // The 72-hour withdrawal (spec §12.2; `withdrawInsuranceFund` is deleted, Q25). Propose and
+        // cancel read and write a scalar or two and log — the admin-setter tier, like the vault
+        // change. Execute also reads and writes the admin's account and the fund and publishes the
+        // admin's snapshot: the deleted immediate withdrawal's 40_000. The read is a 5_000 view.
+        // Not static: the three write. None is signed, so a contract (a multisig) may CALL them.
+        m.insert(proposeInsuranceFundWithdrawalCall::SELECTOR, (30_000, false));
+        m.insert(cancelInsuranceFundWithdrawalCall::SELECTOR, (30_000, false));
+        m.insert(executeInsuranceFundWithdrawalCall::SELECTOR, (40_000, false));
+        m.insert(getPendingInsuranceFundWithdrawalCall::SELECTOR, (5_000, true));
         // Index price
         //
         // NOT raised: the in-process liquidation sweep here can emit many snapshots (one per maker fill
@@ -638,13 +681,18 @@ pub fn run_perp_dex_call<H: PerpHost>(
     // tests invoke this entry directly); a call a contract makes is deeper.
     //
     // * A contract may call with CALL (and STATICCALL, for the views): `caller` is then the
-    //   contract itself, so it acts on its OWN account and nobody else's (a multisig admin, a
-    //   vault, a smart wallet). That is sound because the call is atomic with its caller: the
-    //   call's writes sit under the EVM frame checkpoints, so a frame above that reverts later
-    //   rolls them back too — perp state on both tiers, logs, the ERC-20 side (see the backstop).
+    //   contract itself, so it acts on its OWN account and nobody else's (a multisig admin, a smart
+    //   wallet) — or, for the custody vault, in the one role only the current vault holds
+    //   (`vaultDeposit` / `vaultWithdraw` / `executeVaultChange`, checked by those handlers against
+    //   `caller`). That is
+    //   sound because the call is atomic with its caller: the call's writes sit under the EVM frame
+    //   checkpoints, so a frame above that reverts later rolls them back too — perp state on both
+    //   tiers and logs (see the backstop). A vault whose token transfer fails after the engine
+    //   debited a withdrawal reverts, and the debit is undone with it.
     // * DELEGATECALL / CALLCODE are refused: they run this code on behalf of the calling contract,
     //   and a DELEGATECALL also inherits ITS caller — a contract a user merely calls could act as
-    //   that user (place orders, `internalTransfer` their funds out). The handler records the
+    //   that user (place orders, `internalTransfer` their funds out), or one the vault calls could
+    //   act as the vault. The handler records the
     //   call's target; it is this address only for a direct call.
     // * A host that cannot tell (no target recorded) keeps the old rule: EOA-direct only.
     // * Signed selectors stay EOA-direct only. Their replay burn is STICKY — it survives every
@@ -680,10 +728,10 @@ pub fn run_perp_dex_call<H: PerpHost>(
     //
     // Every failed call is rolled back to here, whatever it wrote — perp state on both tiers
     // (sticky writes re-applied, so a rejected signed call keeps its signature burned), logs, and
-    // the external side (the EVM journal's ERC-20 slots and warm marks; an `InMemoryHost`'s
-    // balances). validate-then-apply stays the rule for business rejects — a reject still decides
-    // before it writes — and this is what guarantees that an overflow or any other unexpected
-    // error fails only its own transaction and never leaves a partial perp write set behind.
+    // the EVM journal's warm marks. validate-then-apply stays the rule for business rejects — a
+    // reject still decides before it writes — and this is what guarantees that an overflow or any
+    // other unexpected error fails only its own transaction and never leaves a partial perp write
+    // set behind.
     //
     // Below it, a SYSTEM transaction's sweeps catch a faulted ITEM themselves (T4,
     // `crate::sweep_skip`): the item's own checkpoint rolls it back and the loop skips it, so one
@@ -864,10 +912,27 @@ pub(crate) fn dispatch<H: PerpHost>(
         // Admin
         s if s == initAdminCall::SELECTOR => run_init_admin(input_bytes, context),
         s if s == transferAdminCall::SELECTOR => run_transfer_admin(input_bytes, caller, context),
+        s if s == acceptAdminCall::SELECTOR => run_accept_admin(input_bytes, caller, context),
+        s if s == getPendingAdminCall::SELECTOR => run_get_pending_admin(input_bytes, context),
         s if s == getAdminCall::SELECTOR => run_get_admin(input_bytes, context),
         // Account
-        s if s == depositCall::SELECTOR => run_deposit(input_bytes, caller, context),
-        s if s == withdrawCall::SELECTOR => run_withdraw(input_bytes, caller, context),
+        // Custody vault
+        s if s == vaultDepositCall::SELECTOR => run_vault_deposit(input_bytes, caller, context),
+        s if s == vaultWithdrawCall::SELECTOR => run_vault_withdraw(input_bytes, caller, context),
+        s if s == initVaultCall::SELECTOR => run_init_vault(input_bytes, caller, context),
+        s if s == getVaultAddressCall::SELECTOR => run_get_vault_address(input_bytes, context),
+        s if s == proposeVaultChangeCall::SELECTOR => {
+            run_propose_vault_change(input_bytes, caller, context)
+        }
+        s if s == cancelVaultChangeCall::SELECTOR => {
+            run_cancel_vault_change(input_bytes, caller, context)
+        }
+        s if s == executeVaultChangeCall::SELECTOR => {
+            run_execute_vault_change(input_bytes, caller, context)
+        }
+        s if s == getPendingVaultChangeCall::SELECTOR => {
+            run_get_pending_vault_change(input_bytes, context)
+        }
         s if s == transferToPerpCall::SELECTOR => {
             run_transfer_to_perp(input_bytes, caller, context)
         }
@@ -991,8 +1056,17 @@ pub(crate) fn dispatch<H: PerpHost>(
         s if s == depositInsuranceFundCall::SELECTOR => {
             run_deposit_insurance_fund(input_bytes, caller, context)
         }
-        s if s == withdrawInsuranceFundCall::SELECTOR => {
-            run_withdraw_insurance_fund(input_bytes, caller, context)
+        s if s == proposeInsuranceFundWithdrawalCall::SELECTOR => {
+            run_propose_insurance_fund_withdrawal(input_bytes, caller, context)
+        }
+        s if s == cancelInsuranceFundWithdrawalCall::SELECTOR => {
+            run_cancel_insurance_fund_withdrawal(input_bytes, caller, context)
+        }
+        s if s == executeInsuranceFundWithdrawalCall::SELECTOR => {
+            run_execute_insurance_fund_withdrawal(input_bytes, caller, context)
+        }
+        s if s == getPendingInsuranceFundWithdrawalCall::SELECTOR => {
+            run_get_pending_insurance_fund_withdrawal(input_bytes, context)
         }
         s if s == getInsuranceFundCall::SELECTOR => run_get_insurance_fund(input_bytes, context),
         // Index price

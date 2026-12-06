@@ -30,7 +30,7 @@ use crate::interface::IPerpDex::{
 };
 use crate::trading::{MAX_TAKER_MAKER_TOUCHES, TOUCH_CAP_REJECT};
 use crate::types::{AccountUpdateReason, MarginTiers, Market};
-use crate::{run_perp_dex_call, storage, PERP_DEX_ADDRESS, USDC_ADDRESS};
+use crate::{run_perp_dex_call, storage, PERP_DEX_ADDRESS};
 
 type TestCtx = Context<BlockEnv, TxEnv, CfgEnv, InMemoryDB, Journal<InMemoryDB>, ()>;
 
@@ -84,7 +84,7 @@ fn make_ctx() -> TestCtx {
     let db = InMemoryDB::default();
     crate::margin::margin_type::test_gate::isolated_by_default();
     let mut ctx: TestCtx = Context::new(db, SpecId::CANCUN);
-    for addr in [USDC_ADDRESS, PERP_DEX_ADDRESS, ALICE, BOB, CAROL, DAVE, ADMIN] {
+    for addr in [PERP_DEX_ADDRESS, ALICE, BOB, CAROL, DAVE, ADMIN] {
         JournalTr::load_account(ctx.journal_mut(), addr).unwrap();
     }
     ctx

@@ -8,6 +8,11 @@
 //! where it binds on chain: the call's frame checkpoint, the shell's own savepoint, the
 //! handler's `discard_tx`, and the sticky signed-call burn.
 //!
+//! Money enters through a stand-in custody vault ([`VAULT`], [`vault_code`]): a contract that
+//! forwards its calldata to `0x…1003` with CALL, so `vaultDeposit` / `vaultWithdraw` reach the
+//! engine from a contract frame, as the real PerpDexVault's do (it moves no token: the engine
+//! holds none, and the real vault's token legs are `perp_vault_tests`' business).
+//!
 //! The faults come from the engine's test-only failpoint (`perp_engine::fault`, enabled by this
 //! crate's dev-dependency on `perp-engine/fault-inject`): the `k`-th perp write of a transaction
 //! fails, for every `k` that transaction reaches.
@@ -17,11 +22,11 @@ use ed25519_dalek::{Signer, SigningKey};
 use perp_engine::{
     fault::{self, FaultKind},
     interface::IPerpDex::{
-        addMarketCall, depositCall, initAdminCall, placeOrderCall, placeOrderSignedCall,
-        registerApiKeyCall, transferToPerpCall,
+        addMarketCall, initAdminCall, initVaultCall, placeOrderCall, placeOrderSignedCall,
+        registerApiKeyCall, transferToPerpCall, vaultDepositCall,
     },
-    storage::keys::{erc20_balance_slot, is_replay_guard_key, position_key},
-    PERP_DEX_ADDRESS, USDC_ADDRESS,
+    storage::keys::{is_replay_guard_key, position_key},
+    PERP_DEX_ADDRESS,
 };
 use revm::{
     context::{BlockEnv, CfgEnv, Context, ContextTr, Evm, Journal, JournalTr, TxEnv},
@@ -53,6 +58,30 @@ pub(crate) const PRICE: u64 = 50_000;
 pub(crate) const NOW: u64 = 1_700_000_000;
 pub(crate) const TX_GAS: u64 = 5_000_000;
 pub(crate) const USD: u64 = 1_000_000;
+/// The stand-in custody vault ([`vault_code`]), set by the admin's `initVault` in [`world`].
+pub(crate) const VAULT: Address = address!("5afe00000000000000000000000000000000c0de");
+
+/// Runtime code of the stand-in vault: forwards its whole calldata to `0x…1003` with CALL and all
+/// the gas, then returns the callee's return data — or reverts with its revert data. `account` is
+/// whatever the caller encodes: unlike the real vault this one trusts its caller, which is all a
+/// test of the ENGINE's side needs (the engine sees `msg.sender` = the vault either way).
+pub(crate) fn vault_code() -> revm::primitives::Bytes {
+    let code: [u8; 29] = [
+        0x36, 0x5f, 0x5f, 0x37, // CALLDATACOPY(0, 0, CALLDATASIZE)
+        0x5f, 0x5f, 0x36, 0x5f, 0x5f, // retSize 0, retOffset 0, argsSize, argsOffset 0, value 0
+        0x61, 0x10, 0x03, 0x5a, 0xf1, // PUSH2 0x1003, GAS, CALL
+        0x3d, 0x5f, 0x5f, 0x3e, // RETURNDATACOPY(0, 0, RETURNDATASIZE)
+        0x61, 0x00, 0x19, 0x57, // JUMPI to 0x19 on success
+        0x3d, 0x5f, 0xfd, // REVERT(0, RETURNDATASIZE)
+        0x5b, 0x3d, 0x5f, 0xf3, // JUMPDEST; RETURN(0, RETURNDATASIZE)
+    ];
+    code.to_vec().into()
+}
+
+/// `vaultDeposit(account, dollars)` calldata — what the vault forwards to `0x…1003`.
+pub(crate) fn vault_deposit(account: Address, dollars: u64) -> Vec<u8> {
+    vaultDepositCall { account, amount: U256::from(dollars * USD) }.abi_encode()
+}
 
 // ── The provider ────────────────────────────────────────────────────────────────────────────
 
@@ -204,15 +233,8 @@ pub(crate) type PerpEvm = Evm<Ctx, (), EthInstructions<EthInterpreter, Ctx>, Per
 
 fn chain() -> PerpEvm {
     let mut db = FlakyDb::default();
-    for (user, dollars) in [(ALICE, 10_000), (BOB, 10_000)] {
-        db.inner
-            .insert_account_storage(
-                USDC_ADDRESS,
-                erc20_balance_slot(user).into(),
-                U256::from(dollars * USD),
-            )
-            .unwrap();
-    }
+    let vault = AccountInfo::default().with_code(Bytecode::new_raw(vault_code()));
+    db.inner.insert_account_info(VAULT, vault);
     Context::mainnet()
         .with_db(db)
         .modify_cfg_chained(|c| {
@@ -235,15 +257,33 @@ pub(crate) fn send(
     from: Address,
     input: &[u8],
 ) -> Result<ExecutionResult, EVMError<Unavailable>> {
+    send_to(evm, from, PERP_DEX_ADDRESS, input)
+}
+
+/// One transaction from `from` to `to` (`0x…1003`, or the vault, which forwards to it).
+pub(crate) fn send_to(
+    evm: &mut PerpEvm,
+    from: Address,
+    to: Address,
+    input: &[u8],
+) -> Result<ExecutionResult, EVMError<Unavailable>> {
     evm.transact_one(
         TxEnv::builder()
             .caller(from)
-            .kind(TxKind::Call(PERP_DEX_ADDRESS))
+            .kind(TxKind::Call(to))
             .data(input.to_vec().into())
             .gas_limit(TX_GAS)
             .gas_price(0)
             .build_fill(),
     )
+}
+
+/// The stand-in vault forwards `input` to `0x…1003` in a transaction `from` sends; must succeed.
+#[track_caller]
+pub(crate) fn via_vault(evm: &mut PerpEvm, from: Address, input: &[u8]) -> ExecutionResult {
+    let r = send_to(evm, from, VAULT, input).expect("not a hard failure");
+    assert!(r.is_success(), "via the vault, from {from}: {r:?}");
+    r
 }
 
 #[track_caller]
@@ -262,12 +302,12 @@ pub(crate) fn revert_reason(r: &ExecutionResult) -> String {
     }
 }
 
-/// What a failed transaction must leave untouched: the block's net perp delta (both tiers) and
-/// the USDC token's storage, as the journal holds them between transactions.
+/// What a failed transaction must leave untouched: the block's net perp delta (both tiers), as
+/// the journal holds it between transactions. (The engine holds no token since the custody vault
+/// round: there is no ERC-20 storage of its to compare.)
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Print {
     delta: Vec<(B256, Vec<u8>)>,
-    usdc: Vec<(U256, U256)>,
 }
 
 pub(crate) fn print(evm: &PerpEvm) -> Print {
@@ -275,21 +315,7 @@ pub(crate) fn print(evm: &PerpEvm) -> Print {
     let mut delta: Vec<_> =
         ctx.journal_mut().take_perp_delta().into_iter().map(|(k, e)| (k, e.bytes)).collect();
     delta.sort();
-    let mut usdc: Vec<_> = evm
-        .ctx
-        .journal_ref()
-        .state
-        .get(&USDC_ADDRESS)
-        .map(|a| {
-            a.storage
-                .iter()
-                .filter(|(_, s)| s.present_value != s.original_value)
-                .map(|(k, s)| (*k, s.present_value))
-                .collect()
-        })
-        .unwrap_or_default();
-    usdc.sort();
-    Print { delta, usdc }
+    Print { delta }
 }
 
 pub(crate) fn place(side: u8, price: u64, qty: u64, tif: u8) -> Vec<u8> {
@@ -367,11 +393,13 @@ pub(crate) fn signed_place(
     .abi_encode()
 }
 
-/// Roles, one market, ALICE and BOB funded on their perp wallets, BOB resting an ask at `PRICE`
-/// (case 1: a successful perp transaction through the handler).
+/// Roles, the custody vault, one market, ALICE and BOB funded on their perp wallets through the
+/// vault, BOB resting an ask at `PRICE` (case 1: a successful perp transaction through the
+/// handler).
 pub(crate) fn world() -> PerpEvm {
     let mut evm = chain();
     ok(&mut evm, ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
+    ok(&mut evm, ADMIN, &initVaultCall { vault: VAULT }.abi_encode());
     ok(
         &mut evm,
         ADMIN,
@@ -394,7 +422,7 @@ pub(crate) fn world() -> PerpEvm {
         .abi_encode(),
     );
     for user in [ALICE, BOB] {
-        ok(&mut evm, user, &depositCall { amount: U256::from(5_000 * USD) }.abi_encode());
+        via_vault(&mut evm, user, &vault_deposit(user, 5_000));
         ok(&mut evm, user, &transferToPerpCall { amount: 4_000 * USD }.abi_encode());
     }
     let before = print(&evm);
@@ -404,16 +432,16 @@ pub(crate) fn world() -> PerpEvm {
     evm
 }
 
-/// Sweeps every perp write of `from`'s transaction `input` with `kind`, on `evm` itself: each
-/// faulted transaction must leave [`Print`] exactly as it was. Ends with the un-faulted
+/// Sweeps every perp write of `from`'s transaction `input` to `to` with `kind`, on `evm` itself:
+/// each faulted transaction must leave [`Print`] exactly as it was. Ends with the un-faulted
 /// transaction (the first `k` past its last write), which must succeed. Returns the writes swept.
-fn sweep(evm: &mut PerpEvm, from: Address, input: &[u8], kind: FaultKind) -> u64 {
+fn sweep(evm: &mut PerpEvm, from: Address, to: Address, input: &[u8], kind: FaultKind) -> u64 {
     let pre = print(evm);
     for k in 1u64.. {
         assert!(k < 10_000, "runaway sweep");
         let (r, tripped) = {
             let _armed = fault::arm(k, kind);
-            let r = send(evm, from, input);
+            let r = send_to(evm, from, to, input);
             (r, fault::take_tripped())
         };
         assert!(!fault::armed());
@@ -452,24 +480,22 @@ fn sweep(evm: &mut PerpEvm, from: Address, input: &[u8], kind: FaultKind) -> u64
 #[test]
 fn perp_undo_a_reject_after_any_write_reverts_the_receipt_and_leaves_no_trace() {
     let mut evm = world();
-    let writes = sweep(&mut evm, ALICE, &place(0, PRICE, 2, 0), FaultKind::Reject);
+    let writes =
+        sweep(&mut evm, ALICE, PERP_DEX_ADDRESS, &place(0, PRICE, 2, 0), FaultKind::Reject);
     assert!(writes > 5, "the crossing placement wrote only {writes} times");
 }
 
-/// Case 4: an injected `Fatal` after any write — of a deposit (an ERC-20 leg in the EVM journal
-/// plus the internal balance) and of a crossing placement: `transact_one` returns the error, the
-/// handler's `discard_tx` rolls the transaction back (before T3 it asserted), nothing panics.
+/// Case 4: an injected `Fatal` after any write — of a vault deposit (the vault's CALL into the
+/// engine from a contract frame: the internal balance) and of a crossing placement:
+/// `transact_one` returns the error, the handler's `discard_tx` rolls the transaction back
+/// (before T3 it asserted), nothing panics.
 #[test]
 fn perp_undo_a_fatal_after_any_write_is_discarded_by_the_handler() {
     let mut evm = world();
-    let deposit = sweep(
-        &mut evm,
-        ALICE,
-        &depositCall { amount: U256::from(100 * USD) }.abi_encode(),
-        FaultKind::Fatal,
-    );
-    assert!(deposit >= 2, "the deposit wrote only {deposit} times");
-    let placement = sweep(&mut evm, ALICE, &place(0, PRICE, 2, 0), FaultKind::Fatal);
+    let deposit = sweep(&mut evm, ALICE, VAULT, &vault_deposit(ALICE, 100), FaultKind::Fatal);
+    assert!(deposit >= 1, "the vault deposit wrote only {deposit} times");
+    let placement =
+        sweep(&mut evm, ALICE, PERP_DEX_ADDRESS, &place(0, PRICE, 2, 0), FaultKind::Fatal);
     assert!(placement > 5, "the placement wrote only {placement} times");
 }
 
@@ -489,7 +515,6 @@ fn perp_undo_a_signed_reject_keeps_only_its_sticky_burn() {
     let reason = revert_reason(&r);
     assert!(!reason.contains("duplicate"), "{reason}");
     let after = print(&evm);
-    assert_eq!(after.usdc, before.usdc);
     let moved: Vec<B256> = {
         let a: std::collections::BTreeMap<_, _> = before.delta.into_iter().collect();
         let b: std::collections::BTreeMap<_, _> = after.delta.into_iter().collect();
@@ -533,8 +558,8 @@ fn perp_undo_a_post_execution_error_discards_the_committed_perp_writes() {
 
 /// T4 P0: a storage-layer error inside the perp call — the committed perp store cannot serve a
 /// cold read — is `Fatal`, never a revert. The provider maps it to its `Err`, the handler discards
-/// the transaction: `transact_one` returns the error, and the block's perp delta, the USDC storage,
-/// the logs and the depth are exactly as before. As a revert it would be a receipt on this node
+/// the transaction: `transact_one` returns the error, and the block's perp delta, the logs and the
+/// depth are exactly as before. As a revert it would be a receipt on this node
 /// only (another node reads the key), and inside a sweep or a batch a skipped item or a `Rejected`.
 #[test]
 fn a_perp_storage_error_fails_the_transaction_not_the_call() {

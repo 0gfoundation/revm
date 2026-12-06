@@ -138,7 +138,7 @@ fn update_market(m: u64, interval: u64) -> Vec<u8> {
         priceUpdateInterval: interval,
         fundingInterval: if funded { 60 } else { 0 },
         interestRate: if m == FUND { 100 } else { 0 },
-        liquidationFeeRateBps: if m == LIQ { 100 } else { 0 },
+        liquidationFeeRateBps: if m == LIQ { 5_000 } else { 0 },
         priceBandBps: 1_000_000,
     }
     .abi_encode()
@@ -528,6 +528,7 @@ pub(super) fn scenario() -> Recorder {
 
     // ── Block 1 (3600): roles, the six markets, money in, the key, the first ticks ──
     r.ok(ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
+    r.init_vault(ADMIN);
     r.ok(ADMIN, &setOracleAddressCall { oracle: ORACLE }.abi_encode());
     for m in MARKETS {
         let funded = m == FUND || m == SIDE;
@@ -543,7 +544,8 @@ pub(super) fn scenario() -> Recorder {
             priceUpdateInterval: 15,
             fundingInterval: if funded { 60 } else { 0 },
             interestRate: if m == FUND { 100 } else { 0 },
-            liquidationFeeRateBps: if m == LIQ { 100 } else { 0 },
+            // LIQ charges the testnet clearance fee: half of what a close leaves (O17, Q36).
+            liquidationFeeRateBps: if m == LIQ { 5_000 } else { 0 },
             initialMarkPrice: px(100),
             priceBandBps: 1_000_000,
         };
@@ -557,13 +559,13 @@ pub(super) fn scenario() -> Recorder {
         };
         r.ok(ADMIN, &tiers.abi_encode());
     }
-    r.ok(ADMIN, &depositCall { amount: U256::from(1_000_000 * USD) }.abi_encode());
+    r.deposit(ADMIN, 1_000_000 * USD);
     r.ok(ADMIN, &transferToPerpCall { amount: 500_000 * USD }.abi_encode());
     r.ok(ADMIN, &depositInsuranceFundCall { amount: 100_000 * USD }.abi_encode());
-    r.ok(LP, &depositCall { amount: U256::from(5_000_000 * USD) }.abi_encode());
+    r.deposit(LP, 5_000_000 * USD);
     r.ok(LP, &transferToPerpCall { amount: 5_000_000 * USD }.abi_encode());
     for u in [Q, X, F1, F2, S, L1, L2] {
-        r.ok(u, &depositCall { amount: U256::from(10_000 * USD) }.abi_encode());
+        r.deposit(u, 10_000 * USD);
         r.ok(u, &transferToPerpCall { amount: 5_000 * USD }.abi_encode());
     }
     for m in MARKETS {
