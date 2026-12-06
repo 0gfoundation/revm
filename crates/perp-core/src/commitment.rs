@@ -662,7 +662,40 @@ use primitives::{B256, U256};
 // exactly. Only the market blobs' status byte and this byte move them: isolated pin re-pinned
 // 0xc2120e52…b4c9 → 0x8092bd80…f9fa, CROSS pin 0xa2f30bae…88eb → 0x5c46e841…8693.
 // BusinessSnapshot and CrossSnapshot UNCHANGED. CHAIN change: a coordinated wipe on deploy.
-pub const BLOCK_COMMITMENT_VERSION: u8 = 41;
+// ── 42 ───────────────────────────────────────────────────────────────────────────────────
+// The custody-vault round (`docs/perpdex-vault-custody-spec.md` v0.4, owner decisions 2026-12-04
+// O1–O18), ONE bump for all of it.
+//   * CUSTODY: the engine moves no token any more. `deposit` / `withdraw` (which wrote the token's
+//     slot-0 balance) and `USDC_ADDRESS` are gone; the custody vault (PerpDexVault) calls
+//     `vaultDeposit` / `vaultWithdraw`, which only move the SPOT balance and are accepted from the
+//     CURRENT vault alone. The ERC-20 slots were never in this commitment (on-trie).
+//   * LAYOUT, four NEW global keys, ordinary (non-sticky) writes only — a reverting vault
+//     transaction must undo them: "valt" (the current vault, bin8(20); `initVault` once,
+//     `executeVaultChange`), "pvlt" (`types::PendingVaultChange`, fixarray(2) [bin8(20) new_vault,
+//     uint executable_at]), "padm" (the nominated admin, bin8(20)) and "pifw"
+//     (`types::PendingIfWithdrawal`, fixarray(2) [uint amount, uint executable_at]); "none" is
+//     written as a delete for the last three. "admn" is unchanged (key and encoding).
+//   * LAYOUT: "infd" is a SIGNED `i128` (`encode_compact_i128`: a plain msgpack int within `i64`,
+//     a 16-byte bin beyond), byte-identical to the former compact `u128` on [0, i64::MAX].
+//   * EXECUTION: the vault change waits 72 hours (`proposeVaultChange` → `executeVaultChange`, the
+//     latter from the current vault's `migrate()` only, within 7 days of the ETA); pausing
+//     withdrawals cancels a pending change and refuses proposing / executing one;
+//     `transferAdmin` only nominates and `acceptAdmin` takes over; the insurance fund is signed —
+//     an uncovered deficit drives it negative instead of being socialised (`InsuranceFundDepleted`
+//     reports the part the positive balance did not cover); `withdrawInsuranceFund` became a
+//     72-hour propose / cancel / execute; `liquidationFeeRateBps` is the share of what a
+//     liquidation's close LEAVES (isolated: of J5's base; cross: per phase, capped at that share
+//     of the health headroom, Q33 / Q34), the testnet rate 5000.
+// Both goldens re-pinned. VERIFIED: at 41 the round's final scenarios measured
+// 0x94ae5a49…f147 (isolated) and 0xf95a394a…3cc5 (cross); only this byte moves them on to the 42
+// pins (isolated 0x8092bd80…f9fa → the new pin, cross 0x5c46e841…8693 → the new pin; the values
+// are in `GOLDEN_COMMITMENT` / `CROSS_GOLDEN_COMMITMENT`). Intended snapshot changes: `bob_erc20`
+// gone (no token is the engine's); isolated `admin_perp_wallet` 51_003_461 → 50_003_461 (the 1M
+// fund withdrawal is only proposed, Q37), `insurance_fund` 49_014_000 → 50_330_459 and
+// `alice_account.1` 999_053_585 → 998_737_126 (her fee: half her 660_918 close credit); cross
+// ALICE wallet → 264_700_000 / margin balance 84_700_000 and `insurance_fund` 903_500_000 →
+// 914_700_000 (her fee 3_500_000 → 14_700_000, spec §13.4). CHAIN change: a coordinated wipe.
+pub const BLOCK_COMMITMENT_VERSION: u8 = 42;
 
 /// Computes the per-BLOCK off-trie commitment over the block's NET delta (catalog #16d).
 ///

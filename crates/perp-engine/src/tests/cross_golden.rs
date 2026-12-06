@@ -130,8 +130,20 @@ const fn px(dollars: u64) -> u64 {
 /// freeze rule fires. VERIFIED: with `status` serialized as the old bool and the version byte at
 /// 40, the scenario reproduced the previous pin exactly. `CrossSnapshot` UNCHANGED. Previous pin
 /// 0xa2f30baea593d32ea366830b62f3ece182451573a66cd6a963b0e5c1124e88eb (40, T1).
+///
+/// RE-PIN for the custody-vault round + `BLOCK_COMMITMENT_VERSION` 41→42
+/// (`docs/perpdex-vault-custody-spec.md` v0.4). A CHAIN change on purpose, measured at 41 along
+/// the way (not pins): the scenario sets the vault (`initVault`, the `valt` key) and funds through
+/// `vaultDeposit` in place of the ERC-20 pre-seed + `deposit` —
+/// `0xd614ed0c8abc43903ce4d8511ca9149a5e97242f7ccdc6cd7cd9bb99183181cd`; then the O17 clearance
+/// fee at the testnet 5000 bps on all three markets (`CrossSnapshot`'s ALICE and
+/// `insurance_fund` move as documented above: her Phase-6 fee 3_500_000 → 14_700_000, spec §13.4)
+/// and the signed fund — `0xf95a394ad7d3c77fbfa02405a80bc63f32c3a698ea4c55614880a5cbd3963cc5`.
+/// (The two-step admin does not move it: this scenario hands nothing over.) VERIFIED: the final
+/// tree at 41 reproduced that value exactly; only the version byte moves it to this pin. Prior
+/// value 0x5c46e8419731558d77153649e600a44f1e78b7e2fcc43d7a7a7c1159c0a68693 (41, emergency stop).
 pub(crate) const CROSS_GOLDEN_COMMITMENT: B256 =
-    b256!("0x5c46e8419731558d77153649e600a44f1e78b7e2fcc43d7a7a7c1159c0a68693");
+    b256!("0x3855ae90933be6677c4a38f1308fbfd4deabea37bc457d92c7b6e2afa0e95205");
 
 /// The business end state, read back through the views (and the liquidation flag, which no view
 /// reports, from the account record). Pins cross margin's semantics independently of the hash.

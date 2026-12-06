@@ -544,8 +544,29 @@ const NEW_ADMIN: Address = address!("6666666666666666666666666666666666666666");
 /// 0x345e5092f80e665e92fdb64d0cf72c27d466d9481a8784104b042b854e985875,
 /// 0xe533ca6b378b7819b0f45def0fe712a6c8449805cb09888d0466cfd8b33e0e20,
 /// 0xd1c1019a950f855852ea7ee35373c88a48cba0679de161c5e5f0ae5787c1c765.
+///
+/// RE-PIN for the custody-vault round + `BLOCK_COMMITMENT_VERSION` 41→42
+/// (`docs/perpdex-vault-custody-spec.md` v0.4). A CHAIN change on purpose, in four steps measured
+/// at 41 along the way (none of them a pin):
+///   1. custody (Q1, Q9, Q21): the scenario sets the vault (`initVault`, the `valt` key) and funds
+///      through `vaultDeposit` instead of the token pre-seed + `deposit` —
+///      `0xa7eafba1cd76096559b886997f63082045719369562c2b906fb203e713f15b3a`;
+///   2. the two-step admin (O12): Phase 10's handover nominates (`padm`), then the nominee's
+///      `acceptAdmin` writes `admn` and deletes `padm` —
+///      `0xc7542b61cb643de08b50fb2eccab2970ec3dbf41b03a74e6960d52c41fe21971`;
+///   3. the signed insurance fund (O15), the 72-hour fund withdrawal (O16: Phase 9 only
+///      PROPOSES it, so `pifw` enters the write set, Q37) and the O17 clearance fee at the testnet
+///      5000 bps on both market calls —
+///      `0x94ae5a499734eae0f627013856b16379ac83dbf6621c225f18fcca12a3edf147`.
+///
+/// VERIFIED: the final tree at 41 reproduced step 3's value exactly; only the version byte moves it
+/// to this pin. The intended `BusinessSnapshot` changes are documented on its fields (`bob_erc20`
+/// gone; `admin_perp_wallet`, `insurance_fund`, `alice_account.1`), and the round's new global
+/// state is pinned by new fields (`vault`, `admin`, `pending_admin`, `pending_vault_change`,
+/// `pending_if_withdrawal`), which read state only and leave this pin as it is. Prior value
+/// 0x8092bd80d755a12136a3737629ffbf2411f98ef8051b6f857942402a3f57f9fa (41, emergency stop).
 pub(crate) const GOLDEN_COMMITMENT: B256 =
-    b256!("0x8092bd80d755a12136a3737629ffbf2411f98ef8051b6f857942402a3f57f9fa");
+    b256!("0x54ee5d27dab42580f0918d41f96b4ec54e05ffece2906ef25d8b51fd74830345");
 
 /// Business end-state read back through view calls after the scenario.
 /// Pins semantics independently of the commitment hash construction.
