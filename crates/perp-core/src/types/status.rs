@@ -5,6 +5,7 @@
 //! is just the larger code of its own status and the global one ([`TradingStatus::effective`]).
 //! The withdrawal pause is independent of both: a separate global bool.
 
+use primitives::Address;
 use serde::{Deserialize, Serialize};
 
 /// A trading status — of one market ([`crate::types::Market::status`]) or of the whole exchange
@@ -101,6 +102,81 @@ impl GlobalTradingState {
     }
 }
 
+// ── Admin timelock (`docs/perpdex-vault-custody-spec.md` §4, Q11 / Q27) ──────────────────────────
+
+/// How long a timelocked admin action waits between its proposal and the first moment it may run:
+/// 72 hours. Shared by the vault change and the insurance-fund withdrawal, so the two never drift.
+pub const ADMIN_DELAY_SECS: u64 = 259_200;
+
+/// How long a matured timelocked action STAYS executable: 7 days past its `executable_at`. After
+/// that it has expired — refused, to be proposed (and waited for) again; an alarm that rang long
+/// ago must not take effect today.
+pub const ADMIN_DELAY_EXPIRY_SECS: u64 = 604_800;
+
+/// The first second a timelocked action proposed at `now` may run: `now + ADMIN_DELAY_SECS`,
+/// saturating (T2: a clock near `u64::MAX` gives an action that never matures, never a wrap that
+/// matures at once).
+#[inline]
+pub fn admin_delay_executable_at(now: u64) -> u64 {
+    now.saturating_add(ADMIN_DELAY_SECS)
+}
+
+/// The last second a timelocked action that matures at `executable_at` may run (inclusive):
+/// `executable_at + ADMIN_DELAY_EXPIRY_SECS`, saturating. Not stored — derived where it is needed.
+#[inline]
+pub fn admin_delay_expires_at(executable_at: u64) -> u64 {
+    executable_at.saturating_add(ADMIN_DELAY_EXPIRY_SECS)
+}
+
+/// A proposed custody-vault change, waiting out [`ADMIN_DELAY_SECS`]: ONE small blob under `pvlt`
+/// (`keys::pending_vault_key`); absent = none pending.
+///
+/// Executable by the CURRENT vault (its `migrate()`) from `executable_at` through
+/// [`Self::expires_at`] inclusive. A change that expired untouched is NOT cleared on its own: it
+/// stays stored (and reported by `getPendingVaultChange`) until the next proposal replaces it or a
+/// cancel clears it. Positional msgpack fixarray(2): fields may only ever be appended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingVaultChange {
+    /// The vault the exchange switches to. Never zero, `0x…1003` or the vault current at the
+    /// proposal; held contract code (not an EIP-7702 designator) when proposed.
+    #[serde(with = "crate::as_bin::address_bin")]
+    pub new_vault: Address,
+    /// The proposal's block time + [`ADMIN_DELAY_SECS`] ([`admin_delay_executable_at`]).
+    pub executable_at: u64,
+}
+
+impl PendingVaultChange {
+    /// The last second this change may be executed ([`admin_delay_expires_at`]).
+    #[inline]
+    pub fn expires_at(&self) -> u64 {
+        admin_delay_expires_at(self.executable_at)
+    }
+}
+
+/// A proposed insurance-fund withdrawal, waiting out [`ADMIN_DELAY_SECS`] (owner decision O16): ONE
+/// small blob under `pifw` (`keys::pending_if_withdrawal_key`); absent = none pending.
+///
+/// Executable by the ADMIN AT EXECUTION (who receives the amount) from `executable_at` through
+/// [`Self::expires_at`] inclusive. Like [`PendingVaultChange`], one that expired untouched stays
+/// stored (and reported by `getPendingInsuranceFundWithdrawal`) until the next proposal replaces it
+/// or a cancel clears it. Positional msgpack fixarray(2): fields may only ever be appended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingIfWithdrawal {
+    /// The amount to move from the fund to the admin's perp wallet. Never 0 and at most
+    /// `i64::MAX` (checked at the proposal); re-checked against the fund at execution.
+    pub amount: u64,
+    /// The proposal's block time + [`ADMIN_DELAY_SECS`] ([`admin_delay_executable_at`]).
+    pub executable_at: u64,
+}
+
+impl PendingIfWithdrawal {
+    /// The last second this withdrawal may be executed ([`admin_delay_expires_at`]).
+    #[inline]
+    pub fn expires_at(&self) -> u64 {
+        admin_delay_expires_at(self.executable_at)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,6 +223,60 @@ mod tests {
             assert!(!s.is_default());
             let bytes = crate::codec::encode(&s).unwrap();
             assert_eq!(crate::codec::decode::<GlobalTradingState>(&bytes).unwrap(), s);
+        }
+    }
+
+    /// The timelock constants are the spec's (72 h, 7 d), and both derived times saturate.
+    #[test]
+    fn the_admin_delay_is_72_hours_and_expires_7_days_later() {
+        assert_eq!(ADMIN_DELAY_SECS, 72 * 3_600);
+        assert_eq!(ADMIN_DELAY_EXPIRY_SECS, 7 * 24 * 3_600);
+        assert_eq!(admin_delay_executable_at(1_000), 1_000 + 259_200);
+        assert_eq!(admin_delay_expires_at(5_000), 5_000 + 604_800);
+        assert_eq!(admin_delay_executable_at(u64::MAX - 1), u64::MAX);
+        assert_eq!(admin_delay_expires_at(u64::MAX - 1), u64::MAX);
+        let p = PendingVaultChange { new_vault: Address::ZERO, executable_at: 7 };
+        assert_eq!(p.expires_at(), 7 + ADMIN_DELAY_EXPIRY_SECS);
+        let p = PendingIfWithdrawal { amount: 1, executable_at: 7 };
+        assert_eq!(p.expires_at(), 7 + ADMIN_DELAY_EXPIRY_SECS);
+        let p = PendingIfWithdrawal { amount: 1, executable_at: u64::MAX - 1 };
+        assert_eq!(p.expires_at(), u64::MAX);
+    }
+
+    /// The pending insurance-fund withdrawal is a positional fixarray(2) — `[uint, uint]` — and
+    /// round-trips.
+    #[test]
+    fn a_pending_if_withdrawal_encodes_positionally_and_round_trips() {
+        for (amount, executable_at) in [
+            (1u64, 0u64),
+            (127, 128),
+            (1_000_000, 259_200),
+            (u64::MAX >> 1, 1_700_259_200),
+            (u64::MAX, u64::MAX),
+        ] {
+            let p = PendingIfWithdrawal { amount, executable_at };
+            let bytes = crate::codec::encode(&p).unwrap();
+            assert_eq!(bytes[0], 0x92, "fixarray(2)");
+            let mut want = vec![0x92];
+            want.extend(crate::codec::encode(&amount).unwrap());
+            want.extend(crate::codec::encode(&executable_at).unwrap());
+            assert_eq!(bytes, want);
+            assert_eq!(crate::codec::decode::<PendingIfWithdrawal>(&bytes).unwrap(), p);
+        }
+    }
+
+    /// The pending vault change is a positional fixarray(2) — `[bin8(20) address, uint]` — and
+    /// round-trips; its address field is the bytes a bare address blob carries.
+    #[test]
+    fn a_pending_vault_change_encodes_positionally_and_round_trips() {
+        let vault = Address::from([0xab; 20]);
+        for executable_at in [0u64, 127, 259_200, 1_700_259_200, u64::MAX] {
+            let p = PendingVaultChange { new_vault: vault, executable_at };
+            let bytes = crate::codec::encode(&p).unwrap();
+            assert_eq!(&bytes[..3], &[0x92, 0xc4, 0x14], "fixarray(2), then bin8(20)");
+            assert_eq!(&bytes[3..23], vault.as_slice());
+            assert_eq!(&bytes[23..], crate::codec::encode(&executable_at).unwrap().as_slice());
+            assert_eq!(crate::codec::decode::<PendingVaultChange>(&bytes).unwrap(), p);
         }
     }
 }

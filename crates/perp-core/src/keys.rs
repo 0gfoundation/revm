@@ -70,6 +70,9 @@ const PFX_ORACLE: [u8; 4] = *b"orcl"; // authorized oracle address (updateIndexP
 const PFX_MARKET_MANAGER: [u8; 4] = *b"mkgr"; // authorized market manager address (addMarket/updateMarket role)
 const PFX_GUARDIAN: [u8; 4] = *b"gard"; // authorized guardian address (the emergency-stop switches)
 const PFX_GLOBAL_STATUS: [u8; 4] = *b"gsts"; // global trading status + withdrawal pause (GlobalTradingState)
+const PFX_VAULT: [u8; 4] = *b"valt"; // current custody vault (vaultDeposit / vaultWithdraw caller)
+const PFX_PENDING_VAULT: [u8; 4] = *b"pvlt"; // pending vault change (72-hour timelock)
+const PFX_PENDING_ADMIN: [u8; 4] = *b"padm"; // nominated admin (two-step admin transfer)
 const PFX_INDEX_PRICE: [u8; 4] = *b"idxp"; // per-market IndexPriceState
 const PFX_INDEX_HISTORY: [u8; 4] = *b"idxh"; // per-market IndexPriceHistory
 const PFX_INDEX_MODE: [u8; 4] = *b"idxm"; // per-market IndexModeState (book-EWMA accumulator + handover ramp)
@@ -77,7 +80,8 @@ const PFX_BASIS_WINDOW: [u8; 4] = *b"bswn"; // per-market PriceBasisWindow (30s 
 const PFX_BASIS_EWMA: [u8; 4] = *b"bsew"; // per-market PriceBasisEwma (oracle-cadence basis)
 const PFX_FUNDING_STATE: [u8; 4] = *b"fund"; // per-market FundingState
 const PFX_PREMIUM_ACCUMULATOR: [u8; 4] = *b"pacc"; // per-market PremiumIndexAccumulator
-const PFX_INSURANCE_FUND: [u8; 4] = *b"infd"; // global insurance fund balance
+const PFX_INSURANCE_FUND: [u8; 4] = *b"infd"; // global insurance fund balance (signed i128)
+const PFX_PENDING_IF_WITHDRAWAL: [u8; 4] = *b"pifw"; // pending insurance-fund withdrawal (72 h)
 const PFX_MAX_MAKER_REBATE: [u8; 4] = *b"mrbt"; // global maker-rebate ceiling R (u64 ppm)
 const PFX_COMMITMENT: [u8; 4] = *b"cmit"; // global on-trie commitment anchor slot
 const PFX_SEEN_SIG: [u8; 4] = *b"seen"; // signed-order replay guard: seen signature markers
@@ -494,6 +498,47 @@ pub fn global_status_key() -> B256 {
     GLOBAL_STATUS_KEY
 }
 
+// ── Custody vault ─────────────────────────────────────────────────────────────
+
+/// The CURRENT custody vault (`Address`, bare msgpack bin8(20) like [`GUARDIAN_KEY`]; absent = no
+/// vault yet). The ONE address `vaultDeposit` / `vaultWithdraw` / `executeVaultChange` accept as
+/// their caller. Written by `initVault` (once, while absent) and by `executeVaultChange` (the
+/// matured [`PENDING_VAULT_KEY`] change). Ordinary (non-sticky) writes only: a reverting vault
+/// transaction must undo it.
+pub const VAULT_KEY: B256 = packed_const(PFX_VAULT);
+
+/// See [`VAULT_KEY`].
+#[inline]
+pub fn vault_key() -> B256 {
+    VAULT_KEY
+}
+
+/// The PENDING vault change (`types::PendingVaultChange`: the proposed vault and when it becomes
+/// executable; positional msgpack fixarray(2)). Absent = no change pending. Written by
+/// `proposeVaultChange`; `cancelVaultChange`, `executeVaultChange` and the withdrawal pause's
+/// auto-cancel write the empty value (a delete). Ordinary (non-sticky) writes only.
+pub const PENDING_VAULT_KEY: B256 = packed_const(PFX_PENDING_VAULT);
+
+/// See [`PENDING_VAULT_KEY`].
+#[inline]
+pub fn pending_vault_key() -> B256 {
+    PENDING_VAULT_KEY
+}
+
+// ── Two-step admin transfer ───────────────────────────────────────────────────
+
+/// The NOMINATED admin (`Address`, bare msgpack bin8(20) like [`ADMIN_KEY`]; absent = no
+/// nomination). Written by `transferAdmin` (the empty value for a nomination of zero, which
+/// cancels) and cleared by `acceptAdmin`. Kept apart from `admn` so that key and its encoding — the
+/// one a genesis writes — never change. Ordinary (non-sticky) writes only.
+pub const PENDING_ADMIN_KEY: B256 = packed_const(PFX_PENDING_ADMIN);
+
+/// See [`PENDING_ADMIN_KEY`].
+#[inline]
+pub fn pending_admin_key() -> B256 {
+    PENDING_ADMIN_KEY
+}
+
 /// Per-market IndexPriceState (index_price + timestamp, plus `mark_lag` — how far the frozen
 /// mark's window trails `timestamp` — serialized only when non-zero, i.e. after a halted push).
 #[inline]
@@ -549,6 +594,19 @@ pub const INSURANCE_FUND_KEY: B256 = packed_const(PFX_INSURANCE_FUND);
 #[inline]
 pub fn insurance_fund_key() -> B256 {
     INSURANCE_FUND_KEY
+}
+
+/// The PENDING insurance-fund withdrawal (`types::PendingIfWithdrawal`: the amount and when it
+/// becomes executable; positional msgpack fixarray(2)). Absent = none pending. Written by
+/// `proposeInsuranceFundWithdrawal`; `cancelInsuranceFundWithdrawal` and
+/// `executeInsuranceFundWithdrawal` write the empty value (a delete). Ordinary (non-sticky) writes
+/// only: a reverting transaction must undo them.
+pub const PENDING_IF_WITHDRAWAL_KEY: B256 = packed_const(PFX_PENDING_IF_WITHDRAWAL);
+
+/// See [`PENDING_IF_WITHDRAWAL_KEY`].
+#[inline]
+pub fn pending_if_withdrawal_key() -> B256 {
+    PENDING_IF_WITHDRAWAL_KEY
 }
 
 // ── Maker-rebate ceiling ──────────────────────────────────────────────────────
@@ -653,6 +711,9 @@ mod const_key_tests {
             PFX_MARKET_MANAGER,
             PFX_GUARDIAN,
             PFX_GLOBAL_STATUS,
+            PFX_VAULT,
+            PFX_PENDING_VAULT,
+            PFX_PENDING_ADMIN,
             PFX_INDEX_PRICE,
             PFX_INDEX_HISTORY,
             PFX_INDEX_MODE,
@@ -661,6 +722,7 @@ mod const_key_tests {
             PFX_FUNDING_STATE,
             PFX_PREMIUM_ACCUMULATOR,
             PFX_INSURANCE_FUND,
+            PFX_PENDING_IF_WITHDRAWAL,
             PFX_MAX_MAKER_REBATE,
             PFX_COMMITMENT,
             PFX_SEEN_SIG,
@@ -752,6 +814,18 @@ mod const_key_tests {
         let mut wgsts = [0u8; 32];
         wgsts[..4].copy_from_slice(b"gsts");
         assert_eq!(global_status_key(), B256::new(wgsts));
+        let mut wvalt = [0u8; 32];
+        wvalt[..4].copy_from_slice(b"valt");
+        assert_eq!(vault_key(), B256::new(wvalt));
+        let mut wpvlt = [0u8; 32];
+        wpvlt[..4].copy_from_slice(b"pvlt");
+        assert_eq!(pending_vault_key(), B256::new(wpvlt));
+        let mut wpadm = [0u8; 32];
+        wpadm[..4].copy_from_slice(b"padm");
+        assert_eq!(pending_admin_key(), B256::new(wpadm));
+        let mut wpifw = [0u8; 32];
+        wpifw[..4].copy_from_slice(b"pifw");
+        assert_eq!(pending_if_withdrawal_key(), B256::new(wpifw));
 
         // seen log: meta = "snlm" ++ 28 zero; page = "snlp" ++ page(8 BE) ++ 20 zero
         let mut wsnlm = [0u8; 32];
@@ -792,6 +866,13 @@ mod const_key_tests {
             trail_link_key(&[9u8; 32]),
             commitment_slot(),
             insurance_fund_key(),
+            // the custody vault is an ordinary key: a reverting vault tx must undo its write
+            vault_key(),
+            // so are the pending vault change and the nominated admin
+            pending_vault_key(),
+            pending_admin_key(),
+            // and the pending insurance-fund withdrawal
+            pending_if_withdrawal_key(),
             B256::ZERO,
             // the retired per-bucket index ("snbk" ++ bucket(8 BE) ++ 20 zero)
             B256::new(core::array::from_fn(|i| if i < 4 { b"snbk"[i] } else { 0 })),

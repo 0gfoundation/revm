@@ -41,6 +41,64 @@ pub fn encode_compact_u128(v: u128) -> Result<Vec<u8>, PerpError> {
     encode(&Compact(v))
 }
 
+/// The signed twin of [`encode_compact_u128`], for a BARE `i128` blob: the insurance fund, which
+/// may go negative (O15, `docs/perpdex-vault-custody-spec.md` §11). Written with
+/// [`crate::as_bin::compact_i128`]: a plain msgpack int whenever the value fits an `i64` (exactly
+/// the bytes `encode(&i64)` writes, and so — for every value in `[0, i64::MAX]` — exactly the bytes
+/// [`encode_compact_u128`] writes too), and rmp's 16-byte `bin` beyond it. Read it back with
+/// `decode::<i128>`, which accepts both forms. Canonical: one value, one encoding.
+pub fn encode_compact_i128(v: i128) -> Result<Vec<u8>, PerpError> {
+    struct Compact(i128);
+    impl Serialize for Compact {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            crate::as_bin::compact_i128(&self.0, s)
+        }
+    }
+    encode(&Compact(v))
+}
+
+#[cfg(test)]
+mod compact_i128_tests {
+    use super::{decode, encode, encode_compact_i128, encode_compact_u128};
+
+    /// A bare `i128` encodes byte-identically to `encode(&i64)` inside the `i64` range — and so to
+    /// [`encode_compact_u128`] on `[0, i64::MAX]`, which is why moving the insurance fund from the
+    /// unsigned codec to this one moves no stored byte while the fund is in that range. Outside the
+    /// `i64` range (±2^64, `i128::MIN` / `MAX`, and `(i64::MAX, u64::MAX]`, where the unsigned
+    /// codec wrote a `uint64`) it is the 18-byte `bin`. `decode::<i128>` reads both forms back.
+    #[test]
+    fn a_bare_i128_encodes_compactly_and_round_trips() {
+        for v in [0i64, 1, 127, 128, 255, 65_536, 1 << 40, i64::MAX, -1, -32, -33, -129, i64::MIN] {
+            let old = encode(&v).unwrap();
+            assert_eq!(encode_compact_i128(i128::from(v)).unwrap(), old, "{v}");
+            assert_eq!(decode::<i128>(&old).unwrap(), i128::from(v), "{v}");
+            if v >= 0 {
+                let unsigned = encode_compact_u128(v.unsigned_abs().into()).unwrap();
+                assert_eq!(encode_compact_i128(i128::from(v)).unwrap(), unsigned, "{v}");
+            }
+        }
+        for v in [
+            i128::from(i64::MAX) + 1,
+            i128::from(u64::MAX),
+            1 << 64,
+            -(1 << 64),
+            i128::from(i64::MIN) - 1,
+            i128::MAX,
+            i128::MIN,
+        ] {
+            let bytes = encode_compact_i128(v).unwrap();
+            // msgpack `bin8` header (2 bytes) + 16 big-endian bytes; an `i64` is at most 9.
+            assert_eq!(bytes.len(), 18, "{v}");
+            assert_eq!(decode::<i128>(&bytes).unwrap(), v, "{v}");
+        }
+        // `(i64::MAX, u64::MAX]` is where the two codecs differ on a non-negative value: the
+        // unsigned one wrote a `uint64` there, which `decode::<i128>` still reads.
+        let old = encode_compact_u128(u128::from(u64::MAX)).unwrap();
+        assert_eq!(old.len(), 9);
+        assert_eq!(decode::<i128>(&old).unwrap(), i128::from(u64::MAX));
+    }
+}
+
 #[cfg(test)]
 mod compact_u128_tests {
     use super::{decode, encode, encode_compact_u128};

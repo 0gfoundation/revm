@@ -84,6 +84,25 @@ pub mod opt_address_bin {
     }
 }
 
+/// `#[serde(with = "address_bin")]` for an `Address` field: always a 20-byte msgpack `bin`
+/// (22 bytes) — [`opt_address_bin`] without the `None`, and the same bytes `encode(&Address)` gives
+/// a bare address blob (`admn`, `gard`, `valt`).
+pub mod address_bin {
+    use primitives::Address;
+    use serde::{Deserializer, Serializer};
+
+    /// `a` → `bin(20)`.
+    pub fn serialize<S: Serializer>(v: &Address, s: S) -> Result<S::Ok, S::Error> {
+        serde_bytes::serialize(&v.0 .0, s)
+    }
+
+    /// Inverse of [`serialize`].
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Address, D::Error> {
+        let raw: [u8; 20] = serde_bytes::deserialize(d)?;
+        Ok(Address::from(raw))
+    }
+}
+
 /// `#[serde(serialize_with = "crate::as_bin::compact_i128")]` for an `i128` field that holds an
 /// `i64`-sized value almost always: the value is written as a plain msgpack int (exactly the bytes an
 /// `i64` field writes) whenever it fits in an `i64`, and as rmp's 16-byte big-endian `bin` (its
