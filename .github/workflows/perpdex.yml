@@ -77,10 +77,13 @@ jobs:
           -p revm-context -p revm-context-interface
           -p revm-database -p revm-database-interface
           -p revm-precompile
-      # The perp undo end to end through the real revm handler (transact_one): faults after every
-      # write, the sticky signed burn, the handler's discard_tx.
-      - name: Test the perp undo end to end (revm handler)
-        run: cargo test -p revm-ee-tests --locked perp_undo
+      # The perp suites end to end through the real revm handler (transact_one), every module
+      # named perp_*: the undo (faults after every write, the sticky signed burn, the handler's
+      # discard_tx), the contract-caller gate, and the custody vault — the forge-built PerpDexVault
+      # and its test tokens over the real engine (perp_vault_tests; their bytecode is pinned by
+      # SHA-256 against the vault repository's own CI).
+      - name: Test the perp suites end to end (revm handler)
+        run: cargo test -p revm-ee-tests --locked perp_
 
       # The SAME perp suites again in a RELEASE build, which is the profile production runs:
       # 0g-reth builds the node with its [profile.release], which (like umi's) leaves
@@ -140,6 +143,6 @@ jobs:
           -p revm-context -p revm-context-interface
           -p revm-database -p revm-database-interface
           -p revm-precompile
-      - name: Test the perp undo end to end (revm handler, release)
+      - name: Test the perp suites end to end (revm handler, release)
         if: ${{ !cancelled() }}
-        run: cargo test --release -p revm-ee-tests --locked perp_undo
+        run: cargo test --release -p revm-ee-tests --locked perp_
