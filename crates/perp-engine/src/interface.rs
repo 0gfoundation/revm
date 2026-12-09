@@ -17,8 +17,9 @@ sol! {
         // market's). Trading fees are credited to the EFFECTIVE recipient (`getFeeRecipient`), no
         // longer always the admin. `proposeVaultChange` / `initVault` each refuse the fee
         // recipient's address (`proposeVaultChange: new vault is the fee recipient`, `initVault:
-        // vault is the fee recipient`). `addMarket`, `updateMarket`, `getMarket`, `MarketAdded` and
-        // `MarketUpdated` are UNCHANGED.
+        // vault is the fee recipient` — the latter only reachable before the first vault is set).
+        // `addMarket`, `updateMarket`, `getMarket`, `MarketAdded` and `MarketUpdated` are
+        // UNCHANGED.
         // The same round adds a GLOBAL WITHDRAWAL LIMIT and real OPEN INTEREST. NEW:
         // `setWithdrawalLimit(uint128)` (admin; any value — `0` = no withdrawal at all,
         // `type(uint128).max` = no limit, the default) / `getWithdrawalLimit()` (`limit`,
@@ -203,7 +204,10 @@ sol! {
         /// admin not initialised` / `not authorised: caller is not admin`, `initVault: vault
         /// already set`, `initVault: invalid vault address` (zero, or this precompile),
         /// `initVault: vault is the fee recipient` (the separately set one — `setFeeRecipient`: a
-        /// vault's own balance can never be moved, so every fee after it would be stuck),
+        /// vault's own balance can never be moved, so every fee after it would be stuck; it can
+        /// only fire while no vault is set yet — the recipient set first, then `initVault` of that
+        /// address; afterwards `initVault` stops at `vault already set`, `setFeeRecipient` refuses
+        /// the current vault and `proposeVaultChange` refuses the recipient),
         /// `initVault: vault created in this transaction` (its code is not final yet: EIP-6780
         /// lets a SELFDESTRUCT in the same transaction delete it — deploy in an earlier
         /// transaction) / `initVault: vault is not a contract` (the address holds no code, or an

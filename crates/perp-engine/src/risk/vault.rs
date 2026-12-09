@@ -43,6 +43,14 @@ use crate::{
 /// would be stuck), and LAST the code read (the one cold account read, so a call refused for
 /// anything cheaper never pays it), which refuses an account created in this transaction, then one
 /// that is not a contract.
+///
+/// The fee-recipient refusal is only reachable BEFORE the first vault — on a fresh chain whose
+/// admin called `setFeeRecipient(x)` and then `initVault(x)` — and that is the one case it is for.
+/// It deliberately stays after "already set": once a vault is set every `initVault` is refused
+/// anyway, so a different reason there would change no outcome, only a message; and no state with
+/// a vault set needs it, because `setFeeRecipient` refuses the current and the pending vault and
+/// `proposeVaultChange` refuses the recipient (its twin, reachable on a provisioned chain). So a
+/// SET recipient can never become the current vault, whatever the order of the calls.
 pub fn run_init_vault<H: PerpHost>(
     input_bytes: &[u8],
     caller: Address,
@@ -61,7 +69,8 @@ pub fn run_init_vault<H: PerpHost>(
         return Err(perp_err("initVault: invalid vault address"));
     }
     // Q28: the STORED recipient (`frcp`; zero = none, and `vault` is non-zero here). The admin as
-    // the implicit recipient is not compared — the admin is not a vault.
+    // the implicit recipient is not compared — the admin is not a vault. Reached only while no
+    // vault is set (above): the fresh-chain order `setFeeRecipient(x)` → `initVault(x)`.
     if vault == storage::load_fee_recipient_raw(context)? {
         return Err(perp_err("initVault: vault is the fee recipient"));
     }

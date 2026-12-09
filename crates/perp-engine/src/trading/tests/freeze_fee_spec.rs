@@ -901,6 +901,14 @@ fn the_vault_calls_refuse_the_fee_recipient() {
     );
     set_recipient(&mut ctx, NEW_VAULT);
     ok(&mut ctx, ADMIN, &initVaultCall { vault: TEST_VAULT }.abi_encode());
+    // With a vault set, `initVault` stops at "already set" before the recipient is compared: the
+    // refusal above is for the fresh-chain order only; from here on `proposeVaultChange` guards.
+    rejected(
+        &mut ctx,
+        ADMIN,
+        &initVaultCall { vault: NEW_VAULT }.abi_encode(),
+        "initVault: vault already set",
+    );
     rejected(
         &mut ctx,
         ADMIN,
