@@ -22,8 +22,9 @@ use alloy_sol_types::{sol, SolCall, SolError, SolEvent};
 use perp_engine::{
     interface::IPerpDex::{
         executeVaultChangeCall, getAccountCall, getPendingVaultChangeCall, getVaultAddressCall,
-        initAdminCall, initVaultCall, proposeVaultChangeCall, setWithdrawalsPausedCall, Deposit,
-        VaultChangeCancelled, VaultChangeProposed, VaultChanged, Withdraw,
+        getWithdrawalLimitCall, initAdminCall, initVaultCall, proposeVaultChangeCall,
+        setWithdrawalLimitCall, setWithdrawalsPausedCall, Deposit, VaultChangeCancelled,
+        VaultChangeProposed, VaultChanged, Withdraw,
     },
     storage::{self, compute_block_commitment},
     types::PendingVaultChange,
@@ -1063,4 +1064,79 @@ fn the_vault_gas_is_pinned() {
         ("migrate: 800 to an empty vault", 122_357, 100_376),
     ];
     assert_eq!(rows, pinned, "the vault's gas moved: re-pin it and re-check the backend's limits");
+}
+
+/// The GLOBAL withdrawal limit end to end (`docs/perpdex-freeze-round-spec.md` D2, §7 "D2
+/// ee-tests"): a withdrawal past it is refused by the engine and the vault bubbles the reason up
+/// VERBATIM (the backend matches that text, F6) with nothing moved; and a vault transaction that
+/// reverts AFTER the engine admitted and recorded the withdrawal — its token transfer failed —
+/// takes the record back with the debit, so the window still holds only what really left. (That
+/// the vault's gas did not move with the extra blob is [`the_vault_gas_is_pinned`]: the engine's
+/// 40_000 is flat, Q20 — for `vaultDeposit` too, which records every deposit since §10 H1.)
+#[test]
+fn the_withdrawal_limit_refuses_through_the_vault_and_a_vault_revert_takes_its_record_back() {
+    const LIMIT: &str = "vaultWithdraw: exceeds the global 24h withdrawal limit, try again later";
+    let World { mut evm, token, vault } = World::new(BLACKLIST_HEX);
+    assert!(deposit(&mut evm, token, vault, ALICE, 1_000).is_success());
+    // The limit counts the NET outflow (spec §10 H1): 26 hours on, the funding deposit has left
+    // the window (its base hour included) and no longer offsets anything.
+    warp(&mut evm, NOW + 26 * 3_600);
+    let limit = 500 * u128::from(USD);
+    ok(&mut evm, ADMIN, &setWithdrawalLimitCall { limit }.abi_encode());
+    assert!(withdraw_to(&mut evm, vault, ALICE, ALICE, 300).is_success());
+    let used = |evm: &mut PerpEvm| read(evm, PERP_DEX_ADDRESS, getWithdrawalLimitCall {});
+    let view = used(&mut evm);
+    let usd128 = |dollars: u128| dollars * u128::from(USD);
+    assert_eq!((view.limit, view.usedInWindow, view.remaining), (limit, usd128(300), usd128(200)));
+
+    // Past the limit: the engine's text, verbatim, through the vault; nothing moves.
+    let pre = seen(&mut evm, token, &[vault], &[CAROL]);
+    let r = withdraw_to(&mut evm, vault, ALICE, ALICE, 201);
+    assert_eq!(revert_reason(&r), LIMIT);
+    assert_eq!(seen(&mut evm, token, &[vault], &[CAROL]), pre);
+
+    // Admitted and recorded by the engine, then the vault's transfer to CAROL fails: the whole
+    // transaction reverts, the record with it.
+    let block = IToken::setBlacklistedCall { account: CAROL, on: true };
+    tx_ok(&mut evm, RANDO, token, &block.abi_encode());
+    let pre = seen(&mut evm, token, &[vault], &[CAROL]);
+    let r = withdraw_to(&mut evm, vault, ALICE, CAROL, 150);
+    assert_eq!(revert_error::<IToken::Blacklisted>(&r).account, CAROL);
+    assert_eq!(seen(&mut evm, token, &[vault], &[CAROL]), pre);
+    assert_eq!(used(&mut evm).usedInWindow, usd128(300), "the record was taken back");
+    // So exactly the 200 left are still there.
+    assert!(withdraw_to(&mut evm, vault, ALICE, ALICE, 200).is_success());
+    let r = withdraw_to(&mut evm, vault, ALICE, ALICE, 1);
+    assert_eq!(revert_reason(&r), LIMIT);
+    assert_eq!(spot(&mut evm, ALICE), usd(500));
+}
+
+/// The NET outflow end to end (`docs/perpdex-freeze-round-spec.md` §10 H1, decided 2026-12-09):
+/// through the real vault and token, a deposit → withdraw loop consumes none of the limit — each
+/// `vault.deposit` is recorded by the engine and offsets the withdrawal of the same hour — so the
+/// whole limit is still there for a real withdrawal afterwards, and only then is the next refused.
+/// Under the gross reading the loop filled the limit after two rounds and locked everyone out.
+#[test]
+fn a_deposit_withdraw_loop_through_the_vault_consumes_none_of_the_limit() {
+    const LIMIT: &str = "vaultWithdraw: exceeds the global 24h withdrawal limit, try again later";
+    let World { mut evm, token, vault } = World::new(USDC_HEX);
+    assert!(deposit(&mut evm, token, vault, ALICE, 1_000).is_success());
+    warp(&mut evm, NOW + 26 * 3_600);
+    let limit = 500 * u128::from(USD);
+    ok(&mut evm, ADMIN, &setWithdrawalLimitCall { limit }.abi_encode());
+    let view = |evm: &mut PerpEvm| {
+        let v = read(evm, PERP_DEX_ADDRESS, getWithdrawalLimitCall {});
+        (v.limit, v.usedInWindow, v.remaining)
+    };
+    for _ in 0..5 {
+        assert!(withdraw_to(&mut evm, vault, ALICE, ALICE, 300).is_success());
+        assert!(deposit(&mut evm, token, vault, ALICE, 300).is_success());
+    }
+    assert_eq!(view(&mut evm), (limit, 0, limit), "the loop consumed nothing");
+    assert_eq!(balance(&mut evm, token, vault), usd(1_000));
+    assert!(withdraw_to(&mut evm, vault, ALICE, ALICE, 500).is_success());
+    assert_eq!(view(&mut evm), (limit, limit, 0));
+    let r = withdraw_to(&mut evm, vault, ALICE, ALICE, 1);
+    assert_eq!(revert_reason(&r), LIMIT);
+    assert_eq!(spot(&mut evm, ALICE), usd(500));
 }
