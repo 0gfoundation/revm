@@ -176,8 +176,45 @@ const fn px(dollars: u64) -> u64 {
 /// (The two-step admin does not move it: this scenario hands nothing over.) VERIFIED: the final
 /// tree at 41 reproduced that value exactly; only the version byte moves it to this pin. Prior
 /// value 0x5c46e8419731558d77153649e600a44f1e78b7e2fcc43d7a7a7c1159c0a68693 (41, emergency stop).
+///
+/// RE-PIN for the freeze round + `BLOCK_COMMITMENT_VERSION` 42→43
+/// (`docs/perpdex-freeze-round-spec.md` v0.2). A CHAIN change on purpose, measured at 42 along the
+/// way (not pins): the round's engine with the scenario unchanged (the market blobs' two rate
+/// fields at 0 / 0; `mhot`'s open interest, now written by the liquidations' legs and the ADL fill
+/// too) — `0x4ca52e22f9a605db313c40d6f054424d96fdced00267232f894cc6bcccc3058d`; then Phase 0's new
+/// configuration (Q37: market rates 100 / 400, FEE_SINK, a $150 limit with one admitted and one
+/// refused withdrawal; the business changes are listed in this file's header) —
+/// `0x0a0ce3bbfd75b5562a166cfb8261f7c80531960e3549fda589abebc3cc955fd7`. VERIFIED: the final tree
+/// at 42 reproduced that value exactly; only the version byte moves it to this pin. Prior value
+/// 0x3855ae90933be6677c4a38f1308fbfd4deabea37bc457d92c7b6e2afa0e95205 (42, custody vault).
+///
+/// RE-PIN within 43 for the withdrawal limit on the NET OUTFLOW (freeze-round spec §10 H1, owner
+/// decision 2026-12-09 「改成净流出吧」), in two steps measured along the way (not pins):
+///   1. the engine change with Phase 0's refusal made a single $151 (the gross reading refused a
+///      second $100, which the net reading admits; a refusal writes nothing): every `vaultDeposit`
+///      now records itself in `wdlm` and a bucket is `[hour, withdrawn, deposited]`, so the one
+///      `wdlm` value moves to `[$150, [[0, $100, $109,700]]]` —
+///      `0xfad6f878dd80327942e09fbbf3989e3261ada73e738c5223bbff2fc8d601a94a`. VERIFIED: with that
+///      value swapped back to the gross reading's encoding the delta reproduced the previous pin
+///      exactly;
+///   2. ALICE's second $100 withdrawal, now admitted (her spot and `wdlm` move; the header lists
+///      the business change) — this pin.
+///
+/// `CrossSnapshot`: only `withdrawal_limit` moves (`usedInWindow` $100 → 0, `remaining` $50 →
+/// $150). Prior value 0x15d919aaa80f13289b1423268aba039d11b3e9c135fc8d8233a6a0bf0f099435 (43,
+/// gross reading).
+///
+/// RE-PIN within 43 for the net-outflow review (spec §6.4, Q18; 2026-12-09): the window's oldest
+/// hour now counts from its low — a bucket is `[hour, withdrawn, deposited, peak]`, 26 of them —
+/// and a pending vault change leaves deposits unrecorded. The scenario is unchanged and has no
+/// pending change at any deposit or withdrawal, so the one `wdlm` value moves to
+/// `[$150, [[0, $200, $109,700, 0]]]` and nothing else does. VERIFIED: with the bucket encoded in
+/// the three-field form and the 25-bucket rule, the tree reproduces the previous pin exactly.
+/// `CrossSnapshot` UNCHANGED. Prior value
+/// 0xfaa07af898a5c8791e129cc5a283d2fe0b4fe280b7fa1cbe49c45221aa660d78 (43, net outflow, 25
+/// buckets).
 pub(crate) const CROSS_GOLDEN_COMMITMENT: B256 =
-    b256!("0x3855ae90933be6677c4a38f1308fbfd4deabea37bc457d92c7b6e2afa0e95205");
+    b256!("0x0e9b8cee8207f3e5e345664d33735cbfbf6b01494d0f7e6f1d240ec1d2c60c6a");
 
 /// The business end state, read back through the views (and the liquidation flag, which no view
 /// reports, from the account record). Pins cross margin's semantics independently of the hash.

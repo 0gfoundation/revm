@@ -695,7 +695,59 @@ use primitives::{B256, U256};
 // `alice_account.1` 999_053_585 → 998_737_126 (her fee: half her 660_918 close credit); cross
 // ALICE wallet → 264_700_000 / margin balance 84_700_000 and `insurance_fund` 903_500_000 →
 // 914_700_000 (her fee 3_500_000 → 14_700_000, spec §13.4). CHAIN change: a coordinated wipe.
-pub const BLOCK_COMMITMENT_VERSION: u8 = 42;
+// ── 43 ───────────────────────────────────────────────────────────────────────────────────
+// The freeze round (`docs/perpdex-freeze-round-spec.md` v0.2, owner decisions 2026-12-08 D1, D2,
+// D3, D5), ONE bump for all of it.
+//   * LAYOUT: `Market` gains two LAST fields, "mf" / "tf" (`u32`: the market's default maker and
+//     taker rates, ppm, `serde(default)`), so EVERY stored market blob grows — 2 bytes at 0 / 0,
+//     5 at 200 / 500.
+//   * LAYOUT: "mhot"'s `open_interest` is a `u128` held as two `u64` halves and encoded as a
+//     compact u128: byte-identical to the former `u64` up to `u64::MAX`.
+//   * LAYOUT, two NEW global keys, ordinary (non-sticky) writes only — a reverting vault
+//     transaction must undo them: "wdlm" (`types::WithdrawalWindow`, fixarray(2) [compact u128
+//     limit, [[uint hour, compact u128 withdrawn, compact u128 deposited, compact u128 peak], …]]
+//     — at most 26 hourly buckets in hour order; the default, no limit and no bucket, written as a
+//     delete) and "frcp"
+//     (the separate fee recipient, bin8(20); zero written as a delete).
+//   * EXECUTION (D1): a fill's rate is taken PER FIELD — the account's own `setUserFeeRates` rate
+//     when non-zero, else the market's (`setMarketFeeRates`: admin or market manager,
+//     `0..=5_000` ppm; a new market starts at 0 / 0) — at the two existing read sites
+//     (`TakerSettlement::load`, `rest_in_book`'s maker snapshot). A liquidation close still pays no
+//     taker fee.
+//   * EXECUTION (D5): trading fees are credited to the EFFECTIVE recipient ("frcp" when set, else
+//     the admin), resolved once per match before any write. `setFeeRecipient` refuses this
+//     precompile and the current or pending vault; `initVault` / `proposeVaultChange` refuse the
+//     recipient.
+//   * EXECUTION (D2, net outflow — §10 H1 as decided 2026-12-09): `vaultWithdraw` records every
+//     withdrawal it admits and `vaultDeposit` every deposit in "wdlm"'s hourly buckets (a
+//     WRITE-SET change: a deposit now writes "wdlm" too), the 25 newest hours in full and the
+//     oldest from its low (its bucket's peak); `vaultWithdraw` refuses, last and write-free, an
+//     `x` with `max(0, withdrawn − deposited − peak) + x > limit` (`setWithdrawalLimit`, admin;
+//     unset = no limit). While a vault change is pending and unexpired the limit refuses nothing
+//     and the window only tightens: a deposit is not recorded (no "wdlm" write), a withdrawal
+//     only as far as the window's surplus covers it.
+//   * EXECUTION (D3): `save_position` moves "mhot"'s open interest by the change of that
+//     position's LONG side. A WRITE-SET change: an ADL fill and a liquidation's legs now write
+//     "mhot" too; a save that moves no long (a margin-only write, a short's change) does not.
+// Both goldens re-pinned, measured at 42 along the way (not pins): the round's engine with the
+// scenarios unchanged — isolated 0xd7118b52…ea41, cross 0x4ca52e22…058d (the market blobs' rate
+// bytes, the open interest, Phase 10's "wdlm" record); then the scenarios' new configuration — the
+// isolated golden's Phase 11 (rates, limit and recipient, after its last trade) 0xdaebad5c…753e,
+// the cross golden's Phase 0 (market rates 100 / 400, a separate recipient, a $150 limit with one
+// admitted and one refused withdrawal) 0x0a0ce3bb…5fd7. VERIFIED: the final tree at 42 reproduced
+// both exactly; only this byte moves them to the 43 pins (the values are in `GOLDEN_COMMITMENT` /
+// `CROSS_GOLDEN_COMMITMENT`). BusinessSnapshot UNCHANGED (four new read-only fields); CrossSnapshot
+// changes on purpose, listed in `tests/cross_golden.rs`'s header. CHAIN change: a coordinated wipe.
+// Re-pinned WITHIN 43 for the net-outflow limit (§10 H1, owner decision 2026-12-09; no version
+// bump — nothing at 43 was ever deployed): deposits are recorded in "wdlm" and its buckets carry
+// both kinds, which moves only the "wdlm" value of each golden — VERIFIED by swapping that value
+// back to the gross encoding, which reproduced both previous 43 pins (the cross golden's Phase 0
+// refusal made a single $151 first); then the cross golden's second $100 withdrawal, now admitted.
+// Re-pinned WITHIN 43 again for the net-outflow review (2026-12-09): the window's oldest hour
+// counts from its low (a bucket gains `peak`, 26 buckets) and a pending vault change leaves
+// deposits unrecorded — which moves only the "wdlm" value of each golden (VERIFIED: the
+// three-field, 25-bucket form reproduced both previous 43 pins). Business snapshots unchanged.
+pub const BLOCK_COMMITMENT_VERSION: u8 = 43;
 
 /// Computes the per-BLOCK off-trie commitment over the block's NET delta (catalog #16d).
 ///

@@ -572,8 +572,46 @@ const TESTNET_WITHDRAWAL_LIMIT: u128 = 1_000_000_000_000_000;
 /// state is pinned by new fields (`vault`, `admin`, `pending_admin`, `pending_vault_change`,
 /// `pending_if_withdrawal`), which read state only and leave this pin as it is. Prior value
 /// 0x8092bd80d755a12136a3737629ffbf2411f98ef8051b6f857942402a3f57f9fa (41, emergency stop).
+///
+/// RE-PIN for the freeze round + `BLOCK_COMMITMENT_VERSION` 42→43
+/// (`docs/perpdex-freeze-round-spec.md` v0.2). A CHAIN change on purpose, in two steps measured at
+/// 42 along the way (not pins):
+///   1. the round's engine, the scenario unchanged: every market blob carries the two rate fields
+///      (0 / 0), `mhot` carries the open interest, and Phase 10's `vaultWithdraw` records itself
+///      in `wdlm` (every withdrawal does, limit or none, Q12) —
+///      `0xd7118b52cec6cd7cd672e1be5eecb9a6fbf94e603cb1f947311191cc0b5fea41`;
+///   2. the new Phase 11 (Q37): the market manager sets the market's rates to 200 / 500 and the
+///      new admin the testnet withdrawal limit and a separate fee recipient, after the last trade
+///      and the last withdrawal, plus five refusals —
+///      `0xdaebad5c2f9c56debb3e59cd4815c1e1c2db2c2d54acfba82826ad013c93753e`.
+///
+/// VERIFIED: the final tree at 42 reproduced step 2's value exactly; only the version byte moves it
+/// to this pin. `BusinessSnapshot` UNCHANGED: every existing field keeps its value, and the
+/// round's state is pinned by four new read-only fields (`open_interest`, `market_fee_rates`,
+/// `withdrawal_limit`, `fee_recipient`). Prior value
+/// 0x54ee5d27dab42580f0918d41f96b4ec54e05ffece2906ef25d8b51fd74830345 (42, custody vault).
+///
+/// RE-PIN within 43 for the withdrawal limit on the NET OUTFLOW (freeze-round spec §10 H1, owner
+/// decision 2026-12-09 「改成净流出吧」). The scenario is unchanged; every `vaultDeposit` now also
+/// records itself in `wdlm`, and a bucket is `[hour, withdrawn, deposited]` — so the block's one
+/// `wdlm` value moves from `[1e15, [[1, 500 USDC]]]` to `[1e15, [[1, 500 USDC, 3_210 USDC]]]` and
+/// nothing else does. VERIFIED: with that one value swapped back to the gross reading's encoding,
+/// the delta reproduces the previous pin exactly. `BusinessSnapshot`: only `withdrawal_limit`
+/// moves (`usedInWindow` 500 USDC → 0, `remaining` up by the same — the hour's deposits offset
+/// the withdrawal), on purpose. Prior value
+/// 0xb9bbda3616cec5b5258650bee345167367aeff8f657380a9f7264e8541108cc7 (43, gross reading).
+///
+/// RE-PIN within 43 for the net-outflow review (spec §6.4, Q18; 2026-12-09): the window's oldest
+/// hour now counts from its low — a bucket is `[hour, withdrawn, deposited, peak]`, 26 of them —
+/// and a pending vault change leaves deposits unrecorded. The scenario is unchanged and has no
+/// pending change at any deposit or withdrawal, so the block's one `wdlm` value moves to
+/// `[1e15, [[1, 500 USDC, 3_210 USDC, 0]]]` (the deposits came before the withdrawal: peak 0) and
+/// nothing else does. VERIFIED: with the bucket encoded in the three-field form and the 25-bucket
+/// rule, the tree reproduces the previous pin exactly. `BusinessSnapshot` UNCHANGED. Prior value
+/// 0x9fc144f2cf593dd257538da85b1afe17cb2044f928faca541a9abbde8c6d4423 (43, net outflow, 25
+/// buckets).
 pub(crate) const GOLDEN_COMMITMENT: B256 =
-    b256!("0x54ee5d27dab42580f0918d41f96b4ec54e05ffece2906ef25d8b51fd74830345");
+    b256!("0x8d2d441c3e7f222004f5ccca03df4eec9efbb3bfdd9113bb25774423ac79dc70");
 
 /// Business end-state read back through view calls after the scenario.
 /// Pins semantics independently of the commitment hash construction.
