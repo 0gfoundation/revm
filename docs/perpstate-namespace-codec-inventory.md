@@ -36,6 +36,33 @@ a plain msgpack int while it fits an `i64` — byte-identical to the former unsi
 42 (one bump for `valt` / `pvlt` / `padm` / `pifw`, the `infd` re-encode and the round's execution
 changes; both goldens re-pinned). No row changed in this stage.
 
+**Updated 2026-12-08** (freeze round, `docs/perpdex-freeze-round-spec.md`, stage S1 — the round's
+VERSION bump to 43 lands with its later stage): `mkt` gains two appended fields, `mf` / `tf` (the
+market's default maker / taker fee rate, `u32` ppm, serde default 0), and a new global row, `frcp`
+(the separately set fee recipient). The row below also corrects the stale `fixarray(15)`. Those
+cells name functions, not line numbers. Still to land with the round: `wdlm` and the `mhot` OI.
+
+**Updated 2026-12-08** (freeze round, stage S2): `mhot`'s `oi` is now a compact `u128` (a plain uint
+— the former `u64`'s exact bytes — while it fits a `u64`, rmp's 16-byte `bin` past it), written by
+`save_position` alone; and a new global row, `wdlm` (the global rolling-24-hour withdrawal limit and
+its hourly window). The round's VERSION bump to 43 lands with its later stage.
+
+**Updated 2026-12-08** (freeze round, stage S3): the round ships as `BLOCK_COMMITMENT_VERSION` 43
+(one bump for the `mkt` rate fields, the `mhot` OI, `wdlm`, `frcp` and the round's execution
+changes; both goldens re-pinned). The four rows name VERSION 43; no encoding changed in this stage.
+
+**Updated 2026-12-09** (freeze round, net-outflow limit — spec §10 H1, owner decision 「改成净流出吧」):
+`wdlm`'s bucket grows from fixarray(2) `[hour, amount]` to fixarray(3) `[hour, withdrawn, deposited]`,
+and `vaultDeposit` now writes it too (every deposit). Still VERSION 43 (nothing at 43 was deployed);
+both goldens re-pinned within 43.
+
+**Updated 2026-12-09** (freeze round, net-outflow review — spec §6.4, Q18): `wdlm`'s bucket grows
+again, to fixarray(4) `[hour, withdrawn, deposited, peak]` (`peak`: the hour's highest running net
+outflow, floored at 0 — the window's oldest hour counts only what came after its low), and the
+window holds up to 26 buckets. While a vault change is pending and unexpired, `vaultDeposit` does
+not write `wdlm` and `vaultWithdraw` writes it only when the window's surplus covers part of the
+withdrawal. Still VERSION 43; both goldens re-pinned within 43 (only the `wdlm` value moves).
+
 **Purpose:** the typed store's `take_delta` must reproduce each namespace's canonical bytes AND
 delta key-set semantics EXACTLY (both feed the block commitment). This table is the ground truth
 for the Stage B cutover.
@@ -65,8 +92,8 @@ for the Stage B cutover.
 | bord | `user_buy_orders_key(u,mid)` :188 | `Vec<OrderEntry>` price DESC | msgpack array of fixarray(4): [bin8(32) id, uint price, uint amount, uint mf_bps]. **Empty vec = `0x90` (1B, NOT delete)** | save_buy_orders :755, mutate_buy_orders :812 | load_buy_orders :730, _ref :744 |
 | sord | `user_sell_orders_key` :193 | `Vec<OrderEntry>` price ASC | identical to bord | save_sell_orders :794, mutate_sell_orders :831 | load_sell_orders :770, _ref :783 |
 | (order) | `order_key(&[u8;32])` :210 = RAW order id | `Order` | fixarray(9): [bin8(20) owner, uint mid, side, price, qty, filled, otype, tif, status] | save_order :867; **delete_order :881 = store_blob(&[])** | load_order :851 → Option, load_order_ref :860 |
-| mkt | `market_key(mid)` :216 | `Market` | fixarray(15), field 10 = uint `status` (VERSION 41: 0 normal / 1 reduce-only / 2 halted, a fixint; was `bool active`, so every market blob moved) | save_market :937, mutate_market :949, save_mark_price :1013 | load_market :921 → Option, _ref :930, load_mark_price :1004 |
-| mhot | `market_hot_key(mid)` :222 | `MarketHot` | fixarray(4): [bb, ba, last, oi] | mutate_market_hot :982 via save_best_bid/ask :1584/:1598, save_last_traded :1801, refresh_* :1609/:1621 | load_market_hot :972 (absent→zeros) + field accessors |
+| mkt | `market_key(mid)` :216 | `Market` | positional fixarray(21) (VERSION 43, freeze round; was 19 — the former "fixarray(15)" here was stale): field 10 = uint `status` (VERSION 41: 0 normal / 1 reduce-only / 2 halted, a fixint; was `bool active`, so every market blob moved); fields 20 / 21 = uint `mf` / `tf` (`u32` ppm, written by `addMarket` as 0 / 0 and by `setMarketFeeRates`, `0..=5_000`; +2 bytes at 0 / 0, +5 at 200 / 500) | save_market :937 (`addMarket`, `updateMarket`, `setMarginTiers`, `setBasisMode`, `setMarketFeeRates` — all read-modify-write but `addMarket`), mutate_market :949, save_mark_price :1013 | load_market :921 → Option, _ref :930, load_mark_price :1004 |
+| mhot | `market_hot_key(mid)` :222 | `MarketHot` | fixarray(4): [bb, ba, last, oi] — `oi` a compact u128 (VERSION 43, freeze round, `as_bin::u128_halves`: held in memory as `[u64; 2]` halves so the undo record stays 8-byte aligned; byte-identical to the former `u64` while ≤ `u64::MAX`, the 16-byte bin past it) | mutate_market_hot :982 via save_best_bid/ask :1584/:1598, save_last_traded :1801, refresh_* :1609/:1621, and (VERSION 43) `apply_open_interest_delta` from **save_position only, and only when the position's long side `max(amount, 0)` moved** — so ADL fills now write it too; a margin-only / short-only write never does | load_market_hot :972 (absent→zeros) + field accessors, load_open_interest (`getOpenInterest`) |
 | preg | `position_registry_key(mid)` :229 | `Vec<Address>` insertion order | **RAW: concatenated 20B addresses; empty = delete** | save_position_registry :689 via registry_add :701 / registry_remove :714 (**write ONLY on membership change**; driven only by save_position hook) | load_position_registry :681 (**raw load_blob + unpack every read, no cache tier**) |
 | bidp | `bid_prices_key(mid)` :236 | `Vec<u64>` ASC (best = .last()) | msgpack array of uints | save_bid_prices :1090, mutate :1133 (always writes), **insert_bid_price :1433 (writes ONLY on actual insert)**, remove_bid_price :1476 (always writes) | load_bid_prices :1072, _ref :1082 |
 | askp | `ask_prices_key(mid)` :241 | `Vec<u64>` ASC (best = .first()) | identical | save :1116, mutate :1150, insert :1456, remove :1487 | load :1099, _ref :1108 |
@@ -79,6 +106,8 @@ for the Stage B cutover.
 | gard | `guardian_key()` (VERSION 41) | `Address` | same as orcl, direct store_blob | save_guardian (`setGuardianAddress`; always writes, zero = no guardian) | load_guardian (raw; absent→ZERO) |
 | valt | `vault_key()` (VERSION 42, vault round) | `Address` | same as orcl, direct store_blob — **ordinary (non-sticky) writes only**: a reverting vault transaction must undo it | save_vault (`initVault`, once, while absent; `executeVaultChange`) | load_vault (raw; absent→ZERO = no vault yet: `vaultDeposit` / `vaultWithdraw` refuse every caller, `internalTransfer`'s vault-recipient check compares against it) |
 | pvlt | `pending_vault_key()` (VERSION 42, vault round) | `PendingVaultChange` | fixarray(2): [bin8(20) new_vault (`as_bin::address_bin`), uint executable_at], direct store_blob — **ordinary (non-sticky) writes only**; **"none pending" is written as &[] (delete)** | save_pending_vault_change (`proposeVaultChange` writes; `cancelVaultChange`, `executeVaultChange` and `setWithdrawalsPaused(true)`'s auto-cancel delete; an empty cancel writes nothing) | load_pending_vault_change (raw; absent→None; an expired change still reads back — expiry is the caller's comparison) |
+| frcp | `fee_recipient_key()` (VERSION 43, freeze round) | `Address` | same as orcl, direct store_blob — **ordinary (non-sticky) writes only**; **zero (none set — the fees follow the admin) is written as &[] (delete)** | save_fee_recipient_raw (`setFeeRecipient`: always writes) | load_fee_recipient_raw (raw; absent→ZERO), load_fee_recipient (effective: raw, else `admn` — every fee credit, once per match) |
+| wdlm | `withdrawal_limit_key()` (VERSION 43, freeze round) | `WithdrawalWindow` | fixarray(2): [compact u128 `limit` (`u128::MAX` = no limit — a 16-byte bin), array of fixarray(4) `[uint hour, compact u128 withdrawn, compact u128 deposited, compact u128 peak]`] — the buckets ascending by `hour` (`⌊ts / 3600⌋`), one per hour, at most 26, never both amounts 0, `withdrawn − deposited ≤ peak ≤ withdrawn`; direct store_blob — **ordinary (non-sticky) writes only** (a reverting vault transaction undoes its record); **the default state (no limit, no bucket) is written as &[] (delete)** | save_withdrawal_window (`vaultWithdraw`: each withdrawal the limit admits, the window pruned and the amount recorded in `withdrawn`, `peak` raised to the running net outflow; under the pending-vault-change exemption only the part the window's surplus covers, no write when that is 0; `vaultDeposit`: every deposit, recorded in `deposited` — none under the exemption; `setWithdrawalLimit`: always writes, the window pruned) | load_withdrawal_window (raw; absent→default: unlimited, empty), `getWithdrawalLimit` (prunes in memory only; `usedInWindow` = `max(0, withdrawn − deposited − peak of the oldest hour)`, which can exceed `limit`) |
 | padm | `pending_admin_key()` (VERSION 42, vault round) | `Address` | same as orcl, direct store_blob — **ordinary (non-sticky) writes only**; **zero (no nomination) is written as &[] (delete)** | save_pending_admin (`transferAdmin`: always writes, zero = cancel; `acceptAdmin` deletes) | load_pending_admin (raw; absent→ZERO; `acceptAdmin` checks it is non-zero BEFORE comparing the caller) |
 | gsts | `global_status_key()` (VERSION 41) | `GlobalTradingState` | fixarray(2): [uint global_status, bool withdrawals_paused], direct store_blob; **the default state (0, false) is written as &[] (delete)** | save_global_trading_state (`setGlobalStatus`, `setWithdrawalsPaused`; neither writes when the value is unchanged) | load_global_trading_state (raw; absent→default), `effective_trading_status` |
 | idxp | `index_price_state_key(mid)` :294 | `IndexPriceState` | fixarray(2): [uint price, uint ts], direct :1746; **VERSION 41: fixarray(3) [price, ts, uint mark_lag] only when `mark_lag` ≠ 0 (a halted push; skip-serialized when 0, so every normal-path blob is byte-identical)**. `idxh` checkpoints always store fixarray(2) (insert zeroes the lag) | save :1740 | load :1729 (raw; absent→default) |
@@ -112,7 +141,7 @@ USDC sload/sstore — is gone: the custody vault holds and moves the tokens.)
    bidl/askl already flow through `perp_store_struct` with the custom `ser_level` fn-ptr — the
    typed store arm reuses `pack_level`.
 4. **Bare-value msgpack**: mfee/tcnt = variable-width uint; infd = variable-width int (compact
-   i128, may be negative); admn/orcl/mkgr/gard/valt/padm = bin8(20) Address;
+   i128, may be negative); admn/orcl/mkgr/gard/valt/padm/frcp = bin8(20) Address;
    bidp/askp = bare `Vec<u64>`; akid = array-of-uints (adding serde_bytes would fork).
 5. **save_position side effect**: registry_add/remove on amount zero-crossing — the typed
    `set_position` path must keep this hook (single choke point for preg).
@@ -121,6 +150,7 @@ USDC sload/sstore — is gone: the custody vault holds and moves the tokens.)
    32-byte keys the snbk bucket stored). Every replay-guard write (seen, snlm, snlp) is STICKY —
    it must survive a rejected call's rollback — so the seen-ns deletion API must accept a raw
    B256 and keep the sticky flag.
-7. **Misc**: save/load_open_interest currently has no production caller; UserFeeRates is a view
+7. **Misc**: the open interest (`mhot`'s `oi`) is written only by save_position's long-side delta
+   (freeze round S2; the old unused save_open_interest is gone); UserFeeRates is a view
    (never stored); load_position_registry re-unpacks every read (no cache — typed store improves
    this legitimately, value-identical); order tombstone = &[] used by 4 modules (delete-on-terminal).
