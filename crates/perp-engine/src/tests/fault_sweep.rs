@@ -1262,6 +1262,28 @@ mod reads {
         assert_eq!((s.calls, s.swept), (7, 7));
     }
 
+    /// The freeze round's fee selectors ([`super::freeze_fee_selectors`]) — the `Market` and
+    /// `frcp` reads, and a match crediting a separate fee recipient — every read of every call
+    /// failed in turn.
+    #[test]
+    fn freeze_fee_selectors() {
+        let s = super::freeze_fee_selectors_swept(Sweeping::start_reads(1));
+        report("reads freeze fee selectors", &s);
+        assert_read_covered("freeze fee selectors", &s);
+        assert_eq!((s.calls, s.swept), (FREEZE_FEE_CALLS, FREEZE_FEE_CALLS));
+    }
+
+    /// The freeze round's limit and OI selectors ([`super::freeze_limit_selectors`]) — the `wdlm`
+    /// and `pvlt` reads of the limit's check and of a deposit's record, the `mhot` read of the
+    /// getter — every read of every call failed in turn.
+    #[test]
+    fn freeze_limit_selectors() {
+        let s = super::freeze_limit_selectors_swept(Sweeping::start_reads(1));
+        report("reads freeze limit selectors", &s);
+        assert_read_covered("freeze limit selectors", &s);
+        assert_eq!((s.calls, s.swept), (FREEZE_LIMIT_CALLS, FREEZE_LIMIT_CALLS));
+    }
+
     /// The vault-change and two-step-admin selectors ([`super::vault_change_selectors`]) — the
     /// proposal's and the execution's code-kind reads, the pause's pending-change read among them —
     /// every read of every call failed in turn.
@@ -1951,6 +1973,213 @@ fn vault_custody_selectors_swept(sweeping: Sweeping) -> Stats {
     let spot: U256 = storage::load_account(&mut h, ALICE).unwrap().usdc_balance.clone().into();
     // `world_before_vault` deposited nothing: 7 − 2 (withdrawn) − 1 (transferred).
     assert_eq!(spot, U256::from(4_000_000u64));
+    s
+}
+
+// ── The freeze round's fee selectors (S1: market default fee rates, the fee recipient) ─────────
+
+/// Calls in [`freeze_fee_selectors_swept`].
+const FREEZE_FEE_CALLS: u64 = 9;
+
+/// The freeze round's D1 / D5 selectors, each swept in full on the standalone host (the goldens
+/// reach the setters too — the isolated one's Phase 11, the cross one's Phase 0 — but not every
+/// path below): `setMarketFeeRates` (the one `Market` write, after the role gate),
+/// its two getters, `setFeeRecipient` (the one `frcp` write, after the vault reads of its address
+/// check), its getter, a `setFeeRecipient` refused write-free (this precompile), a maker resting at
+/// the market's maker rate, a match crediting BOTH fees to the separate recipient (the maker fee as
+/// the registry's pending credit, the taker's net fee in `finalize_apply`), and the clear (`frcp`
+/// deleted). A `Reject` after any write must revert the whole call exactly, a `Fatal` discard
+/// exactly.
+#[test]
+fn freeze_fee_selectors() {
+    let s = freeze_fee_selectors_swept(Sweeping::start(1));
+    report("freeze fee selectors", &s);
+    assert_covered("freeze fee selectors", &s);
+    assert_eq!((s.calls, s.swept), (FREEZE_FEE_CALLS, FREEZE_FEE_CALLS));
+}
+
+/// The scenario of [`freeze_fee_selectors`] under `sweeping` (the write or the READ failpoint);
+/// returns its totals. The world is [`super::undo_backstop::world`]'s (a market at no default
+/// rates, ALICE and BOB funded, BOB's ask at `PRICE` and bid at `PRICE − 100` resting).
+fn freeze_fee_selectors_swept(sweeping: Sweeping) -> Stats {
+    use super::undo_backstop::{world, ADMIN, ALICE, BOB, GAS, MARKET_ID, PRICE};
+    use crate::storage;
+    use IPerpDex::*;
+    const SINK: Address = primitives::address!("5151515151515151515151515151515151515151");
+
+    let mut h = world();
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    let mut calls = 0;
+    // One transaction (swept on copies first), its own block; returns its writes.
+    let mut send = |h: &mut InMemoryHost, caller: Address, input: &[u8], expect: Option<&str>| {
+        calls += 1;
+        maybe_sweep(h, caller, input, GAS);
+        let writes = h.perp_write_count();
+        let out = run_perp_dex_call(input, GAS, caller, U256::ZERO, false, h)
+            .unwrap_or_else(|e| panic!("hard failure {e:?}"));
+        match expect {
+            None => assert!(!out.reverted, "reverted: {}", revert_reason(&out)),
+            Some(want) => assert_eq!(revert_reason(&out), want),
+        }
+        let writes = h.perp_write_count() - writes;
+        h.commit_tx();
+        h.end_block();
+        writes
+    };
+
+    let rates = setMarketFeeRatesCall { marketId: MARKET_ID, makerFeePpm: 200, takerFeePpm: 500 };
+    assert_eq!(send(&mut h, ADMIN, &rates.abi_encode(), None), 1);
+    let get = getMarketFeeRatesCall { marketId: MARKET_ID };
+    assert_eq!(send(&mut h, ALICE, &get.abi_encode(), None), 0);
+    let get = getEffectiveFeeRatesCall { user: ALICE, marketId: MARKET_ID };
+    assert_eq!(send(&mut h, ALICE, &get.abi_encode(), None), 0);
+    assert_eq!(send(&mut h, ADMIN, &setFeeRecipientCall { recipient: SINK }.abi_encode(), None), 1);
+    assert_eq!(send(&mut h, ALICE, &getFeeRecipientCall {}.abi_encode(), None), 0);
+    let bad = setFeeRecipientCall { recipient: crate::PERP_DEX_ADDRESS }.abi_encode();
+    let refused = Some("setFeeRecipient: invalid recipient address");
+    assert_eq!(send(&mut h, ADMIN, &bad, refused), 0);
+    // ALICE rests the best bid at the market's maker rate; BOB's market sell takes it.
+    let bid = placeOrderCall {
+        marketId: MARKET_ID,
+        side: 0,
+        price: PRICE - 50,
+        quantity: 1_000,
+        orderType: 0,
+        tif: 0,
+        clientOrderId: primitives::FixedBytes::default(),
+        flags: 0,
+    };
+    send(&mut h, ALICE, &bid.abi_encode(), None);
+    let sell = placeOrderCall { side: 1, price: 0, orderType: 1, ..bid };
+    send(&mut h, BOB, &sell.abi_encode(), None);
+    let fees = storage::load_account(&mut h, SINK).unwrap().perp_wallet_balance;
+    let clear = setFeeRecipientCall { recipient: Address::ZERO }.abi_encode();
+    assert_eq!(send(&mut h, ADMIN, &clear, None), 1);
+    let s = sweeping.finish();
+    assert_eq!(calls, FREEZE_FEE_CALLS);
+    // `n = 49_950 · 1_000 · 1e6 / (1e2 · 1e5)` = 4_995_000: the taker's 500 ppm and the maker's 200.
+    assert_eq!(fees, 2_497 + 999, "both fees reached the separate recipient");
+    assert_eq!(storage::load_fee_recipient(&mut h).unwrap(), ADMIN, "cleared: the admin again");
+    s
+}
+
+// ── The freeze round's limit and OI selectors (S2: the withdrawal limit, open interest) ─────────
+
+/// Calls in [`freeze_limit_selectors_swept`].
+const FREEZE_LIMIT_CALLS: u64 = 14;
+
+/// The freeze round's D2 / D3 selectors, each swept in full on the standalone host:
+/// `setWithdrawalLimit` (the one `wdlm` write), its getter, `getOpenInterest`, a `vaultWithdraw`
+/// the limit admits (the ledger AND the window's record), one it refuses write-free, a trade whose
+/// fills move the open interest (`save_position`'s `mhot` write — the new hooked write a
+/// liquidation attempt meets too), the getter again, a `proposeVaultChange` and, under its
+/// exemption (spec Q18: the window only tightens), a `vaultWithdraw` past the limit recorded
+/// because the deposit's surplus covers it, a `vaultDeposit` NOT recorded (the `pvlt` read decides
+/// it), a withdrawal recorded only as far as the remaining surplus covers it, and one with no
+/// surplus left, UNRECORDED; then the getter in the exemption, and the limit lifted again. A
+/// `Reject` after any write must revert the whole call exactly, a `Fatal` discard exactly.
+#[test]
+fn freeze_limit_selectors() {
+    let s = freeze_limit_selectors_swept(Sweeping::start(1));
+    report("freeze limit selectors", &s);
+    assert_covered("freeze limit selectors", &s);
+    assert_eq!((s.calls, s.swept), (FREEZE_LIMIT_CALLS, FREEZE_LIMIT_CALLS));
+}
+
+/// The scenario of [`freeze_limit_selectors`] under `sweeping` (the write or the READ failpoint);
+/// returns its totals. The world is [`super::undo_backstop::world`]'s (the test vault set, ALICE
+/// holding 1 USDC of spot — a deposit, recorded in the window this same hour, so the limit's net
+/// outflow (spec §10 H1) stays 0 here and the refusal below is one withdrawal past the limit —
+/// BOB's ask at `PRICE` resting).
+fn freeze_limit_selectors_swept(sweeping: Sweeping) -> Stats {
+    use super::test_vault::{
+        vault_deposit_input, vault_withdraw_input, TEST_VAULT, TEST_VAULT_CODE,
+    };
+    use super::undo_backstop::{world, ADMIN, ALICE, GAS, MARKET_ID, PRICE};
+    use crate::storage;
+    use IPerpDex::*;
+    const NEW_VAULT: Address = primitives::address!("5afe00000000000000000000000000000000beef");
+    const LIMIT_REFUSAL: &str =
+        "vaultWithdraw: exceeds the global 24h withdrawal limit, try again later";
+
+    let mut h = world();
+    h.set_code(NEW_VAULT, TEST_VAULT_CODE.to_vec());
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    let mut calls = 0;
+    // One transaction (swept on copies first), its own block; returns its writes.
+    let mut send = |h: &mut InMemoryHost, caller: Address, input: &[u8], expect: Option<&str>| {
+        calls += 1;
+        maybe_sweep(h, caller, input, GAS);
+        let writes = h.perp_write_count();
+        let out = run_perp_dex_call(input, GAS, caller, U256::ZERO, false, h)
+            .unwrap_or_else(|e| panic!("hard failure {e:?}"));
+        match expect {
+            None => assert!(!out.reverted, "reverted: {}", revert_reason(&out)),
+            Some(want) => assert_eq!(revert_reason(&out), want),
+        }
+        let writes = h.perp_write_count() - writes;
+        h.commit_tx();
+        h.end_block();
+        writes
+    };
+    let wdlm = perp_core::keys::withdrawal_limit_key();
+
+    let set = |limit| setWithdrawalLimitCall { limit }.abi_encode();
+    assert_eq!(send(&mut h, ADMIN, &set(250_000), None), 1);
+    assert_eq!(send(&mut h, ALICE, &getWithdrawalLimitCall {}.abi_encode(), None), 0);
+    let oi = getOpenInterestCall { marketId: MARKET_ID }.abi_encode();
+    assert_eq!(send(&mut h, ALICE, &oi, None), 0);
+    // Admitted: the ledger and the record.
+    let recorded = send(&mut h, TEST_VAULT, &vault_withdraw_input(ALICE, 200_000u64), None);
+    assert!(h.committed.contains_key(&wdlm), "the window's record");
+    // Refused by the limit (one withdrawal past it, the deposit's surplus notwithstanding): nothing
+    // written.
+    let refused = Some(LIMIT_REFUSAL);
+    assert_eq!(send(&mut h, TEST_VAULT, &vault_withdraw_input(ALICE, 300_000u64), refused), 0);
+    // A trade: ALICE takes one of BOB's asks — the open interest moves with her long.
+    let buy = placeOrderCall {
+        marketId: MARKET_ID,
+        side: 0,
+        price: PRICE,
+        quantity: 1,
+        orderType: 0,
+        tif: 1,
+        clientOrderId: primitives::FixedBytes::default(),
+        flags: 0,
+    };
+    send(&mut h, ALICE, &buy.abi_encode(), None);
+    assert_eq!(send(&mut h, ALICE, &oi, None), 0);
+    // The exemption: a pending change lets the refused amount through — recorded, since the
+    // deposit's surplus (0.8) covers it, so the credit cannot be spent again afterwards.
+    let propose = proposeVaultChangeCall { newVault: NEW_VAULT }.abi_encode();
+    send(&mut h, ADMIN, &propose, None);
+    let covered = send(&mut h, TEST_VAULT, &vault_withdraw_input(ALICE, 300_000u64), None);
+    assert_eq!(covered, recorded, "the surplus-covered part is recorded");
+    // A deposit during the exemption is NOT recorded: the ledger's write alone.
+    let deposit = send(&mut h, TEST_VAULT, &vault_deposit_input(ALICE, 2_000_000u64), None);
+    assert_eq!(deposit + 1, recorded, "an exempted deposit writes no record");
+    // 1 past a surplus of 0.5: the 0.5 recorded; then 0.5 with none left: unrecorded — one write
+    // fewer, the record unmoved.
+    let partial = send(&mut h, TEST_VAULT, &vault_withdraw_input(ALICE, 1_000_000u64), None);
+    assert_eq!(partial, recorded);
+    let record = h.committed.get(&wdlm).map(|(b, _)| b.clone()).expect("the window's record");
+    let bare = send(&mut h, TEST_VAULT, &vault_withdraw_input(ALICE, 500_000u64), None);
+    assert_eq!(bare + 1, recorded, "a withdrawal past the surplus writes no record");
+    assert_eq!(h.committed.get(&wdlm).map(|(b, _)| b.clone()), Some(record));
+    assert_eq!(send(&mut h, ALICE, &getWithdrawalLimitCall {}.abi_encode(), None), 0);
+    assert_eq!(send(&mut h, ADMIN, &set(u128::MAX), None), 1);
+    let s = sweeping.finish();
+    assert_eq!(calls, FREEZE_LIMIT_CALLS);
+    assert_eq!(storage::load_open_interest(&mut h, MARKET_ID).unwrap(), 1, "ALICE's long");
+    let spot: U256 = storage::load_account(&mut h, ALICE).unwrap().usdc_balance.clone().into();
+    assert_eq!(spot, U256::from(1_000_000u64), "1 USDC − 0.2 − 0.3 + 2 − 1 − 0.5 (exempted)");
+    let w = storage::load_withdrawal_window(&mut h).unwrap();
+    let recorded = (w.limit, w.withdrawn(h.now), w.deposited(h.now), w.used(h.now));
+    assert_eq!(
+        recorded,
+        (u128::MAX, 1_000_000, 1_000_000, 0),
+        "the admitted 0.2 and the 0.8 of surplus the exempt ones used up; not the exempt deposit"
+    );
     s
 }
 
