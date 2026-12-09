@@ -368,6 +368,9 @@ impl Ledger {
         for m in MARKETS {
             let net: i128 = USERS.iter().map(|&u| pos(ctx, u, m).amount as i128).sum();
             assert_eq!(net, 0, "{at}: market {m} is not zero-sum (Σ amount = {net})");
+            // Open interest (freeze-round spec D3): the long side = the short side, over the
+            // registry and every user here — cross and isolated, through every episode and ADL.
+            crate::tests::oi_check::assert_open_interest_exact(ctx, m, &USERS, at);
             for u in USERS {
                 let p = pos(ctx, u, m);
                 if crate::margin::margin_type::effective_margin_type(&p) == MarginType::Crossed {

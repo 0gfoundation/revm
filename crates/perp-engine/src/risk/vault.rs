@@ -38,9 +38,11 @@ use crate::{
 /// `initVault(address vault)` — admin only; sets the first custody vault while none is set.
 ///
 /// Checked in this order, every reject before the one write (validate-then-apply): the calldata,
-/// the admin gate, "already set", the address itself (zero, or this precompile), and LAST the code
-/// read (the one cold account read, so a call refused for anything cheaper never pays it), which
-/// refuses an account created in this transaction, then one that is not a contract.
+/// the admin gate, "already set", the address itself (zero, or this precompile), the separately set
+/// fee recipient (freeze-round spec Q28: a vault's own balance never moves, so every fee after it
+/// would be stuck), and LAST the code read (the one cold account read, so a call refused for
+/// anything cheaper never pays it), which refuses an account created in this transaction, then one
+/// that is not a contract.
 pub fn run_init_vault<H: PerpHost>(
     input_bytes: &[u8],
     caller: Address,
@@ -57,6 +59,11 @@ pub fn run_init_vault<H: PerpHost>(
     let vault = args.vault;
     if vault == Address::ZERO || vault == PERP_DEX_ADDRESS {
         return Err(perp_err("initVault: invalid vault address"));
+    }
+    // Q28: the STORED recipient (`frcp`; zero = none, and `vault` is non-zero here). The admin as
+    // the implicit recipient is not compared — the admin is not a vault.
+    if vault == storage::load_fee_recipient_raw(context)? {
+        return Err(perp_err("initVault: vault is the fee recipient"));
     }
     // Q3: a contract whose code is final. No code is an EOA (or nothing at all); a 7702
     // designator is an EOA whose key can re-point the delegation at any time; and an account
@@ -99,7 +106,8 @@ pub fn run_get_vault_address<H: PerpHost>(
 ///
 /// Checked in the spec's order (§3), every reject before the first write: the calldata, the admin
 /// gate, a vault must already be set (the first one is `initVault`'s), the address (zero, this
-/// precompile), not the current vault, the withdrawal pause (Q10), and LAST the code read (the one
+/// precompile), not the current vault, not the separately set fee recipient (freeze-round spec
+/// Q28), the withdrawal pause (Q10), and LAST the code read (the one
 /// cold account read: created in this transaction, then not a contract). A pending change —
 /// expired or not — is replaced: its `VaultChangeCancelled` comes first (Q2), so every proposal
 /// ends in at most one cancel or one `VaultChanged`.
@@ -123,6 +131,11 @@ pub fn run_propose_vault_change<H: PerpHost>(
     }
     if new_vault == current {
         return Err(perp_err("proposeVaultChange: new vault is the current vault"));
+    }
+    // Q28: once executed, the recipient's balance could never move again (see `setFeeRecipient`).
+    // The STORED recipient (`frcp`); `new_vault` is non-zero here, so an unset one never matches.
+    if new_vault == storage::load_fee_recipient_raw(context)? {
+        return Err(perp_err("proposeVaultChange: new vault is the fee recipient"));
     }
     if storage::load_global_trading_state(context)?.withdrawals_paused {
         return Err(perp_err("proposeVaultChange: withdrawals are paused"));

@@ -9,12 +9,13 @@ use crate::{
     account::signing::{
         check_api_key_expiry, check_recv_window, gc_seen_buckets_best_effort, verify_ed25519,
     },
-        errors::{perp_err, perp_overflow},
+        errors::{perp_err, perp_invariant_err, perp_overflow},
     events::emit_position_changed,
     risk::funding::apply_funding_settlement,
     interface::IPerpDex::{
         self, acceptAdminCall, addMarketCall, addPositionMarginCall, depositInsuranceFundCall,
-        getAdminCall, getPendingAdminCall,
+        getAdminCall, getFeeRecipientCall, getMarketFeeRatesCall, getMarketFeeRatesReturn,
+        getPendingAdminCall, setFeeRecipientCall, setMarketFeeRatesCall,
         getGuardianAddressCall, getIndexModeCall, getIndexModeReturn, getIndexPriceCall,
         getIndexPriceReturn, getInsuranceFundCall,
         getMarginTiersCall, getMarginTiersReturn, getMarkPriceCall, getMarketCall,
@@ -31,6 +32,7 @@ use crate::{
         calc_funding_rate, calc_value, calc_value_i64, checked_u64_to_i64,
         is_above_maintenance_margin, leverage_brackets, max_leverage_for_notional,
         max_notional_for_leverage, tier_mmr_below_initial, tier_mmr_not_above, FUNDING_RATE_ONE,
+        MAX_MARKET_FEE_PPM,
     },
     storage,
     trading::execute_liquidation_market_order,
@@ -59,6 +61,7 @@ mod market;
 mod position_margin;
 mod trading_status;
 mod vault;
+mod withdrawal_limit;
 
 // One file per section. The globs keep every `crate::risk::X` path resolving; the
 // `pub(super)` items they carry are what the sibling sections and `risk::tests` (through
@@ -75,6 +78,8 @@ pub use market::*;
 pub use position_margin::*;
 pub use trading_status::*;
 pub use vault::*;
+pub use withdrawal_limit::{run_get_withdrawal_limit, run_set_withdrawal_limit};
+pub(crate) use withdrawal_limit::{withdrawal_limit_exempt, WITHDRAWAL_LIMIT_REJECT};
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 

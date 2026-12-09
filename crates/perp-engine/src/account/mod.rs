@@ -12,8 +12,8 @@ pub use deposit_withdraw::{
     run_transfer_to_perp_signed,
 };
 pub use fee::{
-    run_get_max_maker_rebate, run_get_user_fee_rates, run_set_max_maker_rebate,
-    run_set_user_fee_rates,
+    run_get_effective_fee_rates, run_get_max_maker_rebate, run_get_user_fee_rates,
+    run_set_max_maker_rebate, run_set_user_fee_rates,
 };
 pub use sub_account::{
     run_as_sub_account, run_create_sub_account, run_get_master, run_get_sub_accounts,

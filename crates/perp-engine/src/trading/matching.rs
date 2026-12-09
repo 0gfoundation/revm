@@ -86,7 +86,7 @@ pub(super) fn match_order<H: PerpHost>(
     let mut remaining = quantity;
     let mut last_trade_price = None;
     let mut taker_settlement =
-        TakerSettlement::load(context, taker_addr, market_id, liquidation_close)?;
+        TakerSettlement::load(context, taker_addr, market_id, market, liquidation_close)?;
     // #23 L1: per-user working copies for this match. Each touched maker is loaded
     // once (funding settled at first touch, exactly where the first per-maker settle did it) and
     // saved once at the flush below — same write-key set and net values as the old per-fill saves.
@@ -925,11 +925,10 @@ impl MatchOutcome {
     /// PostOnly-cross, FOK-unfillable, the taker K9 / wallet-cover / tier rejects in
     /// `finalize_compute`, and — new — BOTH of `rest_in_book`'s refusals, which the GTC caller now
     /// resolves before calling this. What is left past this point is invariant / arithmetic guards,
-    /// plus `finalize_apply`'s two residuals: the wallet-cover check (an unreachable invariant — the
-    /// compute phase simulated the same cancel loop) and `credit_fee_recipient`'s "fee recipient not
-    /// initialised", which needs an UNSET admin and is therefore unreachable on any live chain (a
-    /// market cannot be added without a non-zero admin, and neither `initAdmin` nor `acceptAdmin`
-    /// can set one back to zero). Nothing a user can provoke rejects after this line, so
+    /// plus `finalize_apply`'s residual: the wallet-cover check (an unreachable invariant — the
+    /// compute phase simulated the same cancel loop). The "fee recipient not initialised" reject
+    /// that used to sit here too (`credit_fee_recipient`) is decided in `finalize_compute` now,
+    /// pre-write (freeze-round spec Q35). Nothing a user can provoke rejects after this line, so
     /// "emitted ⟺ accepted" holds with no exception.
     pub(super) fn apply<H: PerpHost>(
         self,

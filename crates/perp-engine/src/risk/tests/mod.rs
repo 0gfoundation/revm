@@ -549,8 +549,9 @@ fn conservation_sum(ctx: &mut TestCtx, users: &[Address]) -> i128 {
 /// residual was valued at the same mark everyone else is marked at), which is why the
 /// `conservation_sum` checks elsewhere never caught it, but Σ amount did not: afterwards
 /// `Σ long != Σ short` and every later price move created or destroyed money system-wide with no
-/// position on the other side to absorb it. Nothing recorded the imbalance either — `open_interest`
-/// has no production writer.
+/// position on the other side to absorb it. Nothing recorded the imbalance either — no open
+/// interest was kept then. (It is now: `MarketHot::open_interest` is the long side, so this test
+/// also checks it equals the short side after the liquidation.)
 ///
 /// So this asserts the thing the money check cannot see. The fixture is deliberately the SOLVENT
 /// case (equity +$50 at the $85 mark), i.e. precisely the one that used to take the synthetic path.
@@ -565,6 +566,7 @@ fn liquidation_conserves_sigma_amount() {
     let value_before = conservation_sum(&mut ctx, &users);
     let amount_before: i64 = users.iter().map(|&u| position(&mut ctx, u).amount).sum();
     assert_eq!(amount_before, 0, "a market is zero-sum by construction");
+    assert_eq!(storage::load_open_interest(&mut ctx, MARKET_ID).unwrap(), 10, "OI = the long");
 
     // $100 -> $85: ALICE is below maintenance but still SOLVENT (equity +$50). Empty book, so the
     // whole position is a residual.
@@ -587,6 +589,7 @@ fn liquidation_conserves_sigma_amount() {
         "WHALE took all 10 and is flat"
     );
     assert_eq!(conservation_sum(&mut ctx, &users), value_before, "and value conserved");
+    assert_eq!(storage::load_open_interest(&mut ctx, MARKET_ID).unwrap(), 0, "and OI with it");
 }
 
 /// Cross P2: `UserAccount::open_position_count` (maintained at `save_position`'s zero-crossing)
@@ -6091,6 +6094,12 @@ fn update_market_cannot_zero_the_mark_price() {
 // * **`transferToPerp` / `transferFromPerp`**, which are genuine external flows. Not used here.
 #[cfg(test)]
 mod value_conservation;
+
+/// Open interest (freeze-round spec D3): the long side, exact after every path that moves a
+/// position — fills, a flip, liquidation book legs, ADL (budget-bound too), a batch's refused item,
+/// a faulted candidate's rollback — and never written by a margin-only write.
+#[cfg(test)]
+mod open_interest;
 
 // ── USDC CUSTODY — the EXTERNAL leg of conservation ────────────────────────────────────────────
 //

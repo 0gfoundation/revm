@@ -75,6 +75,9 @@ use crate::interface::IPerpDex::{
     getPendingInsuranceFundWithdrawalCall, proposeInsuranceFundWithdrawalCall,
     InsuranceFundChanged, InsuranceFundDepleted, InsuranceFundWithdrawalCancelled,
     InsuranceFundWithdrawalExecuted, InsuranceFundWithdrawalProposed,
+    getEffectiveFeeRatesCall, getFeeRecipientCall, getMarketFeeRatesCall, setFeeRecipientCall,
+    setMarketFeeRatesCall, FeeRecipientUpdated, MarketFeeRatesUpdated,
+    getOpenInterestCall, getWithdrawalLimitCall, setWithdrawalLimitCall, WithdrawalLimitUpdated,
 };
 use crate::tests::test_vault::{
     install_test_vault, vault_deposit_input, vault_withdraw_input, TEST_VAULT, TEST_VAULT_CODE,
@@ -644,6 +647,29 @@ fn spec_table() -> Vec<Row> {
                 assert_eq!((r.maker_fee_ppm, r.taker_fee_ppm), (100, 200));
             })
         }),
+        // Freeze round (spec Q38): configuration calls no switch refuses.
+        row("setMarketFeeRates", setMarketFeeRatesCall::SELECTOR, Unaffected, |_, _| {
+            let input =
+                setMarketFeeRatesCall { marketId: MARKET_ID, makerFeePpm: 200, takerFeePpm: 500 };
+            act(MANAGER, input.abi_encode()).then(|ctx, _| {
+                let m = storage::load_market(ctx, MARKET_ID).unwrap().unwrap();
+                assert_eq!((m.maker_fee_ppm, m.taker_fee_ppm), (200, 500));
+            })
+        }),
+        row("setFeeRecipient", setFeeRecipientCall::SELECTOR, Unaffected, |_, _| {
+            act(ADMIN, setFeeRecipientCall { recipient: KEEPER }.abi_encode())
+                .then(|ctx, _| assert_eq!(storage::load_fee_recipient(ctx).unwrap(), KEEPER))
+        }),
+        // The global withdrawal limit (S2): an admin setting no switch refuses — the pause stops
+        // the withdrawals themselves, not the limit's configuration.
+        row("setWithdrawalLimit", setWithdrawalLimitCall::SELECTOR, Unaffected, |_, _| {
+            act(ADMIN, setWithdrawalLimitCall { limit: 1_000_000_000_000_000 }.abi_encode()).then(
+                |ctx, _| {
+                    let w = storage::load_withdrawal_window(ctx).unwrap();
+                    assert_eq!(w.limit, 1_000_000_000_000_000);
+                },
+            )
+        }),
         row("setMaxMakerRebate", setMaxMakerRebateCall::SELECTOR, Unaffected, |_, _| {
             act(ADMIN, setMaxMakerRebateCall { maxMakerRebatePpm: 100 }.abi_encode())
                 .then(|ctx, _| assert_eq!(storage::load_max_maker_rebate(ctx).unwrap(), 100))
@@ -779,6 +805,21 @@ fn spec_table() -> Vec<Row> {
         }),
         row("getMaxMakerRebate", getMaxMakerRebateCall::SELECTOR, View, |_, _| {
             query(getMaxMakerRebateCall {}.abi_encode())
+        }),
+        row("getMarketFeeRates", getMarketFeeRatesCall::SELECTOR, View, |_, _| {
+            query(getMarketFeeRatesCall { marketId: MARKET_ID }.abi_encode())
+        }),
+        row("getEffectiveFeeRates", getEffectiveFeeRatesCall::SELECTOR, View, |_, _| {
+            query(getEffectiveFeeRatesCall { user: ALICE, marketId: MARKET_ID }.abi_encode())
+        }),
+        row("getFeeRecipient", getFeeRecipientCall::SELECTOR, View, |_, _| {
+            query(getFeeRecipientCall {}.abi_encode())
+        }),
+        row("getWithdrawalLimit", getWithdrawalLimitCall::SELECTOR, View, |_, _| {
+            query(getWithdrawalLimitCall {}.abi_encode())
+        }),
+        row("getOpenInterest", getOpenInterestCall::SELECTOR, View, |_, _| {
+            query(getOpenInterestCall { marketId: MARKET_ID }.abi_encode())
         }),
         row("getSubAccounts", getSubAccountsCall::SELECTOR, View, |_, _| {
             query(getSubAccountsCall { master: ALICE }.abi_encode())
@@ -1499,9 +1540,11 @@ fn every_selector_follows_the_spec_rule_table() {
     // +getVaultAddress, then +proposeVaultChange +cancelVaultChange +executeVaultChange
     // +getPendingVaultChange +acceptAdmin +getPendingAdmin, then −withdrawInsuranceFund
     // +proposeInsuranceFundWithdrawal +cancelInsuranceFundWithdrawal
-    // +executeInsuranceFundWithdrawal +getPendingInsuranceFundWithdrawal); placeOrder and
+    // +executeInsuranceFundWithdrawal +getPendingInsuranceFundWithdrawal, then the freeze round's
+    // +setMarketFeeRates +getMarketFeeRates +getEffectiveFeeRates +setFeeRecipient
+    // +getFeeRecipient +setWithdrawalLimit +getWithdrawalLimit +getOpenInterest); placeOrder and
     // placeOrderSigned twice (plain and reduce-only).
-    assert_eq!((shell.len(), table.len()), (91, 93));
+    assert_eq!((shell.len(), table.len()), (99, 101));
     for r in &table {
         let is_static = selectors_map()[&r.selector].1;
         assert_eq!(matches!(r.rule, Rule::View), is_static, "{}: view iff static", r.name);
@@ -1775,6 +1818,163 @@ fn the_insurance_fund_abi_delta_is_pinned() {
         assert_eq!(selectors_map()[&sel], want, "{name}");
         assert!(!crate::call::is_signed_selector(sel), "{name} must stay callable by a contract");
     }
+}
+
+/// **The freeze round's ABI delta (D1 market default fee rates, D5 fee recipient), pinned
+/// literally** (`docs/perpdex-freeze-round-spec.md` §3; keccak256 computed OUTSIDE this codebase,
+/// ethers v6 `id()`): five selectors and two topic0s, the gas / static flags (Q9, Q36), none signed
+/// (Q38: a multisig may CALL them) and none whitelisted for `asSubAccount` (pinned by the
+/// sub-account spec table). Plus the event SHAPES — which words are topics — built by hand.
+#[test]
+fn the_freeze_round_fee_abi_delta_is_pinned() {
+    use primitives::{hex, LogData, B256};
+    for (name, got, want, gas) in [
+        (
+            "setMarketFeeRates(uint64,uint64,uint64)",
+            setMarketFeeRatesCall::SELECTOR,
+            hex!("0b288817"),
+            (50_000, false),
+        ),
+        (
+            "getMarketFeeRates(uint64)",
+            getMarketFeeRatesCall::SELECTOR,
+            hex!("7e812805"),
+            (5_000, true),
+        ),
+        (
+            "getEffectiveFeeRates(address,uint64)",
+            getEffectiveFeeRatesCall::SELECTOR,
+            hex!("03ef895b"),
+            (5_000, true),
+        ),
+        (
+            "setFeeRecipient(address)",
+            setFeeRecipientCall::SELECTOR,
+            hex!("e74b981b"),
+            (30_000, false),
+        ),
+        ("getFeeRecipient()", getFeeRecipientCall::SELECTOR, hex!("4ccb20c0"), (5_000, true)),
+    ] {
+        assert_eq!(got, want, "{name}");
+        assert_eq!(selectors_map()[&got], gas, "{name}: gas / static");
+        assert!(!crate::call::is_signed_selector(got), "{name} must stay callable by a contract");
+    }
+    for (name, got, want) in [
+        (
+            "MarketFeeRatesUpdated(uint64,uint64,uint64,address)",
+            MarketFeeRatesUpdated::SIGNATURE_HASH,
+            hex!("b093e4adc725d78e06efd58fed88e8f1846d2671847390220e678125364be261"),
+        ),
+        (
+            "FeeRecipientUpdated(address,address)",
+            FeeRecipientUpdated::SIGNATURE_HASH,
+            hex!("aaebcf1bfa00580e41d966056b48521fa9f202645c86d4ddf28113e617c1b1d3"),
+        ),
+    ] {
+        assert_eq!(got.0, want, "{name}");
+    }
+    // The shapes: `marketId` and `by` indexed, the two rates data; both recipients indexed.
+    use alloy_primitives::IntoLogData;
+    let (a, b) = (
+        address!("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"),
+        address!("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"),
+    );
+    let addr = |x: Address| B256::left_padding_from(x.as_slice());
+    let uint = |v: u64| B256::from(U256::from(v));
+    let words = |ws: &[B256]| ws.iter().flat_map(|w| w.0).collect::<Vec<u8>>();
+    let event = |name: &str, log: LogData, topics: &[B256], data: &[B256]| {
+        assert_eq!(log.topics(), topics, "{name}: topics (indexed parameters)");
+        assert_eq!(log.data.as_ref(), words(data).as_slice(), "{name}: data words");
+    };
+    event(
+        "MarketFeeRatesUpdated",
+        MarketFeeRatesUpdated { marketId: 7, makerFeePpm: 200, takerFeePpm: 500, by: a }
+            .to_log_data(),
+        &[MarketFeeRatesUpdated::SIGNATURE_HASH, uint(7), addr(a)],
+        &[uint(200), uint(500)],
+    );
+    event(
+        "FeeRecipientUpdated",
+        FeeRecipientUpdated { previousRecipient: a, newRecipient: b }.to_log_data(),
+        &[FeeRecipientUpdated::SIGNATURE_HASH, addr(a), addr(b)],
+        &[],
+    );
+    // The getters' return words: `getMarketFeeRates` two `uint64`; `getEffectiveFeeRates` an
+    // `int64` maker rate — a rebate's negative rate sign-extended over the whole word — and a
+    // `uint64` taker rate; `getFeeRecipient` one address word.
+    use crate::interface::IPerpDex::{getEffectiveFeeRatesReturn, getMarketFeeRatesReturn};
+    let ret = getMarketFeeRatesCall::abi_encode_returns(&getMarketFeeRatesReturn {
+        makerFeePpm: 200,
+        takerFeePpm: 500,
+    });
+    assert_eq!(ret, words(&[uint(200), uint(500)]), "getMarketFeeRates");
+    let ret = getEffectiveFeeRatesCall::abi_encode_returns(&getEffectiveFeeRatesReturn {
+        makerFeePpm: -50,
+        takerFeePpm: 500,
+    });
+    let minus_50 = B256::from(U256::MAX - U256::from(49u64));
+    assert_eq!(ret, words(&[minus_50, uint(500)]), "getEffectiveFeeRates");
+    assert_eq!(getFeeRecipientCall::abi_encode_returns(&b), words(&[addr(b)]), "getFeeRecipient");
+}
+
+/// **The freeze round's ABI delta for D2 (the global withdrawal limit) and D3 (open interest),
+/// pinned literally** (`docs/perpdex-freeze-round-spec.md` §3; keccak256 computed OUTSIDE this
+/// codebase, ethers v6 `id()`): three selectors and one topic0, the gas / static flags (Q20, Q25:
+/// `vaultWithdraw` keeps its 40_000), none signed (Q38) and none whitelisted for `asSubAccount`
+/// (the sub-account spec table). Plus the event's SHAPE (no indexed parameter: both limits are
+/// data) and the getters' return words.
+#[test]
+fn the_freeze_round_limit_and_oi_abi_delta_is_pinned() {
+    use primitives::{hex, B256};
+    for (name, got, want, gas) in [
+        (
+            "setWithdrawalLimit(uint128)",
+            setWithdrawalLimitCall::SELECTOR,
+            hex!("39033e81"),
+            (30_000, false),
+        ),
+        (
+            "getWithdrawalLimit()",
+            getWithdrawalLimitCall::SELECTOR,
+            hex!("b73dfadd"),
+            (5_000, true),
+        ),
+        (
+            "getOpenInterest(uint64)",
+            getOpenInterestCall::SELECTOR,
+            hex!("0178ff8c"),
+            (5_000, true),
+        ),
+    ] {
+        assert_eq!(got, want, "{name}");
+        assert_eq!(selectors_map()[&got], gas, "{name}: gas / static");
+        assert!(!crate::call::is_signed_selector(got), "{name} must stay callable by a contract");
+    }
+    assert_eq!(selectors_map()[&vaultWithdrawCall::SELECTOR], (40_000, false), "Q20");
+    assert_eq!(
+        WithdrawalLimitUpdated::SIGNATURE_HASH.0,
+        hex!("b4f1f7bfae5d60e63fdc90df4e3059426a38270da9b2ebf9327a038f25bf289a"),
+        "WithdrawalLimitUpdated(uint128,uint128)"
+    );
+    // The shape: topic0 only; both limits are data words.
+    use alloy_primitives::IntoLogData;
+    let uint = |v: u128| B256::from(U256::from(v));
+    let log = WithdrawalLimitUpdated { previousLimit: u128::MAX, newLimit: 7 }.to_log_data();
+    assert_eq!(log.topics(), &[WithdrawalLimitUpdated::SIGNATURE_HASH]);
+    let data: Vec<u8> = [uint(u128::MAX), uint(7)].iter().flat_map(|w| w.0).collect();
+    assert_eq!(log.data.as_ref(), data.as_slice());
+    // The getters' return words: `(limit, usedInWindow, remaining)` and one `uint128`.
+    let ret = getWithdrawalLimitCall::abi_encode_returns(
+        &crate::interface::IPerpDex::getWithdrawalLimitReturn {
+            limit: 1,
+            usedInWindow: 2,
+            remaining: u128::MAX,
+        },
+    );
+    let want: Vec<u8> = [uint(1), uint(2), uint(u128::MAX)].iter().flat_map(|w| w.0).collect();
+    assert_eq!(ret, want);
+    let ret = getOpenInterestCall::abi_encode_returns(&(u128::from(u64::MAX) + 1));
+    assert_eq!(ret, uint(u128::from(u64::MAX) + 1).0.to_vec());
 }
 
 /// **The vault round's event and getter SHAPES, pinned word by word** — which parameters are

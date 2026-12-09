@@ -24,7 +24,12 @@
 //! * the flag ENDED by a reduce-only close: DAVE closes the M2 leg himself, the only kind of order
 //!   a flagged account may place (Q11), and the end of that call ends the episode;
 //! * a NEGATIVE-wallet clearance (Q8, R4): that close was DAVE's last position and left his wallet
-//!   with his whole deficit, so the insurance fund pays it and the wallet ends at 0.
+//!   with his whole deficit, so the insurance fund pays it and the wallet ends at 0;
+//! * the freeze round's configuration (v43): every market's default fee rates, which price every
+//!   fill of an account without rates of its own (D1); a separate fee recipient credited with
+//!   every fee, the liquidation's included (D5); the withdrawal limit on the NET outflow admitting
+//!   two withdrawals the hour's deposits offset and refusing one larger than the limit (D2); the
+//!   open interest of every market (D3).
 //!
 //! Re-pin procedure, as for the isolated golden: run `cross_golden_scenario`, copy the printed
 //! `cross golden commitment =` value. A re-pin is legitimate only when [`CrossSnapshot`] still
@@ -41,6 +46,23 @@
 //!   19_879_999`, capped at half the $29.40 headroom — $14.70 (was 1.25% of the $280 closed,
 //!   $3.50). ALICE's wallet $275.90 → $264.70 and `E` $95.90 → $84.70 (`accounts[0]`); the fund
 //!   $903.50 → $914.70 (`insurance_fund`, now `int128`-typed: it may go negative, O15).
+//! * The freeze round (`docs/perpdex-freeze-round-spec.md` Q37), all set in Phase 0. (1) Every
+//!   market's default rates are 100 / 400 ppm (D1), which DAVE, ERIN and MAKER — no rates of their
+//!   own — now pay (they traded free); ALICE and BOB keep their own 200 / 500, so their values do
+//!   not move. DAVE pays $0.40 of taker fee on each of his three fills: his account in Phase 7 is
+//!   `E` −$100.80 (was −$100.00) and in Phase 8 −$101.20 (was −$100.00), so the cleared deficit
+//!   and the fund's delta are −$101.20 and `insurance_fund` $914.70 → $913.50. ERIN pays $0.02 +
+//!   $0.456 (`accounts[3]`: W $1,000 → $999.524, E $940 → $939.524, A and X $380 → $379.524).
+//!   MAKER pays $0.10 + $0.114 + $0.028 + $0.10 (`accounts[4]`: W $100,000 → $99,999.658 and E,
+//!   A, X each $0.342 lower). `market_fee_totals` $0.70 / $0.10 / $0.20 → $0.728 / $1.12 /
+//!   $1.17. (2) Every fee goes to a separate recipient, FEE_SINK (D5): `admin_wallet` $1,001.00 →
+//!   $1,000.00 (only its fund deposit left it), and the new `fee_sink_wallet` holds the $3.018 of
+//!   fees. (3) A $150 withdrawal limit (D2) on the NET outflow (spec §10 H1, decided
+//!   2026-12-09): ALICE withdraws $100 of her spot twice (no field pins it) — the hour's $109,700
+//!   of deposits offset both, where the gross reading refused the second — and a single $151 is
+//!   refused (no withdrawal passes the limit). New fields `open_interest`, `fee_sink_wallet`,
+//!   `withdrawal_limit`. Positions, marks and funding are unchanged, and so is who is liquidated
+//!   or ADL-ed, by how much and at what price.
 use alloy_sol_types::{SolCall, SolError, SolEvent};
 use context::{BlockEnv, CfgEnv, Context, ContextTr, Journal, JournalTr, TxEnv};
 use database::InMemoryDB;
@@ -49,16 +71,18 @@ use primitives::{address, b256, hardfork::SpecId, Address, FixedBytes, Log, B256
 use crate::interface::IPerpDex::{
     addMarketCall, depositInsuranceFundCall, getAccountCall, getFundingStateCall,
     getInsuranceFundCall, getMarkPriceCall, getMarketFeeTotalCall, getPositionCall,
-    getVaultAddressCall,
+    getVaultAddressCall, getOpenInterestCall, getWithdrawalLimitCall,
     getSymbolConfigCall, initAdminCall, initVaultCall, placeOrderCall, setLeverageCall,
-    setMarginTypeCall,
+    setMarginTypeCall, setFeeRecipientCall, setMarketFeeRatesCall, setWithdrawalLimitCall,
     setOracleAddressCall, setUserFeeRatesCall, transferToPerpCall, updateIndexPriceCall,
     AccountBalanceChanged, Adl, CrossLiquidationEnded, CrossLiquidationStarted, FundingSettled,
     InsuranceFundChanged, Liquidation, OrderCancelled, Trade,
 };
 use crate::{
     run_perp_dex_call, storage,
-    tests::test_vault::{deploy_test_vault_code, vault_deposit_input, TEST_VAULT},
+    tests::test_vault::{
+        deploy_test_vault_code, vault_deposit_input, vault_withdraw_input, TEST_VAULT,
+    },
     PERP_DEX_ADDRESS,
 };
 
@@ -72,6 +96,16 @@ const DAVE: Address = address!("4444444444444444444444444444444444444444");
 const ERIN: Address = address!("5555555555555555555555555555555555555555");
 const MAKER: Address = address!("7777777777777777777777777777777777777777");
 const TRADERS: [Address; 5] = [ALICE, BOB, DAVE, ERIN, MAKER];
+/// The separate fee recipient (freeze round, D5), set in Phase 0: every trading fee of the
+/// scenario is credited here, none to the admin.
+const FEE_SINK: Address = address!("fee0000000000000000000000000000000000005");
+/// Every market's default rates (freeze round, D1), ppm — deliberately NOT ALICE's and BOB's own
+/// 200 / 500, so a fill priced by the market's fallback (DAVE, ERIN, MAKER) is told apart from one
+/// priced by an account's own rates.
+const MARKET_MAKER_PPM: u64 = 100;
+const MARKET_TAKER_PPM: u64 = 400;
+/// The global withdrawal limit (freeze round, D2), set in Phase 0: $150 within any 24 hours.
+const WITHDRAWAL_LIMIT: u128 = 150_000_000;
 
 /// Three markets on one grid: base 0 decimals, price 2 decimals, so one contract at `P` cents is
 /// worth `P · 10^4` quote units. Default tier table (one bracket at 3x: `MM = |N| / 6`), a 15 s
@@ -165,6 +199,12 @@ struct CrossSnapshot {
     m1_funding: (i64, u64),
     /// `getVaultAddress`: the vault the scenario's `initVault` set (Q1).
     vault: Address,
+    /// Per market M1 / M2 / M3: `getOpenInterest` (Σ of every long, contracts; freeze round D3).
+    open_interest: [u128; 3],
+    /// FEE_SINK's perp wallet: every trading fee of the scenario (freeze round D5).
+    fee_sink_wallet: i64,
+    /// `getWithdrawalLimit`: `(limit, usedInWindow, remaining)` (freeze round D2).
+    withdrawal_limit: (u128, u128, u128),
 }
 
 fn expected_snapshot() -> CrossSnapshot {
@@ -191,25 +231,38 @@ fn expected_snapshot() -> CrossSnapshot {
             // BOB, isolated only: W = $5,000 − $2,000 silos + $999.80 + $800 from the ADL (his
             // $400 silo and the $400 gain at the $180 mark).
             (4_799_800_000, 4_799_800_000, 4_799_800_000, 4_799_800_000, 0),
-            // DAVE: the −$100 cleared to exactly 0.
+            // DAVE: the −$101.20 cleared to exactly 0.
             (0, 0, 0, 0, 0),
-            // ERIN: E = $1,000 − $60 (M3 at $180 vs $190); A = E − PIM ($200 + $360);
-            // X = A; Σ MM = $33.33 + $180.
-            (1_000 * D, 940 * D, 380 * D, 380 * USD, 213_333_333),
-            // MAKER: E = $100,000 + $60 (M3); A = E − PIM ($280 + $1,080).
-            (100_000 * D, 100_060 * D, 98_700 * D, 98_700 * USD, 226_666_666),
+            // ERIN: W = $1,000 − her fees at the market's rates: $0.02 maker (M2, 2 @ $100 at
+            // 100 ppm) + $0.456 taker (M3, 6 @ $190 at 400 ppm) = $999.524; E = W − $60 (M3 at
+            // $180 vs $190); A = E − PIM ($200 + $360); X = A; Σ MM = $33.33 + $180.
+            (999_524_000, 939_524_000, 379_524_000, 379_524_000, 213_333_333),
+            // MAKER: W = $100,000 − his maker fees at the market's 100 ppm: $0.10 (M2 to DAVE) +
+            // $0.114 (M3 to ERIN) + $0.028 (M1, ALICE's liquidation) + $0.10 (M2, DAVE's close)
+            // = $99,999.658; E = W + $60 (M3); A = E − PIM ($280 + $1,080).
+            (99_999_658_000, 100_059_658_000, 98_699_658_000, 98_699_658_000, 226_666_666),
         ],
         in_liquidation: [false; 5],
-        // $1,000 deposited + ALICE's $14.70 clearance fee − DAVE's $100 clearance.
-        insurance_fund: 914_700_000,
-        // $2,000 − the $1,000 fund deposit + $1.00 of trading fees.
-        admin_wallet: 1_001_000_000,
+        // $1,000 deposited + ALICE's $14.70 clearance fee − DAVE's $101.20 clearance.
+        insurance_fund: 913_500_000,
+        // $2,000 − the $1,000 fund deposit: the trading fees go to FEE_SINK now.
+        admin_wallet: 1_000_000_000,
         // M2's is `addMarket`'s initial mark: its oracle never published.
         marks: [px(70), px(100), px(180)],
-        market_fee_totals: [700_000, 100_000, 200_000],
+        // M1: ALICE $0.50 + BOB $0.20 + MAKER $0.028; M2: DAVE $0.40 + $0.40, MAKER $0.10 +
+        // $0.10, ALICE $0.10, ERIN $0.02; M3: DAVE $0.40, BOB $0.20, ERIN $0.456, MAKER $0.114.
+        market_fee_totals: [728_000, 1_120_000, 1_170_000],
         // The interest-rate clamp; the epoch that started at t = 900 rolled over at 4500.
         m1_funding: (100, 8_100),
         vault: TEST_VAULT,
+        // M1: ALICE's 6 + MAKER's 4 against BOB's short 10; M2: ERIN's 2 against ALICE's short;
+        // M3: ERIN's 6 against MAKER's short.
+        open_interest: [10, 2, 6],
+        // Every fee of the scenario, `Σ market_fee_totals`: $3.018.
+        fee_sink_wallet: 3_018_000,
+        // ALICE's $200 at t = 900 (hour 0), offset by the $109,700 deposited in the same hour
+        // (spec §10 H1): a NET outflow of 0, both still inside the window at t = 4545.
+        withdrawal_limit: (WITHDRAWAL_LIMIT, 0, WITHDRAWAL_LIMIT),
     }
 }
 
@@ -220,7 +273,7 @@ fn expected_snapshot() -> CrossSnapshot {
 fn fresh_chain() -> TestCtx {
     let mut ctx: TestCtx = Context::new(InMemoryDB::default(), SpecId::CANCUN);
     deploy_test_vault_code(&mut ctx);
-    for a in [PERP_DEX_ADDRESS, ADMIN, ORACLE].into_iter().chain(TRADERS) {
+    for a in [PERP_DEX_ADDRESS, ADMIN, ORACLE, FEE_SINK].into_iter().chain(TRADERS) {
         JournalTr::load_account(ctx.journal_mut(), a).unwrap();
     }
     ctx
@@ -326,7 +379,8 @@ fn run_cross_golden_scenario_inner() -> (B256, CrossSnapshot) {
     let mut ctx = fresh_chain();
     let ctx = &mut ctx;
 
-    // Phase 0 (t = 900) — roles, the three markets, fee rates.
+    // Phase 0 (t = 900) — roles, the three markets, fee rates, the fee recipient, the withdrawal
+    // limit.
     at(ctx, 900);
     run(ctx, ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
     // The custody vault (vault round): every deposit below is the vault's `vaultDeposit`.
@@ -351,11 +405,24 @@ fn run_cross_golden_scenario_inner() -> (B256, CrossSnapshot) {
             priceBandBps: 1_000_000,
         };
         run(ctx, ADMIN, &add.abi_encode());
+        // The market's default rates right after its `addMarket`, as the deployment does (spec
+        // §5): a new market starts at 0 / 0 (Q4).
+        let rates = setMarketFeeRatesCall {
+            marketId: m,
+            makerFeePpm: MARKET_MAKER_PPM,
+            takerFeePpm: MARKET_TAKER_PPM,
+        };
+        run(ctx, ADMIN, &rates.abi_encode());
     }
+    // ALICE's and BOB's own rates win, field by field, over the market's (F3); DAVE, ERIN and
+    // MAKER have none, so they pay the market's 100 / 400.
     for user in [ALICE, BOB] {
         let rates = setUserFeeRatesCall { user, makerFeePpm: 200, takerFeePpm: 500 };
         run(ctx, ADMIN, &rates.abi_encode());
     }
+    // Every fee goes to FEE_SINK, not to the admin (D5).
+    run(ctx, ADMIN, &setFeeRecipientCall { recipient: FEE_SINK }.abi_encode());
+    run(ctx, ADMIN, &setWithdrawalLimitCall { limit: WITHDRAWAL_LIMIT }.abi_encode());
 
     // Phase 1 — money in: the vault credits spot (`vaultDeposit`) → perp wallet; the admin seeds
     // the insurance fund.
@@ -367,6 +434,18 @@ fn run_cross_golden_scenario_inner() -> (B256, CrossSnapshot) {
         run(ctx, user, &transferToPerpCall { amount: dollars * USD }.abi_encode());
     }
     run(ctx, ADMIN, &depositInsuranceFundCall { amount: 1_000 * USD }.abi_encode());
+    // ALICE takes $100 of her $400 of spot back out, then $100 more: the $150 limit is on the NET
+    // outflow (spec §10 H1), and the hour's $109,700 of deposits offset both. A single $151 is
+    // refused by the limit — no withdrawal passes it, however much came in — not by her balance
+    // ($200 left): nothing written.
+    run(ctx, TEST_VAULT, &vault_withdraw_input(ALICE, 100 * USD));
+    run(ctx, TEST_VAULT, &vault_withdraw_input(ALICE, 100 * USD));
+    refused(
+        ctx,
+        TEST_VAULT,
+        &vault_withdraw_input(ALICE, 151 * USD),
+        "vaultWithdraw: exceeds the global 24h withdrawal limit, try again later",
+    );
 
     // Phase 2 — the oracle's first ticks on M1 and M3 (M1's funding epoch starts here). M2's
     // oracle never publishes: its mark is `addMarket`'s initial one, and from 45 s on it is stale.
@@ -445,12 +524,15 @@ fn run_cross_golden_scenario_inner() -> (B256, CrossSnapshot) {
     // equity left, `⌊99_400_000 × 46_666_666 × ½ / 116_666_666⌋ = 19_879_999`, capped at half the
     // $29.40 headroom — $14.70 — so `E = $84.70`, still $14.70 above maintenance. The other 6 stay
     // hers, nothing is ADL-ed, the flag ends.
+    // ALICE's liquidation close pays no taker fee whatever the rates; MAKER, with no rates of his
+    // own, pays the market's 100 ppm on the $280 (D1, F3).
     let trades = evs::<Trade>(&logs);
     assert_eq!(trades.len(), 1);
     assert_eq!(
         (trades[0].taker, trades[0].maker, trades[0].quantity, trades[0].price),
         (ALICE, MAKER, 4, px(70))
     );
+    assert_eq!((trades[0].takerFee, trades[0].makerFee), (0, 28_000));
     assert!(evs::<Adl>(&logs).is_empty(), "stopped before ADL");
     let liq = evs::<Liquidation>(&logs);
     assert_eq!(liq.len(), 1);
@@ -468,20 +550,21 @@ fn run_cross_golden_scenario_inner() -> (B256, CrossSnapshot) {
     assert!(!flagged(ctx, ALICE));
     assert_eq!(view(ctx, &getPositionCall { user: ALICE, marketId: M1 }).amount, 6);
 
-    // Phase 7 (t = 4530) — M3 spikes to $180: DAVE is BANKRUPT. `E = $700 − $800 = −$100`
+    // Phase 7 (t = 4530) — M3 spikes to $180: DAVE is BANKRUPT. `E = $699.20 − $800 = −$100.80`
+    // (his wallet paid $0.40 of taker fee on each of his two Phase-4 fills, the market's 400 ppm)
     // against `Σ MM = $300 (M3) + $166.67 (M2)`. M3, the trigger, closes first: no ask for the
     // IOC, so the short is ADL-ed. M2 is stale (its oracle never published), so it is skipped and
     // the flag stays set — and with a leg unpriced no deficit sets the ADL price (P3 review): the
     // 10 go at the MARK, $180 (R5's MM-share price would have been $173.57, charging BOB M3's
     // 300/466.67 share of a deficit measured partly at M2's unpublished mark). BOB's isolated long
     // in profit ranks ahead of ERIN's cross long at a loss and takes all 10. DAVE's wallet is
-    // −$100: the whole deficit waits on the account.
+    // −$100.80: the whole deficit waits on the account.
     let logs = tick(ctx, M3, 180, 4_530);
     let started = evs::<CrossLiquidationStarted>(&logs);
     assert_eq!(started.len(), 1);
     assert_eq!(
         (started[0].user, started[0].triggerMarketId, started[0].crossMarginBalance),
-        (DAVE, M3, -100_000_000)
+        (DAVE, M3, -100_800_000)
     );
     assert_eq!(started[0].totalCrossMaintMargin, 466_666_666);
     assert!(evs::<Trade>(&logs).is_empty(), "the book has nothing for the IOC");
@@ -505,28 +588,36 @@ fn run_cross_golden_scenario_inner() -> (B256, CrossSnapshot) {
     assert_eq!(view(ctx, &getPositionCall { user: ERIN, marketId: M3 }).amount, 6);
 
     // Phase 8 (t = 4545) — flagged, DAVE may only reduce (Q11): a plain order is `-2023`; his
-    // reduce-only sell closes the M2 leg into MAKER's bid at $100. That was his LAST position:
-    // the end of the call ends the episode and clears the −$100 from the insurance fund (Q8).
+    // reduce-only sell closes the M2 leg into MAKER's bid at $100, paying the market's 400 ppm
+    // taker fee ($0.40) out of the negative wallet like any fill's (MAKER the market's 100 ppm).
+    // That was his LAST position: the end of the call ends the episode and clears the −$101.20
+    // from the insurance fund (Q8).
     at(ctx, 4_545);
     refused(ctx, DAVE, &order(M2, SELL, px(100), 1, IOC, 0), "-2023 User in liquidation mode now.");
     run(ctx, MAKER, &order(M2, BUY, px(100), 10, GTC, 0));
     let logs = run(ctx, DAVE, &order(M2, SELL, px(100), 10, IOC, REDUCE_ONLY));
+    let trades = evs::<Trade>(&logs);
+    assert_eq!(
+        trades.iter().map(|t| (t.taker, t.maker, t.takerFee, t.makerFee)).collect::<Vec<_>>(),
+        vec![(DAVE, MAKER, 400_000, 100_000)],
+        "both sides at the market's rates"
+    );
     let ended = evs::<CrossLiquidationEnded>(&logs);
     assert_eq!(ended.len(), 1);
     assert_eq!(
         (ended[0].user, ended[0].marketId, ended[0].crossMarginBalance),
-        (DAVE, M2, -100_000_000)
+        (DAVE, M2, -101_200_000)
     );
     assert_eq!(ended[0].totalCrossMaintMargin, 0, "no cross position left");
     let fund = evs::<InsuranceFundChanged>(&logs);
-    assert_eq!(fund.iter().map(|f| f.delta).collect::<Vec<_>>(), vec![-100_000_000]);
+    assert_eq!(fund.iter().map(|f| f.delta).collect::<Vec<_>>(), vec![-101_200_000]);
     let rows: Vec<(u8, i128)> = evs::<AccountBalanceChanged>(&logs)
         .into_iter()
         .filter(|r| r.user == DAVE)
         .map(|r| (r.reason, r.totalCrossWalletBalance))
         .collect();
     assert_eq!(rows.last(), Some(&(INSURANCE_CLEAR, 0)), "the clearance is his last row");
-    assert!(rows.contains(&(0, -100_000_000)), "the deficit was published first: {rows:?}");
+    assert!(rows.contains(&(0, -101_200_000)), "the deficit was published first: {rows:?}");
     assert!(!flagged(ctx, DAVE));
 
     let snapshot = take_snapshot(ctx);
@@ -579,6 +670,16 @@ fn take_snapshot(ctx: &mut TestCtx) -> CrossSnapshot {
             .map(|m| u64::try_from(view(ctx, &getMarketFeeTotalCall { marketId: m })).unwrap()),
         m1_funding: (funding.fundingRate, funding.nextFundingTime),
         vault: view(ctx, &getVaultAddressCall {}),
+        open_interest: MARKETS.map(|m| view(ctx, &getOpenInterestCall { marketId: m })),
+        // `int128` on the wire, like `admin_wallet`.
+        fee_sink_wallet: i64::try_from(
+            view(ctx, &getAccountCall { user: FEE_SINK }).totalCrossWalletBalance,
+        )
+        .unwrap(),
+        withdrawal_limit: {
+            let w = view(ctx, &getWithdrawalLimitCall {});
+            (w.limit, w.usedInWindow, w.remaining)
+        },
     }
 }
 

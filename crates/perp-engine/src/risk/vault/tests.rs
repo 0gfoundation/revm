@@ -16,7 +16,8 @@ use primitives::{address, hardfork::SpecId, Address, FixedBytes, Log, U256};
 use crate::{
     interface::IPerpDex::{
         acceptAdminCall, cancelVaultChangeCall, executeVaultChangeCall,
-        getPendingVaultChangeCall, initVaultCall, proposeVaultChangeCall, setGlobalStatusCall,
+        getPendingVaultChangeCall, initVaultCall, proposeVaultChangeCall, setFeeRecipientCall,
+        setGlobalStatusCall,
         setGuardianAddressCall, setWithdrawalsPausedCall, transferAdminCall, VaultChangeCancelled,
         VaultChangeProposed, VaultChanged, WithdrawalsPausedChanged,
     },
@@ -233,8 +234,9 @@ fn a_proposal_records_the_change_and_announces_its_window() {
     assert!(!perp_core::keys::is_replay_guard_key(&perp_core::keys::pending_vault_key()));
 }
 
-/// calldata → admin gate → a vault set → the address → not the current one → the withdrawal pause
-/// → the code (spec §3, Q3, Q10; created in this transaction, then not a contract: pinned by
+/// calldata → admin gate → a vault set → the address → not the current one → not the fee
+/// recipient (freeze-round spec Q28) → the withdrawal pause → the code (spec §3, Q3, Q10; created
+/// in this transaction, then not a contract: pinned by
 /// [`a_target_created_in_the_proposing_transaction_is_refused`]). Each later check is reached only
 /// by an input that passes every earlier one.
 #[test]
@@ -260,6 +262,19 @@ fn a_proposal_refuses_in_the_spec_order() {
     }
     let current = "proposeVaultChange: new vault is the current vault";
     refused(&mut ctx, ADMIN, &propose(TEST_VAULT), current);
+    // Q28: the separately set fee recipient — after the current-vault check, before the pause and
+    // the code read (an EOA recipient is refused as the recipient, not as "not a contract").
+    for recipient in [OTHER_VAULT, EOA] {
+        ok(&mut ctx, ADMIN, &setFeeRecipientCall { recipient }.abi_encode());
+        let is_recipient = "proposeVaultChange: new vault is the fee recipient";
+        refused(&mut ctx, ADMIN, &propose(recipient), is_recipient);
+        refused(&mut ctx, ADMIN, &propose(TEST_VAULT), current);
+        pause(&mut ctx, GUARDIAN, true);
+        refused(&mut ctx, ADMIN, &propose(recipient), is_recipient);
+        pause(&mut ctx, GUARDIAN, false);
+    }
+    // Cleared, the fees follow the admin again and the address is a vault candidate like any.
+    ok(&mut ctx, ADMIN, &setFeeRecipientCall { recipient: Address::ZERO }.abi_encode());
     // The pause: after the current-vault check, before the code read.
     pause(&mut ctx, GUARDIAN, true);
     refused(&mut ctx, ADMIN, &propose(TEST_VAULT), current);

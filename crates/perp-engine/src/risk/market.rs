@@ -454,6 +454,76 @@ pub fn run_get_mark_price<H: PerpHost>(
     Ok(Bytes::from(getMarkPriceCall::abi_encode_returns(&price)))
 }
 
+// ── Market default fee rates (freeze-round spec D1) ───────────────────────────
+
+/// `setMarketFeeRates(uint64 marketId, uint64 makerFeePpm, uint64 takerFeePpm)` — admin or market
+/// manager (spec Q2: the same gate as every other market parameter). Sets the market's DEFAULT
+/// rates, the ones an account pays on each field its own rate leaves at 0
+/// (`Market::effective_maker_fee_ppm` / `effective_taker_fee_ppm`).
+///
+/// Checked in the spec's order (§3), every reject before the one write: the calldata, the role,
+/// the taker rate, the maker rate (each `≤ MAX_MARKET_FEE_PPM`, Q3; a `uint64` cannot be negative,
+/// so a market never pays a rebate), then the market. A load-modify-save of the `Market` blob —
+/// the only key written. Takes effect like `setUserFeeRates` (Q6): the taker rate from the next
+/// match, the maker rate for orders that start resting afterwards (resting ones keep their
+/// snapshot). Emits `MarketFeeRatesUpdated` on every success, the rates unchanged included (Q8).
+pub fn run_set_market_fee_rates<H: PerpHost>(
+    input_bytes: &[u8],
+    caller: Address,
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    let args = setMarketFeeRatesCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("setMarketFeeRates: invalid calldata"))?;
+
+    require_admin_or_market_manager(caller, context)?;
+
+    if args.takerFeePpm > MAX_MARKET_FEE_PPM {
+        return Err(perp_err("setMarketFeeRates: taker fee exceeds 5000 ppm (0.5%)"));
+    }
+    if args.makerFeePpm > MAX_MARKET_FEE_PPM {
+        return Err(perp_err("setMarketFeeRates: maker fee exceeds 5000 ppm (0.5%)"));
+    }
+    // Both `≤ MAX_MARKET_FEE_PPM` (5_000) now, so neither conversion can fail (Q7).
+    let maker = u32::try_from(args.makerFeePpm)
+        .map_err(|_| perp_invariant_err("setMarketFeeRates: a bounded maker rate exceeds u32"))?;
+    let taker = u32::try_from(args.takerFeePpm)
+        .map_err(|_| perp_invariant_err("setMarketFeeRates: a bounded taker rate exceeds u32"))?;
+    let mut market = storage::load_market(context, args.marketId)?
+        .ok_or_else(|| perp_err("setMarketFeeRates: unknown market"))?;
+
+    // ── APPLY ──
+    market.maker_fee_ppm = maker;
+    market.taker_fee_ppm = taker;
+    storage::save_market(context, &market)?;
+    context.log(Log {
+        address: PERP_DEX_ADDRESS,
+        data: IPerpDex::MarketFeeRatesUpdated {
+            marketId: args.marketId,
+            makerFeePpm: args.makerFeePpm,
+            takerFeePpm: args.takerFeePpm,
+            by: caller,
+        }
+        .to_log_data(),
+    });
+    Ok(Bytes::new())
+}
+
+/// `getMarketFeeRates(uint64 marketId) returns (uint64 makerFeePpm, uint64 takerFeePpm)` — the
+/// market's default rates, `(0, 0)` until `setMarketFeeRates`. An unknown market is refused.
+pub fn run_get_market_fee_rates<H: PerpHost>(
+    input_bytes: &[u8],
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    let args = getMarketFeeRatesCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("getMarketFeeRates: invalid calldata"))?;
+    let market = storage::load_market_ref(context, args.marketId)?
+        .ok_or_else(|| perp_err("getMarketFeeRates: unknown market"))?;
+    Ok(Bytes::from(getMarketFeeRatesCall::abi_encode_returns(&getMarketFeeRatesReturn {
+        makerFeePpm: u64::from(market.maker_fee_ppm),
+        takerFeePpm: u64::from(market.taker_fee_ppm),
+    })))
+}
+
 /// `getMarket(uint64 marketId) returns (uint32 baseDecimals, uint32 priceDecimals, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, uint8 status, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps)`
 ///
 /// `status` is the market's OWN trading status, not the effective one (`getTradingStatus`).

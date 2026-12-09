@@ -1483,12 +1483,12 @@ mod pre_walk_early_out;
 /// shipped precisely because the old witness was diagnostic-only. So this drives a REAL
 /// write-then-revert through the shell.
 ///
-/// The vehicle is the one genuine post-barrier failure the engine still has, the same one
-/// `batch_place::arm_post_write_place_failure` uses: a non-zero taker fee with the fee recipient
-/// UNSET, so `credit_fee_recipient` fails INSIDE `MatchOutcome::apply`, after
-/// `MatchRegistry::flush`. (It is unreachable on a live chain — a market cannot be added without a
-/// non-zero admin and neither `initAdmin` nor `acceptAdmin` can zero one — which is exactly why
-/// it is the right thing to point the backstop at in a test.)
+/// The vehicle is the one `batch_place::arm_post_write_place_failure` uses: the test-only
+/// post-flush failpoint (`trading::post_flush_fault`), which fails ALICE's taker apply INSIDE
+/// `MatchOutcome::apply`, after `MatchRegistry::flush` and the taker's debit. (It used to be a
+/// non-zero taker fee with the fee recipient UNSET, refused by `credit_fee_recipient` at that same
+/// point — the one genuine post-barrier failure the engine had. The freeze round decides that
+/// refusal pre-write (spec Q35), so the match path has none left, and a test failpoint stands in.)
 ///
 /// In BOTH profiles: no panic (the strict check is opted out of with `call::allow_backstop()`),
 /// the call reverts, the counter production keeps ticks exactly once naming `placeOrder`, and the
@@ -1498,7 +1498,7 @@ mod pre_walk_early_out;
 #[test]
 fn the_backstop_rolls_back_a_real_write_then_revert() {
     let _guard = lock_tripwire_counter();
-    let mut ctx = backstop_vehicle();
+    let (mut ctx, _fault) = backstop_vehicle();
     let before = snapshot_perp_state(&mut ctx, &[ALICE, BOB], &[]);
     let delta_before = ctx.journal_ref().inner.clone().take_perp_delta();
     let writes_before = ctx.perp_write_count();
@@ -1509,7 +1509,12 @@ fn the_backstop_rolls_back_a_real_write_then_revert() {
         run_perp_dex_call(&backstop_vehicle_input(), 1_000_000, ALICE, U256::ZERO, false, &mut ctx)
             .expect("a revert, not a hard failure")
     };
-    assert!(out.reverted, "the post-barrier fee failure must revert");
+    assert!(out.reverted, "the post-barrier failure must revert");
+    assert_eq!(
+        crate::tests::test_vault::reason(&out),
+        crate::trading::post_flush_fault::REASON,
+        "the injected post-flush failure"
+    );
     assert!(ctx.perp_write_count() > writes_before, "the call really wrote before it failed");
 
     let (trips_after, sel) = crate::call::last_perp_write_then_revert();
@@ -1531,7 +1536,7 @@ fn the_backstop_rolls_back_a_real_write_then_revert() {
 #[test]
 fn without_the_opt_out_a_backstop_rollback_panics_in_tests() {
     let _guard = lock_tripwire_counter();
-    let mut ctx = backstop_vehicle();
+    let (mut ctx, _fault) = backstop_vehicle();
     let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_perp_dex_call(&backstop_vehicle_input(), 1_000_000, ALICE, U256::ZERO, false, &mut ctx)
     }));
@@ -1544,25 +1549,15 @@ fn without_the_opt_out_a_backstop_rollback_panics_in_tests() {
     assert!(text.contains("validate-then-apply VIOLATED"), "panicked with the wrong text: {text:?}");
 }
 
-/// The world of the backstop tests: a resting BOB ask for ALICE to cross, a non-zero taker fee
-/// for ALICE, and the fee recipient (the admin) unset.
-fn backstop_vehicle() -> TestCtx {
+/// The world of the backstop tests: a resting BOB ask for ALICE to cross, and the post-flush
+/// failpoint armed for ALICE while the returned guard lives.
+fn backstop_vehicle() -> (TestCtx, crate::trading::post_flush_fault::Armed) {
     let mut ctx = make_ctx();
     setup(&mut ctx);
-    storage::save_user_fee_rates(
-        &mut ctx,
-        ALICE,
-        crate::types::UserFeeRates {
-            maker_fee_ppm: 0,
-            taker_fee_ppm: 10_000,
-        },
-    )
-    .unwrap();
-    // A maker for ALICE to cross, so the taker really settles a fill (and therefore a fee).
+    // A maker for ALICE to cross, so the taker really settles a fill — and reaches the apply.
     place(&mut ctx, BOB, 1, PRICE, QTY, 0, 0);
-    storage::save_admin(&mut ctx, Address::ZERO).unwrap();
     let _ = JournalTr::take_logs(ctx.journal_mut());
-    ctx
+    (ctx, crate::trading::post_flush_fault::arm(ALICE))
 }
 
 /// ALICE's crossing buy for [`backstop_vehicle`].
@@ -5709,7 +5704,8 @@ fn fill_settles_funding_for_taker_and_maker() {
 //     routing, so there is no maker expired-during-level path any more)
 //   * FOK / PostOnly success-on-match permutations beyond the covered ones
 //     (FOK infeasible revert, PostOnly crossing revert, PostOnly rest)
-//   * open_interest (save_open_interest has no production caller today)
+//   * open_interest (maintained by save_position since the freeze round, D3; its exact
+//     bookkeeping is pinned by risk::tests::open_interest, not by this scenario)
 //   * multi-market state (single market id 1)
 //
 // Previously-listed gaps now COVERED by scenario extensions (2026-06-12):
@@ -5957,6 +5953,10 @@ mod fee_spec;
 /// implementation (or its `trading::tests::fee_spec`).
 #[cfg(test)]
 mod rebate_spec;
+
+/// Freeze round S1: market default fee rates (D1) and the fee recipient (D5) through the shell.
+#[cfg(test)]
+mod freeze_fee_spec;
 
 /// Cross margin P2b: money movement on a CROSSED position — fills, funding, liquidation and ADL
 /// next to cross positions, J6 and the negative-wallet audit — under the custody identity.

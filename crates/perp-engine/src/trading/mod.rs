@@ -15,6 +15,9 @@ pub(crate) use settlement::{
     apply_position_fill, OpeningMarginFunding, CROSS_MAINTENANCE_REJECT, ISOLATED_SILO_CASH_REJECT,
 };
 use settlement::{MakerFillOutcome, TakerSettlement};
+/// The test-only post-barrier failpoint of the taker apply (`settlement::post_flush_fault`).
+#[cfg(test)]
+pub(crate) use settlement::post_flush_fault;
 
 /// Maximum distinct maker accounts a single liquidation close may touch.
 ///
@@ -57,7 +60,8 @@ use crate::{
     interface::IPerpDex::{
         self, batchCancelOrdersCall, batchCancelOrdersSignedCall, batchPlaceOrdersCall,
         batchPlaceOrdersSignedCall, cancelOrderCall, cancelOrderSignedCall, getBookLevelCall,
-        getBookPricesCall, getMarketFeeTotalCall, getOpenOrdersCall, getOpenOrdersReturn,
+        getBookPricesCall, getMarketFeeTotalCall, getOpenInterestCall, getOpenOrdersCall,
+        getOpenOrdersReturn,
         getOrderCall, getOrderReturn, placeOrderCall, placeOrderSignedCall, PlaceItem,
     },
     math::calc_value,

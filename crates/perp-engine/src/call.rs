@@ -14,7 +14,8 @@ use crate::{
     account::{
         run_as_sub_account, run_create_sub_account, run_get_account,
         run_get_api_key, run_get_api_keys, run_get_master, run_get_sub_accounts,
-        run_get_max_maker_rebate, run_get_user_fee_rates, run_internal_transfer,
+        run_get_effective_fee_rates, run_get_max_maker_rebate, run_get_user_fee_rates,
+        run_internal_transfer,
         run_register_api_key, run_revoke_api_key, run_set_max_maker_rebate,
         run_set_user_fee_rates, run_transfer_from_perp, run_transfer_from_perp_signed,
         run_transfer_to_perp, run_transfer_to_perp_signed, run_vault_deposit, run_vault_withdraw,
@@ -37,6 +38,9 @@ use crate::{
         getOracleAddressCall, getOrderCall, getPositionCall, getPositionRiskCall,
         getSymbolConfigCall, getTradingStatusCall,
         getMaxMakerRebateCall, getUserFeeRatesCall,
+        getEffectiveFeeRatesCall, getFeeRecipientCall, getMarketFeeRatesCall,
+        setFeeRecipientCall, setMarketFeeRatesCall,
+        getOpenInterestCall, getWithdrawalLimitCall, setWithdrawalLimitCall,
         initAdminCall, liquidateCall, placeOrderCall, placeOrderSignedCall, registerApiKeyCall,
         removePositionMarginCall, revokeApiKeyCall, setLeverageCall, setLeverageSignedCall,
         setBasisModeCall, setMarginTiersCall, setMarginTypeCall, setMarginTypeSignedCall,
@@ -72,12 +76,14 @@ use crate::{
         run_update_index_price_from_book, run_update_market,
         run_cancel_insurance_fund_withdrawal, run_execute_insurance_fund_withdrawal,
         run_get_pending_insurance_fund_withdrawal, run_propose_insurance_fund_withdrawal,
+        run_get_fee_recipient, run_get_market_fee_rates, run_set_fee_recipient,
+        run_set_market_fee_rates, run_get_withdrawal_limit, run_set_withdrawal_limit,
     },
     trading::{
         run_batch_cancel_orders, run_batch_cancel_orders_signed, run_batch_place_orders,
         run_batch_place_orders_signed, run_cancel_order, run_cancel_order_signed,
-        run_get_book_level, run_get_book_prices, run_get_market_fee_total, run_get_open_orders,
-        run_get_order, run_place_order, run_place_order_signed,
+        run_get_book_level, run_get_book_prices, run_get_market_fee_total, run_get_open_interest,
+        run_get_open_orders, run_get_order, run_place_order, run_place_order_signed,
     },
     CANCEL_ORDER_GAS, PLACE_ORDER_GAS,
 };
@@ -306,6 +312,27 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // `setOracleAddress`; the getter is the 5_000 scalar-read tier.
         m.insert(setMaxMakerRebateCall::SELECTOR, (30_000, false));
         m.insert(getMaxMakerRebateCall::SELECTOR, (5_000, true));
+        // Freeze round (spec Q9 / Q36). `setMarketFeeRates`: one load-modify-save of the `Market`
+        // blob and one log — `updateMarket`'s 50_000. `setFeeRecipient`: one scalar write and one
+        // log plus the two vault reads of its address check — the 30_000 role-setter tier
+        // (`setMarketManagerAddress`). The three reads are the 5_000 scalar-getter tier:
+        // `getMarketFeeRates` one `Market` `_ref`, `getEffectiveFeeRates` that plus the account
+        // `_ref`, `getFeeRecipient` one or two scalars. None signed (a multisig may CALL them).
+        m.insert(setMarketFeeRatesCall::SELECTOR, (50_000, false));
+        m.insert(getMarketFeeRatesCall::SELECTOR, (5_000, true));
+        m.insert(getEffectiveFeeRatesCall::SELECTOR, (5_000, true));
+        m.insert(setFeeRecipientCall::SELECTOR, (30_000, false));
+        m.insert(getFeeRecipientCall::SELECTOR, (5_000, true));
+        // Freeze round D2 / D3 (spec Q20, Q25). `setWithdrawalLimit`: one scalar-blob
+        // load-modify-save and one log — the 30_000 admin-setter tier. `getWithdrawalLimit`: one
+        // blob read (and `pvlt` when a limit is set) — the 5_000 scalar-getter tier, like
+        // `getOpenInterest` (one `mhot` read). `vaultWithdraw` and `vaultDeposit` keep their 40_000
+        // below although each now reads and writes the window too (Q20, §10 H1: the tier absorbs
+        // one more small blob on a call off the hot path, and the backend's gas limits stay put).
+        // None signed.
+        m.insert(setWithdrawalLimitCall::SELECTOR, (30_000, false));
+        m.insert(getWithdrawalLimitCall::SELECTOR, (5_000, true));
+        m.insert(getOpenInterestCall::SELECTOR, (5_000, true));
         // Custody vault (spec Q8). `vaultDeposit` / `vaultWithdraw` are one account RMW + one
         // snapshot — `transferToPerp`'s 30_000 work — plus one scalar read (the vault address; and
         // the withdrawal pause for `vaultWithdraw`): the 40_000 tier of `addPositionMargin` /
@@ -955,6 +982,26 @@ pub(crate) fn dispatch<H: PerpHost>(
             run_set_max_maker_rebate(input_bytes, caller, context)
         }
         s if s == getMaxMakerRebateCall::SELECTOR => run_get_max_maker_rebate(input_bytes, context),
+        // Freeze round: market default fee rates (D1) and the fee recipient (D5)
+        s if s == setMarketFeeRatesCall::SELECTOR => {
+            run_set_market_fee_rates(input_bytes, caller, context)
+        }
+        s if s == getMarketFeeRatesCall::SELECTOR => run_get_market_fee_rates(input_bytes, context),
+        s if s == getEffectiveFeeRatesCall::SELECTOR => {
+            run_get_effective_fee_rates(input_bytes, context)
+        }
+        s if s == setFeeRecipientCall::SELECTOR => {
+            run_set_fee_recipient(input_bytes, caller, context)
+        }
+        s if s == getFeeRecipientCall::SELECTOR => run_get_fee_recipient(input_bytes, context),
+        // Freeze round: the global withdrawal limit (D2) and open interest (D3)
+        s if s == setWithdrawalLimitCall::SELECTOR => {
+            run_set_withdrawal_limit(input_bytes, caller, context)
+        }
+        s if s == getWithdrawalLimitCall::SELECTOR => {
+            run_get_withdrawal_limit(input_bytes, context)
+        }
+        s if s == getOpenInterestCall::SELECTOR => run_get_open_interest(input_bytes, context),
         // Sub-accounts
         s if s == createSubAccountCall::SELECTOR => {
             run_create_sub_account(input_bytes, caller, context)

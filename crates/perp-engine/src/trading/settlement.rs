@@ -93,14 +93,18 @@ struct RecordedFill {
 }
 
 impl TakerSettlement {
-    /// Snapshots the taker's pre-trade position and account into the
-    /// accumulator.  `remaining_closing_qty` is initialised from the current
-    /// position size so that the first `record_fill` sees the full closing
-    /// capacity.
+    /// Snapshots the taker's fee rate into the accumulator.
+    ///
+    /// The rate is the account's own taker rate when it is non-zero, else `market`'s default
+    /// (freeze-round spec F3 / Q5, [`crate::types::Market::effective_taker_fee_ppm`]) — the ONE
+    /// place a taker rate is resolved, for every taker path (plain, batch item, signed, fired
+    /// conditional / trailing, the liquidation close's book leg). `market` is the caller's threaded
+    /// `Market`, so the market half costs no read.
     pub(super) fn load<H: PerpHost>(
         context: &mut H,
         user: Address,
         market_id: u64,
+        market: &crate::types::Market,
         waive_taker_fee: bool,
     ) -> Result<Self, PerpError> {
         let rates = storage::load_user_fee_rates(context, user)?;
@@ -111,11 +115,12 @@ impl TakerSettlement {
             // A forced liquidation close pays no taker trading fee — the liquidated
             // user is already charged the liquidation clearance fee (to the IF). This
             // also keeps the close from reverting on `ensure_taker_wallet_can_cover_margin`
-            // when the underwater user has no free wallet to cover a taker fee.
+            // when the underwater user has no free wallet to cover a taker fee. The waiver beats
+            // the market default too: a liquidation close pays 0 whatever the market's rate.
             taker_fee_ppm: if waive_taker_fee {
                 0
             } else {
-                rates.taker_fee_ppm
+                market.effective_taker_fee_ppm(rates.taker_fee_ppm)
             },
             fee_notional: 0,
         })
@@ -364,6 +369,16 @@ impl TakerSettlement {
             reg.rebate_total
         );
         let fee_recipient_credit = MatchRegistry::fee_net_of_rebates(core.fee, reg.rebate_total)?;
+        // The recipient of that credit, resolved HERE — pre-write — through the registry's
+        // per-match cache (freeze-round spec Q35): a maker fee of this match may already have
+        // resolved it, and if not this is the one read of the match. With no recipient at all
+        // (before `initAdmin`) the refusal is now a clean reject of the whole match; it used to be
+        // raised by `credit_fee_recipient` AFTER the flush. A zero credit needs no recipient.
+        let fee_recipient = if fee_recipient_credit > 0 {
+            reg.fee_recipient(context)?
+        } else {
+            Address::ZERO
+        };
 
         // `finalize_core` has apportioned each fill's share of the taker's close PnL; stamp it onto
         // the `Trade` rows the walk queued with a `0` placeholder. Done HERE, at the first point
@@ -600,6 +615,7 @@ impl TakerSettlement {
             user: self.user,
             market_id: self.market_id,
             fee_recipient_credit,
+            fee_recipient,
             total_required: core.total_required,
             pos_log,
             realized_pnl: core.realized_pnl,
@@ -783,8 +799,12 @@ pub(super) struct TakerPlan {
     market_id: u64,
     /// What the fee recipient is credited for this order: the taker fee NET of the maker rebates
     /// it funded (`fee − rebate_total`, `≥ 0` by the per-fill cap). Also what `market_fee_total`
-    /// grows by for the taker leg, so the fee total stays the admin wallet's net intake.
+    /// grows by for the taker leg, so the fee total stays the fee recipient's net intake.
     fee_recipient_credit: u64,
+    /// Who [`Self::fee_recipient_credit`] goes to: the EFFECTIVE fee recipient, resolved once per
+    /// match in `finalize_compute` (`MatchRegistry::fee_recipient`, never zero when the credit is
+    /// non-zero). `Address::ZERO` exactly when the credit is 0 — nothing is credited then.
+    fee_recipient: Address,
     total_required: u64,
     pos_log: crate::types::PerpPosition,
     realized_pnl: i64,
@@ -827,7 +847,11 @@ pub(super) fn finalize_apply<H: PerpHost>(
     storage::mutate_account_balance(context, plan.user, AccountUpdateReason::Order, |a| {
         a.debit_perp(plan.total_required)
     })??;
-    credit_fee_recipient(context, plan.market_id, plan.fee_recipient_credit)?;
+    // The test-only post-barrier failpoint (see [`post_flush_fault`]): a deterministic failure
+    // AFTER the flush and the debit, where the zero-recipient refusal used to fire.
+    #[cfg(test)]
+    post_flush_fault::check(plan.user)?;
+    credit_fee_recipient(context, plan.market_id, plan.fee_recipient, plan.fee_recipient_credit)?;
 
     // ── ONE account snapshot for the TAKER, for this whole ORDER — the group HEADER ─────────────
     //
@@ -1156,12 +1180,13 @@ fn taker_silo_mode(amount: i64, net_fill: i128) -> crate::risk::funding::SiloOve
 pub(super) struct MatchRegistry {
     users: Vec<(Address, UserWork)>,
     events: Vec<MatchEvent>,
-    /// Fee recipient seen during the walk + credits not yet materialised into a working copy
-    /// (see [`Self::credit_admin`]). `i128`, in memory only (never serialized), so the add is
-    /// total: a match records at most 25_600 fee-charging fills of at most `u64::MAX` each, under
-    /// `2^79` (T2, S7).
-    fee_admin: Option<Address>,
-    admin_credit_pending: i128,
+    /// The EFFECTIVE fee recipient, resolved at most ONCE per match ([`Self::fee_recipient`],
+    /// freeze-round spec Q35) — `None` until the first fee needs it — and the credits to it not
+    /// yet materialised into a working copy (see [`Self::credit_recipient`]). `i128`, in memory
+    /// only (never serialized), so the add is total: a match records at most 25_600 fee-charging
+    /// fills of at most `u64::MAX` each, under `2^79` (T2, S7).
+    fee_recipient: Option<Address>,
+    recipient_credit_pending: i128,
     /// `Σ` maker rebates credited during this match's walk — every one already sitting in its
     /// maker's working-copy wallet. They are paid out of THIS match's taker fee: `finalize_compute`
     /// nets them off it (`fee − rebate_total`, never negative because each rebate is capped by its
@@ -1188,8 +1213,8 @@ impl MatchRegistry {
             maker_cap_deferred: false,
             users: Vec::new(),
             events: Vec::new(),
-            fee_admin: None,
-            admin_credit_pending: 0,
+            fee_recipient: None,
+            recipient_credit_pending: 0,
             rebate_total: 0,
         }
     }
@@ -1406,19 +1431,20 @@ impl MatchRegistry {
         // are in hand and both are pre-match. See `UserWork::other_market_position_margin`.
         // `i128`, total (`|Σ| < 2^68`).
         let other_market_position_margin = account.total_position_margin - i128::from(pos.margin);
-        // Read-through: fees credited to the admin before they joined the registry are pending;
-        // fold them into the copy so this user's wallet matches the old per-fill storage writes.
+        // Read-through: fees credited to the fee recipient before it joined the registry are
+        // pending; fold them into the copy so this user's wallet matches the old per-fill storage
+        // writes.
         //
         // ⚠️ BEFORE the funding compute below, not after. An ISOLATED settle never touches the
         // account (it settles against `pos.margin`), and a CROSSED one only adds to its wallet, so
         // the two are order-independent as far as the ARITHMETIC goes — but the funding compute
         // derives the `AccountBalanceChanged` header for its own group from this copy, and a
         // header taken before the fold would publish a wallet the flush is about to overwrite.
-        if self.fee_admin == Some(user) && self.admin_credit_pending > 0 {
+        if self.fee_recipient == Some(user) && self.recipient_credit_pending > 0 {
             // The fee sink: uncapped and total (`credit_perp_total_wide`), so the fee recipient's
             // own balance can never refuse another user's trade.
-            account.credit_perp_total_wide(self.admin_credit_pending);
-            self.admin_credit_pending = 0;
+            account.credit_perp_total_wide(self.recipient_credit_pending);
+            self.recipient_credit_pending = 0;
         }
         // `&mut account`: a CROSSED position's funding lands on this working copy's wallet (cross
         // margin P2), which the flush persists with everything else.
@@ -1507,22 +1533,48 @@ impl MatchRegistry {
         self.rebate_total += u128::from(amount);
     }
 
+    /// **The match's EFFECTIVE fee recipient, resolved at most once** (freeze-round spec Q35): the
+    /// first call reads it ([`storage::load_fee_recipient`] — the separately set recipient, else
+    /// the admin: one read or two) and refuses a zero one (`placeOrder: fee recipient not
+    /// initialised`, only reachable before `initAdmin`); every later call of the same match returns
+    /// the cached address. Read-only, so both callers use it before any write: a maker fee during
+    /// the walk, and the taker's net fee in `finalize_compute`. A `setFeeRecipient` cannot land
+    /// inside a match, so the cached value is the one a fresh read would give.
+    pub(super) fn fee_recipient<H: PerpHost>(
+        &mut self,
+        context: &mut H,
+    ) -> Result<Address, PerpError> {
+        if let Some(recipient) = self.fee_recipient {
+            return Ok(recipient);
+        }
+        let recipient = storage::load_fee_recipient(context)?;
+        if recipient == Address::ZERO {
+            return Err(perp_err("placeOrder: fee recipient not initialised"));
+        }
+        self.fee_recipient = Some(recipient);
+        Ok(recipient)
+    }
+
     /// Fee-recipient wallet credit with registry read-through (zero storage writes during the
-    /// walk): if the admin is a registry user the credit lands on their working copy NOW (so an
-    /// admin who is also a maker sees earlier fees mid-walk, as the old per-fill storage writes
+    /// walk): if the recipient is a registry user the credit lands on its working copy NOW (so a
+    /// recipient who is also a maker sees earlier fees mid-walk, as the old per-fill storage writes
     /// provided); otherwise it accumulates and [`Self::flush`] materialises the total once (same
     /// key, same net value as the old per-fill credits). `get_or_load` folds the pending amount in
-    /// if the admin joins the registry later.
+    /// if the recipient joins the registry later. `recipient` is [`Self::fee_recipient`]'s.
     ///
     /// The wallet credit is the fee sink's — uncapped and total (`credit_perp_total`), and so is
     /// the pending total (`i128`, T2 S7): nothing here can fail.
-    fn credit_admin(&mut self, admin: Address, amount: u64) {
-        self.fee_admin = Some(admin);
-        if let Some((_, w)) = self.users.iter_mut().find(|(a, _)| *a == admin) {
+    fn credit_recipient(&mut self, recipient: Address, amount: u64) {
+        debug_assert_eq!(
+            self.fee_recipient,
+            Some(recipient),
+            "a fee credited to an address the match did not resolve as its recipient"
+        );
+        if let Some((_, w)) = self.users.iter_mut().find(|(a, _)| *a == recipient) {
             w.account.credit_perp_total(amount);
             return;
         }
-        self.admin_credit_pending += i128::from(amount);
+        self.recipient_credit_pending += i128::from(amount);
     }
 
     /// Applies the match: replays the deferred events in the EXACT order the walk recorded them
@@ -1555,8 +1607,8 @@ impl MatchRegistry {
                     crate::risk::absorb_bad_debt_into_insurance_fund(context, market_id, amount)?;
                 }
                 MatchEvent::FeeCredit { market_id, amount } => {
-                    // Wallet credit already handled via the registry read-through (credit_admin);
-                    // only the fee-total write replays here.
+                    // Wallet credit already handled via the registry read-through
+                    // (`credit_recipient`); only the fee-total write replays here.
                     storage::add_market_fee_total(context, market_id, amount)?;
                 }
                 MatchEvent::PositionChanged {
@@ -1673,21 +1725,21 @@ impl MatchRegistry {
                 }
             }
         }
-        // Admin fee credits never materialised into a working copy (admin was not a trading
+        // Fee credits never materialised into a working copy (the recipient was not a trading
         // party): one storage credit of the accumulated total — same key + net value as the old
         // per-fill credits.
-        if self.admin_credit_pending > 0 {
-            let admin = self
-                .fee_admin
-                .ok_or_else(|| perp_invariant_err("pending admin fee credit without an admin"))?;
+        if self.recipient_credit_pending > 0 {
+            let recipient = self.fee_recipient.ok_or_else(|| {
+                perp_invariant_err("pending fee credit without a fee recipient")
+            })?;
             // `Order`: a trading-fee credit is money moved by a matched order, and it is the ONLY
             // thing that moved this account. (This is the mark that survives to the drain for a fee
             // recipient who is also a maker — both marks are `Order`, so the merge is a no-op and
             // that row keeps a truthful label.)
             // Total (`credit_perp_total_wide`): this runs after the match's writes have begun, and
             // on a liquidation book leg inside the sweep.
-            storage::mutate_account_balance(context, admin, AccountUpdateReason::Order, |a| {
-                a.credit_perp_total_wide(self.admin_credit_pending)
+            storage::mutate_account_balance(context, recipient, AccountUpdateReason::Order, |a| {
+                a.credit_perp_total_wide(self.recipient_credit_pending)
             })?;
         }
         // #A: base/price decimals for the reservation-aggregate recompute below — off the threaded
@@ -1828,22 +1880,24 @@ impl MatchRegistry {
             }
             // ── The duplicate mark ───────────────────────────────────────────────────────────
             //
-            // The two writes above MARK this user in the call-scoped touched set, so the end-of-call
-            // drain would publish a second event for a maker who already got one per fill. Clear the
-            // mark — but only when the drain would have nothing to add, i.e. when the settled state
-            // is byte-identical to the last payload published for this user. That is not the common
-            // case dressed up as a rule: a maker who is ALSO the fee recipient keeps receiving
-            // `credit_admin` read-through credits from LATER makers' fills, after their own last
-            // snapshot, and unmarking unconditionally would drop that update on the floor. Comparing
-            // payloads is exact here precisely because of the convergence checked just above.
+            // The two writes above MARK this user in the call-scoped touched set, so the
+            // end-of-call drain would publish a second event for a maker who already got one per
+            // fill. Clear the mark — but only when the drain would have nothing to add, i.e. when
+            // the settled state is byte-identical to the last payload published for this user. That
+            // is not the common case dressed up as a rule: a maker who is ALSO the fee recipient
+            // keeps receiving `credit_recipient` read-through credits from LATER makers' fills,
+            // after their own last snapshot, and unmarking unconditionally would drop that update
+            // on the floor. Comparing payloads is exact here precisely because of the convergence
+            // checked just above.
             //
             // ⚠️ That branch is LIVE and its only coverage is
             // `trading::tests::account_snapshot_events::a_fee_recipient_who_is_also_a_maker_gets_a_drain_row_for_the_later_fee`.
             // Replacing this condition with a bare `published.is_some()` passes every other test in
             // the suite — including `assert_account_update_groups`, which is structurally
-            // BLIND to it: the dropped row carries a fee credit, and a fee credit to the admin is
-            // named by no `Trade` / `PositionChanged` / `FundingSettled`, so that user is never left
-            // "pending". Do not delete that test believing the generic invariant subsumes it.
+            // BLIND to it: the dropped row carries a fee credit, and a fee credit to the fee
+            // recipient is named by no `Trade` / `PositionChanged` / `FundingSettled`, so that user
+            // is never left "pending". Do not delete that test believing the generic invariant
+            // subsumes it.
             //
             // The equality also does NOT hold for a self-matching taker — the taker leg evolves this
             // same working copy past the maker-leg payload — so a self-matcher stays marked here on
@@ -1995,19 +2049,17 @@ pub(super) fn settle_maker_fill_registry<H: PerpHost>(
         amount: bad_debt,
     });
     match maker_fee {
-        // Fee credit: the admin==ZERO reject is checked NOW (read-only, pre-write); the fee-total
-        // write defers as an event, and the admin wallet credit routes through the registry
-        // read-through so an admin who is also a trading party sees earlier fees mid-walk.
+        // Fee credit: the recipient is resolved NOW (read-only, pre-write; once per match, the
+        // zero-recipient reject included — `MatchRegistry::fee_recipient`); the fee-total write
+        // defers as an event, and the wallet credit routes through the registry read-through so a
+        // recipient who is also a trading party sees earlier fees mid-walk.
         MakerFee::Charge(fee) if fee > 0 => {
-            let admin = storage::load_admin(context)?;
-            if admin == Address::ZERO {
-                return Err(perp_err("placeOrder: fee recipient not initialised"));
-            }
+            let recipient = reg.fee_recipient(context)?;
             reg.push_event(MatchEvent::FeeCredit {
                 market_id,
                 amount: fee,
             });
-            reg.credit_admin(admin, fee);
+            reg.credit_recipient(recipient, fee);
         }
         MakerFee::Charge(_) => {}
         // Already in the maker's working-copy wallet (`settle_maker_fill_core`); the registry only
@@ -2826,20 +2878,83 @@ pub(super) fn settle_maker_fill_core(
 /// Deducts a trading fee from the wallet.
 ///
 
-/// Credits the trading fee to the protocol fee pool and the admin account.
+/// **Test-only post-barrier failpoint** of the taker apply ([`finalize_apply`]): while a
+/// [`post_flush_fault::Armed`] guard for `taker` lives on THIS thread, that taker's apply fails
+/// with [`post_flush_fault::REASON`] right after the registry flush and the margin + fee debit — a
+/// real write-then-fail.
+///
+/// It replaces the vehicle the post-write tests used to share (the undo backstop, a batch's
+/// abort-forward, T4's faulted trigger fire): a taker fee owed with the fee recipient UNSET, which
+/// `credit_fee_recipient` refused AFTER the flush. The freeze round resolves the recipient in
+/// `finalize_compute`, pre-write (spec Q35), so that refusal is now a clean reject of the match
+/// and the match path has no genuine post-barrier failure left to point those tests at. Compiled
+/// only under `cfg(test)`: a node build carries none of it.
+#[cfg(test)]
+pub(crate) mod post_flush_fault {
+    use core::cell::Cell;
+    use primitives::Address;
+
+    use crate::{errors::perp_err, PerpError};
+
+    /// The revert reason the failpoint injects.
+    pub(crate) const REASON: &str = "placeOrder: injected post-flush failure (test)";
+
+    std::thread_local! {
+        /// The taker whose apply fails while armed, and how many of its applies still pass first.
+        static ARMED: Cell<Option<(Address, u32)>> = const { Cell::new(None) };
+    }
+
+    /// RAII guard of [`arm`] / [`arm_after`]; dropping it (unwinding included) restores the
+    /// previous arming.
+    #[must_use = "the failpoint is armed only while the guard lives"]
+    pub(crate) struct Armed(Option<(Address, u32)>);
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            ARMED.with(|a| a.set(self.0));
+        }
+    }
+
+    /// Arms the failpoint for `taker` on this thread: its every apply fails.
+    pub(crate) fn arm(taker: Address) -> Armed {
+        arm_after(taker, 0)
+    }
+
+    /// [`arm`], but the first `passes` applies of `taker` go through and the failure lands on a
+    /// LATER match — a batch item's, after earlier items of the same call filled and flushed.
+    pub(crate) fn arm_after(taker: Address, passes: u32) -> Armed {
+        Armed(ARMED.with(|a| a.replace(Some((taker, passes)))))
+    }
+
+    /// `Err(REASON)` when armed for `taker` with no pass left; otherwise uses up one pass.
+    pub(super) fn check(taker: Address) -> Result<(), PerpError> {
+        ARMED.with(|a| match a.get() {
+            Some((t, 0)) if t == taker => Err(perp_err(REASON)),
+            Some((t, n)) if t == taker => {
+                a.set(Some((t, n - 1)));
+                Ok(())
+            }
+            _ => Ok(()),
+        })
+    }
+}
+
+/// Credits the taker's net trading fee to the protocol fee pool and the fee recipient's account.
+///
+/// `recipient` is the one `finalize_compute` resolved for this match (freeze-round spec Q35) —
+/// never zero when `amount` is not, so this reads nothing and refuses nothing: the zero-recipient
+/// reject it used to raise here, AFTER the flush, is now a pre-write reject of the whole match.
 fn credit_fee_recipient<H: PerpHost>(
     context: &mut H,
     market_id: u64,
+    recipient: Address,
     amount: u64,
 ) -> Result<(), PerpError> {
     if amount == 0 {
         return Ok(());
     }
-    // validate-then-apply: validate (admin set) BEFORE any write. Previously
-    // add_market_fee_total wrote before the admin==ZERO reject → a stranded fee-total bump.
-    let admin = storage::load_admin(context)?;
-    if admin == Address::ZERO {
-        return Err(perp_err("placeOrder: fee recipient not initialised"));
+    if recipient == Address::ZERO {
+        return Err(perp_invariant_err("a taker fee credit without a resolved fee recipient"));
     }
     // ── APPLY ── (fee-total then account, same order as before). The wallet credit is the fee
     // sink's — uncapped and total (`credit_perp_total`, `i128`), so it needs no pre-check and the
@@ -2847,7 +2962,7 @@ fn credit_fee_recipient<H: PerpHost>(
     // against the `i64` wallet, which made the fee recipient a chain-wide choke point.)
     storage::add_market_fee_total(context, market_id, amount)?;
     // `Order` — see `MatchRegistry::flush`'s pending-credit branch.
-    storage::mutate_account_balance(context, admin, AccountUpdateReason::Order, |a| {
+    storage::mutate_account_balance(context, recipient, AccountUpdateReason::Order, |a| {
         a.credit_perp_total(amount)
     })
 }
@@ -4323,12 +4438,13 @@ mod maker_fault_tests {
     /// S7 / S8: the registry's fee-recipient credit and rebate total are wide and cannot fail; the
     /// rebate cap is checked where it is spent, as an `[INVARIANT]`.
     #[test]
-    fn s7_s8_the_pending_admin_credit_and_the_rebate_total_are_total() {
-        let admin = Address::repeat_byte(0xad);
+    fn s7_s8_the_pending_recipient_credit_and_the_rebate_total_are_total() {
+        let recipient = Address::repeat_byte(0xad);
         let mut reg = MatchRegistry::new();
-        reg.credit_admin(admin, u64::MAX);
-        reg.credit_admin(admin, u64::MAX);
-        assert_eq!(reg.admin_credit_pending, 2 * i128::from(u64::MAX));
+        reg.fee_recipient = Some(recipient); // as `MatchRegistry::fee_recipient` resolves it
+        reg.credit_recipient(recipient, u64::MAX);
+        reg.credit_recipient(recipient, u64::MAX);
+        assert_eq!(reg.recipient_credit_pending, 2 * i128::from(u64::MAX));
         reg.add_rebate(u64::MAX);
         reg.add_rebate(u64::MAX);
         assert_eq!(reg.rebate_total, 2 * u128::from(u64::MAX));

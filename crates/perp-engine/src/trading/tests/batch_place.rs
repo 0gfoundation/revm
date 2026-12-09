@@ -1050,30 +1050,29 @@ fn batch_place_selectors_are_not_static_callable() {
 
 // ── 8. a post-write item failure reverts the whole call (T4) ──────────
 
-/// Arms the one post-write error the place path still has: the fee recipient is cleared while the
-/// taker still owes a taker fee, so `credit_fee_recipient` — which runs in `finalize_apply`,
-/// AFTER `registry.flush` committed the fill — raises "fee recipient not initialised".
+/// The reason of the post-write failure [`arm_post_write_place_failure`] arms.
+const POST_WRITE_FAULT: &str = crate::trading::post_flush_fault::REASON;
+
+/// Arms a post-write error on the place path: the test-only post-flush failpoint
+/// (`trading::post_flush_fault`) for ALICE, which fails `finalize_apply` AFTER `registry.flush`
+/// committed the fill and the taker's debit. Leaves a resting ask at PRICE for the crossing item
+/// to consume. Armed while the returned guard lives.
 ///
-/// ALICE pays a 1% taker fee; BOB (the maker) pays none, which is what keeps the walk's own
-/// admin check (`settle_maker_fill_registry`, only reached when `maker_fee > 0`) from catching it
-/// pre-flush. Leaves a resting ask at PRICE for the crossing item to consume.
-fn arm_post_write_place_failure(ctx: &mut TestCtx) {
-    arm_post_write_place_failure_for(ctx, ALICE);
+/// (Until the freeze round the vehicle was a taker fee owed with the fee recipient UNSET, which
+/// `credit_fee_recipient` refused at that same point. That refusal is decided in
+/// `finalize_compute` now, pre-write — spec Q35 — so the place path has no genuine post-write
+/// failure left.)
+fn arm_post_write_place_failure(ctx: &mut TestCtx) -> crate::trading::post_flush_fault::Armed {
+    arm_post_write_place_failure_for(ctx, ALICE)
 }
 
-/// [`arm_post_write_place_failure`] with `taker` paying the taker fee.
-fn arm_post_write_place_failure_for(ctx: &mut TestCtx, taker: Address) {
-    storage::save_user_fee_rates(
-        ctx,
-        taker,
-        UserFeeRates {
-            maker_fee_ppm: 0,
-            taker_fee_ppm: 10_000,
-        },
-    )
-    .unwrap();
+/// [`arm_post_write_place_failure`] with `taker` as the failing taker.
+fn arm_post_write_place_failure_for(
+    ctx: &mut TestCtx,
+    taker: Address,
+) -> crate::trading::post_flush_fault::Armed {
     place(ctx, BOB, 1, PRICE, QTY, 0, 0);
-    storage::save_admin(ctx, Address::ZERO).unwrap();
+    crate::trading::post_flush_fault::arm(taker)
 }
 
 /// What a whole-call revert must leave: the call reverted with `reason`, charged `gas` (the full
@@ -1128,13 +1127,13 @@ fn a_post_write_place_error_reverts_the_whole_batch() {
     let _guard = lock_tripwire_counter();
     let mut ctx = make_ctx();
     setup(&mut ctx);
-    arm_post_write_place_failure(&mut ctx);
+    let fault = arm_post_write_place_failure(&mut ctx);
     let _ = JournalTr::take_logs(ctx.journal_mut());
     let base = nonce(&mut ctx, ALICE);
 
     let items = [
         gtc(0, PRICE - TICK, QTY),     // rests
-        gtc(0, PRICE, QTY),            // crosses BOB's ask → writes, then the fee reject
+        gtc(0, PRICE, QTY),            // crosses BOB's ask → writes, then the injected failure
         gtc(0, PRICE - 2 * TICK, QTY), // never attempted
     ];
     let ids = [direct_id(ALICE, base, 0), direct_id(ALICE, base, 1)];
@@ -1149,7 +1148,7 @@ fn a_post_write_place_error_reverts_the_whole_batch() {
     assert_reverted_whole(
         &mut ctx,
         &out,
-        "batch item 1: placeOrder: fee recipient not initialised",
+        &format!("batch item 1: {POST_WRITE_FAULT}"),
         BASE_BATCH_GAS + items.len() as u64 * PLACE_ORDER_GAS,
         ALICE,
         base,
@@ -1158,7 +1157,7 @@ fn a_post_write_place_error_reverts_the_whole_batch() {
         batchPlaceOrdersCall::SELECTOR,
     );
     // The next placement derives the SAME first id again: nothing survived under it.
-    storage::save_admin(&mut ctx, ADMIN).unwrap();
+    drop(fault);
     let next = place(&mut ctx, ALICE, 0, PRICE - 5 * TICK, QTY, 0, 0);
     assert_eq!(next, direct_id(ALICE, base, 0));
 }
@@ -1171,7 +1170,7 @@ fn the_batch_revert_reason_names_the_item() {
     let _guard = lock_tripwire_counter();
     let mut ctx = make_ctx();
     setup(&mut ctx);
-    arm_post_write_place_failure(&mut ctx);
+    let _fault = arm_post_write_place_failure(&mut ctx);
     let out = {
         let _allow = crate::call::allow_backstop();
         run_perp_dex_call(
@@ -1185,7 +1184,7 @@ fn the_batch_revert_reason_names_the_item() {
         .unwrap()
     };
     assert!(out.reverted);
-    assert_eq!(revert_reason(&out), "batch item 0: placeOrder: fee recipient not initialised");
+    assert_eq!(revert_reason(&out), format!("batch item 0: {POST_WRITE_FAULT}"));
 }
 
 /// The same failure under `asSubAccount`: the inner batch reverts the whole envelope, the reason
@@ -1209,7 +1208,7 @@ fn as_sub_account_batch_post_write_failure_reverts_whole_and_names_the_inner_sel
     assert!(!out.reverted, "{}", revert_reason(&out));
     let sub = createSubAccountCall::abi_decode_returns(&out.bytes).unwrap();
     fund(&mut ctx, sub, WALLET);
-    arm_post_write_place_failure_for(&mut ctx, sub);
+    let _fault = arm_post_write_place_failure_for(&mut ctx, sub);
     let _ = JournalTr::take_logs(ctx.journal_mut());
     let base = nonce(&mut ctx, sub);
 
@@ -1228,7 +1227,7 @@ fn as_sub_account_batch_post_write_failure_reverts_whole_and_names_the_inner_sel
     assert_reverted_whole(
         &mut ctx,
         &out,
-        "batch item 1: placeOrder: fee recipient not initialised",
+        &format!("batch item 1: {POST_WRITE_FAULT}"),
         BASE_BATCH_GAS
             + items.len() as u64 * PLACE_ORDER_GAS
             + crate::account::sub_account::AS_SUB_ACCOUNT_OVERHEAD_GAS,
@@ -1412,11 +1411,11 @@ fn signed_batch_post_write_failure_still_burns_the_signature() {
     setup(&mut ctx);
     let sk = SigningKey::from_bytes(&[7u8; 32]);
     register_key(&mut ctx, ALICE, &sk);
-    arm_post_write_place_failure(&mut ctx);
+    let _fault = arm_post_write_place_failure(&mut ctx);
     let _ = JournalTr::take_logs(ctx.journal_mut());
 
     let items = [
-        gtc(0, PRICE, QTY),        // crosses BOB's ask → writes, then the fee reject
+        gtc(0, PRICE, QTY),        // crosses BOB's ask → writes, then the injected failure
         gtc(0, PRICE - TICK, QTY), // never attempted
     ];
     let sig = sign(&items, &sk, ALICE, SIGNED_TS, SIGNED_RECV);
@@ -1428,7 +1427,7 @@ fn signed_batch_post_write_failure_still_burns_the_signature() {
         run_perp_dex_call(&input, 30_000_000, CAROL, U256::ZERO, false, &mut ctx).unwrap()
     };
     assert!(out.reverted, "a post-write item failure must revert the whole call");
-    assert_eq!(revert_reason(&out), "batch item 0: placeOrder: fee recipient not initialised");
+    assert_eq!(revert_reason(&out), format!("batch item 0: {POST_WRITE_FAULT}"));
     assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty(), "no log survives the revert");
     assert_eq!(snapshot_perp_state(&mut ctx, &[ALICE, BOB], &ids), snap, "economic state");
 
@@ -1645,7 +1644,8 @@ fn initiator_self_cross_within_batch_is_prevented_like_two_txs() {
 
 /// A post-write failure on the INITIATOR inside a batch (reusing `arm_post_write_place_failure`):
 /// the crossing item fills ALICE against BOB — writing ALICE's working-set position/account, and
-/// BOB straight to main — and THEN the fee-recipient reject fires. The whole call reverts, and —
+/// BOB straight to main — and THEN the injected post-flush failure fires. The whole call reverts,
+/// and —
 /// the working-set-specific angle — the item's partial writes are DROPPED, not flushed: the
 /// shell's rollback past the attach (`Undo::BatchBegin`) detaches the unflushed working set, so
 /// ALICE's half of the fill is gone along with BOB's main-store half. Until T4 (abort-forward) the
@@ -1655,13 +1655,14 @@ fn batch_post_write_failure_drops_the_working_set() {
     let _guard = lock_tripwire_counter();
     let mut ctx = make_ctx();
     setup(&mut ctx);
-    arm_post_write_place_failure(&mut ctx); // ALICE taker-fee 100bps, BOB rests ask @ PRICE, admin=ZERO
+    // BOB rests an ask @ PRICE; ALICE's apply fails after the flush.
+    let _fault = arm_post_write_place_failure(&mut ctx);
     let _ = JournalTr::take_logs(ctx.journal_mut());
     let base = nonce(&mut ctx, ALICE);
 
     let items = [
         gtc(0, PRICE - TICK, QTY),     // item 0: rests
-        gtc(0, PRICE, QTY),            // item 1: crosses BOB, writes, then fee reject
+        gtc(0, PRICE, QTY),            // item 1: crosses BOB, writes, then the injected failure
         gtc(0, PRICE - 2 * TICK, QTY), // item 2: never attempted
     ];
     let ids = [direct_id(ALICE, base, 0), direct_id(ALICE, base, 1)];
@@ -1677,7 +1678,7 @@ fn batch_post_write_failure_drops_the_working_set() {
     assert_reverted_whole(
         &mut ctx,
         &out,
-        "batch item 1: placeOrder: fee recipient not initialised",
+        &format!("batch item 1: {POST_WRITE_FAULT}"),
         BASE_BATCH_GAS + items.len() as u64 * PLACE_ORDER_GAS,
         ALICE,
         base,

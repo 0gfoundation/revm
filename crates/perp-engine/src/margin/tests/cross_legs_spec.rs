@@ -589,6 +589,12 @@ impl World {
             assert_eq!(engine, model, "{at}: {u}'s cross health");
             self.reached.max_legs = self.reached.max_legs.max(want.len());
         }
+        // D3: every market's stored open interest is exact (Σ long = Σ short) after every call —
+        // the cross closes, ADL winners, clearances and fired conditionals the fuzz reaches.
+        let users = self.users.clone();
+        for m in self.markets() {
+            crate::tests::oi_check::assert_open_interest_exact(&mut self.h, m, &users, at);
+        }
     }
 
     /// The legs every account holds now (the refused-call witness and the moved-legs counter).

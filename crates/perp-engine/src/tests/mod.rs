@@ -12,6 +12,11 @@ mod cross_accounting_spec;
 #[cfg(test)]
 pub(crate) mod test_vault;
 
+/// The open-interest property (freeze-round spec D3): stored OI == Σ long == Σ short, shared by
+/// every suite that checks it after its calls.
+#[cfg(test)]
+pub(crate) mod oi_check;
+
 /// The cross golden scenario (cross P3, R8): the commitment pin and business snapshot of cross
 /// margin as it ships, beside the isolated `trading::tests::golden`.
 #[cfg(test)]

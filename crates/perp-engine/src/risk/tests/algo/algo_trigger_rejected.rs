@@ -226,31 +226,27 @@ fn fault_sweep_an_oracle_tick_whose_trigger_fire_faults_spends_the_stop_and_keep
 // ── T4: a fired order whose placement FAULTS after writing ───────────────────────────────────
 
 /// The deterministic fault vehicle's reason.
-const FEE_FAULT: &str = "placeOrder: fee recipient not initialised";
+const FIRE_FAULT: &str = crate::trading::post_flush_fault::REASON;
 
-/// The T4 fault vehicle (no `fault-inject`): ALICE pays a 1% taker fee and the fee recipient is
-/// unset (`storage::save_admin(ZERO)`), so her fired stop's child — a GTC sell crossing MAKER's
-/// fee-free bid — fails AFTER its fill was flushed (`settlement::credit_fee_recipient`). KEEPER
-/// (no fee) is below maintenance at the 9_900 mark, and the bid is deep enough for his close too.
+/// The T4 fault vehicle (no `fault-inject`): the test-only post-flush failpoint
+/// (`trading::post_flush_fault`) is armed for ALICE, so her fired stop's child — a GTC sell
+/// crossing MAKER's fee-free bid — fails AFTER its fill was flushed (`settlement::finalize_apply`).
+/// KEEPER is below maintenance at the 9_900 mark, and the bid is deep enough for his close too.
+/// Armed while the returned guard lives.
 ///
-/// With the admin unset no oracle tick is accepted, so the mark is set as a fixture and the sweep
-/// runs through `drainDeferredWork` (permissionless, [`drain_through_shell`]), which runs the same
-/// `run_deferred_sweeps` at the stored mark.
-fn faulting_fire_world() -> (TestCtx, [u8; 32]) {
+/// (The vehicle used to be a 1% taker fee owed with the fee recipient unset, refused by
+/// `credit_fee_recipient` at that same point; the freeze round decides that refusal pre-write,
+/// spec Q35.) The mark is set as a fixture and the sweep runs through `drainDeferredWork`
+/// (permissionless, [`drain_through_shell`]), which runs the same `run_deferred_sweeps` at the
+/// stored mark.
+fn faulting_fire_world() -> (TestCtx, [u8; 32], crate::trading::post_flush_fault::Armed) {
     let mut ctx = fixture();
     place_order(&mut ctx, MAKER, Side::Buy as u8, 9_960, QTY as u64 + 5);
     let id = arm(&mut ctx, 9_950, TimeInForce::Gtc);
-    storage::save_user_fee_rates(
-        &mut ctx,
-        ALICE,
-        UserFeeRates { maker_fee_ppm: 0, taker_fee_ppm: 10_000 },
-    )
-    .unwrap();
     storage::save_mark_price(&mut ctx, MARKET_ID, 9_900).unwrap();
     storage::save_deferred_work(&mut ctx, MARKET_ID, true).unwrap();
-    storage::save_admin(&mut ctx, Address::ZERO).unwrap();
     let _ = JournalTr::take_logs(ctx.journal_mut());
-    (ctx, id)
+    (ctx, id, crate::trading::post_flush_fault::arm(ALICE))
 }
 
 /// `drainDeferredWork` through the shell; it must SUCCEED. Returns its logs.
@@ -305,7 +301,7 @@ fn id_stream(logs: &[primitives::Log], id: [u8; 32]) -> Vec<String> {
 fn a_fired_stop_whose_placement_fails_after_writing_is_spent_with_12() {
     let _lock = crate::trading::tests::lock_tripwire_counter();
     let _allow = crate::sweep_skip::allow_sweep_skip();
-    let (mut ctx, id) = faulting_fire_world();
+    let (mut ctx, id, _fault) = faulting_fire_world();
     let alice = position(&mut ctx, ALICE);
     let alice_account = storage::load_account(&mut ctx, ALICE).unwrap();
     let (skips_before, _, _) = last_perp_sweep_skip();
@@ -333,7 +329,7 @@ fn a_fired_stop_whose_placement_fails_after_writing_is_spent_with_12() {
     let e = &skips[0];
     assert_eq!(
         (e.user, e.marketId, e.itemId.0, e.kind, e.quarantined, e.reason.as_str()),
-        (ALICE, MARKET_ID, id, SkipKind::TriggerFire as u8, false, FEE_FAULT)
+        (ALICE, MARKET_ID, id, SkipKind::TriggerFire as u8, false, FIRE_FAULT)
     );
 
     // Nothing of the child survived.
@@ -354,7 +350,7 @@ fn a_fired_stop_whose_placement_fails_after_writing_is_spent_with_12() {
     assert_eq!(storage::load_bid_prices(&mut ctx, MARKET_ID).unwrap(), vec![9_960]);
     assert_eq!(storage::load_bid_count(&mut ctx, MARKET_ID, 9_960).unwrap(), 1);
     assert_eq!(last_perp_sweep_skip(), (skips_before + 1, SkipKind::TriggerFire as u8, MARKET_ID));
-    assert_eq!(last_perp_sweep_skip_reason(), FEE_FAULT);
+    assert_eq!(last_perp_sweep_skip_reason(), FIRE_FAULT);
 }
 
 /// The strict check (`sweep_skip::record_sweep_skip`) on the real fire vehicle: without the
@@ -365,7 +361,7 @@ fn without_the_opt_out_a_faulted_fire_panics_in_tests() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     let _lock = crate::trading::tests::lock_tripwire_counter();
     let saved = crate::sweep_skip::snapshot();
-    let (mut ctx, _) = faulting_fire_world();
+    let (mut ctx, _, _fault) = faulting_fire_world();
     let r = catch_unwind(AssertUnwindSafe(|| drain_through_shell(&mut ctx)));
     let p = r.expect_err("a strict skip panics");
     let msg = p
@@ -374,7 +370,7 @@ fn without_the_opt_out_a_faulted_fire_panics_in_tests() {
         .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
         .unwrap();
     assert!(msg.contains("sweep item SKIPPED") && msg.contains("TriggerFire"), "{msg}");
-    assert!(msg.contains(FEE_FAULT), "{msg}");
+    assert!(msg.contains(FIRE_FAULT), "{msg}");
     assert!(!msg.starts_with("liquidation sweep:"));
     // The counters moved before the panic (it comes LAST); put them back for the other pins.
     assert_eq!(last_perp_sweep_skip().0, saved.0 + 1);

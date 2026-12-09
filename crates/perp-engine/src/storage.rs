@@ -20,22 +20,23 @@ use crate::{
         IndexPriceHistory, IndexPriceState, Market,
         MarketHot, Order, OrderEntry, PendingIfWithdrawal, PendingVaultChange, PerpPosition,
         PremiumIndexAccumulator, PriceBasisEwma, PriceBasisWindow, Side, TradingStatus,
-        UserAccount, UserFeeRates, MAX_USER_MARKETS,
+        UserAccount, UserFeeRates, WithdrawalWindow, MAX_USER_MARKETS,
     },
     PerpError,
 };
 
 use keys::{
     account_key, admin_key, api_key_ids_key, api_key_key, ask_level_key, ask_prices_key,
-    bid_level_key, bid_prices_key, commitment_slot, cross_legs_key, funding_state_key,
-    global_status_key, guardian_key, index_mode_state_key, index_price_history_key,
+    bid_level_key, bid_prices_key, commitment_slot, cross_legs_key, fee_recipient_key,
+    funding_state_key, global_status_key, guardian_key, index_mode_state_key,
+    index_price_history_key,
     index_price_state_key, insurance_fund_key, market_fee_total_key, max_maker_rebate_key,
     market_hot_key, market_key, market_manager_key, oracle_key, order_key, pending_admin_key,
     pending_if_withdrawal_key, pending_vault_key, position_key,
     position_registry_key, premium_accumulator_key, price_basis_ewma_key, price_basis_window_key,
     algo_down_level_key, algo_down_prices_key, algo_up_level_key, algo_up_prices_key,
     trade_count_key, user_algo_orders_key, user_buy_orders_key, user_markets_key,
-    user_sell_orders_key, vault_key,
+    user_sell_orders_key, vault_key, withdrawal_limit_key,
 };
 
 // Canonical codec + block commitment live in `perp_core`; re-exported so in-crate callers
@@ -600,15 +601,15 @@ pub fn load_account_ref<H: PerpHost>(
 ///   holder, nothing publishes for her, so the `FundingFee` mark meets the clearance fee's
 ///   `InsuranceClear` → `Multiple`.
 /// * **The fee recipient who is also liquidated in the same sweep.** Fee credits during a
-///   `updateIndexPrice` sweep mark the admin `Order` and are never cleared (that is the branch
-///   `a_fee_recipient_who_is_also_a_maker_gets_a_drain_row_for_the_later_fee` exists for); if the
-///   admin also holds a position that the same sweep liquidates, the clearance fee adds
-///   `InsuranceClear` → `Multiple`.
+///   `updateIndexPrice` sweep mark the fee recipient `Order` and are never cleared (that is the
+///   branch `a_fee_recipient_who_is_also_a_maker_gets_a_drain_row_for_the_later_fee` exists for);
+///   if the fee recipient also holds a position that the same sweep liquidates, the clearance fee
+///   adds `InsuranceClear` → `Multiple`.
 /// * **A maker who is then liquidated in the same sweep.** Same shape: an uncleared `Order` mark
 ///   (the flush's payload-equality gate did not fire) plus a later liquidation leg.
 ///
 /// The KNOWN live drain conflict — the fee recipient who is also a maker — is NOT one of them: both
-/// its marks are `Order` (its own fill, and the later `credit_admin` credit), so the merge is a
+/// its marks are `Order` (its own fill, and the later `credit_recipient` credit), so the merge is a
 /// no-op and the row keeps a truthful `Order`.
 #[inline]
 fn mark_account_snapshot_dirty<H: PerpHost>(
@@ -1326,6 +1327,24 @@ pub fn save_position<H: PerpHost>(
     if new_leg != old_leg {
         set_cross_leg(context, user, market_id, new_leg)?;
     }
+    // ── `MarketHot::open_interest` — THE single maintenance point (freeze-round spec D3 / Q23) ──
+    //
+    // OI is the market's LONG side, `Σ max(amount, 0)`, moved here by this position's change of it
+    // from the SAME already-paid read as the hooks above — every `amount` write in the engine comes
+    // through this door (fills through the match flush: takers, makers, batches, signed and fired
+    // orders, both liquidation book legs; ADL winners and losers; dust write-offs). The writes that
+    // bypass it cannot move `amount`: `_leverage_only` / `_margin_type_only` /
+    // `_reservation_only_after_funding` assert it unchanged, `_reservation_only` takes only the side
+    // aggregates, `quarantine_position` writes one flag. A flip counts only its long side (it
+    // leaves through `max(new, 0) = 0` or arrives from `max(old, 0) = 0`); a self-trade nets to
+    // nothing; a margin-only or funding write moves 0 and writes nothing. Mid-call the two sides can
+    // differ (a flush saves its participants one by one, ADL its winners before its loser); at the
+    // end of every call OI equals the short side too.
+    //
+    // Next to the cross leg, BEFORE the position write, for the same belt-and-braces reason: the
+    // two are written together with the position or not at all, whatever a future caller keeps.
+    // Saturating (total) — this door is reached from the liquidation sweep.
+    apply_open_interest_delta(context, market_id, old_amount, pos.amount)?;
     // ── `PerpPosition::generation` — THE single maintenance point ──────────────────────────────
     //
     // A position's life ENDS when a non-zero `amount` goes to 0 or changes sign; the next one (or
@@ -3401,6 +3420,45 @@ pub fn save_pending_admin<H: PerpHost>(
     store_blob(context, pending_admin_key(), &buf)
 }
 
+// ── Trading-fee recipient (freeze-round spec D5) ──────────────────────────────
+
+/// The SEPARATELY SET fee recipient (`setFeeRecipient`) — the STORED value; `Address::ZERO` while
+/// none is set. Byte tier, encoded like the admin (bin8(20)). What the fees actually go to is
+/// [`load_fee_recipient`].
+pub fn load_fee_recipient_raw<H: PerpHost>(context: &mut H) -> Result<Address, PerpError> {
+    let buf = load_blob(context, fee_recipient_key())?;
+    if buf.is_empty() {
+        return Ok(Address::ZERO);
+    }
+    decode(&buf)
+}
+
+/// Writes the separately set fee recipient; `Address::ZERO` (none — the fees follow the admin)
+/// writes the empty value (a delete), the `padm` way, so an absent key is the one encoding of
+/// "none". An ORDINARY (non-sticky) write. Validation is the caller's (`setFeeRecipient`).
+pub fn save_fee_recipient_raw<H: PerpHost>(
+    context: &mut H,
+    recipient: Address,
+) -> Result<(), PerpError> {
+    if recipient == Address::ZERO {
+        return store_blob(context, fee_recipient_key(), &[]);
+    }
+    let buf = encode(&recipient)?;
+    store_blob(context, fee_recipient_key(), &buf)
+}
+
+/// **The EFFECTIVE fee recipient** (spec Q29 / Q35): the separately set one when there is one,
+/// else the admin — read NOW, so a change applies from the next fee credited. `Address::ZERO` only
+/// while neither is set (before `initAdmin`); every fee credit refuses that
+/// (`placeOrder: fee recipient not initialised`). One read when a recipient is set, two otherwise.
+pub fn load_fee_recipient<H: PerpHost>(context: &mut H) -> Result<Address, PerpError> {
+    let recipient = load_fee_recipient_raw(context)?;
+    if recipient != Address::ZERO {
+        return Ok(recipient);
+    }
+    load_admin(context)
+}
+
 // ── Global trading state (emergency stop) ─────────────────────────────────────
 
 /// The global trading state — the global status and the withdrawal pause. Byte tier, like the
@@ -3428,6 +3486,37 @@ pub fn save_global_trading_state<H: PerpHost>(
     }
     let buf = encode(state)?;
     store_blob(context, global_status_key(), &buf)
+}
+
+// ── Global withdrawal limit (freeze-round spec D2) ────────────────────────────
+
+/// The global withdrawal limit and its window of hourly buckets — withdrawn, deposited and the peak
+/// net outflow per hour (`wdlm`). Byte tier, like the other parameterless globals. An absent key is
+/// the default: no limit, nothing recorded.
+pub fn load_withdrawal_window<H: PerpHost>(
+    context: &mut H,
+) -> Result<WithdrawalWindow, PerpError> {
+    let buf = load_blob(context, withdrawal_limit_key())?;
+    if buf.is_empty() {
+        return Ok(WithdrawalWindow::default());
+    }
+    decode(&buf)
+}
+
+/// Writes the withdrawal window. The DEFAULT state (no limit, no bucket) is written as the empty
+/// value — the key becomes absent — the `gsts` way, so it stays the one encoding of "no limit,
+/// nothing recorded". An ORDINARY (non-sticky) write: a reverting vault transaction undoes its
+/// record with it (spec Q19). Pruning is the callers' (`WithdrawalWindow::record_withdrawal` /
+/// `record_deposit` / `record_exempt_withdrawal` prune themselves).
+pub fn save_withdrawal_window<H: PerpHost>(
+    context: &mut H,
+    window: &WithdrawalWindow,
+) -> Result<(), PerpError> {
+    if window.is_default() {
+        return store_blob(context, withdrawal_limit_key(), &[]);
+    }
+    let buf = encode(window)?;
+    store_blob(context, withdrawal_limit_key(), &buf)
 }
 
 /// **The trading status IN FORCE for `market`**: the stricter of its own status and the global

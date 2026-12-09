@@ -1,5 +1,5 @@
-//! Admin roles: the admin's ownership, the market-manager role, the oracle address and the
-//! guardian address.
+//! Admin roles: the admin's ownership, the market-manager role, the oracle address, the
+//! guardian address and the trading-fee recipient.
 
 use super::*;
 
@@ -65,8 +65,12 @@ pub fn run_transfer_admin<H: PerpHost>(
 }
 
 /// `acceptAdmin()` — step two: the nominee takes the admin role from its own address, the
-/// nomination is cleared, and `AdminTransferred(previous, caller)` is emitted. The fee recipient is
-/// the admin, so it moves here too. A pending vault change survives the handover (Q19).
+/// nomination is cleared, and `AdminTransferred(previous, caller)` is emitted. A pending vault
+/// change survives the handover (Q19). The FEE RECIPIENT moves here only while none is set
+/// separately (freeze-round spec Q31: an unset `frcp` follows whoever is admin, so the next fee
+/// goes to the new admin); a recipient set by [`run_set_fee_recipient`] stays, and nothing is
+/// emitted for it — an indexer derives the effective recipient from `FeeRecipientUpdated` and
+/// `AdminTransferred`.
 ///
 /// THE ORDER OF THE TWO CHECKS IS LOAD-BEARING (Q7): "is anyone nominated" comes BEFORE "is it the
 /// caller". The other way round, an `eth_call` without `from` (caller = 0) while nobody is
@@ -241,6 +245,74 @@ pub fn run_get_guardian_address<H: PerpHost>(
     Ok(Bytes::from(getGuardianAddressCall::abi_encode_returns(
         &guardian,
     )))
+}
+
+// ── Trading-fee recipient (freeze-round spec D5) ──────────────────────────────
+
+/// `setFeeRecipient(address recipient)` — admin only (Q28). Sets the account every trading fee is
+/// credited to from the next fee on (Q32); `recipient = 0` clears it, and the fees follow the admin
+/// again. Fees already credited stay where they are.
+///
+/// Refused, every reject before the one write: the calldata, the admin gate, then
+/// `setFeeRecipient: invalid recipient address` for THIS precompile, the CURRENT vault, or the
+/// vault of a PENDING vault change (`pvlt`, an expired one included). A vault's own balance can
+/// never move — `vaultDeposit` and `internalTransfer` both refuse it as an account, and a vault
+/// never withdraws for itself — so fees credited to one would be stuck, and a pending vault becomes
+/// the current one at `executeVaultChange`. The reverse direction is `initVault` /
+/// `proposeVaultChange` refusing the recipient. Anything else is accepted: a sub-account (its
+/// master moves its balance with `asSubAccount(internalTransfer)`), a retired vault, any EOA or
+/// contract — whether a contract can move its balance is beyond the engine (runbook: a small
+/// withdrawal rehearsal first).
+///
+/// Always writes and always emits `FeeRecipientUpdated(previous, recipient)`, both STORED values
+/// (Q30), like `setGuardianAddress`.
+pub fn run_set_fee_recipient<H: PerpHost>(
+    input_bytes: &[u8],
+    caller: Address,
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    let args = setFeeRecipientCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("setFeeRecipient: invalid calldata"))?;
+
+    require_admin(caller, context)?;
+
+    let recipient = args.recipient;
+    // Zero is "none set", never refused. The two vault reads are skipped for it.
+    if recipient != Address::ZERO {
+        let current_vault = storage::load_vault(context)?;
+        let pending_vault = storage::load_pending_vault_change(context)?.map(|p| p.new_vault);
+        if recipient == PERP_DEX_ADDRESS
+            || recipient == current_vault
+            || Some(recipient) == pending_vault
+        {
+            return Err(perp_err("setFeeRecipient: invalid recipient address"));
+        }
+    }
+    let previous = storage::load_fee_recipient_raw(context)?;
+
+    // ── APPLY ──
+    storage::save_fee_recipient_raw(context, recipient)?;
+    context.log(Log {
+        address: PERP_DEX_ADDRESS,
+        data: IPerpDex::FeeRecipientUpdated {
+            previousRecipient: previous,
+            newRecipient: recipient,
+        }
+        .to_log_data(),
+    });
+    Ok(Bytes::new())
+}
+
+/// `getFeeRecipient() returns (address recipient)` — the EFFECTIVE recipient (Q29): the one
+/// [`run_set_fee_recipient`] stored, else the admin; zero only while neither is set.
+pub fn run_get_fee_recipient<H: PerpHost>(
+    input_bytes: &[u8],
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    getFeeRecipientCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("getFeeRecipient: invalid calldata"))?;
+    let recipient = storage::load_fee_recipient(context)?;
+    Ok(Bytes::from(getFeeRecipientCall::abi_encode_returns(&recipient)))
 }
 
 #[cfg(test)]

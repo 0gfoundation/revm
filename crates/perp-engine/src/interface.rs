@@ -3,6 +3,33 @@ use alloy_sol_types::sol;
 
 sol! {
     interface IPerpDex {
+        // ⚠️ ABI CHANGE (freeze round, `docs/perpdex-freeze-round-spec.md` §3; the whole round
+        // ships as ONE `BLOCK_COMMITMENT_VERSION` 43 wipe, v43): MARKET DEFAULT FEE RATES and a
+        // separate FEE RECIPIENT. NEW: `setMarketFeeRates` / `getMarketFeeRates` (each
+        // market's default maker and taker rate, ppm, `0..=5_000`; admin or market manager; a new
+        // market starts at 0 / 0), `getEffectiveFeeRates(user, marketId)` (the rates that account
+        // actually pays there), `setFeeRecipient` / `getFeeRecipient` (admin; zero = follow the
+        // admin), and the events `MarketFeeRatesUpdated`, `FeeRecipientUpdated`. Business change:
+        // the rate charged is now taken PER FIELD — an account's own `setUserFeeRates` rate when it
+        // is non-zero, else the market's — so an account with no rates of its own pays the market's
+        // rates (it used to trade free), and one with only one side set pays the market's rate on
+        // the other. `getUserFeeRates` still returns the account's OWN stored rates (0 = use the
+        // market's). Trading fees are credited to the EFFECTIVE recipient (`getFeeRecipient`), no
+        // longer always the admin. `proposeVaultChange` / `initVault` each refuse the fee
+        // recipient's address (`proposeVaultChange: new vault is the fee recipient`, `initVault:
+        // vault is the fee recipient`). `addMarket`, `updateMarket`, `getMarket`, `MarketAdded` and
+        // `MarketUpdated` are UNCHANGED.
+        // The same round adds a GLOBAL WITHDRAWAL LIMIT and real OPEN INTEREST. NEW:
+        // `setWithdrawalLimit(uint128)` (admin; any value — `0` = no withdrawal at all,
+        // `type(uint128).max` = no limit, the default) / `getWithdrawalLimit()` (`limit`,
+        // `usedInWindow`, `remaining`), the event `WithdrawalLimitUpdated`, and
+        // `getOpenInterest(marketId)` (`Σ` of every long position, base units; no event, no cap).
+        // Business change: `vaultWithdraw` gains a LAST refusal, `vaultWithdraw: exceeds the global
+        // 24h withdrawal limit, try again later` — the NET OUTFLOW (withdrawals minus deposits) of
+        // a rolling window of hourly buckets is held to the limit (none is set on a fresh chain);
+        // every `vaultDeposit` and admitted `vaultWithdraw` is recorded in that window (during a
+        // pending vault change, only as `setWithdrawalLimit` says), and both keep their 40_000 gas.
+        //
         // ⚠️ ABI CHANGE (custody vault, `docs/perpdex-vault-custody-spec.md`; the whole round ships
         // as ONE `BLOCK_COMMITMENT_VERSION` 42 wipe, v42): the engine no longer moves tokens.
         // `deposit(uint256)` (0xb6b55f25) and `withdraw(uint256)` (0x2e1a7d4d) are
@@ -111,8 +138,10 @@ sol! {
         function transferAdmin(address newAdmin) external;
         /// Step two of the transfer: the NOMINEE (`getPendingAdmin`) takes the admin role, from its
         /// own address. Clears the nomination and emits `AdminTransferred(previousAdmin, caller)`.
-        /// The fee recipient is the admin, so it moves at this moment too. A pending vault change
-        /// (and anything else the previous admin set up) is NOT cancelled by the handover.
+        /// While no separate fee recipient is set (`setFeeRecipient`), the fees follow the admin,
+        /// so from this moment they go to the new admin; a recipient that IS set stays (the new
+        /// admin may change it), and no `FeeRecipientUpdated` is emitted here. A pending vault
+        /// change (and anything else the previous admin set up) is NOT cancelled by the handover.
         /// Reverts, nothing written, in this order: `acceptAdmin: invalid calldata`, `acceptAdmin:
         /// no admin transfer pending` (checked FIRST, so a zero caller — an `eth_call` without
         /// `from` — can never become the admin), `acceptAdmin: caller is not the pending admin`.
@@ -137,7 +166,10 @@ sol! {
         /// (`getVaultAddress`) may call. Returns this function's own selector as a magic value
         /// (the vault checks it, so an empty return — a call that never reached the precompile —
         /// cannot pass). Emits `Deposit(account, amount)`, then (at the end of the call) the
-        /// account's `AccountBalanceChanged` (reason 2, `DEPOSIT`).
+        /// account's `AccountBalanceChanged` (reason 2, `DEPOSIT`). The deposit is also recorded in
+        /// the withdrawal limit's window, where it offsets that window's withdrawals
+        /// (`setWithdrawalLimit`) — not while a vault change is pending and unexpired; it is never
+        /// refused by the limit.
         /// Reverts, nothing written, in this order: `vaultDeposit: invalid calldata`,
         /// `vaultDeposit: caller is not the current vault` (also while no vault is set — a zero
         /// caller never passes), `vaultDeposit: amount must be > 0`, `vaultDeposit: invalid
@@ -157,7 +189,12 @@ sol! {
         /// `vaultWithdraw: caller is not the current vault`, `vaultWithdraw: withdrawals are paused`
         /// (`setWithdrawalsPaused`, "Emergency stop" — the vault bubbles the reason up to the
         /// user), `vaultWithdraw: amount must be > 0`, `vaultWithdraw: insufficient internal
-        /// balance`. No trading status refuses it.
+        /// balance`, and LAST `vaultWithdraw: exceeds the global 24h withdrawal limit, try again
+        /// later` (`setWithdrawalLimit`: the window's net outflow — withdrawals minus deposits —
+        /// is held to the limit; `getWithdrawalLimit().remaining` is the headroom — not refused
+        /// while a vault change is pending and unexpired, and such a withdrawal is counted only as
+        /// far as earlier deposits cover it).
+        /// No trading status refuses it.
         function vaultWithdraw(address account, uint256 amount) external returns (bytes4 magic);
         /// Set the FIRST custody vault. Admin only; usable ONCE — while no vault is set — and
         /// effective immediately (a vault once set never returns to zero). Emits
@@ -165,6 +202,8 @@ sol! {
         /// Reverts, nothing written, in this order: `initVault: invalid calldata`, `not authorised:
         /// admin not initialised` / `not authorised: caller is not admin`, `initVault: vault
         /// already set`, `initVault: invalid vault address` (zero, or this precompile),
+        /// `initVault: vault is the fee recipient` (the separately set one — `setFeeRecipient`: a
+        /// vault's own balance can never be moved, so every fee after it would be stuck),
         /// `initVault: vault created in this transaction` (its code is not final yet: EIP-6780
         /// lets a SELFDESTRUCT in the same transaction delete it — deploy in an earlier
         /// transaction) / `initVault: vault is not a contract` (the address holds no code, or an
@@ -186,7 +225,9 @@ sol! {
         /// `not authorised: admin not initialised` / `not authorised: caller is not admin`,
         /// `proposeVaultChange: no vault is set; use initVault`, `proposeVaultChange: invalid vault
         /// address` (zero, or this precompile), `proposeVaultChange: new vault is the current
-        /// vault`, `proposeVaultChange: withdrawals are paused` (a change and the withdrawal pause
+        /// vault`, `proposeVaultChange: new vault is the fee recipient` (the separately set one —
+        /// once it became the vault its balance could never move), `proposeVaultChange:
+        /// withdrawals are paused` (a change and the withdrawal pause
         /// exclude each other — see `setWithdrawalsPaused`), `proposeVaultChange: new vault
         /// created in this transaction` / `proposeVaultChange: new vault is not a contract` (no
         /// code, or an EIP-7702 delegation designator).
@@ -818,6 +859,11 @@ sol! {
         /// Set per-user trading fee rates in PARTS PER MILLION of notional (1 ppm = 0.0001%;
         /// 1 bp = 100 ppm). Only callable by admin.
         ///
+        /// 0 means "use the market's rate" (`setMarketFeeRates`), PER FIELD: an account whose own
+        /// maker rate is non-zero pays it, any other pays the market's maker rate, and the same for
+        /// taker (`getEffectiveFeeRates`). So an account cannot be set to EXACTLY 0% — use 1 ppm —
+        /// and `setUserFeeRates(user, 0, 0)` returns it to the market's rates.
+        ///
         /// `makerFeePpm` is SIGNED (a negative rate is a maker rebate); `takerFeePpm` is not.
         /// Bounds: `0 ≤ takerFeePpm ≤ 100_000` (10%) and `−R ≤ makerFeePpm ≤ 100_000`, where `R`
         /// is `getMaxMakerRebate()` AT THE TIME OF THIS CALL. There is no rule tying a maker rate
@@ -837,8 +883,9 @@ sol! {
         /// first, then subs in index order), and setting a SUB's rates directly is rejected — set
         /// the master's.
         function setUserFeeRates(address user, int64 makerFeePpm, uint64 takerFeePpm) external;
-        /// Query per-user trading fee rates in ppm of notional (maker signed). Unset users default
-        /// to zero.
+        /// Query the account's OWN trading fee rates in ppm of notional (maker signed), as
+        /// `setUserFeeRates` stored them. 0 = the market's rate applies to that field (unset users
+        /// read 0 / 0); the rates an account actually pays in a market are `getEffectiveFeeRates`.
         function getUserFeeRates(address user) external view returns (int64 makerFeePpm, uint64 takerFeePpm);
         /// Query total trading fees collected for one market, NET of maker rebates: it rises by
         /// `Σ (Trade.takerFee + Trade.makerFee)` per match, exactly the fee recipient's intake,
@@ -859,6 +906,79 @@ sol! {
         function setMaxMakerRebate(uint64 maxMakerRebatePpm) external;
         /// The current maker-rebate bound `R`, in ppm.
         function getMaxMakerRebate() external view returns (uint64 maxMakerRebatePpm);
+        /// Set a market's DEFAULT maker and taker fee rates, in ppm of notional — what every
+        /// account pays in this market on each field its own `setUserFeeRates` rate leaves at 0.
+        /// Admin or market manager. Both `0..=5_000` (0.5%); the maker rate is never negative (a
+        /// rebate is only an account's own rate). A market starts at 0 / 0 (`addMarket` writes no
+        /// rates — provisioning calls this right after `addMarket`), and `updateMarket` keeps them.
+        /// Takes effect like `setUserFeeRates`: the taker rate from the next match, the maker rate
+        /// for orders that START RESTING afterwards (a resting order keeps the rate it
+        /// snapshotted). Emits `MarketFeeRatesUpdated` on every success, the rates unchanged
+        /// included.
+        /// Reverts, nothing written, in this order: `setMarketFeeRates: invalid calldata`,
+        /// `not authorised: admin not initialised` / `not authorised: caller is not admin or market
+        /// manager`, `setMarketFeeRates: taker fee exceeds 5000 ppm (0.5%)`, `setMarketFeeRates:
+        /// maker fee exceeds 5000 ppm (0.5%)`, `setMarketFeeRates: unknown market`.
+        function setMarketFeeRates(uint64 marketId, uint64 makerFeePpm, uint64 takerFeePpm) external;
+        /// A market's default fee rates in ppm (`setMarketFeeRates`); `(0, 0)` until set.
+        /// Reverts: `getMarketFeeRates: invalid calldata`, `getMarketFeeRates: unknown market`.
+        function getMarketFeeRates(uint64 marketId) external view returns (uint64 makerFeePpm, uint64 takerFeePpm);
+        /// The fee rates `user` actually pays in `marketId`, in ppm, merged PER FIELD: the
+        /// account's own rate when it is non-zero (a negative maker rate is a rebate), else the
+        /// market's. Not included: the taker fee a liquidation close waives (a per-order
+        /// exception), and the snapshot an already resting order keeps.
+        /// Reverts: `getEffectiveFeeRates: invalid calldata`, `getEffectiveFeeRates: unknown
+        /// market`.
+        function getEffectiveFeeRates(address user, uint64 marketId) external view returns (int64 makerFeePpm, uint64 takerFeePpm);
+        /// Set a SEPARATE trading-fee recipient — an EOA or a contract (a multisig). Admin only.
+        /// Zero clears it: the fees then follow the admin again (the default). Takes effect from
+        /// the next fee credited; fees already credited stay where they are. The recipient
+        /// withdraws like any account (`transferFromPerp`, then the vault's `withdraw`). Emits
+        /// `FeeRecipientUpdated(previous, recipient)` on every success — both STORED values, zero
+        /// meaning "the admin". The insurance-fund calls stay the ADMIN's (`depositInsuranceFund`
+        /// draws on the admin's wallet; an executed withdrawal pays the admin).
+        /// Reverts, nothing written, in this order: `setFeeRecipient: invalid calldata`,
+        /// `not authorised: admin not initialised` / `not authorised: caller is not admin`,
+        /// `setFeeRecipient: invalid recipient address` (this precompile, the current vault, or the
+        /// vault of a pending vault change — an expired one included: a vault's balance can never
+        /// move).
+        function setFeeRecipient(address recipient) external;
+        /// The EFFECTIVE fee recipient: the one `setFeeRecipient` set, else the admin; zero only
+        /// before an admin exists.
+        function getFeeRecipient() external view returns (address recipient);
+        /// Set the GLOBAL withdrawal limit on the NET OUTFLOW (6 dp), all accounts together: a
+        /// `vaultWithdraw` of `x` passes iff `max(0, withdrawn − deposited − peak) + x ≤ limit`,
+        /// over a window of hourly buckets — the current hour and the 25 before it. The 25 newest
+        /// count in full; the oldest counts only what came after its low (`peak` is how far its
+        /// running net outflow rose). So a withdrawal counts for at least 24 and less than 25
+        /// hours, a deposit and a withdrawal of the same hour cancel for as long as either counts
+        /// (a deposit → withdraw loop consumes nothing), and moving money in just before an hour
+        /// ends and out just after consumes nothing either. No admitted withdrawal leaves the
+        /// vaults holding more than the limit less than their lowest point during that oldest
+        /// hour (24 to 26 hours before); with no deposits, at most the limit leaves in any 24
+        /// hours. No single withdrawal passes the limit, and `0` admits none however much was
+        /// deposited. Admin only. Any value: `0` = no withdrawal at all, `type(uint128).max` = no
+        /// limit (the default on a fresh chain). Effective from the next withdrawal, judged
+        /// against the window as it stands (it is NOT cleared — a limit below its net outflow
+        /// refuses every withdrawal until old hours roll out or deposits offset them). While a
+        /// vault change is pending and unexpired (`getPendingVaultChange`, through `expiresAt`)
+        /// the limit refuses nothing and the window only tightens: deposits are not counted, and
+        /// a withdrawal only as far as earlier deposits cover it. Emits `WithdrawalLimitUpdated`
+        /// on every success, the value unchanged included.
+        /// Reverts, nothing written, in this order: `setWithdrawalLimit: invalid calldata`,
+        /// `not authorised: admin not initialised` / `not authorised: caller is not admin`.
+        function setWithdrawalLimit(uint128 limit) external;
+        /// The withdrawal limit (`type(uint128).max` = none), the window's net outflow the limit
+        /// counts (`max(0, withdrawn − deposited − peak)` — it can exceed `limit`), and the largest
+        /// withdrawal it admits now — `max(limit − usedInWindow, 0)`, or `type(uint128).max` while
+        /// there is no limit or a pending vault change suspends it. Reverts: `getWithdrawalLimit:
+        /// invalid calldata`.
+        function getWithdrawalLimit() external view returns (uint128 limit, uint128 usedInWindow, uint128 remaining);
+        /// A market's OPEN INTEREST in base units: the sum of every LONG position (isolated and
+        /// cross), which equals the sum of every short. Maintained exactly on every position
+        /// change (fills, liquidations, ADL). 0 for an unknown market. No event: poll this, or sum
+        /// `PositionChanged`. Reverts: `getOpenInterest: invalid calldata`.
+        function getOpenInterest(uint64 marketId) external view returns (uint128 openInterest);
 
         // ── Sub-accounts (P1) ──────────────────────────────────────────────────
         /// Create the caller's next sub-account. Direct call only; the caller becomes its master.
@@ -3289,6 +3409,17 @@ sol! {
         event UserFeeRatesUpdated(address indexed user, int64 makerFeePpm, uint64 takerFeePpm);
         /// `setMaxMakerRebate`: the new bound `R`, in ppm.
         event MaxMakerRebateUpdated(uint64 maxMakerRebatePpm);
+        /// `setMarketFeeRates`: the market's new default rates in ppm, and the caller (the admin or
+        /// the market manager). Emitted on every success, the rates unchanged included.
+        event MarketFeeRatesUpdated(uint64 indexed marketId, uint64 makerFeePpm, uint64 takerFeePpm, address indexed by);
+        /// `setFeeRecipient`: the STORED recipient before and after — zero means "none set, the
+        /// fees follow the admin", so the effective recipient is `newRecipient` when non-zero, else
+        /// the CURRENT admin (an indexer tracks `AdminTransferred` for the latter; `acceptAdmin`
+        /// emits no `FeeRecipientUpdated`). Emitted on every call, the value unchanged included.
+        event FeeRecipientUpdated(address indexed previousRecipient, address indexed newRecipient);
+        /// `setWithdrawalLimit`: the limit before and after (`type(uint128).max` = no limit).
+        /// Emitted on every success, the value unchanged included.
+        event WithdrawalLimitUpdated(uint128 previousLimit, uint128 newLimit);
 
         // Emitted once per accepted placeOrder / placeOrderSigned call, before any matching.
         // Fires only when validation passes; a reverted tx emits nothing.

@@ -3784,9 +3784,10 @@ fn ro_cap_a_market_stop_still_closes_at_the_cap() {
 // ═════════════════════════════════════════════════════════════════════════════════════════════
 
 /// **G (trailing).** Fifty stops (the shared budget) fire on the tick and defer two more: F's and
-/// G's. Before the drain F pays a 1% taker fee and the fee recipient is unset
-/// (`save_admin(ZERO)`; the drain is permissionless, an oracle tick would be refused), so F's
-/// fired market sell fails AFTER its fill was flushed (`credit_fee_recipient`). The fire's own
+/// G's. Before the drain the test-only post-flush failpoint (`trading::post_flush_fault`) is armed
+/// for F (it used to be a 1% taker fee with the fee recipient unset, a refusal the freeze round
+/// moved pre-write — spec Q35), so F's fired market sell fails AFTER its fill was flushed
+/// (`settlement::finalize_apply`). The fire's own
 /// checkpoint rolls it back — no `Trade` of F's, F's position untouched, BOB's bid intact — and the
 /// stop is spent with `AlgoOrderCancelled(TriggerFaulted = 12)` + `SweepItemSkipped` (kind 2); the
 /// walk goes on and G's stop (no fee) fills the same bid. The walk's unlink and meta save before F's
@@ -3811,13 +3812,7 @@ fn t4_a_faulted_trailing_fire_is_spent_with_12_and_the_walk_continues() {
     assert!(deferred(&mut ctx));
 
     rest(&mut ctx, BOB, BUY, 9_900, 2);
-    storage::save_user_fee_rates(
-        &mut ctx,
-        f,
-        crate::types::UserFeeRates { maker_fee_ppm: 0, taker_fee_ppm: 10_000 },
-    )
-    .unwrap();
-    storage::save_admin(&mut ctx, Address::ZERO).unwrap();
+    let _fault = crate::trading::post_flush_fault::arm(f);
     let _ = take_logs(&mut ctx);
     let (skips_before, _, _) = last_perp_sweep_skip();
 
@@ -3831,7 +3826,7 @@ fn t4_a_faulted_trailing_fire_is_spent_with_12_and_the_walk_continues() {
         (skips[0].user, skips[0].marketId, skips[0].itemId.0, skips[0].kind, skips[0].quarantined),
         (f, MARKET_ID, f_id, SkipKind::TriggerFire as u8, false)
     );
-    assert_eq!(skips[0].reason, "placeOrder: fee recipient not initialised");
+    assert_eq!(skips[0].reason, crate::trading::post_flush_fault::REASON);
     assert!(placed(&c.logs).iter().all(|p| p.0 != f_id), "nothing of F's child survived");
     assert_eq!(trades(&c.logs), vec![(g, BOB, 9_900, 1)], "the walk went on to G");
     assert_eq!((amount(&mut ctx, f), amount(&mut ctx, g)), (100, 99));

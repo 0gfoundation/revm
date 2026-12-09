@@ -228,10 +228,17 @@ pub(super) fn rest_in_book<H: PerpHost>(
     // `AccountBalanceChanged` snapshot (see `storage::mark_account_snapshot_dirty`: a pure placement
     // publishes nothing, by measurement).
     //
-    // The FEE RATE is read from the store on BOTH paths, deliberately: it is not a settlement
-    // output. Only `setUserFeeRates` moves it, the flush cannot, so the pre-barrier read is the same
-    // integer the post-barrier one would give.
-    let maker_fee_ppm = storage::load_account_ref(context, user)?.maker_fee_ppm;
+    // The FEE RATE is read on BOTH paths, deliberately: it is not a settlement output. It is the
+    // account's own maker rate when non-zero, else the market's default (freeze-round spec F3 / Q5,
+    // `Market::effective_maker_fee_ppm` — the ONE resolution of a maker rate, for every path that
+    // rests: plain, batch item, signed, fired conditional / trailing, and a crossing GTC's deferred
+    // remainder). Its two inputs come from the store (the account) and the threaded `&Market`, and
+    // only `setUserFeeRates` / `setMarketFeeRates` move them — each a call of its own, neither able
+    // to land mid-call, and the flush moves neither — so the pre-barrier read is the same integer
+    // the post-barrier one would give. Snapshotted into the entry (`OrderEntry::maker_fee_ppm`):
+    // a later rate change leaves this order's rate alone (Q6).
+    let maker_fee_ppm =
+        market.effective_maker_fee_ppm(storage::load_account_ref(context, user)?.maker_fee_ppm);
     let (pos_basis, wallet, own_side_cancelled, own_side_list) = match basis {
         Some(b) => (b.pos, b.wallet, b.own_side_cancelled, b.own_side_list),
         None => (

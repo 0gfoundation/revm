@@ -127,6 +127,8 @@ use crate::interface::IPerpDex::{
     updateIndexPriceCall, updateMarketCall, PlaceItem, getVaultAddressCall, initVaultCall,
     acceptAdminCall, cancelInsuranceFundWithdrawalCall, executeInsuranceFundWithdrawalCall,
     getPendingInsuranceFundWithdrawalCall, proposeInsuranceFundWithdrawalCall,
+    getFeeRecipientCall, getMarketFeeRatesCall, getOpenInterestCall, getWithdrawalLimitCall,
+    setFeeRecipientCall, setMarketFeeRatesCall, setWithdrawalLimitCall,
 };
 use crate::tests::test_vault::{
     set_test_vault_code, vault_deposit_input, vault_withdraw_input, TEST_VAULT,
@@ -164,8 +166,11 @@ call_table!(
     getPendingVaultChangeCall, transferToPerpCall,
     transferFromPerpCall, transferToPerpSignedCall, transferFromPerpSignedCall, getAccountCall,
     setUserFeeRatesCall, getUserFeeRatesCall, getMarketFeeTotalCall, setMaxMakerRebateCall,
-    getMaxMakerRebateCall, createSubAccountCall, asSubAccountCall, internalTransferCall,
-    getSubAccountsCall, getMasterCall, addMarketCall, updateMarketCall, getMarkPriceCall,
+    getMaxMakerRebateCall, setMarketFeeRatesCall, getMarketFeeRatesCall,
+    getEffectiveFeeRatesCall, setFeeRecipientCall, getFeeRecipientCall, setWithdrawalLimitCall,
+    getWithdrawalLimitCall, getOpenInterestCall, createSubAccountCall,
+    asSubAccountCall, internalTransferCall, getSubAccountsCall, getMasterCall, addMarketCall,
+    updateMarketCall, getMarkPriceCall,
     getMarketCall, drainDeferredWorkCall, placeAlgoOrderCall, cancelAlgoOrderCall,
     getAlgoOrderCall, getOpenAlgoOrdersCall, placeAlgoOrderSignedCall, cancelAlgoOrderSignedCall,
     getAveragePremiumIndexCall, setMarginTiersCall, setBasisModeCall, getMarginTiersCall,
@@ -198,7 +203,8 @@ event_table!(
     AdminInitialized, AdminTransferStarted, AdminTransferred, ApiKeyRegistered, ApiKeyRevoked,
     Deposit, Withdraw, VaultChanged, VaultChangeProposed, VaultChangeCancelled,
     TransferToPerp, TransferFromPerp, SubAccountCreated, InternalTransfer, AccountBalanceChanged,
-    UserFeeRatesUpdated, MaxMakerRebateUpdated, OrderPlaced, AlgoOrderPlaced, AlgoOrderTriggered,
+    UserFeeRatesUpdated, MaxMakerRebateUpdated, MarketFeeRatesUpdated, FeeRecipientUpdated,
+    WithdrawalLimitUpdated, OrderPlaced, AlgoOrderPlaced, AlgoOrderTriggered,
     AlgoOrderActivated, AlgoOrderCancelled, OrderRested, OrderCancelled, OrderExpired, Trade,
     PositionChanged, PositionMarginAdjusted, LeverageChanged, MarginTypeChanged, Liquidation,
     CrossLiquidationStarted, CrossLiquidationEnded, SweepItemSkipped, Adl, MarketAdded,
@@ -655,6 +661,12 @@ fn snapshot_reads(h: &mut InMemoryHost, actors: &[Address], markets: &[u64]) -> 
     perp(h, &mut out, getInsuranceFundCall {}, &[]);
     perp(h, &mut out, getMaxMakerRebateCall {}, &[]);
     perp(h, &mut out, getVaultAddressCall {}, &[]);
+    // The freeze round (v43): the effective fee recipient and the withdrawal limit's
+    // `(limit, usedInWindow, remaining)`; per market, the default fee rates and the open interest.
+    // An account's effective rates are not read: they are `getUserFeeRates` (per actor, below)
+    // merged field by field with `getMarketFeeRates` (0 = the market's).
+    perp(h, &mut out, getFeeRecipientCall {}, &[]);
+    perp(h, &mut out, getWithdrawalLimitCall {}, &[]);
     for &m in markets {
         let a = [num(m)];
         perp(h, &mut out, getMarketCall { marketId: m }, &a);
@@ -662,6 +674,8 @@ fn snapshot_reads(h: &mut InMemoryHost, actors: &[Address], markets: &[u64]) -> 
         perp(h, &mut out, getIndexPriceCall { marketId: m }, &a);
         perp(h, &mut out, getFundingStateCall { marketId: m }, &a);
         perp(h, &mut out, getMarketFeeTotalCall { marketId: m }, &a);
+        perp(h, &mut out, getMarketFeeRatesCall { marketId: m }, &a);
+        perp(h, &mut out, getOpenInterestCall { marketId: m }, &a);
         perp(h, &mut out, getMarginTiersCall { marketId: m }, &a);
         for side in [0u8, 1] {
             let sa = [num(m), side.to_string()];
@@ -1098,6 +1112,7 @@ mod isolated_golden {
     const ORACLE: Address = address!("4444444444444444444444444444444444444444");
     const MANAGER: Address = address!("5555555555555555555555555555555555555555");
     const NEW_ADMIN: Address = address!("6666666666666666666666666666666666666666");
+    const FEE_SINK: Address = address!("fee0000000000000000000000000000000000005");
     const MARKET_ID: u64 = 1;
     const TICK: u64 = 1_000_000_000;
     const PRICE: u64 = 100 * TICK;
@@ -1219,6 +1234,7 @@ mod isolated_golden {
             (ORACLE, "oracle"),
             (MANAGER, "market_manager"),
             (NEW_ADMIN, "new_admin"),
+            (FEE_SINK, "fee_sink"),
         ] {
             r.actor(u, label);
         }
@@ -1393,6 +1409,23 @@ mod isolated_golden {
         r.ok(ADMIN, &transferAdminCall { newAdmin: NEW_ADMIN }.abi_encode());
         r.refused(BOB, &acceptAdminCall {}.abi_encode(), "caller is not the pending admin");
         r.ok(NEW_ADMIN, &acceptAdminCall {}.abi_encode());
+
+        // Phase 11 — the freeze round's configuration, the golden's call for call (after the last
+        // fee and the last withdrawal: no business value moves).
+        let rates =
+            setMarketFeeRatesCall { marketId: MARKET_ID, makerFeePpm: 200, takerFeePpm: 500 };
+        r.refused(BOB, &rates.abi_encode(), "caller is not admin or market manager");
+        r.ok(MANAGER, &rates.abi_encode());
+        let limit = setWithdrawalLimitCall { limit: 1_000_000_000_000_000 };
+        r.refused(MANAGER, &limit.abi_encode(), "not authorised: caller is not admin");
+        r.ok(NEW_ADMIN, &limit.abi_encode());
+        let sink = setFeeRecipientCall { recipient: FEE_SINK };
+        r.refused(ADMIN, &sink.abi_encode(), "not authorised: caller is not admin");
+        for bad in [PERP_DEX_ADDRESS, TEST_VAULT] {
+            let bad = setFeeRecipientCall { recipient: bad };
+            r.refused(NEW_ADMIN, &bad.abi_encode(), "setFeeRecipient: invalid recipient address");
+        }
+        r.ok(NEW_ADMIN, &sink.abi_encode());
         r
     }
 }
@@ -1418,7 +1451,9 @@ pub(super) fn fixture_export_isolated_golden() {
          PostOnly refusals, market / limit / IOC / PostOnly orders, cancels, isolated margin in \
          and out, a funding epoch, the insurance fund, an auto-liquidation with cancel-all and a \
          residual, an untriggered reduce-only stop, withdraw, the two-step admin handover \
-         (transferAdmin + acceptAdmin).",
+         (transferAdmin + acceptAdmin), then the freeze round's configuration by the new admin and \
+         the market manager (market default fee rates, the withdrawal limit, a separate fee \
+         recipient) and its refusals.",
         None,
     );
 }
@@ -1435,6 +1470,7 @@ mod cross_golden {
     const DAVE: Address = address!("4444444444444444444444444444444444444444");
     const ERIN: Address = address!("5555555555555555555555555555555555555555");
     const MAKER: Address = address!("7777777777777777777777777777777777777777");
+    const FEE_SINK: Address = address!("fee0000000000000000000000000000000000005");
     const M1: u64 = 1;
     const M2: u64 = 2;
     const M3: u64 = 3;
@@ -1496,6 +1532,7 @@ mod cross_golden {
             (DAVE, "dave"),
             (ERIN, "erin"),
             (MAKER, "maker"),
+            (FEE_SINK, "fee_sink"),
         ] {
             r.actor(u, label);
         }
@@ -1511,7 +1548,8 @@ mod cross_golden {
             r.mint(user, dollars * USD);
         }
 
-        // Phase 0 (t = 900) — roles, the three markets, fee rates.
+        // Phase 0 (t = 900) — roles, the three markets and their default fee rates, the users'
+        // fee rates, the fee recipient, the withdrawal limit.
         r.ok(ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
         r.init_vault(ADMIN);
         r.ok(ADMIN, &setOracleAddressCall { oracle: ORACLE }.abi_encode());
@@ -1533,11 +1571,15 @@ mod cross_golden {
                 priceBandBps: 1_000_000,
             };
             r.ok(ADMIN, &add.abi_encode());
+            let rates = setMarketFeeRatesCall { marketId: m, makerFeePpm: 100, takerFeePpm: 400 };
+            r.ok(ADMIN, &rates.abi_encode());
         }
         for user in [ALICE, BOB] {
             let rates = setUserFeeRatesCall { user, makerFeePpm: 200, takerFeePpm: 500 };
             r.ok(ADMIN, &rates.abi_encode());
         }
+        r.ok(ADMIN, &setFeeRecipientCall { recipient: FEE_SINK }.abi_encode());
+        r.ok(ADMIN, &setWithdrawalLimitCall { limit: 150 * u128::from(USD) }.abi_encode());
 
         // Phase 1 — money in; the admin seeds the insurance fund.
         for (user, dollars) in [
@@ -1553,6 +1595,15 @@ mod cross_golden {
             r.ok(user, &transferToPerpCall { amount: dollars * USD }.abi_encode());
         }
         r.ok(ADMIN, &depositInsuranceFundCall { amount: 1_000 * USD }.abi_encode());
+        // ALICE withdraws $100 twice under the $150 limit on the NET outflow — the hour's deposits
+        // offset both (spec §10 H1) — and a single $151 is refused by the limit.
+        r.withdraw(ALICE, 100 * USD);
+        r.withdraw(ALICE, 100 * USD);
+        let refusal = r.try_withdraw(ALICE, 151 * USD).expect_err("the limit refuses it");
+        assert_eq!(
+            refusal,
+            "vaultWithdraw: exceeds the global 24h withdrawal limit, try again later"
+        );
 
         // Phase 2 — the first ticks on M1 and M3 (M2's oracle never publishes).
         let l0 = "t=900: roles, markets, money in, first ticks, margin types, positions, resting \
@@ -1653,7 +1704,12 @@ pub(super) fn fixture_export_cross_golden() {
          MAKER CROSSED), M1 funding settled into the cross wallet, ALICE's partial cross \
          liquidation with cancel-all (her ISOLATED market's order too), DAVE bankrupt with ADL \
          against an isolated winner, a stale market skipped (Q10), -2023, the flag ended by a \
-         reduce-only close, and the negative-wallet clearance (AccountBalanceChanged reason 7).",
+         reduce-only close, and the negative-wallet clearance (AccountBalanceChanged reason 7). \
+         Freeze round (v43): every market's default fee rates are 100 / 400 ppm, which DAVE, ERIN \
+         and MAKER pay (ALICE and BOB have their own 200 / 500); every fee is credited to a \
+         separate fee recipient (fee_sink); a $150 withdrawal limit on the net outflow admits \
+         ALICE's two $100 withdrawals (the hour's deposits offset them) and refuses a single \
+         $151.",
         None,
     );
 }

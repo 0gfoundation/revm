@@ -13,6 +13,8 @@ use crate::{
         transferAdminCall, transferFromPerpCall, transferToPerpCall, updateIndexPriceCall,
         updateMarketCall, proposeInsuranceFundWithdrawalCall, getAdminCall, getPendingAdminCall,
         getPendingInsuranceFundWithdrawalCall, getPendingVaultChangeCall, getVaultAddressCall,
+        getFeeRecipientCall, getMarketFeeRatesCall, getOpenInterestCall, getWithdrawalLimitCall,
+        setFeeRecipientCall, setMarketFeeRatesCall, setWithdrawalLimitCall,
     },
     run_perp_dex_call,
     storage::keys as storage_keys,
@@ -27,6 +29,11 @@ const ORACLE: Address = address!("4444444444444444444444444444444444444444");
 const MANAGER: Address = address!("5555555555555555555555555555555555555555");
 /// Fresh admin the scenario hands control to at the very end (transferAdmin + acceptAdmin).
 const NEW_ADMIN: Address = address!("6666666666666666666666666666666666666666");
+/// The separate fee recipient Phase 11 sets (freeze round, D5) — after the last fee is charged,
+/// so it never receives one here.
+const FEE_SINK: Address = address!("fee0000000000000000000000000000000000005");
+/// The testnet withdrawal limit (freeze round Q21): 1e9 USDC.
+const TESTNET_WITHDRAWAL_LIMIT: u128 = 1_000_000_000_000_000;
 
 /// Pinned final commitment-slot value of `run_golden_scenario`.
 /// Capture/re-pin procedure: run `commitment_golden_scenario` and copy the
@@ -631,6 +638,14 @@ struct BusinessSnapshot {
     pending_admin: Address,
     pending_vault_change: (Address, u64, u64),
     pending_if_withdrawal: (u64, u64, u64),
+    /// The freeze round's state (spec Q37), read back through its getters. Phase 11 sets it after
+    /// every trade and withdrawal, so none of the fields above moves: `getOpenInterest`,
+    /// `getMarketFeeRates` (`(maker, taker)`), `getWithdrawalLimit` (`(limit, usedInWindow,
+    /// remaining)`) and `getFeeRecipient` (the effective recipient).
+    open_interest: u128,
+    market_fee_rates: (u64, u64),
+    withdrawal_limit: (u128, u128, u128),
+    fee_recipient: Address,
 }
 
 fn expected_snapshot() -> BusinessSnapshot {
@@ -758,6 +773,17 @@ fn expected_snapshot() -> BusinessSnapshot {
         // Phase 9's withdrawal, PROPOSED at block time 3_600 and never executed (Q37): executable
         // 72 hours later (3_600 + 259_200), expiring 7 days after that (+ 604_800).
         pending_if_withdrawal: (1_000_000, 262_800, 867_600),
+        // Σ of every long: BOB's 0.01 (CAROL holds the matching short; ALICE is flat). Maintained
+        // by `save_position` on every fill, the liquidation's book leg and its ADL residual (F7).
+        open_interest: 1_000_000,
+        // Phase 11's `setMarketFeeRates` by the manager: the devnet rates (F1).
+        market_fee_rates: (200, 500),
+        // Phase 11's testnet limit (Q21). The window holds Phase 10's 500 USDC withdrawal and the
+        // scenario's 3_210 USDC of deposits — both recorded, limit or none (Q12), all in hour 1 —
+        // so its NET outflow is 0 (spec §10 H1; it was 500 under the gross reading).
+        withdrawal_limit: (TESTNET_WITHDRAWAL_LIMIT, 0, TESTNET_WITHDRAWAL_LIMIT),
+        // Phase 11's `setFeeRecipient`; before it the fees followed the admin (`admin_perp_wallet`).
+        fee_recipient: FEE_SINK,
     }
 }
 
@@ -791,6 +817,7 @@ fn golden_ctx() -> TestCtx {
         ORACLE,
         MANAGER,
         NEW_ADMIN,
+        FEE_SINK,
     ] {
         JournalTr::load_account(ctx.journal_mut(), addr).unwrap();
     }
@@ -1719,6 +1746,48 @@ fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
     );
     dex_call(&mut ctx, NEW_ADMIN, &acceptAdminCall {}.abi_encode());
 
+    // Phase 11 — the freeze round's configuration (`docs/perpdex-freeze-round-spec.md` Q37), set
+    // by the NEW admin and the market manager after the last trade and the last withdrawal, so no
+    // business value above moves: CAROL has no fee rates of her own, so a market rate set before
+    // her trades would change what she pays, and a recipient set earlier would move the admin's
+    // fees. Every new key still enters the commitment — the market blob's two rates, the `wdlm`
+    // limit (its window already holds Phase 10's withdrawal: recorded with no limit set, Q12) and
+    // `frcp`. The gates first, under rolled-back checkpoints: a stranger cannot set the market's
+    // rates, nor the manager the limit, nor the OLD admin the recipient; the recipient cannot be
+    // this precompile or the current vault.
+    let market_rates =
+        setMarketFeeRatesCall { marketId: MARKET_ID, makerFeePpm: 200, takerFeePpm: 500 };
+    dex_call_expect_revert(
+        &mut ctx,
+        BOB,
+        &market_rates.abi_encode(),
+        "not authorised: caller is not admin or market manager",
+    );
+    dex_call(&mut ctx, MANAGER, &market_rates.abi_encode());
+    let limit = setWithdrawalLimitCall { limit: TESTNET_WITHDRAWAL_LIMIT };
+    dex_call_expect_revert(
+        &mut ctx,
+        MANAGER,
+        &limit.abi_encode(),
+        "not authorised: caller is not admin",
+    );
+    dex_call(&mut ctx, NEW_ADMIN, &limit.abi_encode());
+    dex_call_expect_revert(
+        &mut ctx,
+        ADMIN,
+        &setFeeRecipientCall { recipient: FEE_SINK }.abi_encode(),
+        "not authorised: caller is not admin",
+    );
+    for bad in [PERP_DEX_ADDRESS, TEST_VAULT] {
+        dex_call_expect_revert(
+            &mut ctx,
+            NEW_ADMIN,
+            &setFeeRecipientCall { recipient: bad }.abi_encode(),
+            "setFeeRecipient: invalid recipient address",
+        );
+    }
+    dex_call(&mut ctx, NEW_ADMIN, &setFeeRecipientCall { recipient: FEE_SINK }.abi_encode());
+
     // View stretch #2 — pure reads (under #16d the slot is untouched until the block-end
     // finalize below, so it stays at genesis throughout the scenario).
     dex_view(
@@ -1868,6 +1937,26 @@ fn take_snapshot(ctx: &mut TestCtx, ids: &ScenarioOrderIds) -> BusinessSnapshot 
         &getPendingInsuranceFundWithdrawalCall {}.abi_encode(),
     ))
     .unwrap();
+    let open_interest = getOpenInterestCall::abi_decode_returns(&dex_view(
+        ctx,
+        &getOpenInterestCall { marketId: MARKET_ID }.abi_encode(),
+    ))
+    .unwrap();
+    let rates = getMarketFeeRatesCall::abi_decode_returns(&dex_view(
+        ctx,
+        &getMarketFeeRatesCall { marketId: MARKET_ID }.abi_encode(),
+    ))
+    .unwrap();
+    let wl = getWithdrawalLimitCall::abi_decode_returns(&dex_view(
+        ctx,
+        &getWithdrawalLimitCall {}.abi_encode(),
+    ))
+    .unwrap();
+    let fee_recipient = getFeeRecipientCall::abi_decode_returns(&dex_view(
+        ctx,
+        &getFeeRecipientCall {}.abi_encode(),
+    ))
+    .unwrap();
 
     // `availableBalance` is `int128` on the wire since T1; the snapshot keeps its `i64` fields
     // (business semantics are unchanged), so a balance past `i64` fails loudly here.
@@ -1903,6 +1992,10 @@ fn take_snapshot(ctx: &mut TestCtx, ids: &ScenarioOrderIds) -> BusinessSnapshot 
         pending_admin,
         pending_vault_change: (pvc.newVault, pvc.executableAt, pvc.expiresAt),
         pending_if_withdrawal: (pifw.amount, pifw.executableAt, pifw.expiresAt),
+        open_interest,
+        market_fee_rates: (rates.makerFeePpm, rates.takerFeePpm),
+        withdrawal_limit: (wl.limit, wl.usedInWindow, wl.remaining),
+        fee_recipient,
     }
 }
 

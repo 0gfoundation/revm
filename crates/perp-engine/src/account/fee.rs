@@ -6,8 +6,8 @@ use primitives::{Address, Bytes, Log};
 use crate::{
         errors::perp_err,
     interface::IPerpDex::{
-        self, getMaxMakerRebateCall, getUserFeeRatesCall, getUserFeeRatesReturn,
-        setMaxMakerRebateCall, setUserFeeRatesCall,
+        self, getEffectiveFeeRatesCall, getEffectiveFeeRatesReturn, getMaxMakerRebateCall,
+        getUserFeeRatesCall, getUserFeeRatesReturn, setMaxMakerRebateCall, setUserFeeRatesCall,
     },
     math::{MAX_FEE_PPM, MAX_MAKER_REBATE_CEILING_PPM},
     storage,
@@ -20,6 +20,11 @@ use crate::{
 ///
 /// Rates are in ppm of notional (`math::FEE_PPM_DENOMINATOR`): `0 ≤ taker ≤ MAX_FEE_PPM` and
 /// `−R ≤ maker ≤ MAX_FEE_PPM`, with `R` = [`storage::load_max_maker_rebate`] read NOW.
+///
+/// A stored 0 means "the market's rate" (freeze-round spec F3 / Q5), PER FIELD, wherever the rate
+/// is read (`Market::effective_maker_fee_ppm` / `effective_taker_fee_ppm`): so `(0, 0)` returns an
+/// account to the market defaults, and exactly 0% cannot be given (1 ppm is the closest). This
+/// setter, its bounds and `R` are unchanged by that rule (F2).
 ///
 /// Deliberately NO rule between the two rates, and none across accounts (no "taker ≥ R", no
 /// "min taker + min maker ≥ 0"). Fee tiers are designed by hand so that a rebate never exceeds
@@ -95,6 +100,8 @@ pub fn run_set_user_fee_rates<H: PerpHost>(
     Ok(Bytes::new())
 }
 
+/// `getUserFeeRates(address user)` — the account's OWN stored rates (0 = the market's rate for that
+/// field); the merged rates are [`run_get_effective_fee_rates`].
 pub fn run_get_user_fee_rates<H: PerpHost>(
     input_bytes: &[u8],
     context: &mut H,
@@ -106,6 +113,28 @@ pub fn run_get_user_fee_rates<H: PerpHost>(
         &getUserFeeRatesReturn {
             makerFeePpm: rates.maker_fee_ppm,
             takerFeePpm: rates.taker_fee_ppm,
+        },
+    )))
+}
+
+/// `getEffectiveFeeRates(address user, uint64 marketId) returns (int64 makerFeePpm, uint64
+/// takerFeePpm)` — the rates `user` pays in `marketId`, merged per field by the same two `Market`
+/// methods the fill paths use (freeze-round spec Q5), so the backend, the frontend and the perf
+/// harness never re-implement the rule. Excludes the per-order exceptions (a liquidation close's
+/// waived taker fee) and a resting order's snapshot. An unknown market is refused.
+pub fn run_get_effective_fee_rates<H: PerpHost>(
+    input_bytes: &[u8],
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    let args = getEffectiveFeeRatesCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("getEffectiveFeeRates: invalid calldata"))?;
+    let market = storage::load_market_ref(context, args.marketId)?
+        .ok_or_else(|| perp_err("getEffectiveFeeRates: unknown market"))?;
+    let rates = storage::load_user_fee_rates(context, args.user)?;
+    Ok(Bytes::from(getEffectiveFeeRatesCall::abi_encode_returns(
+        &getEffectiveFeeRatesReturn {
+            makerFeePpm: market.effective_maker_fee_ppm(rates.maker_fee_ppm),
+            takerFeePpm: market.effective_taker_fee_ppm(rates.taker_fee_ppm),
         },
     )))
 }

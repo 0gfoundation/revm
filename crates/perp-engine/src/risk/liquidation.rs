@@ -384,10 +384,11 @@ pub(crate) fn apply_isolated_liquidation<H: PerpHost>(
         // protocol simply valued it and zeroed it. That was the one and only place `Σ amount`
         // stopped being conserved, and it leaked permanently: after such a close `Σ long != Σ
         // short`, so every subsequent price move creates or destroys money system-wide with no
-        // position on the other side to absorb it, and nothing even recorded the imbalance
-        // (`open_interest` has no production writer). Routing it through ADL makes "a position is
-        // only ever closed against another position" an UNCONDITIONAL invariant — see
-        // `liquidation_conserves_sigma_amount`.
+        // position on the other side to absorb it, and nothing even recorded the imbalance (no
+        // open interest was kept then; `MarketHot::open_interest`, the long side maintained by
+        // `save_position` since the freeze round, would now show it). Routing it through ADL
+        // makes "a position is only ever closed against another position" an UNCONDITIONAL
+        // invariant — see `liquidation_conserves_sigma_amount`.
         //
         // The accepted cost is that ADL now fires in any move fast enough to put the book outside
         // the fill-time band, i.e. routinely rather than exceptionally, and that a residual with no

@@ -89,6 +89,19 @@ pub fn run_get_market_fee_total<H: PerpHost>(
     )))
 }
 
+/// `getOpenInterest(uint64 marketId) returns (uint128 openInterest)` — the market's open interest,
+/// `Σ max(amount, 0)` over its positions in base units (freeze-round spec D3 / Q25). One `mhot`
+/// read; like `getMarketFeeTotal`, an unknown market is not refused — it reads 0.
+pub fn run_get_open_interest<H: PerpHost>(
+    input_bytes: &[u8],
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    let args = getOpenInterestCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("getOpenInterest: invalid calldata"))?;
+    let oi = storage::load_open_interest(context, args.marketId)?;
+    Ok(Bytes::from(getOpenInterestCall::abi_encode_returns(&oi)))
+}
+
 /// `getBookPrices(uint64 marketId, uint8 side) returns (uint64[] prices)`
 pub fn run_get_book_prices<H: PerpHost>(
     input_bytes: &[u8],

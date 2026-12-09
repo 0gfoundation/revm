@@ -271,6 +271,15 @@ fn a_randomised_operation_sequence_conserves_total_system_value() {
         }
         c0 = c1;
         a0 = a1;
+        // Open interest (freeze-round spec D3): after every operation — fills, cancels, a
+        // leverage change, liquidations and their ADL — the long side, equal to the short side.
+        let known: Vec<Address> = (0..N).map(user).collect();
+        crate::tests::oi_check::assert_open_interest_exact(
+            &mut ctx,
+            MARKET_ID,
+            &known,
+            &format!("op {op}"),
+        );
     }
 
     // The scenario has to actually reach the interesting paths, or it proves nothing.
@@ -377,6 +386,12 @@ fn an_adl_forced_close_conserves_total_system_value() {
             .amount,
         0,
         "the insolvent residual was fully deleveraged"
+    );
+    // And the open interest with it: 10 before, 0 after (D3).
+    let known = [user(0), user(1)];
+    assert_eq!(
+        crate::tests::oi_check::assert_open_interest_exact(&mut ctx, MARKET_ID, &known, "ADL"),
+        0
     );
 }
 

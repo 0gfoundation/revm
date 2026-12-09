@@ -942,8 +942,12 @@ fn isolated_golden() {
     assert!(s.kept_burn > 0, "no signed call kept its burn through a rollback: {s:?}");
     // Every hooked write inside a liquidation candidate's attempt is now an exact skip (T4). Until
     // T4 each such trial PANICKED the sweep: 94 panics here, one per kind at each of 47 writes —
-    // the hooked-write positions did not move, so the skips are exactly half of them.
-    assert_eq!(s.absorbed.liquidation_skip, 47, "{s:?}");
+    // the hooked-write positions did not move, so the skips are exactly half of them. The freeze
+    // round's open interest (D3) adds 2: `save_position`'s `mhot` write at each save that moves a
+    // long inside ALICE's attempt — her long on the book leg and again on the ADL residual (BOB,
+    // the counterparty of both, only covers part of his short: no long moves). Phase 11 trades
+    // nothing.
+    assert_eq!(s.absorbed.liquidation_skip, 49, "{s:?}");
     assert!(s.adl_restores > 0, "no skip exercised the ADL-budget restore: {s:?}");
 }
 
@@ -958,7 +962,12 @@ fn cross_golden() {
     assert_eq!(s.swept, s.calls, "every call is swept");
     // T4: 124 liquidation-sweep panics before, one per kind at each of 62 hooked writes inside a
     // candidate's attempt (see `isolated_golden`); a cross episode charges the steps it had spent.
-    assert_eq!(s.absorbed.liquidation_skip, 62, "{s:?}");
+    // The freeze round adds 5. Open interest (D3), 3 `mhot` writes: ALICE's M1 long (10 → 6) and
+    // MAKER's new M1 long (0 → 4) in her episode, BOB's isolated M3 long ADL-ed away (10 → 0) in
+    // DAVE's (DAVE's short moves no long). The market's default rates (D1) with the separate
+    // recipient (D5), 2: MAKER now pays the market's maker fee on his fill in ALICE's episode, so
+    // the match writes the market's fee total and credits the recipient's account.
+    assert_eq!(s.absorbed.liquidation_skip, 67, "{s:?}");
     assert!(s.max_skip_spent >= 2, "no faulted episode had spent steps: {s:?}");
 }
 
@@ -1880,7 +1889,8 @@ fn market_interval_selectors_swept(sweeping: Sweeping) -> Stats {
 /// The custody-vault selectors, each swept in full on the standalone host (no golden or fixture
 /// call reaches `initVault`'s refusal-free path twice, nor `internalTransfer`'s vault read):
 /// `initVault` (the one `valt` write, after the admin gate and the code-kind read), the getter,
-/// `vaultDeposit` to two accounts, `vaultWithdraw`, an `internalTransfer` (it reads the vault to
+/// `vaultDeposit` to two accounts and `vaultWithdraw` (each the ledger, then the withdrawal
+/// limit's `wdlm` record — freeze-round spec §10 H1), an `internalTransfer` (it reads the vault to
 /// refuse it as recipient), and a `vaultWithdraw` refused write-free by the withdrawal pause. A
 /// `Reject` after any write must revert the whole call exactly, a `Fatal` discard exactly.
 #[test]

@@ -531,10 +531,10 @@ pub(crate) mod stream_test_support {
     /// 0-position groups by nature — which is exactly why leg 2 is gated on the payload REPEATING
     /// rather than on the group being empty.
     ///
-    /// ⚠️ The fee-recipient LOSS branch (the flush's mark-clear gate dropping a later `credit_admin`
-    /// credit) is invisible to both legs above: the dropped row carries a fee credit, and a fee
-    /// credit to the admin is named by no `Trade` / `PositionChanged` / `FundingSettled`, so nothing
-    /// structural notices its absence. Its ONLY coverage is
+    /// ⚠️ The fee-recipient LOSS branch (the flush's mark-clear gate dropping a later
+    /// `credit_recipient` credit) is invisible to both legs above: the dropped row carries a fee
+    /// credit, and a fee credit to the fee recipient is named by no `Trade` / `PositionChanged` /
+    /// `FundingSettled`, so nothing structural notices its absence. Its ONLY coverage is
     /// `a_fee_recipient_who_is_also_a_maker_gets_a_drain_row_for_the_later_fee`. Do not delete that
     /// test believing this generic invariant subsumes it.
     pub(crate) fn assert_account_update_groups(logs: &[primitives::Log]) {

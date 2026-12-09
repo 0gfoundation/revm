@@ -62,7 +62,9 @@ use crate::interface::IPerpDex::{
     proposeInsuranceFundWithdrawalCall,
     getVaultAddressCall, initVaultCall, vaultDepositCall, vaultWithdrawCall, acceptAdminCall,
     cancelVaultChangeCall, executeVaultChangeCall, getPendingAdminCall, getPendingVaultChangeCall,
-    proposeVaultChangeCall,
+    proposeVaultChangeCall, getEffectiveFeeRatesCall, getFeeRecipientCall, getMarketFeeRatesCall,
+    setFeeRecipientCall, setMarketFeeRatesCall, getOpenInterestCall, getWithdrawalLimitCall,
+    setWithdrawalLimitCall,
     AccountBalanceChanged, ApiKeyRegistered, InternalTransfer, Liquidation, OrderPlaced,
     PlaceItem, PositionChanged, SubAccountCreated, Trade, TransferToPerp, UserFeeRatesUpdated,
 };
@@ -1067,6 +1069,12 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         ("setMarketManagerAddress", setMarketManagerAddressCall::SELECTOR, Deny),
         ("setOracleAddress", setOracleAddressCall::SELECTOR, Deny),
         ("setGuardianAddress", setGuardianAddressCall::SELECTOR, Deny),
+        // Freeze round (spec Q38): market default fee rates and the fee recipient — admin /
+        // market-manager calls, never through the wrapper.
+        ("setMarketFeeRates", setMarketFeeRatesCall::SELECTOR, Deny),
+        ("setFeeRecipient", setFeeRecipientCall::SELECTOR, Deny),
+        // Freeze round S2: the global withdrawal limit — an admin call, never through the wrapper.
+        ("setWithdrawalLimit", setWithdrawalLimitCall::SELECTOR, Deny),
         // Emergency stop: role-gated switches, never through the wrapper.
         ("setMarketStatus", setMarketStatusCall::SELECTOR, Deny),
         ("setGlobalStatus", setGlobalStatusCall::SELECTOR, Deny),
@@ -1099,6 +1107,11 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         ("getUserFeeRates", getUserFeeRatesCall::SELECTOR, Deny),
         ("getMaxMakerRebate", getMaxMakerRebateCall::SELECTOR, Deny),
         ("getMarketFeeTotal", getMarketFeeTotalCall::SELECTOR, Deny),
+        ("getMarketFeeRates", getMarketFeeRatesCall::SELECTOR, Deny),
+        ("getEffectiveFeeRates", getEffectiveFeeRatesCall::SELECTOR, Deny),
+        ("getFeeRecipient", getFeeRecipientCall::SELECTOR, Deny),
+        ("getWithdrawalLimit", getWithdrawalLimitCall::SELECTOR, Deny),
+        ("getOpenInterest", getOpenInterestCall::SELECTOR, Deny),
         ("getSubAccounts", getSubAccountsCall::SELECTOR, Deny),
         ("getMaster", getMasterCall::SELECTOR, Deny),
         ("getMarketManagerAddress", getMarketManagerAddressCall::SELECTOR, Deny),
@@ -1151,8 +1164,10 @@ fn the_as_sub_account_whitelist_matches_the_spec_for_every_selector_in_the_table
     // +executeVaultChange +getPendingVaultChange +acceptAdmin +getPendingAdmin, all DENY; then the
     // insurance-fund withdrawal: −withdrawInsuranceFund +proposeInsuranceFundWithdrawal
     // +cancelInsuranceFundWithdrawal +executeInsuranceFundWithdrawal
-    // +getPendingInsuranceFundWithdrawal, all DENY.
-    assert_eq!(table.len(), 91);
+    // +getPendingInsuranceFundWithdrawal, all DENY; then the freeze round's S1: +setMarketFeeRates
+    // +getMarketFeeRates +getEffectiveFeeRates +setFeeRecipient +getFeeRecipient, all DENY; then
+    // S2: +setWithdrawalLimit +getWithdrawalLimit +getOpenInterest, all DENY.
+    assert_eq!(table.len(), 99);
     assert_eq!(table.iter().filter(|r| matches!(r.2, Wrap::Allow { .. })).count(), 15);
     // `internalTransfer` is not key-signable (spec §5): no signed twin exists.
     assert!(!names.iter().any(|n| n.starts_with("internalTransfer") && n.ends_with("Signed")));

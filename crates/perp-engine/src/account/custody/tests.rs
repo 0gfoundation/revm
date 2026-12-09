@@ -12,7 +12,8 @@ use primitives::{address, hardfork::SpecId, Address, FixedBytes, Log, U256};
 use crate::{
     events::stream_test_support::account_update_reasons,
     interface::IPerpDex::{
-        getVaultAddressCall, initVaultCall, internalTransferCall, setWithdrawalsPausedCall,
+        getVaultAddressCall, initVaultCall, internalTransferCall, setFeeRecipientCall,
+        setWithdrawalLimitCall, setWithdrawalsPausedCall,
         vaultDepositCall, vaultWithdrawCall, Deposit, VaultChanged, Withdraw,
     },
     run_perp_dex_call, storage,
@@ -206,7 +207,8 @@ fn a_vault_withdraw_debits_spot_returns_its_magic_and_logs_withdraw() {
     assert_eq!(spot(&mut ctx, ALICE), U256::ZERO);
 }
 
-/// calldata → caller → the withdrawal pause → amount → balance (spec §3).
+/// calldata → caller → the withdrawal pause → amount → balance → the global withdrawal limit
+/// (spec §3; freeze-round spec Q16: the limit LAST, after every permanent refusal).
 #[test]
 fn a_vault_withdraw_refuses_in_the_spec_order() {
     let mut ctx = ctx();
@@ -232,6 +234,22 @@ fn a_vault_withdraw_refuses_in_the_spec_order() {
     refused(&mut ctx, TEST_VAULT, &vault_withdraw_input(STRANGER, 1u64), short);
     // The vault cannot withdraw for itself (it holds no balance; a credit to it is refused).
     refused(&mut ctx, TEST_VAULT, &vault_withdraw_input(TEST_VAULT, 1u64), short);
+    ok(&mut ctx, TEST_VAULT, &vault_withdraw_input(ALICE, USDC));
+    // The limit (freeze-round spec Q16): LAST. Under a limit of 0 every earlier refusal still
+    // answers first, and only a withdrawal that passes them all is refused by the limit.
+    ok(&mut ctx, ADMIN, &setWithdrawalLimitCall { limit: 0 }.abi_encode());
+    let limit = "vaultWithdraw: exceeds the global 24h withdrawal limit, try again later";
+    pause(&mut ctx, true);
+    refused(&mut ctx, ALICE, &vault_withdraw_input(ALICE, USDC), not_vault);
+    refused(&mut ctx, TEST_VAULT, &vault_withdraw_input(ALICE, USDC), paused);
+    pause(&mut ctx, false);
+    refused(&mut ctx, TEST_VAULT, &zero, "vaultWithdraw: amount must be > 0");
+    refused(&mut ctx, TEST_VAULT, &vault_withdraw_input(ALICE, 4 * USDC + 1), short);
+    refused(&mut ctx, TEST_VAULT, &vault_withdraw_input(ALICE, 4 * USDC), limit);
+    // The 5 deposited and the 1 withdrawn above are both recorded (no limit set): a net outflow of
+    // 0 (spec §10 H1), so a limit of 2 admits 2 — never one withdrawal of 4.
+    ok(&mut ctx, ADMIN, &setWithdrawalLimitCall { limit: u128::from(2 * USDC) }.abi_encode());
+    refused(&mut ctx, TEST_VAULT, &vault_withdraw_input(ALICE, 4 * USDC), limit);
     ok(&mut ctx, TEST_VAULT, &vault_withdraw_input(ALICE, USDC));
 }
 
@@ -288,8 +306,9 @@ fn init_vault_sets_the_first_vault_once() {
     }
 }
 
-/// calldata → admin gate → already set → the address → the code (spec §3, Q3; created in this
-/// transaction, then not a contract: [`init_vault_refuses_a_vault_created_in_this_transaction`]).
+/// calldata → admin gate → already set → the address → not the fee recipient (freeze-round spec
+/// Q28) → the code (spec §3, Q3; created in this transaction, then not a contract:
+/// [`init_vault_refuses_a_vault_created_in_this_transaction`]).
 #[test]
 fn init_vault_refuses_in_the_spec_order() {
     let mut ctx = ctx_without_vault();
@@ -300,6 +319,15 @@ fn init_vault_refuses_in_the_spec_order() {
     for bad in [Address::ZERO, PERP_DEX_ADDRESS] {
         refused(&mut ctx, ADMIN, &input(bad), "initVault: invalid vault address");
     }
+    // Q28: the separately set fee recipient — before the code read, so an EOA recipient is refused
+    // as the recipient, not as "not a contract". Cleared, the same address is judged on its code.
+    for recipient in [TEST_VAULT, EOA] {
+        let set = setFeeRecipientCall { recipient }.abi_encode();
+        ok(&mut ctx, ADMIN, &set);
+        refused(&mut ctx, ADMIN, &input(recipient), "initVault: vault is the fee recipient");
+        refused(&mut ctx, STRANGER, &input(recipient), "not authorised: caller is not admin");
+    }
+    ok(&mut ctx, ADMIN, &setFeeRecipientCall { recipient: Address::ZERO }.abi_encode());
     // Q3: no code, and an EIP-7702 delegation (even to a real vault's code), are not contracts.
     for not_contract in [EOA, STRANGER, DELEGATED] {
         refused(&mut ctx, ADMIN, &input(not_contract), "initVault: vault is not a contract");
