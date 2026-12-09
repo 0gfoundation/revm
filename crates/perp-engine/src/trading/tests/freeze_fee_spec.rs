@@ -8,10 +8,10 @@
 //!   sub-account's inherited 0 / 0), with the liquidation close's waiver and the resting snapshot
 //!   unchanged. `getEffectiveFeeRates` reports the merge.
 //! * **D5 — the fee recipient.** `setFeeRecipient` (admin; 0 = follow the admin) moves every fee
-//!   credited afterwards to that account (`getFeeRecipient` reads the effective one); it refuses
-//!   this precompile and the current or pending vault, and the vault calls refuse it back. The
-//!   recipient is resolved once per match, PRE-WRITE (Q35), so with no recipient at all both fee
-//!   paths refuse cleanly with the old text (batch reason 31).
+//!   credited afterwards to that account (`getFeeRecipient` reads `(stored, effective)`); it
+//!   refuses this precompile and the current or pending vault, and the vault calls refuse it back.
+//!   The recipient is resolved once per match, PRE-WRITE (Q35), so with no recipient at all both
+//!   fee paths refuse cleanly with the old text (batch reason 31).
 //!
 //! The market is `fee_spec`'s: base 0 / price 6 decimals, tick 1, step 1, so a fill of `q` at `p`
 //! has notional `n = p·q` micro-USDC and a fee is `floor(n · ppm / 1e6)`.
@@ -294,9 +294,11 @@ fn own_rates(ctx: &mut TestCtx, user: Address) -> (i64, u64) {
     (r.makerFeePpm, r.takerFeePpm)
 }
 
-fn recipient(ctx: &mut TestCtx) -> Address {
+/// `getFeeRecipient()` as `(stored, effective)`.
+fn recipient(ctx: &mut TestCtx) -> (Address, Address) {
     let b = view(ctx, &getFeeRecipientCall {}.abi_encode()).unwrap();
-    getFeeRecipientCall::abi_decode_returns(&b).unwrap()
+    let r = getFeeRecipientCall::abi_decode_returns(&b).unwrap();
+    (r.stored, r.effective)
 }
 
 /// `setFeeRecipient(r)` by the admin; returns the one `FeeRecipientUpdated` as `(previous, new)`.
@@ -802,20 +804,20 @@ fn one_trade(ctx: &mut TestCtx) -> (u64, u64) {
     (t[0].takerFee, u64::try_from(t[0].makerFee).unwrap())
 }
 
-/// Q29 / Q30 / Q32: unset, the fees go to the admin and `getFeeRecipient` is the admin; set, every
-/// fee from the next match on — the maker fee (registry read-through) and the taker's net fee
+/// Q29 / Q30 / Q32: unset, the fees go to the admin and `getFeeRecipient` is `(0, admin)`; set,
+/// every fee from the next match on — the maker fee (registry read-through) and the taker's net fee
 /// (`finalize_apply`) — goes to SINK, and the admin keeps what it already had; cleared (0), they
 /// follow the admin again. Each call emits `FeeRecipientUpdated(stored before, stored after)`.
 #[test]
 fn fees_follow_the_admin_until_a_recipient_is_set_and_again_once_cleared() {
     let mut ctx = fresh_priced();
-    assert_eq!(recipient(&mut ctx), ADMIN, "unset: the admin");
+    assert_eq!(recipient(&mut ctx), (Address::ZERO, ADMIN), "unset: stored 0, the admin in effect");
     let b = before(&mut ctx);
     let (t, m) = one_trade(&mut ctx);
     assert_eq!((b.delta(&mut ctx, ADMIN), b.delta(&mut ctx, SINK)), (i128::from(t + m), 0));
 
     assert_eq!(set_recipient(&mut ctx, SINK), (Address::ZERO, SINK));
-    assert_eq!(recipient(&mut ctx), SINK);
+    assert_eq!(recipient(&mut ctx), (SINK, SINK));
     assert_eq!(storage::load_fee_recipient_raw(&mut ctx).unwrap(), SINK);
     let b = before(&mut ctx);
     let (t, m) = one_trade(&mut ctx);
@@ -829,7 +831,7 @@ fn fees_follow_the_admin_until_a_recipient_is_set_and_again_once_cleared() {
     // Setting the same value again still writes and emits.
     assert_eq!(set_recipient(&mut ctx, SINK), (SINK, SINK));
     assert_eq!(set_recipient(&mut ctx, Address::ZERO), (SINK, Address::ZERO));
-    assert_eq!(recipient(&mut ctx), ADMIN);
+    assert_eq!(recipient(&mut ctx), (Address::ZERO, ADMIN));
     assert!(
         storage::load_blob(&mut ctx, perp_core::keys::fee_recipient_key()).unwrap().is_empty(),
         "cleared is the absent key"
@@ -867,7 +869,7 @@ fn set_fee_recipient_is_admin_only_and_refuses_a_vault_or_this_precompile() {
     ctx.block.timestamp = U256::from(ADMIN_DELAY_SECS + ADMIN_DELAY_EXPIRY_SECS + 1_000);
     assert!(storage::load_pending_vault_change(&mut ctx).unwrap().is_some());
     rejected(&mut ctx, ADMIN, &input(NEW_VAULT), E_BAD_RECIPIENT);
-    assert_eq!(recipient(&mut ctx), ADMIN, "nothing landed");
+    assert_eq!(recipient(&mut ctx), (Address::ZERO, ADMIN), "nothing landed");
 
     // Accepted: a sub-account, an EOA, a contract that is not a vault, and zero.
     ok(&mut ctx, BOB, &createSubAccountCall { name: "fees".into() }.abi_encode());
@@ -876,12 +878,12 @@ fn set_fee_recipient_is_admin_only_and_refuses_a_vault_or_this_precompile() {
     deploy(&mut ctx, other_contract);
     for r in [sub, SINK, other_contract, Address::ZERO] {
         set_recipient(&mut ctx, r);
-        assert_eq!(recipient(&mut ctx), if r == Address::ZERO { ADMIN } else { r });
+        assert_eq!(recipient(&mut ctx), (r, if r == Address::ZERO { ADMIN } else { r }));
     }
     // With no admin at all.
     let mut bare = make_ctx();
     rejected(&mut bare, ADMIN, &input(SINK), E_NO_ADMIN);
-    assert_eq!(recipient(&mut bare), Address::ZERO, "no admin, no recipient");
+    assert_eq!(recipient(&mut bare), (Address::ZERO, Address::ZERO), "no admin, no recipient");
 }
 
 /// Q28, the reverse direction: `initVault` / `proposeVaultChange` refuse the SET recipient's
@@ -919,25 +921,36 @@ fn the_vault_calls_refuse_the_fee_recipient() {
     ok(&mut ctx, ADMIN, &proposeVaultChangeCall { newVault: NEW_VAULT }.abi_encode());
 }
 
-/// Q31: an admin handover moves the fees only while no recipient is set (they follow whoever is
-/// admin), and emits no `FeeRecipientUpdated`; a set recipient stays through it.
+/// Q29 / Q31: an admin handover moves the fees only while no recipient is set (they follow whoever
+/// is admin), and emits no `FeeRecipientUpdated`; a set recipient stays through it — the current
+/// admin's own address too, when it was set explicitly. Before the handover "unset" and "set to the
+/// admin" credit the same account; only `getFeeRecipient().stored` (0 vs the admin) tells them
+/// apart, and it is what says which one moves.
 #[test]
 fn an_admin_handover_moves_only_an_unset_recipient() {
-    for set in [false, true] {
+    for set in [Address::ZERO, SINK, ADMIN] {
         let mut ctx = fresh_priced();
-        if set {
-            set_recipient(&mut ctx, SINK);
+        if set != Address::ZERO {
+            set_recipient(&mut ctx, set);
         }
+        let in_effect = if set == Address::ZERO { ADMIN } else { set };
+        assert_eq!(recipient(&mut ctx), (set, in_effect), "set {set}: before");
         ok(&mut ctx, ADMIN, &transferAdminCall { newAdmin: NEXT_ADMIN }.abi_encode());
+        // Nominated, not accepted: the admin is still ADMIN, so nothing moves yet.
+        assert_eq!(recipient(&mut ctx), (set, in_effect), "set {set}: nominated, not accepted");
         let (_, logs) = ok(&mut ctx, NEXT_ADMIN, &acceptAdminCall {}.abi_encode());
         assert_eq!(evs::<AdminTransferred>(&logs).len(), 1);
         assert!(evs::<FeeRecipientUpdated>(&logs).is_empty(), "set {set}: no recipient row");
-        let want = if set { SINK } else { NEXT_ADMIN };
-        assert_eq!(recipient(&mut ctx), want, "set {set}");
+        let want = if set == Address::ZERO { NEXT_ADMIN } else { set };
+        assert_eq!(recipient(&mut ctx), (set, want), "set {set}: after");
         let b = before(&mut ctx);
         let (t, m) = one_trade(&mut ctx);
         assert_eq!(b.delta(&mut ctx, want), i128::from(t + m), "set {set}");
-        assert_eq!(b.delta(&mut ctx, ADMIN), 0, "set {set}: the old admin gets nothing");
+        for other in [ADMIN, NEXT_ADMIN, SINK] {
+            if other != want {
+                assert_eq!(b.delta(&mut ctx, other), 0, "set {set}: {other} gets nothing");
+            }
+        }
     }
 }
 
@@ -987,7 +1000,7 @@ fn with_no_recipient_at_all_both_fee_paths_refuse_pre_write_with_the_old_text() 
         rest(&mut ctx, BOB, SELL, p, 1);
         storage::save_admin(&mut ctx, Address::ZERO).unwrap();
         let _ = take_logs(&mut ctx);
-        assert_eq!(recipient(&mut ctx), Address::ZERO, "{path}");
+        assert_eq!(recipient(&mut ctx), (Address::ZERO, Address::ZERO), "{path}");
 
         rejected(&mut ctx, ALICE, &place(BUY, 0, 1, MKT), E_NO_RECIPIENT);
 

@@ -8,18 +8,19 @@ sol! {
         // separate FEE RECIPIENT. NEW: `setMarketFeeRates` / `getMarketFeeRates` (each
         // market's default maker and taker rate, ppm, `0..=5_000`; admin or market manager; a new
         // market starts at 0 / 0), `getEffectiveFeeRates(user, marketId)` (the rates that account
-        // actually pays there), `setFeeRecipient` / `getFeeRecipient` (admin; zero = follow the
-        // admin), and the events `MarketFeeRatesUpdated`, `FeeRecipientUpdated`. Business change:
-        // the rate charged is now taken PER FIELD — an account's own `setUserFeeRates` rate when it
-        // is non-zero, else the market's — so an account with no rates of its own pays the market's
-        // rates (it used to trade free), and one with only one side set pays the market's rate on
-        // the other. `getUserFeeRates` still returns the account's OWN stored rates (0 = use the
-        // market's). Trading fees are credited to the EFFECTIVE recipient (`getFeeRecipient`), no
-        // longer always the admin. `proposeVaultChange` / `initVault` each refuse the fee
-        // recipient's address (`proposeVaultChange: new vault is the fee recipient`, `initVault:
-        // vault is the fee recipient` — the latter only reachable before the first vault is set).
-        // `addMarket`, `updateMarket`, `getMarket`, `MarketAdded` and `MarketUpdated` are
-        // UNCHANGED.
+        // actually pays there), `setFeeRecipient` (admin; zero = follow the admin) /
+        // `getFeeRecipient` (`(stored, effective)`; `stored` is zero while unset — the fees then
+        // follow whoever is admin), and the events `MarketFeeRatesUpdated`,
+        // `FeeRecipientUpdated`. Business change: the rate charged is now taken PER FIELD — an
+        // account's own `setUserFeeRates` rate when it is non-zero, else the market's — so an
+        // account with no rates of its own pays the market's rates (it used to trade free), and
+        // one with only one side set pays the market's rate on the other. `getUserFeeRates` still
+        // returns the account's OWN stored rates (0 = use the market's). Trading fees are credited
+        // to the EFFECTIVE recipient (`getFeeRecipient().effective`), no longer always the admin.
+        // `proposeVaultChange` / `initVault` each refuse the fee recipient's address
+        // (`proposeVaultChange: new vault is the fee recipient`, `initVault: vault is the fee
+        // recipient` — the latter only reachable before the first vault is set). `addMarket`,
+        // `updateMarket`, `getMarket`, `MarketAdded` and `MarketUpdated` are UNCHANGED.
         // The same round adds a GLOBAL WITHDRAWAL LIMIT and real OPEN INTEREST. NEW:
         // `setWithdrawalLimit(uint128)` (admin; any value — `0` = no withdrawal at all,
         // `type(uint128).max` = no limit, the default) / `getWithdrawalLimit()` (`limit`,
@@ -947,9 +948,14 @@ sol! {
         /// vault of a pending vault change — an expired one included: a vault's balance can never
         /// move).
         function setFeeRecipient(address recipient) external;
-        /// The EFFECTIVE fee recipient: the one `setFeeRecipient` set, else the admin; zero only
-        /// before an admin exists.
-        function getFeeRecipient() external view returns (address recipient);
+        /// The fee recipient, both ways. `stored` is the value `setFeeRecipient` last stored —
+        /// zero when none is set, and the fees then follow whoever is admin, across `acceptAdmin`
+        /// too. `effective` is where the next fee is credited: `stored` when non-zero, else the
+        /// current admin; zero only before an admin exists. `effective` alone cannot tell "unset"
+        /// (moves to the new admin at a handover) from "explicitly set to the current admin"
+        /// (stays with that address); `stored` can. Same selector as before (`0x4ccb20c0`), but
+        /// two words returned where there was one.
+        function getFeeRecipient() external view returns (address stored, address effective);
         /// Set the GLOBAL withdrawal limit on the NET OUTFLOW (6 dp), all accounts together: a
         /// `vaultWithdraw` of `x` passes iff `max(0, withdrawn − deposited − peak) + x ≤ limit`,
         /// over a window of hourly buckets — the current hour and the 25 before it. The 25 newest

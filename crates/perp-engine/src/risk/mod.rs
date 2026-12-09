@@ -14,8 +14,8 @@ use crate::{
     risk::funding::apply_funding_settlement,
     interface::IPerpDex::{
         self, acceptAdminCall, addMarketCall, addPositionMarginCall, depositInsuranceFundCall,
-        getAdminCall, getFeeRecipientCall, getMarketFeeRatesCall, getMarketFeeRatesReturn,
-        getPendingAdminCall, setFeeRecipientCall, setMarketFeeRatesCall,
+        getAdminCall, getFeeRecipientCall, getFeeRecipientReturn, getMarketFeeRatesCall,
+        getMarketFeeRatesReturn, getPendingAdminCall, setFeeRecipientCall, setMarketFeeRatesCall,
         getGuardianAddressCall, getIndexModeCall, getIndexModeReturn, getIndexPriceCall,
         getIndexPriceReturn, getInsuranceFundCall,
         getMarginTiersCall, getMarginTiersReturn, getMarkPriceCall, getMarketCall,

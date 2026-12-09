@@ -679,7 +679,7 @@ struct BusinessSnapshot {
     /// The freeze round's state (spec Q37), read back through its getters. Phase 11 sets it after
     /// every trade and withdrawal, so none of the fields above moves: `getOpenInterest`,
     /// `getMarketFeeRates` (`(maker, taker)`), `getWithdrawalLimit` (`(limit, usedInWindow,
-    /// remaining)`) and `getFeeRecipient` (the effective recipient).
+    /// remaining)`) and `getFeeRecipient().effective` (the effective recipient).
     open_interest: u128,
     market_fee_rates: (u64, u64),
     withdrawal_limit: (u128, u128, u128),
@@ -1994,7 +1994,8 @@ fn take_snapshot(ctx: &mut TestCtx, ids: &ScenarioOrderIds) -> BusinessSnapshot 
         ctx,
         &getFeeRecipientCall {}.abi_encode(),
     ))
-    .unwrap();
+    .unwrap()
+    .effective;
 
     // `availableBalance` is `int128` on the wire since T1; the snapshot keeps its `i64` fields
     // (business semantics are unchanged), so a balance past `i64` fails loudly here.

@@ -317,7 +317,8 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // log plus the two vault reads of its address check — the 30_000 role-setter tier
         // (`setMarketManagerAddress`). The three reads are the 5_000 scalar-getter tier:
         // `getMarketFeeRates` one `Market` `_ref`, `getEffectiveFeeRates` that plus the account
-        // `_ref`, `getFeeRecipient` one or two scalars. None signed (a multisig may CALL them).
+        // `_ref`, `getFeeRecipient` one or two scalars (`frcp`, and the admin when it is unset)
+        // for its two words. None signed (a multisig may CALL them).
         m.insert(setMarketFeeRatesCall::SELECTOR, (50_000, false));
         m.insert(getMarketFeeRatesCall::SELECTOR, (5_000, true));
         m.insert(getEffectiveFeeRatesCall::SELECTOR, (5_000, true));

@@ -661,7 +661,7 @@ fn snapshot_reads(h: &mut InMemoryHost, actors: &[Address], markets: &[u64]) -> 
     perp(h, &mut out, getInsuranceFundCall {}, &[]);
     perp(h, &mut out, getMaxMakerRebateCall {}, &[]);
     perp(h, &mut out, getVaultAddressCall {}, &[]);
-    // The freeze round (v43): the effective fee recipient and the withdrawal limit's
+    // The freeze round (v43): the fee recipient's `(stored, effective)` and the withdrawal limit's
     // `(limit, usedInWindow, remaining)`; per market, the default fee rates and the open interest.
     // An account's effective rates are not read: they are `getUserFeeRates` (per actor, below)
     // merged field by field with `getMarketFeeRates` (0 = the market's).

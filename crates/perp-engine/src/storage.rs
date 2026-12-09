@@ -3452,11 +3452,20 @@ pub fn save_fee_recipient_raw<H: PerpHost>(
 /// while neither is set (before `initAdmin`); every fee credit refuses that
 /// (`placeOrder: fee recipient not initialised`). One read when a recipient is set, two otherwise.
 pub fn load_fee_recipient<H: PerpHost>(context: &mut H) -> Result<Address, PerpError> {
-    let recipient = load_fee_recipient_raw(context)?;
-    if recipient != Address::ZERO {
-        return Ok(recipient);
+    Ok(load_fee_recipient_stored_and_effective(context)?.1)
+}
+
+/// `(stored, effective)` — the separately set recipient as stored ([`load_fee_recipient_raw`];
+/// zero = none set) and the EFFECTIVE one [`load_fee_recipient`] resolves from it, read once
+/// (`getFeeRecipient`, spec Q29). The one place the "stored, else the admin" rule is written.
+pub fn load_fee_recipient_stored_and_effective<H: PerpHost>(
+    context: &mut H,
+) -> Result<(Address, Address), PerpError> {
+    let stored = load_fee_recipient_raw(context)?;
+    if stored != Address::ZERO {
+        return Ok((stored, stored));
     }
-    load_admin(context)
+    Ok((stored, load_admin(context)?))
 }
 
 // ── Global trading state (emergency stop) ─────────────────────────────────────

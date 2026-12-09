@@ -1901,8 +1901,11 @@ fn the_freeze_round_fee_abi_delta_is_pinned() {
     );
     // The getters' return words: `getMarketFeeRates` two `uint64`; `getEffectiveFeeRates` an
     // `int64` maker rate — a rebate's negative rate sign-extended over the whole word — and a
-    // `uint64` taker rate; `getFeeRecipient` one address word.
-    use crate::interface::IPerpDex::{getEffectiveFeeRatesReturn, getMarketFeeRatesReturn};
+    // `uint64` taker rate; `getFeeRecipient` two address words, `stored` first, then `effective`
+    // (unset here: stored 0, effective the admin).
+    use crate::interface::IPerpDex::{
+        getEffectiveFeeRatesReturn, getFeeRecipientReturn, getMarketFeeRatesReturn,
+    };
     let ret = getMarketFeeRatesCall::abi_encode_returns(&getMarketFeeRatesReturn {
         makerFeePpm: 200,
         takerFeePpm: 500,
@@ -1914,7 +1917,18 @@ fn the_freeze_round_fee_abi_delta_is_pinned() {
     });
     let minus_50 = B256::from(U256::MAX - U256::from(49u64));
     assert_eq!(ret, words(&[minus_50, uint(500)]), "getEffectiveFeeRates");
-    assert_eq!(getFeeRecipientCall::abi_encode_returns(&b), words(&[addr(b)]), "getFeeRecipient");
+    let ret = getFeeRecipientCall::abi_encode_returns(&getFeeRecipientReturn {
+        stored: Address::ZERO,
+        effective: b,
+    });
+    assert_eq!(ret, words(&[addr(Address::ZERO), addr(b)]), "getFeeRecipient");
+    let back = getFeeRecipientCall::abi_decode_returns(&words(&[addr(a), addr(b)])).unwrap();
+    assert_eq!((back.stored, back.effective), (a, b), "getFeeRecipient: stored, then effective");
+    assert_eq!(
+        getFeeRecipientCall::SIGNATURE,
+        "getFeeRecipient()",
+        "the selector ignores the return types: still 0x4ccb20c0"
+    );
 }
 
 /// **The freeze round's ABI delta for D2 (the global withdrawal limit) and D3 (open interest),

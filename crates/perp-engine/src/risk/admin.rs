@@ -303,16 +303,22 @@ pub fn run_set_fee_recipient<H: PerpHost>(
     Ok(Bytes::new())
 }
 
-/// `getFeeRecipient() returns (address recipient)` — the EFFECTIVE recipient (Q29): the one
-/// [`run_set_fee_recipient`] stored, else the admin; zero only while neither is set.
+/// `getFeeRecipient() returns (address stored, address effective)` (Q29): `stored` is what
+/// [`run_set_fee_recipient`] stored (zero = none set), `effective` the recipient every fee credit
+/// resolves — `stored`, else the admin; zero only while neither is set. Both, because the
+/// effective one alone cannot tell "unset" (follows the admin across `acceptAdmin`, Q31) from
+/// "explicitly set to the current admin" (stays with that address).
 pub fn run_get_fee_recipient<H: PerpHost>(
     input_bytes: &[u8],
     context: &mut H,
 ) -> Result<Bytes, PerpError> {
     getFeeRecipientCall::abi_decode_validate(input_bytes)
         .map_err(|_| perp_err("getFeeRecipient: invalid calldata"))?;
-    let recipient = storage::load_fee_recipient(context)?;
-    Ok(Bytes::from(getFeeRecipientCall::abi_encode_returns(&recipient)))
+    let (stored, effective) = storage::load_fee_recipient_stored_and_effective(context)?;
+    Ok(Bytes::from(getFeeRecipientCall::abi_encode_returns(&getFeeRecipientReturn {
+        stored,
+        effective,
+    })))
 }
 
 #[cfg(test)]
