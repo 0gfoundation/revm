@@ -61,6 +61,16 @@ pub const FEE_PPM_DENOMINATOR: u64 = 1_000_000;
 /// itself, i.e. a 100%-of-notional fee.
 pub const MAX_FEE_PPM: u64 = 100_000;
 
+/// Hard ceiling accepted by `setMarketFeeRates` for either of a MARKET's default rates: 5_000 ppm
+/// = 0.5% of notional (freeze-round spec Q3), ten times Binance's regular-user taker rate.
+///
+/// Tighter than [`MAX_FEE_PPM`] on purpose: the market manager — a lower-trust role than the
+/// admin — may set these, and a new taker rate applies from the very next match, so the bound is
+/// what someone else's close or market order in the same block can be made to pay. A market's
+/// maker rate is never negative (the setter takes a `uint64`): a rebate is only ever an account's
+/// own rate (`setUserFeeRates`, bounded by `R`). The K9 check at fill time still applies.
+pub const MAX_MARKET_FEE_PPM: u64 = 5_000;
+
 /// Hard ceiling on the admin-set maker-rebate bound `R` (`setMaxMakerRebate`): 10_000 ppm = 1%
 /// of notional. The largest rebate any venue in the survey pays is dYdX's 110 ppm, so this only
 /// removes the absurd end of the range.
@@ -2860,6 +2870,8 @@ mod mark_band_bounds_tests {
             basis_mode: 0,
             deferred_work: 0,
             cumulative_funding_index: 0,
+            maker_fee_ppm: 0,
+            taker_fee_ppm: 0,
         }
     }
 

@@ -2530,21 +2530,33 @@ pub fn save_deferred_work<H: PerpHost>(
     mutate_market(context, market_id, |m| m.deferred_work = v)
 }
 
-// ── Open interest ─────────────────────────────────────────────────────────────
+// ── Open interest (freeze-round spec D3) ──────────────────────────────────────
 
+/// The market's open interest (`getOpenInterest`): `Σ max(amount, 0)` over its positions, in base
+/// units — see [`MarketHot::open_interest`]. 0 for a market with no `mhot` blob (an unknown one
+/// included).
 pub fn load_open_interest<H: PerpHost>(
     context: &mut H,
     market_id: u64,
-) -> Result<u64, PerpError> {
-    Ok(load_market_hot(context, market_id)?.open_interest)
+) -> Result<u128, PerpError> {
+    Ok(load_market_hot(context, market_id)?.open_interest())
 }
 
-pub fn save_open_interest<H: PerpHost>(
+/// Moves the market's open interest by the change of ONE position's long side,
+/// `max(new, 0) − max(old, 0)` — called by [`save_position`] alone (spec Q23), and only when that
+/// change is non-zero, so a write that moves only a short, or no `amount` at all, never touches
+/// `mhot`. Total but for the storage layer ([`MarketHot::apply_open_interest_delta`] saturates).
+fn apply_open_interest_delta<H: PerpHost>(
     context: &mut H,
     market_id: u64,
-    oi: u64,
+    old_amount: i64,
+    new_amount: i64,
 ) -> Result<(), PerpError> {
-    mutate_market_hot(context, market_id, |h| h.open_interest = oi)
+    let delta = i128::from(new_amount.max(0)) - i128::from(old_amount.max(0));
+    if delta == 0 {
+        return Ok(());
+    }
+    mutate_market_hot(context, market_id, |h| h.apply_open_interest_delta(delta))
 }
 
 // ── Order book: price level lists ─────────────────────────────────────────────

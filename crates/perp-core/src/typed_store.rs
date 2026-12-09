@@ -39,7 +39,7 @@
 //! * a whole-value write of a small struct (`&mut` accessors, every `set_*`/`remove_*`, the batch
 //!   flush) records a SNAPSHOT — the previous `Arc` (a `set` moves it out of the map, so nothing is
 //!   copied; a `&mut` keeps it, so `Arc::make_mut`'s copy-on-write makes the one clone), or for
-//!   `MarketHot` (four `Copy` scalars) the previous value itself. At most one snapshot per
+//!   `MarketHot` (five `Copy` `u64`s) the previous value itself. At most one snapshot per
 //!   (epoch, key): a key whose dirty-set stamp is the current epoch is already covered, and later
 //!   writes in that epoch record nothing;
 //! * every write that names its exact edit records the INVERSE of that edit, never a copy of the
@@ -396,7 +396,8 @@ impl LegPrev {
 enum Undo {
     /// Whole-value snapshot of a small struct (or of a collection replaced whole by `set_*`).
     Snap { prev_dirty: Option<u64>, prev: PrevSlot },
-    /// Whole-value snapshot of a [`MarketHot`], BY VALUE (four `u64`s): a snapshot like `Snap`
+    /// Whole-value snapshot of a [`MarketHot`], BY VALUE (five `u64`s — the `u128` open interest is
+    /// two halves, so the record stays 8-byte aligned): a snapshot like `Snap`
     /// (it stamps the key; the restore is absolute), without holding a second `Arc`.
     HotValue { prev_dirty: Option<u64>, market: u64, prev: MarketHot },
     /// Inverse of a field write on a live account: the named fields' previous values.
@@ -1042,7 +1043,7 @@ impl TypedPerpStore {
     /// Mutable access; marks dirty (see [`Self::account_mut`]).
     ///
     /// Booked as a snapshot like every `&mut` accessor (one per epoch and key), but the record
-    /// holds the previous value BY VALUE ([`Undo::HotValue`]: `MarketHot` is four `Copy` scalars)
+    /// holds the previous value BY VALUE ([`Undo::HotValue`]: `MarketHot` is five `Copy` `u64`s)
     /// rather than a second `Arc` — so `Arc::make_mut` mutates in place and copies only a shared
     /// value (a cold fill), as before the undo log existed.
     #[inline]
@@ -2670,6 +2671,8 @@ mod tests {
             basis_mode: 0,
             deferred_work: 0,
             cumulative_funding_index: 0,
+            maker_fee_ppm: 0,
+            taker_fee_ppm: 0,
         }
     }
 

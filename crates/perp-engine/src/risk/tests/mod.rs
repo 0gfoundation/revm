@@ -110,6 +110,8 @@ fn setup_market(ctx: &mut TestCtx) {
             basis_mode: 0,
             deferred_work: 0,
             cumulative_funding_index: 0,
+            maker_fee_ppm: 0,
+            taker_fee_ppm: 0,
         },
     )
     .unwrap();

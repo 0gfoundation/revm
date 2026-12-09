@@ -136,3 +136,36 @@ pub fn compact_u128<S: Serializer>(v: &u128, s: S) -> Result<S::Ok, S::Error> {
         Err(_) => s.serialize_u128(*v),
     }
 }
+
+/// `#[serde(with = "crate::as_bin::u128_halves")]` for a `u128` held IN MEMORY as two `u64` halves
+/// `[low, high]` — so a struct carrying it stays 8-byte aligned (a `u128` field raises the struct,
+/// and every undo record holding it by value, to 16-byte alignment; `typed_store`'s `Wide` is the
+/// same trick for an `i128`). ON THE WIRE it is exactly [`compact_u128`]: a plain msgpack uint while
+/// the value fits a `u64` — byte-identical to a former `u64` field — and rmp's 16-byte `bin` past
+/// it. Deserialised through rmp's `deserialize_u128`, which reads both forms. Canonical.
+pub mod u128_halves {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    /// `[low, high]` of `v` — a lossless split: the two truncating casts each keep exactly one
+    /// 64-bit half (the low one directly, the high one after the shift).
+    #[inline]
+    pub fn split(v: u128) -> [u64; 2] {
+        [v as u64, (v >> 64) as u64]
+    }
+
+    /// The `u128` whose halves are `h` — the inverse of [`split`].
+    #[inline]
+    pub fn join(h: [u64; 2]) -> u128 {
+        (u128::from(h[1]) << 64) | u128::from(h[0])
+    }
+
+    /// The joined value, written compactly ([`super::compact_u128`]).
+    pub fn serialize<S: Serializer>(v: &[u64; 2], s: S) -> Result<S::Ok, S::Error> {
+        super::compact_u128(&join(*v), s)
+    }
+
+    /// Inverse of [`serialize`]: either compact form, split back into halves.
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u64; 2], D::Error> {
+        Ok(split(u128::deserialize(d)?))
+    }
+}

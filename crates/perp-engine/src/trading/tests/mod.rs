@@ -112,6 +112,8 @@ fn setup_on<H: PerpHost>(ctx: &mut H) {
             basis_mode: 0,
             deferred_work: 0,
             cumulative_funding_index: 0,
+            maker_fee_ppm: 0,
+            taker_fee_ppm: 0,
         },
     )
     .unwrap();
@@ -451,6 +453,8 @@ fn setup_banded(ctx: &mut TestCtx, band_bps: u32) {
             basis_mode: 0,
             deferred_work: 0,
             cumulative_funding_index: 0,
+            maker_fee_ppm: 0,
+            taker_fee_ppm: 0,
         },
     )
     .unwrap();
@@ -2115,6 +2119,8 @@ fn margin_uses_market_price_decimals() {
             basis_mode: 0,
             deferred_work: 0,
             cumulative_funding_index: 0,
+            maker_fee_ppm: 0,
+            taker_fee_ppm: 0,
         },
     )
     .unwrap();

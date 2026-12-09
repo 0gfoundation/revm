@@ -101,6 +101,12 @@ pub fn run_add_market<H: PerpHost>(
         // `[{0, DEFAULT_MAX_LEVERAGE}]` — maintenance rate 1/6, leverage cap 3 — and is
         // retuned afterwards by `setMarginTiers`.
         tiers: MarginTiers::default(),
+        // Freeze-round spec Q4: a new market has NO default fee rates (0 / 0) until
+        // `setMarketFeeRates` — the numbers live in the deploy configuration, not in the engine.
+        // Provisioning calls it right after this `addMarket` (the market is tradable from here:
+        // NORMAL, with an initial mark), so a maker that rests before it snapshots maker rate 0.
+        maker_fee_ppm: 0,
+        taker_fee_ppm: 0,
     };
     storage::save_market(context, &market)?;
 

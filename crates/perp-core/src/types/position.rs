@@ -806,6 +806,52 @@ pub struct Market {
     /// (`funding::compute_funding_settlement`, and the cross fold in `margin::view`).
     #[serde(default, rename = "fx")]
     pub cumulative_funding_index: i128,
+    /// `mf` — the market's DEFAULT maker fee rate, in ppm of notional (freeze-round spec D1 / Q7).
+    /// APPENDED LAST — positional msgpack; serde default `0`. Written by `addMarket` (0) and
+    /// `setMarketFeeRates` (validated to `0..=MAX_MARKET_FEE_PPM`); `updateMarket` and the oracle's
+    /// read-modify-write keep it. Never negative — a rebate is only an account's own rate.
+    ///
+    /// Applied per field by [`Market::effective_maker_fee_ppm`]: an account whose own maker rate is
+    /// non-zero uses that, any other account this. `u32`, so the read into the engine's `i64` rate
+    /// is `i64::from` and cannot fail; msgpack encodes integers by value, so a `u32` holding a
+    /// number is byte-identical to a `u64` holding it.
+    #[serde(default, rename = "mf")]
+    pub maker_fee_ppm: u32,
+    /// `tf` — the market's DEFAULT taker fee rate, in ppm of notional. APPENDED LAST — positional
+    /// msgpack; serde default `0`. Same writers and bound as [`Self::maker_fee_ppm`]; applied per
+    /// field by [`Market::effective_taker_fee_ppm`].
+    #[serde(default, rename = "tf")]
+    pub taker_fee_ppm: u32,
+}
+
+impl Market {
+    /// **The maker rate an account pays in this market** (freeze-round spec F3 / Q5): the account's
+    /// own maker rate when it is non-zero (a negative one is a rebate, bounded by `R` when it was
+    /// set), else this market's [`Self::maker_fee_ppm`]. Per field, with no "explicitly set" flag —
+    /// so an account cannot be given exactly 0% (1 ppm is the closest), an accepted consequence.
+    /// The ONE place the rule is written: the resting path snapshots it into
+    /// `OrderEntry::maker_fee_ppm`, and `getEffectiveFeeRates` reports it.
+    #[inline]
+    pub fn effective_maker_fee_ppm(&self, account_maker_fee_ppm: i64) -> i64 {
+        if account_maker_fee_ppm != 0 {
+            account_maker_fee_ppm
+        } else {
+            i64::from(self.maker_fee_ppm)
+        }
+    }
+
+    /// **The taker rate an account pays in this market**: the account's own taker rate when it is
+    /// non-zero, else this market's [`Self::taker_fee_ppm`]. See
+    /// [`Self::effective_maker_fee_ppm`]. A liquidation close's waiver is the caller's, not this
+    /// rule's.
+    #[inline]
+    pub fn effective_taker_fee_ppm(&self, account_taker_fee_ppm: u64) -> u64 {
+        if account_taker_fee_ppm != 0 {
+            account_taker_fee_ppm
+        } else {
+            u64::from(self.taker_fee_ppm)
+        }
+    }
 }
 
 /// [`Market::basis_mode`]: the legacy 30-second time-weighted window. Default.
@@ -819,6 +865,9 @@ pub const BASIS_MODE_EWMA: u8 = 1;
 /// (any field write re-emits the blob) — fine here since these all move together on a trade.
 /// (Mark price is deliberately NOT here — it is write-rare + co-read with config, so it lives in
 /// [`Market`]; see its `mark_price` field.)
+///
+/// Positional msgpack fixarray(4) `[bb, ba, last, oi]`; `oi` is a compact `u128`
+/// ([`crate::as_bin::u128_halves`]), byte-identical to the former `u64` while it fits one.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 pub struct MarketHot {
     /// Cached best bid (0 = no bids). Kept in sync with the bid price index.
@@ -827,13 +876,115 @@ pub struct MarketHot {
     pub best_ask: u64,
     /// Last traded ("contract") price — an input to the mark-price median.
     pub last_traded: u64,
-    /// Open interest (base-asset units).
-    pub open_interest: u64,
+    /// **Open interest** (freeze-round spec D3 / Q22 / Q24), in base-asset units: `Σ max(amount, 0)`
+    /// over every position in the market, isolated and cross — the LONG side, which equals the
+    /// short side at the end of every call. A `u128` held as `[low, high]` halves so this struct
+    /// (and the undo record that snapshots it by value) stays 8-byte aligned; read and write it
+    /// through [`Self::open_interest`] / [`Self::apply_open_interest_delta`]. Maintained at ONE
+    /// place, the engine's `storage::save_position`.
+    #[serde(with = "crate::as_bin::u128_halves")]
+    pub open_interest: [u64; 2],
+}
+
+impl MarketHot {
+    /// The open interest ([`Self::open_interest`]'s halves joined).
+    #[inline]
+    pub fn open_interest(&self) -> u128 {
+        crate::as_bin::u128_halves::join(self.open_interest)
+    }
+
+    /// Sets the open interest.
+    #[inline]
+    pub fn set_open_interest(&mut self, oi: u128) {
+        self.open_interest = crate::as_bin::u128_halves::split(oi);
+    }
+
+    /// Moves the open interest by `delta` — the change of one position's long side,
+    /// `max(new, 0) − max(old, 0)`. TOTAL (spec Q24): saturating at both ends, because its one
+    /// caller is reached from the liquidation sweep, where an `Err` after writes is the candidate's
+    /// skip and quarantine. Neither end is reachable — the sum of every long can never go below 0,
+    /// and `2^128` needs `2^64` positions at `i64::MAX` — which the `debug_assert` holds the
+    /// bookkeeping to.
+    #[inline]
+    pub fn apply_open_interest_delta(&mut self, delta: i128) {
+        let oi = self.open_interest();
+        let magnitude = delta.unsigned_abs();
+        let next = if delta >= 0 {
+            debug_assert!(oi.checked_add(magnitude).is_some(), "open interest past u128::MAX");
+            oi.saturating_add(magnitude)
+        } else {
+            debug_assert!(
+                oi >= magnitude,
+                "open interest {oi} would go below zero by {magnitude}: a long left without \
+                 passing save_position"
+            );
+            oi.saturating_sub(magnitude)
+        };
+        self.set_open_interest(next);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The widened open interest (freeze-round spec Q24) is encoded COMPACTLY: a `u64`-range value
+    /// is byte-identical to the former `u64` field, so the `mhot` layout moves no byte until the
+    /// sum of longs leaves the `u64` range; past it the field is rmp's 16-byte `bin`, and both
+    /// decode back exactly, at the switch point `2^64` and at `u128::MAX` included.
+    #[test]
+    fn the_widened_open_interest_encodes_compactly_and_round_trips() {
+        use crate::codec::{decode, encode};
+        #[derive(Serialize)]
+        struct Old {
+            best_bid: u64,
+            best_ask: u64,
+            last_traded: u64,
+            open_interest: u64,
+        }
+        let hot = |oi: u128| {
+            let mut h = MarketHot { best_bid: 7, best_ask: 9, last_traded: 8, ..MarketHot::default() };
+            h.set_open_interest(oi);
+            h
+        };
+        for oi in [0u64, 1, 127, 128, 65_535, 1 << 40, u64::MAX] {
+            let old = Old { best_bid: 7, best_ask: 9, last_traded: 8, open_interest: oi };
+            let bytes = encode(&hot(u128::from(oi))).unwrap();
+            assert_eq!(bytes, encode(&old).unwrap(), "{oi}");
+            assert_eq!(bytes[0], 0x94, "fixarray(4)");
+            assert_eq!(decode::<MarketHot>(&bytes).unwrap(), hot(u128::from(oi)), "{oi}");
+        }
+        for oi in [u128::from(u64::MAX) + 1, 1 << 100, u128::MAX - 1, u128::MAX] {
+            let bytes = encode(&hot(oi)).unwrap();
+            let back = decode::<MarketHot>(&bytes).unwrap();
+            assert_eq!((back, back.open_interest()), (hot(oi), oi), "{oi}");
+        }
+        // Past `u64` the field is the 16-byte bin (2 header bytes + 16 = 18) where a `u64` is 9.
+        let at = |oi: u128| encode(&hot(oi)).unwrap().len();
+        assert_eq!(at(u128::from(u64::MAX) + 1), at(u128::from(u64::MAX)) + 9);
+        // The halves: an 8-byte-aligned 40-byte value.
+        assert_eq!(core::mem::align_of::<MarketHot>(), 8);
+        assert_eq!(core::mem::size_of::<MarketHot>(), 40);
+    }
+
+    /// The open-interest delta: up and down exactly, across the `u64` boundary in both directions.
+    #[test]
+    fn the_open_interest_delta_moves_exactly() {
+        let mut h = MarketHot::default();
+        assert_eq!(h.open_interest(), 0);
+        h.apply_open_interest_delta(5);
+        h.apply_open_interest_delta(-2);
+        assert_eq!(h.open_interest(), 3);
+        h.apply_open_interest_delta(i128::from(u64::MAX));
+        assert_eq!(h.open_interest(), u128::from(u64::MAX) + 3);
+        assert_eq!(h.open_interest, [2, 1], "the halves: low 2, high 1");
+        h.apply_open_interest_delta(-i128::from(u64::MAX));
+        assert_eq!((h.open_interest(), h.open_interest), (3, [3, 0]));
+        h.apply_open_interest_delta(0);
+        assert_eq!(h.open_interest(), 3);
+        h.apply_open_interest_delta(-3);
+        assert_eq!(h, MarketHot::default());
+    }
 
     /// The widened `cr` is encoded COMPACTLY. An `i64`-range value is byte-identical to the former
     /// `i64` encoding, so the widening moves no stored position byte in range. A value past it is
@@ -1153,6 +1304,8 @@ mod tests {
             deferred_work: 1,
             // Non-zero and beyond i64 for the same reason: the mirrored funding index is an i128.
             cumulative_funding_index: -12_345_678_901_234_567_890,
+            maker_fee_ppm: 0,
+            taker_fee_ppm: 0,
         };
         m.tiers =
             MarginTiers::from_tiers(&[tier(0, 3), tier(50_000, 2), tier(250_000, 1)]).unwrap();

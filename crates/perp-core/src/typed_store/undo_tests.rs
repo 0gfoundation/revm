@@ -51,6 +51,8 @@ fn market(mark: u64) -> Market {
         basis_mode: 0,
         deferred_work: 0,
         cumulative_funding_index: 0,
+        maker_fee_ppm: 0,
+        taker_fee_ppm: 0,
     }
 }
 
@@ -570,7 +572,7 @@ fn ops() -> Vec<Op> {
             }
             s.set_market_hot(M, hot(6));
             if let Some(h) = s.market_hot_mut(M) {
-                h.open_interest = 2;
+                h.set_open_interest(2);
             }
         }),
         ("mark_touched_new", |s| s.mark_account_touched(addr(0x22), AccountUpdateReason::Deposit)),
@@ -1014,7 +1016,7 @@ fn market_hot_snapshots_by_value_and_mutates_in_place() {
     // Covered: further writes in the epoch, a whole replacement included.
     s.market_hot_mut(M).unwrap().last_traded = 2;
     s.set_market_hot(M, hot(3));
-    s.market_hot_mut(M).unwrap().open_interest = 4;
+    s.market_hot_mut(M).unwrap().set_open_interest(4);
     assert_eq!(s.undo_len(), pos + 1);
     s.rollback_to(pos);
     assert_eq!((state(&s), delta(&s)), before, "the absolute restore by value");
@@ -1608,7 +1610,7 @@ fn random_op(rng: &mut Rng, s: &mut TypedPerpStore, cold: &Cold) {
                 s.set_market_hot(m, hot(x));
             }
             if let Some(h) = s.market_hot_mut(m) {
-                h.open_interest = x;
+                h.set_open_interest(u128::from(x));
             }
         }
         _ => {

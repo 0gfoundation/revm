@@ -74,6 +74,8 @@ const PFX_GLOBAL_STATUS: [u8; 4] = *b"gsts"; // global trading status + withdraw
 const PFX_VAULT: [u8; 4] = *b"valt"; // current custody vault (vaultDeposit / vaultWithdraw caller)
 const PFX_PENDING_VAULT: [u8; 4] = *b"pvlt"; // pending vault change (72-hour timelock)
 const PFX_PENDING_ADMIN: [u8; 4] = *b"padm"; // nominated admin (two-step admin transfer)
+const PFX_FEE_RECIPIENT: [u8; 4] = *b"frcp"; // separately set fee recipient (absent = the admin)
+const PFX_WITHDRAWAL_LIMIT: [u8; 4] = *b"wdlm"; // global 24h withdrawal limit + its hourly buckets
 const PFX_INDEX_PRICE: [u8; 4] = *b"idxp"; // per-market IndexPriceState
 const PFX_INDEX_HISTORY: [u8; 4] = *b"idxh"; // per-market IndexPriceHistory
 const PFX_INDEX_MODE: [u8; 4] = *b"idxm"; // per-market IndexModeState (book-EWMA accumulator + handover ramp)
@@ -522,6 +524,38 @@ pub fn pending_admin_key() -> B256 {
     PENDING_ADMIN_KEY
 }
 
+// ── Trading-fee recipient ─────────────────────────────────────────────────────
+
+/// The SEPARATELY SET trading-fee recipient (`Address`, bare msgpack bin8(20) like
+/// [`GUARDIAN_KEY`]; absent = none set, the fees follow the ADMIN — freeze-round spec D5 / Q28).
+/// Written by `setFeeRecipient` (the empty value for zero, a delete, like [`PENDING_ADMIN_KEY`]).
+/// Read by every fee credit through the engine's `storage::load_fee_recipient` (stored value, else
+/// the admin). Ordinary (non-sticky) writes only.
+pub const FEE_RECIPIENT_KEY: B256 = packed_const(PFX_FEE_RECIPIENT);
+
+/// See [`FEE_RECIPIENT_KEY`].
+#[inline]
+pub fn fee_recipient_key() -> B256 {
+    FEE_RECIPIENT_KEY
+}
+
+// ── Global withdrawal limit ───────────────────────────────────────────────────
+
+/// The GLOBAL rolling-24-hour withdrawal limit on the net outflow and its window
+/// (`types::WithdrawalWindow`: `[compact u128 limit, [[hour, compact u128 withdrawn, compact u128
+/// deposited], …]]`, positional msgpack — freeze-round spec D2 / Q11 / Q19 / §10 H1). Absent = the
+/// default: no limit, nothing recorded. Written by `vaultWithdraw` (each withdrawal the limit
+/// admitted), `vaultDeposit` (every deposit) and `setWithdrawalLimit`; the default state is written
+/// as the empty value (a delete), like [`GLOBAL_STATUS_KEY`]. Ordinary (non-sticky) writes only: a
+/// reverting vault transaction must undo its record with it.
+pub const WITHDRAWAL_LIMIT_KEY: B256 = packed_const(PFX_WITHDRAWAL_LIMIT);
+
+/// See [`WITHDRAWAL_LIMIT_KEY`].
+#[inline]
+pub fn withdrawal_limit_key() -> B256 {
+    WITHDRAWAL_LIMIT_KEY
+}
+
 /// Per-market IndexPriceState (index_price + timestamp, plus `mark_lag` — how far the frozen
 /// mark's window trails `timestamp` — serialized only when non-zero, i.e. after a halted push).
 #[inline]
@@ -700,6 +734,8 @@ mod const_key_tests {
             PFX_VAULT,
             PFX_PENDING_VAULT,
             PFX_PENDING_ADMIN,
+            PFX_FEE_RECIPIENT,
+            PFX_WITHDRAWAL_LIMIT,
             PFX_INDEX_PRICE,
             PFX_INDEX_HISTORY,
             PFX_INDEX_MODE,
@@ -809,6 +845,12 @@ mod const_key_tests {
         let mut wpadm = [0u8; 32];
         wpadm[..4].copy_from_slice(b"padm");
         assert_eq!(pending_admin_key(), B256::new(wpadm));
+        let mut wfrcp = [0u8; 32];
+        wfrcp[..4].copy_from_slice(b"frcp");
+        assert_eq!(fee_recipient_key(), B256::new(wfrcp));
+        let mut wwdlm = [0u8; 32];
+        wwdlm[..4].copy_from_slice(b"wdlm");
+        assert_eq!(withdrawal_limit_key(), B256::new(wwdlm));
         let mut wpifw = [0u8; 32];
         wpifw[..4].copy_from_slice(b"pifw");
         assert_eq!(pending_if_withdrawal_key(), B256::new(wpifw));
@@ -857,6 +899,10 @@ mod const_key_tests {
             // so are the pending vault change and the nominated admin
             pending_vault_key(),
             pending_admin_key(),
+            // and the separately set fee recipient
+            fee_recipient_key(),
+            // and the global withdrawal limit (a reverting vault tx must undo its record)
+            withdrawal_limit_key(),
             // and the pending insurance-fund withdrawal
             pending_if_withdrawal_key(),
             B256::ZERO,
