@@ -1185,6 +1185,7 @@ fn t13_the_accept_boundary_is_the_get_position_risk_cap_on_random_states() {
                 cumulative_funding_index: 0,
                 maker_fee_ppm: 0,
                 taker_fee_ppm: 0,
+                min_notional: 0,
             },
         )
         .unwrap();

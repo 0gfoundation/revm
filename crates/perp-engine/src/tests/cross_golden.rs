@@ -229,8 +229,14 @@ const fn px(dollars: u64) -> u64 {
 /// interest is unchanged: `CrossSnapshot` UNCHANGED (VERIFIED). Prior value
 /// 0x64526d5d7d5e706b7a890641f9324d444b48e11fb463d35de7af2dd0a6d63eee (44, the version byte
 /// alone).
+///
+/// RE-PIN within 44 for V4's layout (the minimum order notional, spec Q24, §4): `Market` gains
+/// `mn`, appended LAST, so each of the three `mkt` blobs grows by one byte (`addMarket` still
+/// writes 0 at this commit; the check and the 10 USDC default come in the next). Nothing else
+/// moves. `CrossSnapshot` UNCHANGED (VERIFIED). Prior value
+/// 0xea251b0029325d534b4c59fb06b28b4b0227883f1d5a92b8436f270ecaf872d9 (44, V2a).
 pub(crate) const CROSS_GOLDEN_COMMITMENT: B256 =
-    b256!("0xea251b0029325d534b4c59fb06b28b4b0227883f1d5a92b8436f270ecaf872d9");
+    b256!("0x8b3405ada7b363d80a71e6a667bcbe1ce638a506d0bdeb391b6033a1b96e5395");
 
 /// The business end state, read back through the views (and the liquidation flag, which no view
 /// reports, from the account record). Pins cross margin's semantics independently of the hash.

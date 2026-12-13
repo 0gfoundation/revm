@@ -83,6 +83,7 @@ fn market() -> Market {
         cumulative_funding_index: 0,
         maker_fee_ppm: 0,
         taker_fee_ppm: 0,
+        min_notional: 0,
     }
 }
 

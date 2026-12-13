@@ -624,8 +624,14 @@ const TESTNET_WITHDRAWAL_LIMIT: u128 = 1_000_000_000_000_000;
 /// unchanged; only the stored `pb` of the `mkt` blob moves. `BusinessSnapshot` UNCHANGED
 /// (VERIFIED). Prior value 0x3faf9d719be2a323c58171fb8d0cb12b99b08b8fd4235065fa7906234b5924fc
 /// (44, the version byte alone).
+///
+/// RE-PIN within 44 for V4's layout (the minimum order notional, spec Q24, §4): `Market` gains
+/// `mn`, appended LAST, so the stored `mkt` blob grows by one byte (`addMarket` still writes 0 at
+/// this commit; the check and the 10 USDC default come in the next). Nothing else moves.
+/// `BusinessSnapshot` UNCHANGED (VERIFIED). Prior value
+/// 0x53cfa9d16c5fd908db192af54540022859f15a4488e22dc06f7400f98de1691c (44, V2a).
 pub(crate) const GOLDEN_COMMITMENT: B256 =
-    b256!("0x53cfa9d16c5fd908db192af54540022859f15a4488e22dc06f7400f98de1691c");
+    b256!("0xbf8b9c5716541f26ca69dae302cd8b2d2f1cb84f13a446cc1c6fe58899f5d801");
 
 /// Business end-state read back through view calls after the scenario.
 /// Pins semantics independently of the commitment hash construction.

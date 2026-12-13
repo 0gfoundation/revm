@@ -71,6 +71,19 @@ pub const MAX_FEE_PPM: u64 = 100_000;
 /// own rate (`setUserFeeRates`, bounded by `R`). The K9 check at fill time still applies.
 pub const MAX_MARKET_FEE_PPM: u64 = 5_000;
 
+/// The minimum order notional `addMarket` stores for every new market, in quote units
+/// (`QUOTE_DECIMALS` = 6): 10_000_000 = 10 USDC (v44 V4, owner decision 2026-12-13 「最小金额10usdc
+/// 可以」; `docs/perpdex-v44-spec.md` Q25). Written into the market as the value in force, NOT
+/// resolved from a stored 0 at read time, so `getMarketMinNotional` always returns the minimum that
+/// actually applies. Retuned per market with `setMarketMinNotional`; `0` there means no minimum.
+pub const DEFAULT_MIN_NOTIONAL: u64 = 10_000_000;
+
+/// The largest minimum order notional `setMarketMinNotional` accepts: 100_000_000_000 quote units
+/// = 100_000 USDC (v44 spec Q26). A typo guard only — e.g. a value entered in 18 decimals. A high
+/// minimum blocks nothing but new opening orders, which the market manager can already do with
+/// `setMarketStatus(REDUCE_ONLY)`.
+pub const MAX_MIN_NOTIONAL: u64 = 100_000_000_000;
+
 /// Hard ceiling on the admin-set maker-rebate bound `R` (`setMaxMakerRebate`): 10_000 ppm = 1%
 /// of notional. The largest rebate any venue in the survey pays is dYdX's 110 ppm, so this only
 /// removes the absurd end of the range.
@@ -2911,6 +2924,19 @@ mod mark_band_bounds_tests {
         }
     }
 
+    /// v44 V4 (spec Q25 / Q26): a new market's minimum order notional is 10 USDC and the setter's
+    /// cap 100_000 USDC, both in quote units (6 decimals).
+    #[test]
+    fn the_min_notional_default_and_cap_are_pinned() {
+        use super::{DEFAULT_MIN_NOTIONAL, MAX_MIN_NOTIONAL, QUOTE_DECIMALS};
+        assert_eq!(QUOTE_DECIMALS, 6);
+        assert_eq!(DEFAULT_MIN_NOTIONAL, 10 * 10u64.pow(QUOTE_DECIMALS));
+        assert_eq!(MAX_MIN_NOTIONAL, 100_000 * 10u64.pow(QUOTE_DECIMALS));
+        assert!(DEFAULT_MIN_NOTIONAL <= MAX_MIN_NOTIONAL);
+        // A minimum at the cap is representable as a notional `calc_value` can produce.
+        assert!(MAX_MIN_NOTIONAL < i64::MAX as u64);
+    }
+
     #[test]
     fn no_overflow_at_extremes() {
         // huge mark * huge bps must saturate, not panic.
@@ -2942,6 +2968,7 @@ mod mark_band_bounds_tests {
             cumulative_funding_index: 0,
             maker_fee_ppm: 0,
             taker_fee_ppm: 0,
+            min_notional: 0,
         }
     }
 

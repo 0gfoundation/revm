@@ -108,6 +108,9 @@ pub fn run_add_market<H: PerpHost>(
         // NORMAL, with an initial mark), so a maker that rests before it snapshots maker rate 0.
         maker_fee_ppm: 0,
         taker_fee_ppm: 0,
+        // v44 V4: no minimum order notional yet; the 10 USDC default and its check arrive with
+        // `setMarketMinNotional`.
+        min_notional: 0,
     };
     storage::save_market(context, &market)?;
 

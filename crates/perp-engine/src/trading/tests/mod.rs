@@ -114,6 +114,7 @@ fn setup_on<H: PerpHost>(ctx: &mut H) {
             cumulative_funding_index: 0,
             maker_fee_ppm: 0,
             taker_fee_ppm: 0,
+            min_notional: 0,
         },
     )
     .unwrap();
@@ -455,6 +456,7 @@ fn setup_banded(ctx: &mut TestCtx, band_bps: u32) {
             cumulative_funding_index: 0,
             maker_fee_ppm: 0,
             taker_fee_ppm: 0,
+            min_notional: 0,
         },
     )
     .unwrap();
@@ -2116,6 +2118,7 @@ fn margin_uses_market_price_decimals() {
             cumulative_funding_index: 0,
             maker_fee_ppm: 0,
             taker_fee_ppm: 0,
+            min_notional: 0,
         },
     )
     .unwrap();
