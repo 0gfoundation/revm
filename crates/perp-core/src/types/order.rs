@@ -510,6 +510,13 @@ pub enum CancelReason {
     /// matcher (Binance's `REJECTED`), decided before anything was written; 12 is never produced
     /// in normal operation — page an operator.
     TriggerFaulted = 12,
+    /// The exchange cleared the market: `cancelMarketOrders` (v44 V5b) — the admin, or the
+    /// guardian — cancelled every order of a HALTED market, for an emergency or ahead of a
+    /// settlement. Carried by `OrderCancelled` (book orders) and `AlgoOrderCancelled`
+    /// (conditional orders of every kind, trailing stops included), with one summary
+    /// `MarketOrdersCancelled` per call. Protocol-initiated, so `≠ 0`; DISTINCT from a liquidation
+    /// (3) or a band expiry (4), which say something about the owner or the order.
+    MarketCancel = 13,
 }
 
 // ── Structs ───────────────────────────────────────────────────────────────
@@ -867,6 +874,7 @@ mod stp_mode_tests {
         assert_eq!(CancelReason::TriggerRejected as u8, 10);
         assert_eq!(CancelReason::PositionClosed as u8, 11);
         assert_eq!(CancelReason::TriggerFaulted as u8, 12);
+        assert_eq!(CancelReason::MarketCancel as u8, 13);
         assert_eq!(ExpiryReason::Tif as u8, 0);
         assert_eq!(ExpiryReason::SelfTradePrevention as u8, 9);
         assert_eq!(
