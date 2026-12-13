@@ -69,3 +69,7 @@ mod deferred_work_drain;
 /// drain finishes it at the same mark; a capped trailing stop becomes a fixed stop; a capped FOK is
 /// voided.
 mod algo_touch_cap;
+
+/// v44 V3: the trigger budget — at most 30 fires that place an order per tick or drain, liquidations
+/// on the rest of 50 (at least 20), and fires that place nothing on their own cap of 64.
+mod trigger_budget;

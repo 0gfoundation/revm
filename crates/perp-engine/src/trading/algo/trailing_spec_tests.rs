@@ -131,6 +131,7 @@ const R_POSITION_CLOSED: u8 = 11;
 /// activation cap.
 const TRIGGER_BUDGET: usize = 30;
 const NOOP_BUDGET: usize = 64;
+const SWEEP_BUDGET: usize = 50;
 const ACTIVATION_CAP: usize = 64;
 
 // Reject reasons (the ABI docs' wording).
@@ -1806,6 +1807,64 @@ fn t_fixed_triggers_spend_the_shared_budget_before_trailing_fires() {
         triggered(&c.logs),
         trailing[10..].iter().map(|id| (*id, 9_900, 9_900)).collect::<Vec<_>>()
     );
+    assert!(!deferred(&mut ctx));
+}
+
+/// **(j) v44 V3: a trailing stop whose position closed is a NO-OP fire** (`AlgoOrderTriggered`,
+/// then `PositionClosed` (11), nothing placed), charged to the no-op cap of 64 — not to the 30
+/// placing fires, and not to the liquidations' 50. 40 such trailers (their two owners closed
+/// against ERIN) and 10 live ones (a 1x long) cross on one tick at 9_000, beside 45 underwater 5x
+/// longs of 1 (equity $10 < MM $15 at $90) that DAVE's 1x short absorbs by ADL. All 50 trailers
+/// fire in activation order, only the 10 live ones place a child, and the liquidations get
+/// `50 − 10` = 40; the drain liquidates the last 5.
+#[test]
+fn t_trailing_fires_whose_position_closed_use_the_noop_cap() {
+    let mut ctx = fresh();
+    seed_pos(&mut ctx, ERIN, -200, 1);
+    let mut noop = Vec::new();
+    for (k, n) in [(600u16, 32usize), (601, 8)] {
+        let u = new_user(&mut ctx, k);
+        seed_pos(&mut ctx, u, 100, 1);
+        for _ in 0..n {
+            noop.push(trail(&mut ctx, u, SELL, 0, 100, 1));
+        }
+        rest(&mut ctx, u, SELL, MARK, 100);
+        take(&mut ctx, ERIN, BUY, 100);
+        assert_eq!(amount(&mut ctx, u), 0);
+    }
+    assert_eq!(amount(&mut ctx, ERIN), 0);
+    let live = new_user(&mut ctx, 602);
+    seed_pos(&mut ctx, live, 100, 1);
+    let placing: Vec<Id> = (0..10).map(|_| trail(&mut ctx, live, SELL, 0, 100, 1)).collect();
+    seed_pos(&mut ctx, DAVE, -45, 1);
+    let losers: Vec<Address> = (0..45u16)
+        .map(|i| {
+            let u = new_user(&mut ctx, 700 + i);
+            seed_pos(&mut ctx, u, 1, 5);
+            u
+        })
+        .collect();
+
+    let c = tick(&mut ctx, 9_000);
+    let mut want: Vec<(Id, u64, u64)> = noop.iter().map(|id| (*id, 9_900, 9_000)).collect();
+    want.extend(placing.iter().map(|id| (*id, 9_900, 9_000)));
+    assert_eq!(triggered(&c.logs), want, "all 50: the no-op fires took none of the 30");
+    assert_eq!(
+        algo_cancels(&c.logs),
+        noop.iter().map(|id| (*id, R_POSITION_CLOSED)).collect::<Vec<_>>()
+    );
+    // The liquidations' close orders carry other ids.
+    let children: Vec<Id> =
+        placed(&c.logs).iter().map(|p| p.0).filter(|id| want.iter().any(|w| w.0 == *id)).collect();
+    assert_eq!(children, placing, "only the live trailers placed a child");
+    let liquidated: Vec<Address> = evs::<Liquidation>(&c.logs).iter().map(|l| l.user).collect();
+    assert_eq!(liquidated, losers[..SWEEP_BUDGET - placing.len()].to_vec(), "50 − 10 placing");
+    assert!(deferred(&mut ctx), "5 losers left on the liquidation budget");
+    let (more, c) = drain(&mut ctx);
+    assert!(!more);
+    assert!(triggered(&c.logs).is_empty());
+    let liquidated: Vec<Address> = evs::<Liquidation>(&c.logs).iter().map(|l| l.user).collect();
+    assert_eq!(liquidated, losers[SWEEP_BUDGET - placing.len()..].to_vec());
     assert!(!deferred(&mut ctx));
 }
 
