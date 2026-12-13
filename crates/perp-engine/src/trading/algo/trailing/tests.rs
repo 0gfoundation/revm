@@ -17,7 +17,7 @@
 use super::*;
 use crate::host::InMemoryHost;
 use crate::interface::IPerpDex::{
-    cancelAlgoOrderCall, drainDeferredWorkCall, getAlgoOrderCall, getOpenAlgoOrdersCall,
+    cancelAlgoOrderCall, cancelMarketOrdersCall, drainDeferredWorkCall, getAlgoOrderCall, getOpenAlgoOrdersCall,
     placeAlgoOrderCall, placeAlgoOrderSignedCall, updateIndexPriceCall, AlgoOrderActivated,
     AlgoOrderCancelled, AlgoOrderPlaced, AlgoOrderTriggered,
 };
@@ -1566,6 +1566,101 @@ fn cancel_all_removes_pending_and_active_trailing_orders() {
         assert!(w.active[Side::Sell as usize].is_empty() && w.pending[Side::Sell as usize].is_empty());
         assert_eq!(w.active[Side::Buy as usize].keys().copied().collect::<Vec<_>>(), vec![other]);
     }
+}
+
+/// v44 V5b's drain fixture: on a market that ticked to 20_100 (so the SELL stack has two entries
+/// and the fronts differ in peak), ALICE holds three activated SELLs (two sharing callback 1%'s
+/// bucket, one at 3%) and three pending SELLs over two activation prices; BOB an activated and a
+/// pending BUY. Returns the ids in the order the drain must take them: the SELL directory head by
+/// head (the 1% bucket's FIFO, then the 3% bucket), then the SELL pending levels front first (the
+/// lower activation price, FIFO), then the BUY side the same way.
+fn drain_fixture() -> (InMemoryHost, Vec<Id>) {
+    let mut h = scenario(20_000);
+    let (a, b) = (user(ALICE), user(BOB));
+    let s3 = place(&mut h, a, Side::Sell, 0, 300);
+    oracle(&mut h, 20_100, 15);
+    let s1 = place(&mut h, a, Side::Sell, 0, 100);
+    let s2 = place(&mut h, a, Side::Sell, 0, 100);
+    let p1 = place(&mut h, a, Side::Sell, 20_500, 100);
+    let p2 = place(&mut h, a, Side::Sell, 20_700, 200);
+    let p3 = place(&mut h, a, Side::Sell, 20_500, 200);
+    let b1 = place(&mut h, b, Side::Buy, 0, 100);
+    let b2 = place(&mut h, b, Side::Buy, 19_500, 100);
+    check_structure(&mut h);
+    (h, vec![s1, s2, s3, p1, p3, p2, b1, b2])
+}
+
+/// **The market-wide cancel's trailing leg drains the structure THROUGH itself** (v44 V5b, Q48):
+/// `drain_head` pops exactly the head the order of `drain_fixture` names — directory first, then
+/// pending, SELL then BUY — and after EVERY pop (and its retire) the whole structure checks out
+/// (I1–I5, garbage pages, no orphan key); then it returns `None`, and `is_empty` holds with
+/// `dir_len = 0` and `pend_front = 0` on both sides.
+#[test]
+fn drain_head_pops_heads_through_the_structure_and_keeps_it_consistent() {
+    let (mut h, want) = drain_fixture();
+    let mut got = Vec::new();
+    for side in SIDES {
+        while let Some((id, order)) = drain_head(&mut h, MKT, side).unwrap() {
+            assert_eq!(order.side, side);
+            let owner = Address::from(order.owner);
+            crate::trading::algo::retire_algo_order(&mut h, owner, MKT, &id, CancelReason::MarketCancel)
+                .unwrap();
+            check_structure(&mut h);
+            got.push(id);
+        }
+    }
+    assert_eq!(got, want);
+    assert!(is_empty(&mut h, MKT).unwrap());
+    let meta = load_meta(&mut h, MKT).unwrap();
+    for sm in meta.sides {
+        assert_eq!((sm.dir_len, sm.pend_front), (0, 0));
+    }
+    let w = check_structure(&mut h);
+    for s in [Side::Sell as usize, Side::Buy as usize] {
+        assert!(w.active[s].is_empty() && w.pending[s].is_empty());
+    }
+}
+
+/// **`cancelMarketOrders` on a halted market retires every trailing stop with reason 13** (v44
+/// V5b, §7.2 item 5), in `drain_fixture`'s order, and leaves the structure consistent and empty;
+/// the next push, after the resume, finds nothing to fire or activate.
+#[test]
+fn cancel_market_orders_retires_every_trailing_stop_and_the_structure_checks_out() {
+    let (mut h, want) = drain_fixture();
+    let mut m = storage::load_market(&mut h, MKT).unwrap().unwrap();
+    m.status = crate::types::TRADING_STATUS_HALTED;
+    storage::save_market(&mut h, &m).unwrap();
+    let from = h.logs.len();
+    let ret = crate::risk::run_cancel_market_orders(
+        &cancelMarketOrdersCall { marketId: MKT }.abi_encode(),
+        ADMIN,
+        &mut h,
+    )
+    .unwrap();
+    let r = cancelMarketOrdersCall::abi_decode_returns(&ret).unwrap();
+    assert_eq!((r.cancelledOrders, r.cancelledAlgoOrders, r.done), (0, 8, true));
+    let got: Vec<Id> = h.logs[from..]
+        .iter()
+        .filter_map(ev::<AlgoOrderCancelled>)
+        .map(|c| {
+            assert_eq!(c.reason, CancelReason::MarketCancel as u8);
+            c.algoId.0
+        })
+        .collect();
+    assert_eq!(got, want);
+    let w = check_structure(&mut h);
+    for s in [Side::Sell as usize, Side::Buy as usize] {
+        assert!(w.active[s].is_empty() && w.pending[s].is_empty());
+    }
+    assert!(open_algo_orders(&mut h, user(ALICE)).is_empty());
+    assert!(open_algo_orders(&mut h, user(BOB)).is_empty());
+    // Resumed, the next tick has nothing to fire or activate.
+    m.status = 0;
+    storage::save_market(&mut h, &m).unwrap();
+    let from = h.logs.len();
+    oracle(&mut h, 19_000, 30);
+    assert_eq!(take_pass(&mut h, from), Pass::default());
+    check_structure(&mut h);
 }
 
 /// More than the placing-fire cap fires on one tick: 30 go (v44 V3; each fire places a child, so

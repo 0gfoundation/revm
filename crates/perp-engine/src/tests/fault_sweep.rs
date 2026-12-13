@@ -1307,6 +1307,17 @@ mod reads {
         assert_eq!((s.calls, s.swept), (V44_CANCEL_ALL_CALLS, V44_CANCEL_ALL_CALLS));
     }
 
+    /// v44 V5b's market-wide cancel ([`super::v44_market_cancel_selectors`]) — the market and
+    /// status reads of its refusals, the book, the trigger index, the trailing meta and the basis
+    /// blobs — every read of every call failed in turn.
+    #[test]
+    fn v44_market_cancel_selectors() {
+        let s = super::v44_market_cancel_selectors_swept(Sweeping::start_reads(1));
+        report("reads v44 market cancel selectors", &s);
+        assert_read_covered("v44 market cancel selectors", &s);
+        assert_eq!((s.calls, s.swept), (V44_MARKET_CANCEL_CALLS, V44_MARKET_CANCEL_CALLS));
+    }
+
     /// The freeze round's limit and OI selectors ([`super::freeze_limit_selectors`]) — the `wdlm`
     /// and `pvlt` reads of the limit's check and of a deposit's record, the `mhot` read of the
     /// getter — every read of every call failed in turn.
@@ -2320,6 +2331,94 @@ fn v44_cancel_all_selectors_swept(sweeping: Sweeping) -> Stats {
     }
     assert!(storage::load_bid_prices(&mut h, MARKET_ID).unwrap().is_empty());
     assert!(storage::load_ask_prices(&mut h, MARKET_ID).unwrap().is_empty());
+    s
+}
+
+// ── v44 V5b: the market-wide cancel ────────────────────────────────────────────────────────────
+
+/// Calls in [`v44_market_cancel_selectors_swept`].
+const V44_MARKET_CANCEL_CALLS: u64 = 6;
+
+/// v44 V5b's selector, swept in full on the standalone host: BOB arms a reduce-only stop next to
+/// his world ask and bid; `cancelMarketOrders` is refused on the open market (not halted) and from
+/// a trader (the role), both write-free; the admin halts the market; `cancelMarketOrders` cancels
+/// all three — the book walk, the trigger-level drain, the summary event, the `done` probe and the
+/// basis reset in one call — and a repeat finds the market done and writes nothing. A `Reject`
+/// after any write must revert the whole call exactly (no per-item checkpoint, Q45), a `Fatal`
+/// discard exactly.
+#[test]
+fn v44_market_cancel_selectors() {
+    let s = v44_market_cancel_selectors_swept(Sweeping::start(1));
+    report("v44 market cancel selectors", &s);
+    assert_covered("v44 market cancel selectors", &s);
+    assert_eq!((s.calls, s.swept), (V44_MARKET_CANCEL_CALLS, V44_MARKET_CANCEL_CALLS));
+}
+
+/// The scenario of [`v44_market_cancel_selectors`] under `sweeping` (the write or the READ
+/// failpoint); returns its totals. The world is [`super::undo_backstop::world`]'s (BOB's ask of 3
+/// at `PRICE` and bid of 2 at `PRICE − 100` resting), with the mark set to `PRICE`.
+fn v44_market_cancel_selectors_swept(sweeping: Sweeping) -> Stats {
+    use super::undo_backstop::{world, ADMIN, ALICE, BOB, GAS, MARKET_ID, PRICE};
+    use crate::storage;
+    use IPerpDex::*;
+
+    let mut h = world();
+    storage::save_mark_price(&mut h, MARKET_ID, PRICE).unwrap();
+    h.commit_tx();
+    h.end_block();
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    let mut calls = 0;
+    // One transaction (swept on copies first), its own block; returns its writes and output.
+    let mut send = |h: &mut InMemoryHost, caller: Address, input: &[u8], expect: Option<&str>| {
+        calls += 1;
+        maybe_sweep(h, caller, input, GAS);
+        let writes = h.perp_write_count();
+        let out = run_perp_dex_call(input, GAS, caller, U256::ZERO, false, h)
+            .unwrap_or_else(|e| panic!("hard failure {e:?}"));
+        match expect {
+            None => assert!(!out.reverted, "reverted: {}", revert_reason(&out)),
+            Some(want) => assert_eq!(revert_reason(&out), want),
+        }
+        let writes = h.perp_write_count() - writes;
+        h.commit_tx();
+        h.end_block();
+        (writes, out)
+    };
+    let result = |out: &PerpOutput| {
+        let r = cancelMarketOrdersCall::abi_decode_returns(&out.bytes).unwrap();
+        (r.cancelledOrders, r.cancelledAlgoOrders, r.done)
+    };
+    let cancel = cancelMarketOrdersCall { marketId: MARKET_ID }.abi_encode();
+
+    let stop = placeAlgoOrderCall {
+        algoType: 0,
+        marketId: MARKET_ID,
+        side: 0,
+        orderType: crate::types::AlgoOrderType::StopMarket as u8,
+        triggerPrice: PRICE + 1_000,
+        price: 0,
+        quantity: 1,
+        tif: 0,
+        workingType: 0,
+        clientAlgoId: primitives::FixedBytes::default(),
+        flags: 1,
+    };
+    send(&mut h, BOB, &stop.abi_encode(), None);
+    let (writes, _) =
+        send(&mut h, ADMIN, &cancel, Some("cancelMarketOrders: market is not halted"));
+    assert_eq!(writes, 0);
+    let role = Some("not authorised: caller is not admin or guardian");
+    let (writes, _) = send(&mut h, ALICE, &cancel, role);
+    assert_eq!(writes, 0);
+    let halt = setMarketStatusCall { marketId: MARKET_ID, status: 2 };
+    send(&mut h, ADMIN, &halt.abi_encode(), None);
+    let (_, out) = send(&mut h, ADMIN, &cancel, None);
+    assert_eq!(result(&out), (2, 1, true));
+    let (writes, out) = send(&mut h, ADMIN, &cancel, None);
+    assert_eq!((result(&out), writes), ((0, 0, true), 0), "done: a repeat writes nothing");
+    let s = sweeping.finish();
+    assert_eq!(calls, V44_MARKET_CANCEL_CALLS);
+    assert!(!storage::has_open_orders(&mut h, BOB, MARKET_ID).unwrap());
     s
 }
 

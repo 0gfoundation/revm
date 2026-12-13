@@ -6794,6 +6794,13 @@ mod basis_clamp;
 #[cfg(test)]
 mod cancel_all;
 
+/// v44 V5b: the market-wide cancel — the roles, HALTED only, the 256 budget and the far → near
+/// walk, stale ids free, every conditional kind with reason 13, the one-write level drain, the
+/// summary event and `done`, the basis reset the first push after the resume sees, and corrupt
+/// state reverting with `[INVARIANT]`.
+#[cfg(test)]
+mod market_cancel;
+
 /// Emergency stop, the spec's rule table (spec §9): EVERY selector of the shell × every effective
 /// status (normal, reduce-only, halted — by the market's own status and by the global one) × the
 /// withdrawal pause, allowed or refused with the exact text; the role matrix of the four setters;

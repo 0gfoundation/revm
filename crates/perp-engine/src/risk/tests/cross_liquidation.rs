@@ -3237,6 +3237,9 @@ mod adl_max_price;
 // ── The emergency stop: an episode skips a HALTED leg (spec §5.3) ───────────────────────────────
 mod halted_leg;
 
+// ── v44 V5b: an episode cancels a halted market's orders between two `cancelMarketOrders` ───────
+mod market_cancel;
+
 /// **…and `Started` carries an `E` past `i64::MIN` exactly.** ALICE's cross wallet is a receivable
 /// past `i64::MIN` (fixture) beside a cross long on M1; the $99 tick finds `E = W − $10` far below
 /// `Σ MM` and starts the episode. `Started` used to clamp that `E` to `i64::MIN`; it now publishes

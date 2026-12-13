@@ -24,40 +24,40 @@ use crate::types::{AlgoOrderType, ApiKey};
 use ed25519_dalek::{Signer, SigningKey};
 
 /// One contract at $100, in quote units (base 0 / price 2 decimals).
-const UNIT: i64 = 100_000_000;
-const BIG: i64 = 1_000_000_000_000_000;
-const GAS: u64 = 30_000_000;
+pub(super) const UNIT: i64 = 100_000_000;
+pub(super) const BIG: i64 = 1_000_000_000_000_000;
+pub(super) const GAS: u64 = 30_000_000;
 /// The widest valid band (±50%), so no order here is ever out of band.
-const WIDE_BAND_BPS: u32 = 5_000;
+pub(super) const WIDE_BAND_BPS: u32 = 5_000;
 /// Where MAKER's single-lot bids rest, and the mark the firing tick publishes.
-const BID: u64 = 9_500;
-const RO: u8 = 1;
-const CP: u8 = 2;
-const BUY: u8 = 0;
-const SELL: u8 = 1;
+pub(super) const BID: u64 = 9_500;
+pub(super) const RO: u8 = 1;
+pub(super) const CP: u8 = 2;
+pub(super) const BUY: u8 = 0;
+pub(super) const SELL: u8 = 1;
 
 const E_UNKNOWN: &str = "cancelAllOrders: unknown market";
 const E_SIGNED_UNKNOWN: &str = "cancelAllOrdersSigned: unknown market";
 
-// ── helpers ──────────────────────────────────────────────────────────────────────────────────
+// ── helpers (shared with `market_cancel`, v44 V5b) ───────────────────────────────────────────
 
-fn reason(out: &crate::PerpOutput) -> String {
+pub(super) fn reason(out: &crate::PerpOutput) -> String {
     use alloy_sol_types::SolError as _;
     alloy_sol_types::Revert::abi_decode(&out.bytes)
         .map(|r| r.reason)
         .unwrap_or_else(|_| format!("<not an Error(string)>: {:?}", out.bytes))
 }
 
-fn take(ctx: &mut TestCtx) -> Vec<primitives::Log> {
+pub(super) fn take(ctx: &mut TestCtx) -> Vec<primitives::Log> {
     JournalTr::take_logs(ctx.journal_mut())
 }
 
-fn writes(ctx: &mut TestCtx) -> u64 {
+pub(super) fn writes(ctx: &mut TestCtx) -> u64 {
     JournalTr::perp_write_count(ctx.journal_mut())
 }
 
 /// A shell call by `caller`; its output and exactly its logs.
-fn call(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> (crate::PerpOutput, Vec<primitives::Log>) {
+pub(super) fn call(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> (crate::PerpOutput, Vec<primitives::Log>) {
     let _ = take(ctx);
     let out = run_perp_dex_call(input, GAS, caller, U256::ZERO, false, ctx)
         .expect("a call must succeed or revert cleanly, not hard-fail");
@@ -65,7 +65,7 @@ fn call(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> (crate::PerpOutput,
 }
 
 /// A shell call that must succeed; its return data and logs.
-fn ok(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> (Bytes, Vec<primitives::Log>) {
+pub(super) fn ok(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> (Bytes, Vec<primitives::Log>) {
     let (out, logs) = call(ctx, caller, input);
     assert!(!out.reverted, "unexpected revert: {}", reason(&out));
     (out.bytes, logs)
@@ -78,7 +78,7 @@ fn cancel_all(ctx: &mut TestCtx, caller: Address, market_id: u64) -> ((u32, u32)
     ((r.cancelledOrders, r.cancelledAlgoOrders), logs)
 }
 
-fn fund(ctx: &mut TestCtx, user: Address) {
+pub(super) fn fund(ctx: &mut TestCtx, user: Address) {
     JournalTr::load_account(ctx.journal_mut(), user).unwrap();
     storage::save_account(
         ctx,
@@ -90,7 +90,7 @@ fn fund(ctx: &mut TestCtx, user: Address) {
 }
 
 /// A GTC limit order of `user` through the shell; its id.
-fn rest(ctx: &mut TestCtx, user: Address, side: u8, price: u64, qty: u64) -> [u8; 32] {
+pub(super) fn rest(ctx: &mut TestCtx, user: Address, side: u8, price: u64, qty: u64) -> [u8; 32] {
     let input = placeOrderCall {
         marketId: MARKET_ID,
         side,
@@ -107,7 +107,7 @@ fn rest(ctx: &mut TestCtx, user: Address, side: u8, price: u64, qty: u64) -> [u8
 }
 
 /// An IOC limit order of `user`; the maker order ids its `Trade`s filled, in order.
-fn take_book(ctx: &mut TestCtx, user: Address, side: u8, price: u64, qty: u64) -> Vec<[u8; 32]> {
+pub(super) fn take_book(ctx: &mut TestCtx, user: Address, side: u8, price: u64, qty: u64) -> Vec<[u8; 32]> {
     let input = placeOrderCall {
         marketId: MARKET_ID,
         side,
@@ -125,7 +125,7 @@ fn take_book(ctx: &mut TestCtx, user: Address, side: u8, price: u64, qty: u64) -
 
 /// A reduce-only (or closePosition) conditional of `user` through the shell; its id.
 #[allow(clippy::too_many_arguments)]
-fn arm(
+pub(super) fn arm(
     ctx: &mut TestCtx,
     user: Address,
     kind: AlgoOrderType,
@@ -154,14 +154,14 @@ fn arm(
 }
 
 /// The oracle tick at `index`, `ts` (ADMIN is this fixture's oracle).
-fn tick(ctx: &mut TestCtx, index: u64, ts: u64) -> Vec<primitives::Log> {
+pub(super) fn tick(ctx: &mut TestCtx, index: u64, ts: u64) -> Vec<primitives::Log> {
     advance_block_to(ctx, ts);
     let input =
         updateIndexPriceCall { marketId: MARKET_ID, indexPrice: index, timestamp: ts }.abi_encode();
     ok(ctx, ADMIN, &input).1
 }
 
-fn open_orders(ctx: &mut TestCtx, user: Address) -> Vec<[u8; 32]> {
+pub(super) fn open_orders(ctx: &mut TestCtx, user: Address) -> Vec<[u8; 32]> {
     let ret = crate::trading::run_get_open_orders(
         &getOpenOrdersCall { user, marketId: MARKET_ID }.abi_encode(),
         ctx,
@@ -170,7 +170,7 @@ fn open_orders(ctx: &mut TestCtx, user: Address) -> Vec<[u8; 32]> {
     getOpenOrdersCall::abi_decode_returns(&ret).unwrap().orderIds.into_iter().map(|b| b.0).collect()
 }
 
-fn open_algo_orders(ctx: &mut TestCtx, user: Address) -> Vec<[u8; 32]> {
+pub(super) fn open_algo_orders(ctx: &mut TestCtx, user: Address) -> Vec<[u8; 32]> {
     let ret = crate::trading::algo::run_get_open_algo_orders(
         &getOpenAlgoOrdersCall { user, marketId: MARKET_ID }.abi_encode(),
         ctx,
@@ -199,14 +199,14 @@ fn cancels(logs: &[primitives::Log], user: Address, reason: CancelReason) -> (Ve
     (book, algo)
 }
 
-fn aggregates(ctx: &mut TestCtx, user: Address) -> (u64, u64, u64, u64) {
+pub(super) fn aggregates(ctx: &mut TestCtx, user: Address) -> (u64, u64, u64, u64) {
     let p = position(ctx, user);
     (p.total_buy_qty, p.total_buy_notional, p.total_sell_qty, p.total_sell_notional)
 }
 
 /// `setup_market` at the widest band, ADMIN as the oracle; MAKER, KEEPER and WHALE funded with a
 /// large perp wallet; ALICE a 1x long of `alice_long` at $100 with the same wallet.
-fn fixture(alice_long: i64) -> TestCtx {
+pub(super) fn fixture(alice_long: i64) -> TestCtx {
     let mut ctx = make_ctx();
     setup_market(&mut ctx);
     let mut m = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();

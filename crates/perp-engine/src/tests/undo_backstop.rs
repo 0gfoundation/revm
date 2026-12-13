@@ -725,6 +725,43 @@ fn a_cancel_all_rolls_back_from_every_host_fault() {
     assert!(s.after_writes > 0, "no fault landed mid-walk, after a write: {s:?}");
 }
 
+/// **v44 V5b: a fault anywhere in a market-wide cancel rolls the whole call back** (spec §7.2 V5b
+/// item 9, Q45: no per-item checkpoint — a fault here is an engine bug the operator must see, and
+/// the call is idempotent on a halted market). The market halted with BOB's world ask and bid and a
+/// reduce-only stop of his; every host access of the admin's `cancelMarketOrders` — the book walk,
+/// the trigger-level drain, the trailing meta, the `done` probe and the basis reset — is failed in
+/// turn, as a `Reject` and as a `Fatal`, and each leaves the host exactly as before.
+#[test]
+fn a_market_cancel_rolls_back_from_every_host_fault() {
+    use crate::interface::IPerpDex::{cancelMarketOrdersCall, placeAlgoOrderCall};
+    let mut base = world();
+    storage::save_mark_price(&mut base, MARKET_ID, PRICE).unwrap();
+    base.commit_tx();
+    let stop = placeAlgoOrderCall {
+        algoType: 0,
+        marketId: MARKET_ID,
+        side: 0,
+        orderType: crate::types::AlgoOrderType::StopMarket as u8,
+        triggerPrice: PRICE + 1_000,
+        price: 0,
+        quantity: 1,
+        tif: 0,
+        workingType: 0,
+        clientAlgoId: FixedBytes::default(),
+        flags: 1,
+    };
+    let (o, _) = tx(&mut base, BOB, &stop.abi_encode());
+    assert!(!o.reverted);
+    let mut m = storage::load_market(&mut base, MARKET_ID).unwrap().unwrap();
+    m.status = crate::types::TRADING_STATUS_HALTED;
+    storage::save_market(&mut base, &m).unwrap();
+    base.end_block();
+    let input = cancelMarketOrdersCall { marketId: MARKET_ID }.abi_encode();
+    let s = swept(|| sweep(&base, ADMIN, &input, false));
+    println!("cancelMarketOrders {s:?}");
+    assert!(s.after_writes > 0, "no fault landed mid-walk, after a write: {s:?}");
+}
+
 #[test]
 fn a_crossing_placement_rolls_back_from_every_host_fault() {
     let base = world();
