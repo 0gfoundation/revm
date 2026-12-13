@@ -263,7 +263,7 @@ pub(crate) fn liquidate_cross_account<H: PerpHost>(
     // exempting only what can only reduce).
     let markets = storage::load_user_markets_ref(context, user)?;
     for &k in markets.iter() {
-        if !has_open_orders(context, user, k)? {
+        if !storage::has_open_orders(context, user, k)? {
             continue;
         }
         if *budget == 0 {
@@ -968,16 +968,6 @@ fn mark_is_stale<H: PerpHost>(context: &mut H, market: &Market) -> Result<bool, 
     let marked = storage::load_index_price_state(context, market.market_id)?.mark_ts();
     let max_age = STALE_MULT.saturating_mul(market.price_update_interval);
     Ok(context.timestamp().saturating_sub(marked) > max_age)
-}
-
-/// Book orders or untriggered conditional orders of `user` in `market_id`.
-fn has_open_orders<H: PerpHost>(
-    context: &mut H,
-    user: Address,
-    market_id: u64,
-) -> Result<bool, PerpError> {
-    Ok(storage::book_order_count(context, user, market_id)? != 0
-        || !storage::load_user_algo_orders(context, user, market_id)?.is_empty())
 }
 
 fn is_crossed(pos: &PerpPosition) -> bool {

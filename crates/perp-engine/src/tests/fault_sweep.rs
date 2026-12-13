@@ -964,8 +964,10 @@ fn isolated_golden() {
     // round's open interest (D3) adds 2: `save_position`'s `mhot` write at each save that moves a
     // long inside ALICE's attempt — her long on the book leg and again on the ADL residual (BOB,
     // the counterparty of both, only covers part of his short: no long moves). Phase 11 trades
-    // nothing.
-    assert_eq!(s.absorbed.liquidation_skip, 49, "{s:?}");
+    // nothing. v44 V5a takes 5 (spec Q38): the cancel-all of BOB, ALICE's ADL counterparty, finds
+    // no order of his (he holds none at the fill), so it no longer writes his two empty entry
+    // lists, the two unchanged bests and his zero aggregates.
+    assert_eq!(s.absorbed.liquidation_skip, 44, "{s:?}");
     assert!(s.adl_restores > 0, "no skip exercised the ADL-budget restore: {s:?}");
 }
 
@@ -984,8 +986,12 @@ fn cross_golden() {
     // MAKER's new M1 long (0 → 4) in her episode, BOB's isolated M3 long ADL-ed away (10 → 0) in
     // DAVE's (DAVE's short moves no long). The market's default rates (D1) with the separate
     // recipient (D5), 2: MAKER now pays the market's maker fee on his fill in ALICE's episode, so
-    // the match writes the market's fee total and credits the recipient's account.
-    assert_eq!(s.absorbed.liquidation_skip, 67, "{s:?}");
+    // the match writes the market's fee total and credits the recipient's account. v44 V5a takes 9
+    // (spec Q38): ALICE's episode cancels only bids on M1 and on M2, so neither cancel-all writes
+    // her empty sell list or the unchanged best ask (2 + 2), and the cancel-all of BOB, the ADL
+    // counterparty on M3 in DAVE's episode, finds no order of his and writes nothing (his two
+    // lists, the two bests and his aggregates: 5).
+    assert_eq!(s.absorbed.liquidation_skip, 58, "{s:?}");
     assert!(s.max_skip_spent >= 2, "no faulted episode had spent steps: {s:?}");
 }
 

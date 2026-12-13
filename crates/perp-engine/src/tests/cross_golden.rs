@@ -241,8 +241,18 @@ const fn px(dollars: u64) -> u64 {
 /// its smallest non-reduce-only order is ALICE's 1 @ $50 on M1 ($50), so every placement runs the
 /// check and passes; nothing else moves. `CrossSnapshot` UNCHANGED (VERIFIED). Prior value
 /// 0x8b3405ada7b363d80a71e6a667bcbe1ce638a506d0bdeb391b6033a1b96e5395 (44, V4's layout).
+///
+/// RE-PIN within 44 for V5a's cancel-all write set (spec Q38, §4): the shared
+/// `cancel_all_orders_for_market` behind the liquidations' and ADL's cancel step now writes only
+/// what changes — a side's emptied entry list and its refreshed best only when that side had
+/// entries, the zeroed side aggregates only when a book order was cancelled. ALICE's episode
+/// cancels only bids on M1 and M2, so her empty sell lists and the unchanged best asks are no
+/// longer written, and the cancel-all of BOB, the ADL counterparty on M3 in DAVE's episode (he holds
+/// no order at the fill), now writes nothing at all. The business is untouched:
+/// `CrossSnapshot` UNCHANGED (VERIFIED), events unchanged. Prior value
+/// 0xd012595a2a68764ecf936ec0bc03fae524e3fd082d8a9ca711d8b4f83e2e860c (44, V4).
 pub(crate) const CROSS_GOLDEN_COMMITMENT: B256 =
-    b256!("0xd012595a2a68764ecf936ec0bc03fae524e3fd082d8a9ca711d8b4f83e2e860c");
+    b256!("0x91a56bffa59a1718187f236605ff230ba65e65964d669f6331852435bb4fce7f");
 
 /// The business end state, read back through the views (and the liquidation flag, which no view
 /// reports, from the account record). Pins cross margin's semantics independently of the hash.

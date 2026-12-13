@@ -1976,6 +1976,19 @@ pub fn book_order_count<H: PerpHost>(
         + load_sell_orders_ref(context, user, market_id)?.len())
 }
 
+/// Whether `user` holds any open order in `market_id`: a resting BOOK order (either side) or an
+/// untriggered conditional (algo) order. Pure reads — the probe a cancel-all runs first, so an
+/// account with nothing to cancel is answered without a single write (a cross episode's cancel
+/// step and `cancelAllOrders`, v44 V5a).
+pub fn has_open_orders<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market_id: u64,
+) -> Result<bool, PerpError> {
+    Ok(book_order_count(context, user, market_id)? != 0
+        || !load_user_algo_orders(context, user, market_id)?.is_empty())
+}
+
 /// Pre-write admission gate for [`crate::trading::algo::MAX_OPEN_ORDERS_PER_MARKET`] on the
 /// ordinary
 /// placement path: refuses when the user's open orders in this market — book buys + book sells +

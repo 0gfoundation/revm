@@ -100,24 +100,41 @@ fn require_admin<H: PerpHost>(
     Ok(())
 }
 
-/// Cancel every open order for `user` in `market`. Moves no money — a resting order escrows
-/// nothing — so this only drops the owner's derived open-order requirement to zero.
+/// Cancel every open order for `user` in `market`: its resting BOOK orders on both sides and ALL
+/// its untriggered conditional (algo) orders — fixed stop-loss / take-profit, closePosition,
+/// pending, active and re-armed trailing stops. Returns `(book orders, algo orders)` cancelled.
+/// Moves no money — a resting order escrows nothing — so this only drops the owner's derived
+/// open-order requirement to zero.
 ///
-/// `reason` rides every `OrderCancelled` this emits, and the two callers are NOT interchangeable:
-/// a liquidation clears the LIQUIDATED owner's book (`Liquidation`), and an ADL fill clears the
-/// selected COUNTERPARTY's book (`Adl`) — that owner was profitable, not liquidated.
+/// `reason` rides every `OrderCancelled` / `AlgoOrderCancelled` this emits, and the callers are
+/// NOT interchangeable: a liquidation clears the LIQUIDATED owner's book (`Liquidation`), an ADL
+/// fill clears the selected COUNTERPARTY's book (`Adl`) — that owner was profitable, not
+/// liquidated — and the owner's own `cancelAllOrders(+Signed)` (v44 V5a) says `User`.
+///
+/// Writes only what changes (v44 V5a, spec Q38): a side's emptied entry list only when that side
+/// had entries, that side's cached best only then (and a mid sample only if a best moved), and the
+/// zeroed side aggregates only when a book order was cancelled (an algo order holds none). So an
+/// account with nothing to cancel writes nothing, and a one-sided book never writes the other
+/// side's list. Event order is deterministic: the buy list, the sell list, then the algo list,
+/// each in stored order.
 pub(crate) fn cancel_all_orders_for_market<H: PerpHost>(
     context: &mut H,
     user: Address,
     market_id: u64,
     _market: &Market,
     reason: CancelReason,
-) -> Result<(), PerpError> {
-    let old_best_bid = storage::load_best_bid(context, market_id)?;
-    let old_best_ask = storage::load_best_ask(context, market_id)?;
+) -> Result<(u32, u32), PerpError> {
+    let buy_entries = storage::load_buy_orders_ref(context, user, market_id)?;
+    let sell_entries = storage::load_sell_orders_ref(context, user, market_id)?;
+    let (bids_touched, asks_touched) = (!buy_entries.is_empty(), !sell_entries.is_empty());
+    // The cached bests before any removal, read only for a side this call touches.
+    let old_best_bid =
+        if bids_touched { storage::load_best_bid(context, market_id)? } else { 0 };
+    let old_best_ask =
+        if asks_touched { storage::load_best_ask(context, market_id)? } else { 0 };
+    let mut book: u32 = 0;
 
     // --- Buy orders ---
-    let buy_entries = storage::load_buy_orders_ref(context, user, market_id)?;
     for entry in buy_entries.iter() {
         // delete-on-terminal: drop the order record (was: save Cancelled).
         storage::delete_order(context, &entry.order_id)?;
@@ -135,16 +152,18 @@ pub(crate) fn cancel_all_orders_for_market<H: PerpHost>(
                 user,
                 orderId: FixedBytes(entry.order_id),
                 marketId: market_id,
-                // The owner did not ask; see this function's `reason` doc.
+                // See this function's `reason` doc.
                 reason: reason as u8,
             }
             .to_log_data(),
         });
+        book += 1;
     }
-    storage::save_buy_orders(context, user, market_id, &std::collections::VecDeque::new())?;
+    if bids_touched {
+        storage::save_buy_orders(context, user, market_id, &std::collections::VecDeque::new())?;
+    }
 
     // --- Sell orders ---
-    let sell_entries = storage::load_sell_orders_ref(context, user, market_id)?;
     for entry in sell_entries.iter() {
         // delete-on-terminal + lazy-queue (see the buy loop above).
         storage::delete_order(context, &entry.order_id)?;
@@ -159,17 +178,35 @@ pub(crate) fn cancel_all_orders_for_market<H: PerpHost>(
                 user,
                 orderId: FixedBytes(entry.order_id),
                 marketId: market_id,
-                // The owner did not ask; see this function's `reason` doc.
+                // See this function's `reason` doc.
                 reason: reason as u8,
             }
             .to_log_data(),
         });
+        book += 1;
     }
-    storage::save_sell_orders(context, user, market_id, &std::collections::VecDeque::new())?;
-    let best_bid = storage::refresh_best_bid(context, market_id)?;
-    let best_ask = storage::refresh_best_ask(context, market_id)?;
-    if best_bid != old_best_bid || best_ask != old_best_ask {
-        record_mid_price_sample_for_best_quote_change(context, market_id, best_bid, best_ask)?;
+    if asks_touched {
+        storage::save_sell_orders(context, user, market_id, &std::collections::VecDeque::new())?;
+    }
+
+    // A side's best can only move if this call removed one of its levels, so only a touched side
+    // is refreshed; the other side's cached best is current as stored.
+    if bids_touched || asks_touched {
+        let best_bid = if bids_touched {
+            storage::refresh_best_bid(context, market_id)?
+        } else {
+            storage::load_best_bid(context, market_id)?
+        };
+        let best_ask = if asks_touched {
+            storage::refresh_best_ask(context, market_id)?
+        } else {
+            storage::load_best_ask(context, market_id)?
+        };
+        let moved = (bids_touched && best_bid != old_best_bid)
+            || (asks_touched && best_ask != old_best_ask);
+        if moved {
+            record_mid_price_sample_for_best_quote_change(context, market_id, best_bid, best_ask)?;
+        }
     }
 
     // ── Conditional (algo) orders ────────────────────────────────────────────────────────────
@@ -182,15 +219,29 @@ pub(crate) fn cancel_all_orders_for_market<H: PerpHost>(
     //
     // Bounded by `algo::MAX_ALGO_ORDERS_PER_MARKET`, which is exactly why that cap exists: this
     // walk runs inside an already-capped sweep.
+    let mut algo: u32 = 0;
+    let mut missing: Vec<[u8; 32]> = Vec::new();
     for algo_id in storage::load_user_algo_orders(context, user, market_id)? {
-        if let Some(order) = storage::load_order(context, &algo_id)? {
-            crate::trading::algo::remove_algo_order(
-                context, user, market_id, &algo_id, &order, reason,
-            )?;
+        match storage::load_order(context, &algo_id)? {
+            Some(order) => {
+                crate::trading::algo::remove_algo_order(
+                    context, user, market_id, &algo_id, &order, reason,
+                )?;
+                algo += 1;
+            }
+            // An id whose record is gone (unreachable while the invariants hold): dropped from the
+            // owner's list rather than kept there for ever (spec Q38). Nothing was cancelled, so
+            // no event and no count.
+            None => missing.push(algo_id),
         }
     }
+    if !missing.is_empty() {
+        let mut live = storage::load_user_algo_orders(context, user, market_id)?;
+        live.retain(|id| !missing.contains(id));
+        storage::save_user_algo_orders(context, user, market_id, &live)?;
+    }
 
-    // Both order lists were cleared → `Bid = Ask = 0`, so this position's derived open-order
+    // Both order lists are now empty → `Bid = Ask = 0`, so this position's derived open-order
     // requirement drops to 0 by itself. NOTHING is credited back to the wallet: a resting order
     // escrows nothing (neither margin nor fee), so a cancel — including this cancel-all — moves
     // no money at all. It only shrinks `Σ ooIM`, i.e. frees AVAILABLE, not balance.
@@ -199,15 +250,19 @@ pub(crate) fn cancel_all_orders_for_market<H: PerpHost>(
     // `storage::mark_account_snapshot_dirty`, does not by itself mark the user for an
     // `AccountBalanceChanged` snapshot — cancelling publishes nothing. The liquidation that calls
     // this marks the user anyway, at its own position and wallet writes. Zeroed aggregates need no
-    // read of the position: the route sets them on the stored one.
-    storage::save_position_reservation_only(
-        context,
-        user,
-        market_id,
-        storage::SideAggregates::default(),
-    )?;
+    // read of the position: the route sets them on the stored one. Written only when a book order
+    // was cancelled: with none, the stored aggregates are already zero (they are exactly the
+    // entry lists' sums).
+    if book != 0 {
+        storage::save_position_reservation_only(
+            context,
+            user,
+            market_id,
+            storage::SideAggregates::default(),
+        )?;
+    }
 
-    Ok(())
+    Ok((book, algo))
 }
 
 /// The price pushes' gate (`updateIndexPrice`, `updateIndexPriceFromBook`, their halted paths
