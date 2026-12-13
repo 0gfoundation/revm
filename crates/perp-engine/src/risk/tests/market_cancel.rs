@@ -518,6 +518,65 @@ fn the_budget_runs_out_inside_the_fixed_and_the_trailing_legs() {
     assert!(book_is_empty(&mut ctx));
 }
 
+/// **A fixed-index entry is live only if its record is armed at THAT level** (Q46). Two kinds of
+/// foreign entry, each behind a MAKER bid the walk cancels first:
+///
+/// * a record still armed but elsewhere — ALICE's stop armed at 8_800 (down) listed again in the
+///   down level 9_000, or in the UP level 9_000 — is `[INVARIANT]`: the call reverts and leaves
+///   both levels, both lists and the record as they were (a silent skip would leave a level that
+///   never empties, and `done` would never come);
+/// * a record already triggered (`trigger_price == 0`; here a resting GTC of another market under
+///   its own id) is stale: dropped with the level at no budget cost. With exactly 256 live book
+///   orders ahead of it, one call cancels all 256, drops the entry, deletes the level and ends
+///   `done`; the record it named is untouched.
+#[test]
+fn a_fixed_index_entry_is_live_only_if_armed_at_that_level() {
+    for trigger_up in [false, true] {
+        let mut ctx = world(10);
+        let maker = rest(&mut ctx, MAKER, BUY, 9_800, 1);
+        let stop = arm(&mut ctx, ALICE, AlgoOrderType::StopMarket, SELL, 8_800, 0, 1, RO);
+        storage::algo_index_insert(&mut ctx, MARKET_ID, trigger_up, 9_000, stop).unwrap();
+        halt(&mut ctx);
+        let state = move |ctx: &mut TestCtx| -> Vec<String> {
+            vec![
+                format!("{:?}", storage::load_bid_prices(ctx, MARKET_ID).unwrap()),
+                format!("{:?}", storage::load_algo_up_prices(ctx, MARKET_ID).unwrap()),
+                format!("{:?}", storage::load_algo_down_prices(ctx, MARKET_ID).unwrap()),
+                format!("{:?}", storage::load_algo_level(ctx, MARKET_ID, trigger_up, 9_000).unwrap()),
+                format!("{:?}", storage::load_algo_level(ctx, MARKET_ID, false, 8_800).unwrap()),
+                format!("{:?}", storage::load_order(ctx, &maker).unwrap()),
+                format!("{:?}", storage::load_order(ctx, &stop).unwrap()),
+            ]
+        };
+        let case = format!("listed again at 9_000, up: {trigger_up}");
+        reverts_invariant(&mut ctx, &state, "is not armed there", &case);
+    }
+
+    // Already triggered: a GTC of market 2 under its own id, listed in the down level 9_000.
+    let mut ctx = world(10);
+    let mut book = seed_book(&mut ctx, 10);
+    for _ in 0..6 {
+        book.push((MAKER, rest(&mut ctx, MAKER, BUY, BID, 1)));
+    }
+    assert_eq!(book.len(), MAX_MARKET_CANCEL_PER_CALL as usize);
+    let other = [0xd2; 32];
+    let mut rec = storage::load_order(&mut ctx, &book[0].1).unwrap().unwrap();
+    rec.market_id = MARKET_ID + 1;
+    assert_eq!(rec.trigger_price, 0);
+    storage::save_order(&mut ctx, &other, &rec).unwrap();
+    storage::algo_index_insert(&mut ctx, MARKET_ID, false, 9_000, other).unwrap();
+    halt(&mut ctx);
+
+    let (got, _, logs) = cancel_market(&mut ctx, GUARDIAN);
+    assert_eq!(got, (256, 0, true), "the triggered entry took none of the 256");
+    assert!(algo_cancels(&logs).is_empty());
+    assert_eq!(summaries(&logs), vec![(MARKET_ID, 256, 0, true, GUARDIAN)]);
+    assert!(storage::load_algo_down_prices(&mut ctx, MARKET_ID).unwrap().is_empty());
+    assert!(storage::load_algo_level(&mut ctx, MARKET_ID, false, 9_000).unwrap().is_empty());
+    assert_eq!(storage::load_order(&mut ctx, &other).unwrap(), Some(rec), "untouched");
+    assert!(book_is_empty(&mut ctx));
+}
+
 // ── §7.2 V5b item 6: the level drain ─────────────────────────────────────────────────────────
 
 /// **The fixed-level drain writes each level ONCE** (Q46): dropping a prefix of a level is one
