@@ -408,3 +408,53 @@ fn refused_and_unfilled_children_are_placing_fires() {
     assert_eq!(liquidated(&logs), losers[20..].to_vec());
     assert_eq!(flag(&mut ctx), 0);
 }
+
+/// (l) A fire whose placement FAULTED (`TriggerFaulted`, 12 — here the fault sweeps' forced skip,
+/// which fails the fire at its placement as if it had faulted after writing) reached its placement
+/// too, so it is a PLACING fire, one of the 30 (Q19). 31 real stops and 25 underwater longs, the
+/// first stop's fire forced to fault: the tick fires 30 — the faulted one, spent with reason 12,
+/// and 29 that place — liquidates 20 (50 − 30) and sets the flag, stop #31 waiting for the drain.
+/// Charged to the no-op cap instead, the faulted fire would have let all 31 fire on the tick, past
+/// the 30 cap. The drain fires #31 and liquidates the other 5. (The forced skip fails ONE item;
+/// one is enough to tell the two charges apart.)
+#[cfg(feature = "fault-inject")]
+#[test]
+fn a_faulted_fire_is_a_placing_fire() {
+    // The skip is provoked on purpose (the strict check opted out), and it ticks the process-wide
+    // skip counter other tests read.
+    let _lock = crate::trading::tests::lock_tripwire_counter();
+    let _allow = crate::sweep_skip::allow_sweep_skip();
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    let losers = seed_underwater_longs(&mut ctx, 25);
+    let stops = real_stops(&mut ctx, PLACING + 1, TRIGGER, 0);
+
+    let forced = crate::fault::force_skip(&crate::fault::SkipRecord {
+        kind: crate::sweep_skip::SkipKind::TriggerFire,
+        user: stopper(0),
+        market_id: MARKET_ID,
+        item_id: stops[0],
+        spent: 0,
+        quarantined: false,
+        reason: crate::fault::FAULT_REASON.into(),
+        adl_before: 0,
+        adl_at_fault: 0,
+        deferred_before: false,
+        deferred_at_fault: false,
+    });
+    let logs = crash(&mut ctx);
+    assert!(crate::fault::forced_skip_consumed(), "the first stop's fire was not reached");
+    drop(forced);
+    assert_eq!(fired(&logs), stops[..PLACING].to_vec(), "the faulted fire and 29 more: 30");
+    assert_eq!(algo_cancels(&logs), reasons(&stops[..1], CancelReason::TriggerFaulted));
+    assert_eq!(placed(&logs, &stops), stops[1..PLACING].to_vec(), "the faulted one placed nothing");
+    assert_eq!(liquidated(&logs), losers[..SWEEP - PLACING].to_vec(), "20 = 50 − 30");
+    assert!(storage::load_order(&mut ctx, &stops[PLACING]).unwrap().is_some(), "#31 waits");
+    assert_eq!(flag(&mut ctx), 1);
+
+    let (more, logs) = drain(&mut ctx);
+    assert!(!more);
+    assert_eq!(fired(&logs), stops[PLACING..].to_vec());
+    assert_eq!(liquidated(&logs), losers[SWEEP - PLACING..].to_vec());
+    assert_eq!(flag(&mut ctx), 0);
+}
