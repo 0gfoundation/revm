@@ -2282,7 +2282,7 @@ fn vault_change_selectors_swept(sweeping: Sweeping) -> Stats {
     assert_eq!(send(&mut h, NEW_ADMIN, &acceptAdminCall {}.abi_encode(), None), 2);
     let s = sweeping.finish();
     assert_eq!(storage::load_admin(&mut h).unwrap(), NEW_ADMIN);
-    assert_eq!(storage::load_pending_admin(&mut h).unwrap(), Address::ZERO);
+    assert_eq!(storage::load_pending_admin(&mut h).unwrap(), None);
     assert_eq!(storage::load_pending_vault_change(&mut h).unwrap(), None);
     s
 }

@@ -128,10 +128,14 @@ sol! {
         function initAdmin(address admin) external;
         /// NOMINATE `newAdmin` as the next admin — step one of a two-step transfer. Only the
         /// current admin may call. The current admin keeps every power until the nominee accepts,
-        /// and may nominate again (replacing the nomination) or cancel it with `transferAdmin(0)`;
-        /// a nomination never expires. Nominating oneself is allowed (accepting it changes nothing).
-        /// Records the nomination (`getPendingAdmin`) and emits `AdminTransferStarted(admin,
-        /// newAdmin)` — `newAdmin` zero for a cancel.
+        /// and may nominate again (replacing the nomination) or cancel it with `transferAdmin(0)`
+        /// (an expired nomination too). Nominating oneself is allowed (accepting it changes
+        /// nothing). Records the nomination (`getPendingAdmin`, `getPendingAdminTransfer`) and
+        /// emits `AdminTransferStarted(admin, newAdmin)` — `newAdmin` zero for a cancel.
+        /// ⚠️ v44 (V2c): a nomination EXPIRES 604_800 s (7 days) after it is made — `expiresAt =
+        /// block time of AdminTransferStarted + 604_800`, inclusive — and every nomination, the
+        /// same address again included, records its own block time, so re-nominating restarts the
+        /// clock. (It used to never expire.)
         /// Reverts, nothing written, in this order: `transferAdmin: invalid calldata`,
         /// `transferAdmin: admin not yet initialised`, `transferAdmin: caller is not admin`.
         /// ⚠️ BEHAVIOUR CHANGE (two-step admin): this used to hand the role over at once and refuse
@@ -146,10 +150,23 @@ sol! {
         /// change (and anything else the previous admin set up) is NOT cancelled by the handover.
         /// Reverts, nothing written, in this order: `acceptAdmin: invalid calldata`, `acceptAdmin:
         /// no admin transfer pending` (checked FIRST, so a zero caller — an `eth_call` without
-        /// `from` — can never become the admin), `acceptAdmin: caller is not the pending admin`.
+        /// `from` — can never become the admin), `acceptAdmin: caller is not the pending admin`,
+        /// then ⚠️ v44 (V2c) `acceptAdmin: the admin nomination has expired` (the block time is
+        /// past `expiresAt`; the nomination stays stored, the admin keeps every power and may
+        /// re-nominate or cancel). ⚠️ The handover moves the admin role only: the oracle, the
+        /// guardian and the market manager stay where they are, so a new admin calls
+        /// `setOracleAddress` FIRST (since v44 the oracle is the only key that moves prices), then
+        /// `setGuardianAddress` and `setMarketManagerAddress`.
         function acceptAdmin() external;
-        /// The nominated admin (`transferAdmin`); the zero address while none is nominated.
+        /// The nominated admin (`transferAdmin`); the zero address while none is nominated. An
+        /// EXPIRED nomination is still returned (v44: unchanged meaning — the stored nominee);
+        /// read `getPendingAdminTransfer().expiresAt` to tell.
         function getPendingAdmin() external view returns (address pendingAdmin);
+        /// ⚠️ ABI CHANGE (v44, V2c): NEW. The stored nomination: `pendingAdmin`, the block time
+        /// of its `transferAdmin` (`nominatedAt`) and the last second `acceptAdmin` takes it
+        /// (`expiresAt = nominatedAt + 604_800`, inclusive); `(0, 0, 0)` when none is stored. An
+        /// expired nomination is reported as it is, like `getPendingVaultChange`.
+        function getPendingAdminTransfer() external view returns (address pendingAdmin, uint64 nominatedAt, uint64 expiresAt);
         /// Query the current admin address. Returns zero if not yet initialised.
         function getAdmin() external view returns (address admin);
 
@@ -3244,7 +3261,8 @@ sol! {
         event VaultChangeCancelled(address indexed newVault, address indexed by);
         // Feeds: the two-step admin transfer. `transferAdmin`: `currentAdmin` nominated
         // `pendingAdmin` (zero = the nomination is cancelled). `AdminTransferred` follows only when
-        // the nominee calls `acceptAdmin`.
+        // the nominee calls `acceptAdmin`, at the latest at this event's block time + 604_800 s
+        // (v44: the nomination's `expiresAt`, inclusive; the event itself is unchanged).
         event AdminTransferStarted(address indexed currentAdmin, address indexed pendingAdmin);
 
         // Feeds: internal wallet movement history

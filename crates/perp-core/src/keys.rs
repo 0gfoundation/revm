@@ -73,7 +73,7 @@ const PFX_GUARDIAN: [u8; 4] = *b"gard"; // authorized guardian address (the emer
 const PFX_GLOBAL_STATUS: [u8; 4] = *b"gsts"; // global trading status + withdrawal pause (GlobalTradingState)
 const PFX_VAULT: [u8; 4] = *b"valt"; // current custody vault (vaultDeposit / vaultWithdraw caller)
 const PFX_PENDING_VAULT: [u8; 4] = *b"pvlt"; // pending vault change (72-hour timelock)
-const PFX_PENDING_ADMIN: [u8; 4] = *b"padm"; // nominated admin (two-step admin transfer)
+const PFX_PENDING_ADMIN: [u8; 4] = *b"padm"; // admin nomination (PendingAdmin: nominee + time)
 const PFX_FEE_RECIPIENT: [u8; 4] = *b"frcp"; // separately set fee recipient (absent = the admin)
 const PFX_WITHDRAWAL_LIMIT: [u8; 4] = *b"wdlm"; // global 24h withdrawal limit + its hourly buckets
 const PFX_INDEX_PRICE: [u8; 4] = *b"idxp"; // per-market IndexPriceState
@@ -512,10 +512,12 @@ pub fn pending_vault_key() -> B256 {
 
 // ── Two-step admin transfer ───────────────────────────────────────────────────
 
-/// The NOMINATED admin (`Address`, bare msgpack bin8(20) like [`ADMIN_KEY`]; absent = no
-/// nomination). Written by `transferAdmin` (the empty value for a nomination of zero, which
-/// cancels) and cleared by `acceptAdmin`. Kept apart from `admn` so that key and its encoding — the
-/// one a genesis writes — never change. Ordinary (non-sticky) writes only.
+/// The admin NOMINATION (`types::PendingAdmin`, positional fixarray(2) `[bin8(20) pending, uint
+/// nominated_at]` like `pvlt` — a bare bin8(20) address before v44 V2c; absent = no nomination).
+/// Written by `transferAdmin` with the block time (the empty value for a nomination of zero,
+/// which cancels) and cleared by `acceptAdmin`; a nomination expires 7 days after it is made.
+/// Kept apart from `admn` so that key and its encoding — the one a genesis writes — never change.
+/// Ordinary (non-sticky) writes only.
 pub const PENDING_ADMIN_KEY: B256 = packed_const(PFX_PENDING_ADMIN);
 
 /// See [`PENDING_ADMIN_KEY`].

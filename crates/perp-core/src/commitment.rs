@@ -672,9 +672,9 @@ use primitives::{B256, U256};
 //   * LAYOUT, four NEW global keys, ordinary (non-sticky) writes only — a reverting vault
 //     transaction must undo them: "valt" (the current vault, bin8(20); `initVault` once,
 //     `executeVaultChange`), "pvlt" (`types::PendingVaultChange`, fixarray(2) [bin8(20) new_vault,
-//     uint executable_at]), "padm" (the nominated admin, bin8(20)) and "pifw"
-//     (`types::PendingIfWithdrawal`, fixarray(2) [uint amount, uint executable_at]); "none" is
-//     written as a delete for the last three. "admn" is unchanged (key and encoding).
+//     uint executable_at]), "padm" (the nominated admin, bin8(20); `types::PendingAdmin` from 44
+//     on) and "pifw" (`types::PendingIfWithdrawal`, fixarray(2) [uint amount, uint
+//     executable_at]); "none" is written as a delete for the last three. "admn" is unchanged (key and encoding).
 //   * LAYOUT: "infd" is a SIGNED `i128` (`encode_compact_i128`: a plain msgpack int within `i64`,
 //     a 16-byte bin beyond), byte-identical to the former compact `u128` on [0, i64::MAX].
 //   * EXECUTION: the vault change waits 72 hours (`proposeVaultChange` → `executeVaultChange`, the

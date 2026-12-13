@@ -113,6 +113,15 @@ pub const ADMIN_DELAY_SECS: u64 = 259_200;
 /// ago must not take effect today.
 pub const ADMIN_DELAY_EXPIRY_SECS: u64 = 604_800;
 
+/// How long an admin nomination (`transferAdmin`) stays acceptable: 7 days past its block time
+/// (v44 V2c, `docs/perpdex-v44-spec.md` Q13), inclusive — `acceptAdmin` refuses it only once
+/// `now > nominated_at + TTL` ([`PendingAdmin::expires_at`]).
+///
+/// DELIBERATELY EQUAL to [`ADMIN_DELAY_EXPIRY_SECS`] — the same "an alarm that rang long ago must
+/// not take effect today" window the vault and insurance-fund timelocks use, and long enough for a
+/// multisig across a holiday — but a separate name, so the two concepts cannot drift by accident.
+pub const ADMIN_NOMINATION_TTL_SECS: u64 = 604_800;
+
 /// The first second a timelocked action proposed at `now` may run: `now + ADMIN_DELAY_SECS`,
 /// saturating (T2: a clock near `u64::MAX` gives an action that never matures, never a wrap that
 /// matures at once).
@@ -150,6 +159,42 @@ impl PendingVaultChange {
     #[inline]
     pub fn expires_at(&self) -> u64 {
         admin_delay_expires_at(self.executable_at)
+    }
+}
+
+/// An admin nomination (`transferAdmin`, v44 V2c, spec Q14): ONE small blob under `padm`
+/// (`keys::pending_admin_key`); absent = no nomination. Nominating zero deletes it (a cancel), so
+/// `pending` is never zero when stored.
+///
+/// Acceptable by `pending` through [`Self::expires_at`] inclusive. Like [`PendingVaultChange`],
+/// one that expired untouched is NOT cleared on its own: it stays stored (and reported by
+/// `getPendingAdmin` / `getPendingAdminTransfer`) until a new nomination replaces it or
+/// `transferAdmin(0)` clears it. Every non-zero nomination — the same address again included —
+/// writes a fresh `nominated_at`, so it restarts the clock. Positional msgpack fixarray(2)
+/// `[bin8(20) pending, uint nominated_at]`, like `pvlt`: fields may only ever be appended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAdmin {
+    /// The nominee. Never zero (a zero nomination is a delete).
+    #[serde(with = "crate::as_bin::address_bin")]
+    pub pending: Address,
+    /// The block time of the `transferAdmin` that nominated it.
+    pub nominated_at: u64,
+}
+
+impl PendingAdmin {
+    /// The last second the nomination may be accepted (inclusive):
+    /// `nominated_at + ADMIN_NOMINATION_TTL_SECS`, saturating (a clock near `u64::MAX` gives a
+    /// nomination that never expires, never a wrap that expires at once). Not stored — derived.
+    #[inline]
+    pub fn expires_at(&self) -> u64 {
+        self.nominated_at.saturating_add(ADMIN_NOMINATION_TTL_SECS)
+    }
+
+    /// Whether the nomination has expired at block time `now`: `now > expires_at` (the boundary
+    /// second itself still accepts, the vault's convention).
+    #[inline]
+    pub fn is_expired(&self, now: u64) -> bool {
+        now > self.expires_at()
     }
 }
 
@@ -1169,6 +1214,41 @@ mod tests {
             "{admitted_n} admitted, {refused_n} refused, {loops} loops, {straddles} straddles, \
              {exempt_n} exempt"
         );
+    }
+
+    /// v44 V2c (Q13): the nomination lives 7 days — deliberately the timelocks' expiry window,
+    /// under its own name — inclusive at its last second, and the derived time saturates.
+    #[test]
+    fn an_admin_nomination_expires_7_days_after_it_is_made() {
+        assert_eq!(ADMIN_NOMINATION_TTL_SECS, 604_800);
+        assert_eq!(ADMIN_NOMINATION_TTL_SECS, ADMIN_DELAY_EXPIRY_SECS);
+        let p = PendingAdmin { pending: Address::from([0xab; 20]), nominated_at: 1_000 };
+        assert_eq!(p.expires_at(), 1_000 + 604_800);
+        assert!(!p.is_expired(1_000));
+        assert!(!p.is_expired(1_000 + 604_800), "the last second still accepts");
+        assert!(p.is_expired(1_000 + 604_801));
+        let p = PendingAdmin { pending: Address::from([0xab; 20]), nominated_at: u64::MAX - 1 };
+        assert_eq!(p.expires_at(), u64::MAX);
+        assert!(!p.is_expired(u64::MAX), "saturated: never expires, never wraps");
+    }
+
+    /// The admin nomination is a positional fixarray(2) — `[bin8(20) address, uint]`, like `pvlt`
+    /// — and round-trips; its address field is the bytes a bare address blob carries.
+    #[test]
+    fn an_admin_nomination_encodes_positionally_and_round_trips() {
+        let nominee = Address::from([0xcd; 20]);
+        for nominated_at in [0u64, 127, 128, 1_700_000_000, u64::MAX] {
+            let p = PendingAdmin { pending: nominee, nominated_at };
+            let bytes = crate::codec::encode(&p).unwrap();
+            assert_eq!(&bytes[..3], &[0x92, 0xc4, 0x14], "fixarray(2), then bin8(20)");
+            assert_eq!(&bytes[3..23], nominee.as_slice());
+            assert_eq!(&bytes[23..], crate::codec::encode(&nominated_at).unwrap().as_slice());
+            assert_eq!(crate::codec::decode::<PendingAdmin>(&bytes).unwrap(), p);
+        }
+        // The address part is the bytes v43's bare-address `padm` blob carried: bin8(20).
+        let bare: Vec<u8> = [&[0xc4, 0x14][..], nominee.as_slice()].concat();
+        let rec = crate::codec::encode(&PendingAdmin { pending: nominee, nominated_at: 0 }).unwrap();
+        assert_eq!(&rec[1..23], &bare[..]);
     }
 
     /// The pending vault change is a positional fixarray(2) — `[bin8(20) address, uint]` — and

@@ -29,8 +29,9 @@ pub use position::{
 };
 pub use status::{
     admin_delay_executable_at, admin_delay_expires_at, withdrawal_base_hour, withdrawal_hour,
-    GlobalTradingState, PendingIfWithdrawal, PendingVaultChange, TradingStatus, WithdrawalBucket,
-    WithdrawalWindow, ADMIN_DELAY_EXPIRY_SECS, ADMIN_DELAY_SECS, TRADING_STATUS_HALTED,
+    GlobalTradingState, PendingAdmin, PendingIfWithdrawal, PendingVaultChange, TradingStatus,
+    WithdrawalBucket, WithdrawalWindow, ADMIN_DELAY_EXPIRY_SECS, ADMIN_DELAY_SECS,
+    ADMIN_NOMINATION_TTL_SECS, TRADING_STATUS_HALTED,
     TRADING_STATUS_NORMAL, TRADING_STATUS_REDUCE_ONLY, WITHDRAWAL_BUCKET_SECS,
     WITHDRAWAL_UNLIMITED, WITHDRAWAL_WINDOW_BUCKETS,
 };

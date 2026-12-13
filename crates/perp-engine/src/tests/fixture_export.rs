@@ -160,7 +160,8 @@ macro_rules! call_table {
 }
 
 call_table!(
-    initAdminCall, transferAdminCall, acceptAdminCall, getPendingAdminCall, getAdminCall,
+    initAdminCall, transferAdminCall, acceptAdminCall, getPendingAdminCall,
+    getPendingAdminTransferCall, getAdminCall,
     vaultDepositCall, vaultWithdrawCall, initVaultCall, getVaultAddressCall,
     proposeVaultChangeCall, cancelVaultChangeCall, executeVaultChangeCall,
     getPendingVaultChangeCall, transferToPerpCall,

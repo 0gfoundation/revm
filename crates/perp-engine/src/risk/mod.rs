@@ -15,7 +15,8 @@ use crate::{
     interface::IPerpDex::{
         self, acceptAdminCall, addMarketCall, addPositionMarginCall, depositInsuranceFundCall,
         getAdminCall, getFeeRecipientCall, getFeeRecipientReturn, getMarketFeeRatesCall,
-        getMarketFeeRatesReturn, getPendingAdminCall, getPriceBandCall, getPriceBandReturn,
+        getMarketFeeRatesReturn, getPendingAdminCall, getPendingAdminTransferCall,
+        getPendingAdminTransferReturn, getPriceBandCall, getPriceBandReturn,
         setFeeRecipientCall, setMarketFeeRatesCall,
         getGuardianAddressCall, getIndexModeCall, getIndexModeReturn, getIndexPriceCall,
         getIndexPriceReturn, getInsuranceFundCall,

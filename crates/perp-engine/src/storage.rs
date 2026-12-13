@@ -18,7 +18,8 @@ use crate::{
     types::{
         AccountUpdateReason, ApiKey, FundingState, GlobalTradingState, IndexModeState,
         IndexPriceHistory, IndexPriceState, Market,
-        MarketHot, Order, OrderEntry, PendingIfWithdrawal, PendingVaultChange, PerpPosition,
+        MarketHot, Order, OrderEntry, PendingAdmin, PendingIfWithdrawal, PendingVaultChange,
+        PerpPosition,
         PremiumIndexAccumulator, PriceBasisEwma, PriceBasisWindow, Side, TradingStatus,
         UserAccount, UserFeeRates, WithdrawalWindow, MAX_USER_MARKETS,
     },
@@ -3397,27 +3398,35 @@ pub fn save_pending_vault_change<H: PerpHost>(
 
 // ── Two-step admin transfer ───────────────────────────────────────────────────
 
-/// The nominated admin (`transferAdmin`); `Address::ZERO` while none is nominated. Byte tier,
-/// encoded like the admin itself (bin8(20)).
-pub fn load_pending_admin<H: PerpHost>(context: &mut H) -> Result<Address, PerpError> {
+/// The admin nomination (`transferAdmin`); `None` while none is pending. Byte tier, positional
+/// `PendingAdmin` (v44 V2c: the nominee AND its block time, like `pvlt`). A nomination that expired
+/// untouched still reads back — expiry is the caller's comparison against `expires_at`, never a
+/// delete.
+pub fn load_pending_admin<H: PerpHost>(
+    context: &mut H,
+) -> Result<Option<PendingAdmin>, PerpError> {
     let buf = load_blob(context, pending_admin_key())?;
     if buf.is_empty() {
-        return Ok(Address::ZERO);
+        return Ok(None);
     }
-    decode(&buf)
+    decode(&buf).map(Some)
 }
 
-/// Writes the nominated admin; `Address::ZERO` (no nomination) writes the empty value (a delete),
-/// so an absent key is the one encoding of "none". An ORDINARY (non-sticky) write.
+/// Writes the admin nomination; `None` (no nomination) writes the empty value (a delete), so an
+/// absent key is the one encoding of "none" and a stored nominee is never zero (the caller maps a
+/// zero nomination to `None`). An ORDINARY (non-sticky) write.
 pub fn save_pending_admin<H: PerpHost>(
     context: &mut H,
-    pending: Address,
+    pending: Option<&PendingAdmin>,
 ) -> Result<(), PerpError> {
-    if pending == Address::ZERO {
-        return store_blob(context, pending_admin_key(), &[]);
+    match pending {
+        None => store_blob(context, pending_admin_key(), &[]),
+        Some(p) => {
+            debug_assert!(p.pending != Address::ZERO, "a zero nomination is stored as a delete");
+            let buf = encode(p)?;
+            store_blob(context, pending_admin_key(), &buf)
+        }
     }
-    let buf = encode(&pending)?;
-    store_blob(context, pending_admin_key(), &buf)
 }
 
 // ── Trading-fee recipient (freeze-round spec D5) ──────────────────────────────

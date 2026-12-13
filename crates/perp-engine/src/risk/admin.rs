@@ -34,10 +34,16 @@ pub fn run_init_admin<H: PerpHost>(
 ///
 /// The admin keeps every power until then and may re-nominate (replacing the nomination) or cancel
 /// it with `transferAdmin(0)` — the zero address can never call `acceptAdmin`, so "nominated zero"
-/// IS "no nomination", stored as an absent `padm`. No address is refused: a self-nomination is
-/// harmless (accepting it changes nothing), and one that can never accept (this precompile, the
-/// vault, a derived sub-account) only leaves the current admin in place until it nominates again.
-/// Always records and always emits `AdminTransferStarted(admin, newAdmin)` (an alert source).
+/// IS "no nomination", stored as an absent `padm` (an expired nomination is cleared the same way).
+/// No address is refused: a self-nomination is harmless (accepting it changes nothing), and one
+/// that can never accept (this precompile, the vault, a derived sub-account) only leaves the
+/// current admin in place until it nominates again. Always records and always emits
+/// `AdminTransferStarted(admin, newAdmin)` (an alert source).
+///
+/// v44 V2c (spec Q13 / Q14): a non-zero nomination is recorded WITH its block time,
+/// `PendingAdmin { newAdmin, now }`, and expires `ADMIN_NOMINATION_TTL_SECS` (7 days) later —
+/// `expiresAt = block time of AdminTransferStarted + 604_800` (Q17: the event is unchanged). Every
+/// nomination, the same address again included, restarts the clock.
 pub fn run_transfer_admin<H: PerpHost>(
     input_bytes: &[u8],
     caller: Address,
@@ -55,7 +61,11 @@ pub fn run_transfer_admin<H: PerpHost>(
     }
 
     // ── APPLY ──
-    storage::save_pending_admin(context, args.newAdmin)?;
+    let nomination = (args.newAdmin != Address::ZERO).then(|| crate::types::PendingAdmin {
+        pending: args.newAdmin,
+        nominated_at: context.timestamp(),
+    });
+    storage::save_pending_admin(context, nomination.as_ref())?;
     context.log(Log {
         address: PERP_DEX_ADDRESS,
         data: IPerpDex::AdminTransferStarted { currentAdmin: current, pendingAdmin: args.newAdmin }
@@ -76,6 +86,15 @@ pub fn run_transfer_admin<H: PerpHost>(
 /// caller". The other way round, an `eth_call` without `from` (caller = 0) while nobody is
 /// nominated (pending = 0) would match and set the admin to ZERO — and `initAdmin` only asks
 /// whether the admin is zero, so the role would be open to whoever calls it first.
+///
+/// v44 V2c (spec Q15): a THIRD check, last — the nomination must not have expired, `now ≤
+/// nominated_at + ADMIN_NOMINATION_TTL_SECS` (inclusive, the vault's convention), else
+/// `acceptAdmin: the admin nomination has expired`. Last, so a stranger still hears "not the
+/// pending admin". Nothing is written on any refusal: an expired nomination stays stored (and
+/// visible through `getPendingAdmin` / `getPendingAdminTransfer`) until the admin re-nominates or
+/// cancels; it blocks nothing, the admin keeping every power. The handover moves no other role —
+/// the oracle, the guardian and the market manager stay where they are (the runbook rotates them,
+/// the oracle first: since V2b it is the only key that moves prices).
 pub fn run_accept_admin<H: PerpHost>(
     input_bytes: &[u8],
     caller: Address,
@@ -84,18 +103,19 @@ pub fn run_accept_admin<H: PerpHost>(
     acceptAdminCall::abi_decode_validate(input_bytes)
         .map_err(|_| perp_err("acceptAdmin: invalid calldata"))?;
 
-    let pending = storage::load_pending_admin(context)?;
-    if pending == Address::ZERO {
-        return Err(perp_err("acceptAdmin: no admin transfer pending"));
-    }
-    if caller != pending {
+    let nomination = storage::load_pending_admin(context)?
+        .ok_or_else(|| perp_err("acceptAdmin: no admin transfer pending"))?;
+    if caller != nomination.pending {
         return Err(perp_err("acceptAdmin: caller is not the pending admin"));
+    }
+    if nomination.is_expired(context.timestamp()) {
+        return Err(perp_err("acceptAdmin: the admin nomination has expired"));
     }
     let previous = storage::load_admin(context)?;
 
     // ── APPLY ──
     storage::save_admin(context, caller)?;
-    storage::save_pending_admin(context, Address::ZERO)?;
+    storage::save_pending_admin(context, None)?;
     context.log(Log {
         address: PERP_DEX_ADDRESS,
         data: IPerpDex::AdminTransferred { previousAdmin: previous, newAdmin: caller }
@@ -104,15 +124,43 @@ pub fn run_accept_admin<H: PerpHost>(
     Ok(Bytes::new())
 }
 
-/// `getPendingAdmin() returns (address pendingAdmin)` — the nominee; zero while none.
+/// `getPendingAdmin() returns (address pendingAdmin)` — the STORED nominee; zero while none.
+/// UNCHANGED by v44 V2c (spec Q16): an expired nomination is still returned, as the vault and
+/// insurance-fund views report expired records; `getPendingAdminTransfer` carries its expiry.
 pub fn run_get_pending_admin<H: PerpHost>(
     input_bytes: &[u8],
     context: &mut H,
 ) -> Result<Bytes, PerpError> {
     getPendingAdminCall::abi_decode_validate(input_bytes)
         .map_err(|_| perp_err("getPendingAdmin: invalid calldata"))?;
-    let pending = storage::load_pending_admin(context)?;
+    let pending = storage::load_pending_admin(context)?.map_or(Address::ZERO, |p| p.pending);
     Ok(Bytes::from(getPendingAdminCall::abi_encode_returns(&pending)))
+}
+
+/// `getPendingAdminTransfer() returns (address pendingAdmin, uint64 nominatedAt, uint64
+/// expiresAt)` (v44 V2c, spec Q16): the stored nomination — its nominee, the block time of its
+/// `transferAdmin`, and the last second `acceptAdmin` takes it (`nominatedAt + 604_800`,
+/// inclusive) — or `(0, 0, 0)` when none is stored. An expired one is reported as it is (compare
+/// `expiresAt` with the block time), like `getPendingVaultChange`, whose shape this mirrors.
+pub fn run_get_pending_admin_transfer<H: PerpHost>(
+    input_bytes: &[u8],
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    getPendingAdminTransferCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("getPendingAdminTransfer: invalid calldata"))?;
+    let ret = match storage::load_pending_admin(context)? {
+        None => getPendingAdminTransferReturn {
+            pendingAdmin: Address::ZERO,
+            nominatedAt: 0,
+            expiresAt: 0,
+        },
+        Some(p) => getPendingAdminTransferReturn {
+            pendingAdmin: p.pending,
+            nominatedAt: p.nominated_at,
+            expiresAt: p.expires_at(),
+        },
+    };
+    Ok(Bytes::from(getPendingAdminTransferCall::abi_encode_returns(&ret)))
 }
 
 /// `getAdmin() returns (address admin)`

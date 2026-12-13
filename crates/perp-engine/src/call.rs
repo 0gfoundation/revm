@@ -54,6 +54,7 @@ use crate::{
         getPendingInsuranceFundWithdrawalCall, proposeInsuranceFundWithdrawalCall,
         getVaultAddressCall, initVaultCall, vaultDepositCall, vaultWithdrawCall,
         acceptAdminCall, cancelVaultChangeCall, executeVaultChangeCall, getPendingAdminCall,
+        getPendingAdminTransferCall,
         getPendingVaultChangeCall, proposeVaultChangeCall,
     },
     margin::margin_type::{run_set_margin_type, run_set_margin_type_signed},
@@ -68,7 +69,8 @@ use crate::{
         run_get_market_manager, run_get_oracle_address, run_get_position, run_get_symbol_config,
         run_get_trading_status, run_get_vault_address, run_init_admin, run_init_vault,
         run_accept_admin, run_cancel_vault_change, run_execute_vault_change,
-        run_get_pending_admin, run_get_pending_vault_change, run_propose_vault_change,
+        run_get_pending_admin, run_get_pending_admin_transfer, run_get_pending_vault_change,
+        run_propose_vault_change,
         run_liquidate, run_remove_position_margin,
         run_set_global_status, run_set_guardian_address, run_set_leverage,
         run_set_leverage_signed, run_set_margin_tiers, run_set_market_manager,
@@ -155,6 +157,9 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // log); `getPendingAdmin` the scalar-getter tier.
         m.insert(acceptAdminCall::SELECTOR, (30_000, false));
         m.insert(getPendingAdminCall::SELECTOR, (5_000, true));
+        // v44 V2c (spec §2.9): one small blob read for three words — the scalar-getter tier of
+        // `getPendingVaultChange`, whose shape it mirrors. Not signed.
+        m.insert(getPendingAdminTransferCall::SELECTOR, (5_000, true));
         m.insert(getAdminCall::SELECTOR, (5_000, true));
         // Account
         //
@@ -946,6 +951,9 @@ pub(crate) fn dispatch<H: PerpHost>(
         s if s == transferAdminCall::SELECTOR => run_transfer_admin(input_bytes, caller, context),
         s if s == acceptAdminCall::SELECTOR => run_accept_admin(input_bytes, caller, context),
         s if s == getPendingAdminCall::SELECTOR => run_get_pending_admin(input_bytes, context),
+        s if s == getPendingAdminTransferCall::SELECTOR => {
+            run_get_pending_admin_transfer(input_bytes, context)
+        }
         s if s == getAdminCall::SELECTOR => run_get_admin(input_bytes, context),
         // Account
         // Custody vault

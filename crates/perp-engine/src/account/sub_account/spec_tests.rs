@@ -64,7 +64,7 @@ use crate::interface::IPerpDex::{
     cancelVaultChangeCall, executeVaultChangeCall, getPendingAdminCall, getPendingVaultChangeCall,
     proposeVaultChangeCall, getEffectiveFeeRatesCall, getFeeRecipientCall, getMarketFeeRatesCall,
     setFeeRecipientCall, setMarketFeeRatesCall, getOpenInterestCall, getWithdrawalLimitCall,
-    setWithdrawalLimitCall, getPriceBandCall,
+    setWithdrawalLimitCall, getPriceBandCall, getPendingAdminTransferCall,
     AccountBalanceChanged, ApiKeyRegistered, InternalTransfer, Liquidation, OrderPlaced,
     PlaceItem, PositionChanged, SubAccountCreated, Trade, TransferToPerp, UserFeeRatesUpdated,
 };
@@ -1100,6 +1100,7 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         ("getVaultAddress", getVaultAddressCall::SELECTOR, Deny),
         ("getPendingVaultChange", getPendingVaultChangeCall::SELECTOR, Deny),
         ("getPendingAdmin", getPendingAdminCall::SELECTOR, Deny),
+        ("getPendingAdminTransfer", getPendingAdminTransferCall::SELECTOR, Deny),
         (
             "getPendingInsuranceFundWithdrawal",
             getPendingInsuranceFundWithdrawalCall::SELECTOR,
@@ -1170,8 +1171,8 @@ fn the_as_sub_account_whitelist_matches_the_spec_for_every_selector_in_the_table
     // +getPendingInsuranceFundWithdrawal, all DENY; then the freeze round's S1: +setMarketFeeRates
     // +getMarketFeeRates +getEffectiveFeeRates +setFeeRecipient +getFeeRecipient, all DENY; then
     // S2: +setWithdrawalLimit +getWithdrawalLimit +getOpenInterest, all DENY; then v44 V2a:
-    // +getPriceBand, DENY.
-    assert_eq!(table.len(), 100);
+    // +getPriceBand, DENY; then v44 V2c: +getPendingAdminTransfer, DENY.
+    assert_eq!(table.len(), 101);
     assert_eq!(table.iter().filter(|r| matches!(r.2, Wrap::Allow { .. })).count(), 15);
     // `internalTransfer` is not key-signable (spec §5): no signed twin exists.
     assert!(!names.iter().any(|n| n.starts_with("internalTransfer") && n.ends_with("Signed")));

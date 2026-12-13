@@ -5,6 +5,11 @@
 //! `acceptAdmin`'s checks (a zero caller with nothing nominated never becomes the admin); the
 //! powers staying with the current admin until the accept; a contract (multisig) nominee; and that
 //! no call ever writes sticky.
+//!
+//! v44 V2c (`docs/perpdex-v44-spec.md` Q13-Q17, §7.2 V2c): a nomination expires 604_800 s after
+//! its `transferAdmin` — inclusive at its last second, refused LAST with its own text, write-free,
+//! the record kept; re-nominating restarts the clock and `transferAdmin(0)` clears an expired one;
+//! `getPendingAdmin` keeps returning the stored nominee, `getPendingAdminTransfer` its times.
 
 use alloy_sol_types::{SolCall, SolEvent};
 use context::{BlockEnv, CfgEnv, Context, ContextTr, Journal, JournalTr, TxEnv};
@@ -13,9 +18,9 @@ use primitives::{address, hardfork::SpecId, Address, Log, U256};
 
 use crate::{
     interface::IPerpDex::{
-        acceptAdminCall, getAdminCall, getPendingAdminCall, initAdminCall,
-        setGuardianAddressCall, transferAdminCall, AdminInitialized, AdminTransferStarted,
-        AdminTransferred,
+        acceptAdminCall, getAdminCall, getPendingAdminCall, getPendingAdminTransferCall,
+        initAdminCall, setGuardianAddressCall, transferAdminCall, AdminInitialized,
+        AdminTransferStarted, AdminTransferred,
     },
     run_perp_dex_call, storage,
     tests::test_vault::reason,
@@ -33,6 +38,9 @@ const GAS: u64 = 1_000_000;
 const E_NO_PENDING: &str = "acceptAdmin: no admin transfer pending";
 const E_NOT_PENDING: &str = "acceptAdmin: caller is not the pending admin";
 const E_NOT_ADMIN: &str = "transferAdmin: caller is not admin";
+const E_EXPIRED: &str = "acceptAdmin: the admin nomination has expired";
+/// The nomination's lifetime (Q13): 7 days.
+const TTL: u64 = crate::types::ADMIN_NOMINATION_TTL_SECS;
 
 /// A chain with no admin.
 fn bare() -> TestCtx {
@@ -102,8 +110,32 @@ fn pending(ctx: &mut TestCtx) -> Address {
     assert!(!out.reverted, "{}", reason(&out));
     assert_eq!(out.gas_used, 5_000);
     let got = getPendingAdminCall::abi_decode_returns(&out.bytes).unwrap();
-    assert_eq!(got, storage::load_pending_admin(ctx).unwrap());
+    let stored = storage::load_pending_admin(ctx).unwrap().map_or(Address::ZERO, |p| p.pending);
+    assert_eq!(got, stored);
     got
+}
+
+/// `getPendingAdminTransfer`, statically, from the zero address: `(pendingAdmin, nominatedAt,
+/// expiresAt)` — cross-checked against the store and against `getPendingAdmin`.
+fn transfer(ctx: &mut TestCtx) -> (Address, u64, u64) {
+    let input = getPendingAdminTransferCall {}.abi_encode();
+    let out = run_perp_dex_call(&input, GAS, Address::ZERO, U256::ZERO, true, ctx).unwrap();
+    assert!(!out.reverted, "{}", reason(&out));
+    assert_eq!(out.gas_used, 5_000);
+    let r = getPendingAdminTransferCall::abi_decode_returns(&out.bytes).unwrap();
+    let got = (r.pendingAdmin, r.nominatedAt, r.expiresAt);
+    let want = match storage::load_pending_admin(ctx).unwrap() {
+        None => (Address::ZERO, 0, 0),
+        Some(p) => (p.pending, p.nominated_at, p.expires_at()),
+    };
+    assert_eq!(got, want);
+    assert_eq!(got.0, pending(ctx), "the two views name the same nominee");
+    got
+}
+
+/// Sets the block clock.
+fn at(ctx: &mut TestCtx, t: u64) {
+    ctx.block.timestamp = U256::from(t);
 }
 
 /// `(currentAdmin, pendingAdmin)` of one `AdminTransferStarted`.
@@ -285,4 +317,114 @@ fn a_contract_nominee_accepts_with_call() {
     ctx.journal_mut().set_precompile_call_target(None);
     ctx.journal_mut().inner.depth = 0;
     assert_eq!((admin(&mut ctx), pending(&mut ctx)), (NOMINEE, Address::ZERO));
+}
+
+// ── v44 V2c: the nomination expires ──────────────────────────────────────────────────────────
+
+/// §7.2 V2c item 1: nominated at `T`, the nomination is accepted at `T + 604_800` — its last
+/// second, inclusive. One second later the nominee is refused with the exact text, nothing written,
+/// and the record stays (both views still report it).
+#[test]
+fn a_nomination_is_accepted_through_its_last_second_and_refused_after() {
+    const T: u64 = 1_700_000_000;
+    let cases = [(T, true), (T + TTL - 1, true), (T + TTL, true), (T + TTL + 1, false)];
+    for (accept_at, accepted) in cases {
+        let mut ctx = ctx();
+        at(&mut ctx, T);
+        ok(&mut ctx, ADMIN, &nominate(NOMINEE));
+        assert_eq!(transfer(&mut ctx), (NOMINEE, T, T + TTL));
+        at(&mut ctx, accept_at);
+        if accepted {
+            let (_, logs) = ok(&mut ctx, NOMINEE, &accept());
+            assert_eq!(transferred(&logs[0]), (ADMIN, NOMINEE), "at {accept_at}");
+            assert_eq!(transfer(&mut ctx), (Address::ZERO, 0, 0), "the record is deleted");
+            continue;
+        }
+        let padm = storage::load_blob(&mut ctx, perp_core::keys::pending_admin_key()).unwrap();
+        refused(&mut ctx, NOMINEE, &accept(), E_EXPIRED);
+        assert_eq!(admin(&mut ctx), ADMIN);
+        assert_eq!(transfer(&mut ctx), (NOMINEE, T, T + TTL), "the expired record stays");
+        let after = storage::load_blob(&mut ctx, perp_core::keys::pending_admin_key()).unwrap();
+        assert_eq!(after, padm, "byte for byte");
+        // Far later too: still refused, still stored. It blocks nothing: the admin keeps every
+        // power.
+        at(&mut ctx, T + 10 * TTL);
+        refused(&mut ctx, NOMINEE, &accept(), E_EXPIRED);
+        ok(&mut ctx, ADMIN, &set_guardian(OTHER));
+    }
+}
+
+/// §7.2 V2c item 2: every nomination records its own block time — nominating the SAME address
+/// again restarts the clock (`AdminTransferStarted` each time) — and `transferAdmin(0)` clears an
+/// expired record.
+#[test]
+fn a_renomination_restarts_the_clock_and_a_zero_nomination_clears_an_expired_one() {
+    const T: u64 = 1_000_000;
+    let mut ctx = ctx();
+    at(&mut ctx, T);
+    ok(&mut ctx, ADMIN, &nominate(NOMINEE));
+    at(&mut ctx, T + TTL + 1);
+    refused(&mut ctx, NOMINEE, &accept(), E_EXPIRED);
+    let (_, logs) = ok(&mut ctx, ADMIN, &nominate(NOMINEE));
+    assert_eq!(started(&logs[0]), (ADMIN, NOMINEE));
+    let t2 = T + TTL + 1;
+    assert_eq!(transfer(&mut ctx), (NOMINEE, t2, t2 + TTL), "the clock restarted");
+    at(&mut ctx, t2 + TTL);
+    ok(&mut ctx, NOMINEE, &accept());
+    assert_eq!(admin(&mut ctx), NOMINEE);
+
+    // An expired record, cleared by `transferAdmin(0)`: the key is deleted, the views read none,
+    // and the old nominee gets the first text again.
+    at(&mut ctx, 5 * TTL);
+    ok(&mut ctx, NOMINEE, &nominate(OTHER));
+    at(&mut ctx, 7 * TTL);
+    refused(&mut ctx, OTHER, &accept(), E_EXPIRED);
+    let (_, logs) = ok(&mut ctx, NOMINEE, &nominate(Address::ZERO));
+    assert_eq!(started(&logs[0]), (NOMINEE, Address::ZERO));
+    assert_eq!(transfer(&mut ctx), (Address::ZERO, 0, 0));
+    let padm = storage::load_blob(&mut ctx, perp_core::keys::pending_admin_key()).unwrap();
+    assert!(padm.is_empty(), "a zero nomination deletes the key");
+    refused(&mut ctx, OTHER, &accept(), E_NO_PENDING);
+}
+
+/// §7.2 V2c item 3 (Q16): `getPendingAdmin` is unchanged — the STORED nominee, an expired one
+/// included — and `getPendingAdminTransfer` reports `(pendingAdmin, nominatedAt, expiresAt)`, or
+/// `(0, 0, 0)` when none is stored; both static, 5_000 gas (checked in `transfer` / `pending`).
+#[test]
+fn the_views_report_an_expired_nomination_as_it_is() {
+    let mut ctx = ctx();
+    assert_eq!(transfer(&mut ctx), (Address::ZERO, 0, 0));
+    at(&mut ctx, 42);
+    ok(&mut ctx, ADMIN, &nominate(NOMINEE));
+    assert_eq!(transfer(&mut ctx), (NOMINEE, 42, 42 + TTL));
+    at(&mut ctx, 42 + TTL + 1);
+    assert_eq!(pending(&mut ctx), NOMINEE, "getPendingAdmin still returns the nominee");
+    assert_eq!(transfer(&mut ctx), (NOMINEE, 42, 42 + TTL));
+    // Back at its last second (a test clock), the nominee accepts: both views read none again.
+    at(&mut ctx, 42 + TTL);
+    ok(&mut ctx, NOMINEE, &accept());
+    assert_eq!((pending(&mut ctx), transfer(&mut ctx)), (Address::ZERO, (Address::ZERO, 0, 0)));
+}
+
+/// §7.2 V2c item 4 (Q15): the refusal order is "none" → "not the pending admin" → "expired" — a
+/// stranger and the zero caller still hear "not the pending admin" after expiry, and with nothing
+/// stored (a cleared expired record) everyone hears "none" first. Every refusal is write-free.
+#[test]
+fn accept_admin_refuses_none_then_the_caller_then_the_expiry() {
+    let mut ctx = ctx();
+    for caller in [Address::ZERO, STRANGER, NOMINEE] {
+        refused(&mut ctx, caller, &accept(), E_NO_PENDING);
+    }
+    at(&mut ctx, 1_000);
+    ok(&mut ctx, ADMIN, &nominate(NOMINEE));
+    at(&mut ctx, 1_000 + TTL + 1);
+    for caller in [Address::ZERO, STRANGER, ADMIN, OTHER] {
+        refused(&mut ctx, caller, &accept(), E_NOT_PENDING);
+    }
+    refused(&mut ctx, NOMINEE, &accept(), E_EXPIRED);
+    ok(&mut ctx, ADMIN, &nominate(Address::ZERO));
+    for caller in [Address::ZERO, NOMINEE] {
+        refused(&mut ctx, caller, &accept(), E_NO_PENDING);
+    }
+    assert_eq!(admin(&mut ctx), ADMIN);
 }

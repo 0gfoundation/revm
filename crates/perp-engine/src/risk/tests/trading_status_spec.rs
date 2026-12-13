@@ -78,7 +78,7 @@ use crate::interface::IPerpDex::{
     getEffectiveFeeRatesCall, getFeeRecipientCall, getMarketFeeRatesCall, setFeeRecipientCall,
     setMarketFeeRatesCall, FeeRecipientUpdated, MarketFeeRatesUpdated,
     getOpenInterestCall, getWithdrawalLimitCall, setWithdrawalLimitCall, WithdrawalLimitUpdated,
-    getPriceBandCall,
+    getPriceBandCall, getPendingAdminTransferCall,
 };
 use crate::tests::test_vault::{
     install_test_vault, vault_deposit_input, vault_withdraw_input, TEST_VAULT, TEST_VAULT_CODE,
@@ -627,7 +627,8 @@ fn spec_table() -> Vec<Row> {
         // Two-step: `transferAdmin` only nominates; the nominee takes over with `acceptAdmin`.
         row("transferAdmin", transferAdminCall::SELECTOR, Unaffected, |_, _| {
             act(ADMIN, transferAdminCall { newAdmin: KEEPER }.abi_encode()).then(|ctx, _| {
-                assert_eq!(storage::load_pending_admin(ctx).unwrap(), KEEPER);
+                let nominee = storage::load_pending_admin(ctx).unwrap().map(|p| p.pending);
+                assert_eq!(nominee, Some(KEEPER));
                 assert_eq!(storage::load_admin(ctx).unwrap(), ADMIN);
             })
         }),
@@ -635,11 +636,14 @@ fn spec_table() -> Vec<Row> {
             ok(ctx, ADMIN, &transferAdminCall { newAdmin: KEEPER }.abi_encode());
             act(KEEPER, acceptAdminCall {}.abi_encode()).then(|ctx, _| {
                 assert_eq!(storage::load_admin(ctx).unwrap(), KEEPER);
-                assert_eq!(storage::load_pending_admin(ctx).unwrap(), Address::ZERO);
+                assert_eq!(storage::load_pending_admin(ctx).unwrap(), None);
             })
         }),
         row("getPendingAdmin", getPendingAdminCall::SELECTOR, View, |_, _| {
             query(getPendingAdminCall {}.abi_encode())
+        }),
+        row("getPendingAdminTransfer", getPendingAdminTransferCall::SELECTOR, View, |_, _| {
+            query(getPendingAdminTransferCall {}.abi_encode())
         }),
         row("setUserFeeRates", setUserFeeRatesCall::SELECTOR, Unaffected, |_, _| {
             let input = setUserFeeRatesCall { user: ALICE, makerFeePpm: 100, takerFeePpm: 200 };
@@ -1018,10 +1022,10 @@ fn world(ctx: &mut TestCtx) -> Vec<Vec<u8>> {
         storage::load_oracle(ctx).unwrap(),
         storage::load_market_manager(ctx).unwrap(),
         storage::load_vault(ctx).unwrap(),
-        storage::load_pending_admin(ctx).unwrap(),
     ] {
         w.push(a.to_vec());
     }
+    w.push(enc(&storage::load_pending_admin(ctx).unwrap()));
     w.push(enc(&storage::load_pending_vault_change(ctx).unwrap()));
     w
 }
@@ -1547,8 +1551,9 @@ fn every_selector_follows_the_spec_rule_table() {
     // +executeInsuranceFundWithdrawal +getPendingInsuranceFundWithdrawal, then the freeze round's
     // +setMarketFeeRates +getMarketFeeRates +getEffectiveFeeRates +setFeeRecipient
     // +getFeeRecipient +setWithdrawalLimit +getWithdrawalLimit +getOpenInterest, then v44's
-    // +getPriceBand); placeOrder and placeOrderSigned twice (plain and reduce-only).
-    assert_eq!((shell.len(), table.len()), (100, 102));
+    // +getPriceBand +getPendingAdminTransfer); placeOrder and placeOrderSigned twice (plain and
+    // reduce-only).
+    assert_eq!((shell.len(), table.len()), (101, 103));
     for r in &table {
         let is_static = selectors_map()[&r.selector].1;
         assert_eq!(matches!(r.rule, Rule::View), is_static, "{}: view iff static", r.name);
@@ -2002,12 +2007,15 @@ fn the_freeze_round_limit_and_oi_abi_delta_is_pinned() {
 #[test]
 fn the_v44_admin_hardening_abi_delta_is_pinned() {
     use primitives::{hex, B256};
-    for (name, got, want, gas) in [(
-        "getPriceBand(uint64)",
-        getPriceBandCall::SELECTOR,
-        hex!("17add854"),
-        (5_000, true),
-    )] {
+    for (name, got, want, gas) in [
+        ("getPriceBand(uint64)", getPriceBandCall::SELECTOR, hex!("17add854"), (5_000, true)),
+        (
+            "getPendingAdminTransfer()",
+            getPendingAdminTransferCall::SELECTOR,
+            hex!("0d44029d"),
+            (5_000, true),
+        ),
+    ] {
         assert_eq!(got, want, "{name}");
         assert_eq!(selectors_map()[&got], gas, "{name}: gas / static");
         assert!(!crate::call::is_signed_selector(got), "{name} must stay callable by a contract");
@@ -2019,6 +2027,21 @@ fn the_v44_admin_hardening_abi_delta_is_pinned() {
     );
     let want: Vec<u8> = [uint(0), uint(1_000)].iter().flat_map(|w| w.0).collect();
     assert_eq!(ret, want, "getPriceBand");
+    // `getPendingAdminTransfer`: an address word, then two `uint64` words — the shape of
+    // `getPendingVaultChange`.
+    let who = address!("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1");
+    let ret = getPendingAdminTransferCall::abi_encode_returns(
+        &crate::interface::IPerpDex::getPendingAdminTransferReturn {
+            pendingAdmin: who,
+            nominatedAt: 7,
+            expiresAt: 7 + 604_800,
+        },
+    );
+    let want: Vec<u8> = [B256::left_padding_from(who.as_slice()), uint(7), uint(604_807)]
+        .iter()
+        .flat_map(|w| w.0)
+        .collect();
+    assert_eq!(ret, want, "getPendingAdminTransfer");
 }
 
 /// **The vault round's event and getter SHAPES, pinned word by word** — which parameters are
