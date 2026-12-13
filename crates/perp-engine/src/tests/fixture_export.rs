@@ -2826,7 +2826,11 @@ const ROUTES: &str = "Random blocks of market / IOC / FOK / limit / PostOnly / r
 #[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
             fixture_export -- --ignored"]
 pub(super) fn fixture_export_mixed_random() {
-    const SEED: u64 = 0x0c20_55ed_2026_1026;
+    // Re-seeded for v44 V1 (was `0x0c20_55ed_2026_1026`): with the window basis bounded to ±3% of
+    // the index the mark no longer follows a far book, every later random decision moves, and the
+    // old seed placed no trailing stop (no `AlgoOrderActivated`). This is the first seed from
+    // `…_2026_1213` up that reaches every key below.
+    const SEED: u64 = 0x0c20_55ed_2026_1214;
     let r = random_fixture(random_trace::Mode::Mixed, &[0, 1, 2], SEED, 650);
     assert_common_coverage(&r, "mixed_random");
     for key in [

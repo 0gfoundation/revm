@@ -158,10 +158,14 @@ fn a_halted_push_records_the_index_and_publishes_the_frozen_mark() {
     }
 }
 
+/// MAKER's two-sided book in [`basis_twin`]: bid $99.50 / ask $102.50, mid $101.00 — a basis
+/// inside the ±3% bound.
+const NEAR_BOOK: (u64, u64) = (9_950, 10_250);
+
 /// One fixture per twin: market 1 on `basis_mode`, a first tick at $100 (15), MAKER's two-sided
-/// book (bid $99.50 / ask $102.50, mid $101.00, quoted at block time 20) and a second tick at
-/// $100.50 (30), which samples that book on either basis.
-fn basis_twin(basis_mode: u8) -> TestCtx {
+/// `book` (bid, ask), quoted at block time 20, and a second tick at $100.50 (30), which samples
+/// that book on either basis.
+fn basis_twin(basis_mode: u8, book: (u64, u64)) -> TestCtx {
     let mut ctx = make_ctx();
     setup_market(&mut ctx);
     let mut m = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
@@ -169,8 +173,8 @@ fn basis_twin(basis_mode: u8) -> TestCtx {
     storage::save_market(&mut ctx, &m).unwrap();
     push(&mut ctx, ENTRY_PRICE, 15);
     advance_block_to(&mut ctx, 20);
-    place_maker_order(&mut ctx, 0, 9_950, 1);
-    place_maker_order(&mut ctx, 1, 10_250, 1);
+    place_maker_order(&mut ctx, 0, book.0, 1);
+    place_maker_order(&mut ctx, 1, book.1, 1);
     push(&mut ctx, 10_050, 30);
     ctx
 }
@@ -186,8 +190,8 @@ fn a_halted_push_computes_price1_and_price2_as_the_normal_path_does() {
     for basis_mode in [BASIS_MODE_WINDOW, BASIS_MODE_EWMA] {
         for global in [false, true] {
             let case = format!("basis {basis_mode}, global {global}");
-            let mut live = basis_twin(basis_mode);
-            let mut halted = basis_twin(basis_mode);
+            let mut live = basis_twin(basis_mode, NEAR_BOOK);
+            let mut halted = basis_twin(basis_mode, NEAR_BOOK);
             set_status(&mut halted, global, TRADING_STATUS_HALTED);
             let frozen = mark(&mut halted);
             let ewma_before = storage::load_price_basis_ewma(&mut halted, MARKET_ID).unwrap();
@@ -223,6 +227,34 @@ fn a_halted_push_computes_price1_and_price2_as_the_normal_path_does() {
             if basis_mode == BASIS_MODE_EWMA {
                 assert_ne!(ewma(&mut live), ewma_before, "[{case}] the live basis advanced");
             }
+        }
+    }
+}
+
+/// **The halted push publishes the BOUNDED price2, as the live one does** (v44 V1, spec §5.1,
+/// §7.2 V1 item 4). The twins above with MAKER's book more than 3% away — bid $105 / ask $107, mid
+/// $106: against the push at 45's index of $100.20 the window averages a basis of 475 and the EWMA
+/// one of ≈553, both past the bound ⌊10_020 · 3%⌋ = 300. On either basis, halted or not, the
+/// event's `price2` is index + 300 = 10_320; only the mark differs (frozen vs. the median, which
+/// is the index here: no trade).
+#[test]
+fn a_halted_push_publishes_the_bounded_price2_as_the_live_one_does() {
+    const FAR_BOOK: (u64, u64) = (10_500, 10_700);
+    assert_eq!(crate::math::basis_bound(10_020), 300);
+    for basis_mode in [BASIS_MODE_WINDOW, BASIS_MODE_EWMA] {
+        for global in [false, true] {
+            let case = format!("basis {basis_mode}, global {global}");
+            let mut live = basis_twin(basis_mode, FAR_BOOK);
+            let mut halted = basis_twin(basis_mode, FAR_BOOK);
+            set_status(&mut halted, global, TRADING_STATUS_HALTED);
+            let frozen = mark(&mut halted);
+
+            let a = mark_event(&push(&mut live, 10_020, 45));
+            let b = mark_event(&push(&mut halted, 10_020, 45));
+            assert_eq!((a.indexPrice, a.price1, a.price2), (10_020, 10_020, 10_320), "[{case}]");
+            assert_eq!((b.indexPrice, b.price1, b.price2), (10_020, 10_020, 10_320), "[{case}]");
+            assert_eq!(a.markPrice, 10_020, "[{case}] the live median: no trade, the index");
+            assert_eq!(b.markPrice, frozen, "[{case}] the halted mark stays frozen");
         }
     }
 }

@@ -1079,11 +1079,17 @@ fn a_randomised_mixed_sequence_keeps_custody_after_every_step() {
     // sampled at block times inside the 30 s basis window, so price2 carries the live book basis
     // instead of one stale sample from block 1, and a leg whose market has not ticked for 45 s is
     // stale to a cross episode (Q10) — every later random decision moves. Under the moving clock 29
-    // seeds of `…_0000..=…_07CF` take ALICE's cross wallet negative at all and 7 clear every floor;
-    // this one clears them with the widest margin.
-    let c = randomised_mixed_sequence(50, 0xC205_5AFE_2B1D_03AC);
-    // Coverage floors, at most about half of what this seed reaches (88 / 92 / 9 / 5 / 94), so a
-    // change that quietly stops the run from reaching a path fails here instead of passing
+    // seeds of `…_0000..=…_07CF` took ALICE's cross wallet negative at all and 7 cleared every
+    // floor; `…_03AC` cleared them with the widest margin.
+    //
+    // Re-seeded a fourth time (was `…_03AC`) for v44 V1: the window basis is bounded to ±3% of the
+    // index, so price2 — and with it the mark — no longer follows a book quoted far from the
+    // sawtooth index, and every later random decision moves; `…_03AC` then never took ALICE's cross
+    // wallet negative. Of `…_0000..=…_07CF`, all free of any failure but the floors, 261 now take
+    // it negative at all and 86 clear every floor; this one clears them with the widest margin.
+    let c = randomised_mixed_sequence(50, 0xC205_5AFE_2B1D_00FA);
+    // Coverage floors, at most about half of what this seed reaches (80 / 98 / 14 / 12 / 102), so
+    // a change that quietly stops the run from reaching a path fails here instead of passing
     // vacuously.
     c.assert_floors(25, 30, 4, 2, 40);
 }
@@ -1093,11 +1099,17 @@ fn a_randomised_mixed_sequence_keeps_custody_after_every_step() {
 /// run takes its own seed and floors.
 #[test]
 fn a_randomised_mixed_sequence_at_the_testnet_fee_rate_keeps_custody_after_every_step() {
-    // The 50-bps seed never takes ALICE's cross wallet negative at this rate. Of the 3000 seeds
-    // `…_0000..=…_0BB7`, all ran free of any failure but the floors, 95 take her wallet negative
-    // at all and 23 clear the 50-bps run's floors; this one clears them with the widest margin.
-    let c = randomised_mixed_sequence(5_000, 0xC205_5AFE_2B1D_034F);
-    // At most about half of what this seed reaches (62 / 88 / 16 / 12 / 107).
+    // The 50-bps seed never took ALICE's cross wallet negative at this rate. Of the 3000 seeds
+    // `…_0000..=…_0BB7`, all ran free of any failure but the floors, 95 took her wallet negative
+    // at all and 23 cleared the 50-bps run's floors; `…_034F` cleared them with the widest margin.
+    //
+    // Re-seeded (was `…_034F`) for v44 V1, as the 50-bps run: `…_034F` no longer takes ALICE's
+    // cross wallet negative. Of the same 3000 seeds, all free of any failure but the floors, 532
+    // now take it negative and 84 clear this run's own floors (unchanged); this one clears them
+    // with the widest margin.
+    let c = randomised_mixed_sequence(5_000, 0xC205_5AFE_2B1D_055D);
+    // This seed reaches 55 / 87 / 18 / 15 / 97, at least 1.8× every floor (the floors were set at
+    // about half of what `…_034F` reached: 62 / 88 / 16 / 12 / 107).
     c.assert_floors(30, 44, 8, 6, 53);
 }
 

@@ -1704,12 +1704,15 @@ fn a_premium_over_one_funding_epoch_settles_the_hand_computed_rate() {
 /// that computes it SUCCEEDS. It used to revert ("index price update: premium index exceeds
 /// i64::MAX") — every tick of the market, for as long as the mark stayed that far above the index.
 ///
-/// The legacy window basis carries the mark: the book's mid sits at `10^18` (seeded), the index
-/// falls from `10^18` to 1, and once the whole 30 s window is at index 1 the basis is `10^18 − 1`,
-/// so `price2 = 10^18` and `mark = median(price1 ≈ 1, 10^18, last trade 10^18) = 10^18`: a premium
-/// index of `~10^24` µ, far past `i64` and the cap. The epoch then settles at the saturated `+7_500`
-/// (the cap is rate-preserving), and `FundingRateComputed` / `getAveragePremiumIndex` publish the
-/// capped average as an `int128` past `int64`.
+/// The mark's tick floor carries it: `tickSize` is `10^18` and the index falls from `10^18` to 1,
+/// so every component of the median is about 1 and the mark — floored to the tick, held at least
+/// `tickSize` — is `10^18`: a premium index of `~10^24` µ, far past `i64` and the cap. The epoch
+/// then settles at the saturated `+7_500` (the cap is rate-preserving), and `FundingRateComputed`
+/// / `getAveragePremiumIndex` publish the capped average as an `int128` past `int64`.
+///
+/// (Until v44 the vehicle was the legacy window basis: a book mid seeded at `10^18` against an
+/// index of 1 made `price2 = 10^18`. V1 bounds that basis to ±3% of the index — 0 at index 1 — so
+/// the basis can no longer carry the mark away from the index; the tick floor still can.)
 #[test]
 fn a_premium_index_past_i64_is_capped_and_the_tick_succeeds() {
     const HIGH: u64 = 1_000_000_000_000_000_000;
@@ -1719,11 +1722,8 @@ fn a_premium_index_past_i64_is_capped_and_the_tick_succeeds() {
     market.funding_interval = 60; // four 15 s slots per epoch
     market.interest_rate = 100;
     market.max_price = 2 * HIGH;
+    market.tick_size = HIGH;
     storage::save_market(&mut ctx, &market).unwrap();
-    let mut window = crate::types::PriceBasisWindow::default();
-    assert!(window.record_observation(1, HIGH));
-    storage::save_price_basis_window(&mut ctx, MARKET_ID, &window).unwrap();
-    storage::save_last_traded_price(&mut ctx, MARKET_ID, HIGH).unwrap();
 
     let push = |ctx: &mut TestCtx, ts: u64, index: u64| {
         advance_block_to(ctx, ts);
@@ -1749,9 +1749,8 @@ fn a_premium_index_past_i64_is_capped_and_the_tick_succeeds() {
         if (i128::from(e.markPrice) - 1) * 1_000_000 > i128::from(i64::MAX) {
             past_i64 += 1;
         }
-        if ts == 61 {
-            assert_eq!(e.markPrice, HIGH, "the whole window at index 1: basis 10^18 − 1");
-        }
+        assert_eq!((e.price1, e.price2), (1, 1), "ts {ts}: the components at the index");
+        assert_eq!(e.markPrice, HIGH, "ts {ts}: a raw mark of 1, held at the 10^18 tick");
     }
     assert!(past_i64 >= 2, "the vehicle reaches the old refusal: {past_i64}");
     let out = run_get_average_premium_index(
@@ -6745,6 +6744,12 @@ mod trading_status_gates;
 /// nothing, and a reduce-only market runs all of it as normal (spec §5).
 #[cfg(test)]
 mod trading_status_freeze;
+
+/// v44 V1: the 30 s WINDOW basis is clamped to ±`MAX_BASIS_BPS` of the index the push publishes,
+/// like the EWMA basis — price2, the mark it bounds, the premium sample, and the published-index
+/// reference on the book-derived path and mid-ramp.
+#[cfg(test)]
+mod basis_clamp;
 
 /// Emergency stop, the spec's rule table (spec §9): EVERY selector of the shell × every effective
 /// status (normal, reduce-only, halted — by the market's own status and by the global one) × the

@@ -1706,12 +1706,15 @@ sol! {
         ///
         ///   0 = the 30-second time-weighted window, sampled at the first best-quote change of
         ///       each block-SECOND (each new block timestamp: blocks that share a second share
-        ///       one sample).
-        ///       Every market is created on this and the USD-M markets stay on it — they are
-        ///       aligned to Binance here and do not move.
+        ///       one sample), the average clamped to +/-300bps of the index (v44).
+        ///       Every market is created on this (the default).
         ///   1 = an oracle-cadence EWMA of `mid - index` (tau 150s, clamped to +/-300bps of the
         ///       index). For markets whose index can come from their own book, where the window
         ///       form's index-velocity bias and 30-second reach are both wrong.
+        ///
+        /// Both modes share the one +/-300bps bound, against the index the push publishes, so
+        /// price2 — and with it every mark a normal push computes — stays within +/-3% of that
+        /// index (the mark less up to one tick of flooring).
         ///
         /// Per MARKET, not per selector: an equity market uses the external path on a weekday
         /// and `updateIndexPriceFromBook` at the weekend, and switching basis formula between
@@ -2897,11 +2900,16 @@ sol! {
         ///       over the 30 s before the floored timestamp, the mid recorded at the first
         ///       best-quote change of each block-second (blocks sharing a second share one sample)
         ///       and the index the one in force at the time;
-        ///     1 — an EWMA of (midPrice - indexPrice) sampled by this call (tau 150 s), clamped to
-        ///       +/-300 bps of indexPrice.
+        ///     1 — an EWMA of (midPrice - indexPrice) sampled by this call (tau 150 s);
+        ///     either one clamped to +/-300 bps of the index this call publishes (v44: the window
+        ///     average too).
         ///   ContractPrice = last on-chain fill price (falls back to indexPrice if no trades yet)
         ///
-        /// The mark is floored to tickSize and held within [tickSize, maxPrice].
+        /// The mark is floored to tickSize and held within [tickSize, maxPrice]. The median lies
+        /// between Price1 (about +/-0.75% of the index at most: the funding-rate clamp) and
+        /// Price2, so on a market that is not HALTED the mark this call computes lies within
+        /// +/-3% of the index it publishes, less up to one tick of flooring. A HALTED market keeps
+        /// its frozen mark.
         ///
         /// `timestamp` (unix seconds) may be at most 60 s ahead of the block timestamp, judged
         /// as sent, before flooring (`MAX_ORACLE_FUTURE_SKEW_SECS`); a later one reverts
@@ -4078,7 +4086,10 @@ sol! {
         // * `price1`/`price2` — the two intermediate components of the median, diagnostic only.
         //                       `price2` is `index + MA30s(mid − index)`, i.e. a moving average of
         //                       the BASIS, NOT of the mark. It is therefore **not** the `@markPrice`
-        //                       stream's `ap` field; do not wire it there.
+        //                       stream's `ap` field; do not wire it there. On either basis mode the
+        //                       basis is clamped to ±300 bps of `indexPrice` (v44 for the window
+        //                       form), so `|price2 − indexPrice| ≤ ⌊indexPrice · 3%⌋`, on a halted
+        //                       market too.
         //                       On a HALTED market both are still computed as above — read-only,
         //                       the median simply not taken: `price1` is the index itself (no
         //                       funding epoch runs), and an EWMA basis (`setBasisMode` 1) is

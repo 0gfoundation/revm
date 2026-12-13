@@ -741,13 +741,18 @@ pub struct Market {
     pub tiers: MarginTiers,
     /// Which basis mechanism feeds Price 2 of the mark. APPENDED LAST — positional msgpack.
     ///
-    /// [`BASIS_MODE_WINDOW`] (the default, and what every existing market keeps) is the
-    /// 30-second time-weighted average over [`crate::types::PriceBasisWindow`], sampled on every
-    /// best-quote change. The USD-M markets are aligned to Binance on this and do not move.
+    /// [`BASIS_MODE_WINDOW`] (the default for every new market, owner decision 2026-12-13) is
+    /// the 30-second time-weighted average over [`crate::types::PriceBasisWindow`], sampled at the
+    /// first best-quote change of each block-second.
     ///
     /// [`BASIS_MODE_EWMA`] is the oracle-cadence EWMA of `mid − index`. It exists for markets
     /// whose index can be derived from their own book (`updateIndexPriceFromBook`), where the
     /// window form's index-velocity bias and 30-second reach are both wrong.
+    ///
+    /// Either basis is bounded to ±[`crate::math::MAX_BASIS_BPS`] (3%) of the index the push
+    /// publishes ([`crate::math::bound_basis`]; the window form since v44, V1). That bound is our
+    /// own rule, not a venue's: it keeps whoever can move a thin book's top-of-book mid from
+    /// dragging the mark further than 3% from the index.
     ///
     /// Per MARKET, deliberately not per selector: an equity market uses the external path on a
     /// weekday and the book path at the weekend, and switching basis formula between them would

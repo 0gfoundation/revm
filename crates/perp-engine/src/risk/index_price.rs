@@ -34,7 +34,10 @@ pub const ORACLE_FUTURE_TIMESTAMP_REJECT: &str =
 ///
 /// Steps:
 /// 1. Compute Price1, Price2, ContractPrice and take their median, snapped to tick_size, as mark
-///    price.
+///    price. Price2 is the index plus the basis of the market's `basis_mode`, that basis bounded to
+///    ±`math::MAX_BASIS_BPS` (3%) of the index this push publishes on either mode (v44 V1,
+///    [`crate::math::bound_basis`]), so every mark a normal push computes lies within ±3% of that
+///    index, less up to one tick of flooring.
 /// 2. Compute the premium sample and any funding-epoch rollover — every fallible step, before
 ///    the first write.
 /// 3. Persist the index, mark and funding state.
@@ -573,7 +576,8 @@ fn apply_index_price_update<H: PerpHost>(
 struct MarkInputs {
     /// The index adjusted by the funding basis (`compute_price1`).
     price1: u64,
-    /// The index plus the top-of-book basis of the market's `basis_mode`.
+    /// The index plus the top-of-book basis of the market's `basis_mode`, bounded to
+    /// ±[`crate::math::basis_bound`] of the index (v44 V1).
     price2: u64,
     /// Window basis: the index history with the previous checkpoint pushed, and its retention
     /// bound — the caller pushes this update's own checkpoint before it saves.
@@ -587,6 +591,12 @@ struct MarkInputs {
 /// decides what it writes ([`apply_index_price_update`] all of it; the halted path the index
 /// checkpoints only). The one refusal (an index past `i64`, unreachable under `maxPrice`) is before
 /// any write.
+///
+/// Price2's basis is bounded HERE, once, for both modes (v44 V1, Q1): whatever the window average
+/// or the EWMA says, `price2 ∈ index_price ± ⌊index_price · 3%⌋`. The reference is `index_price`
+/// as passed — the index THIS update publishes (Q2), not the checkpoints a window average was
+/// taken against. The window samples themselves stay raw. On the halted path the bounded price2
+/// is published, not taken into a mark.
 #[allow(clippy::too_many_arguments)]
 fn compute_mark_inputs<H: PerpHost>(
     context: &mut H,
@@ -603,6 +613,7 @@ fn compute_mark_inputs<H: PerpHost>(
     // Price2: index plus the top-of-book basis. WHICH basis is per market — see
     // `Market::basis_mode`. The USD-M markets stay on the window form and are not touched by
     // the EWMA branch at all; the two mechanisms coexist rather than one replacing the other.
+    // Either basis is bounded below, after the branch (v44 V1).
     let mut legacy_history: Option<(crate::types::IndexPriceHistory, usize)> = None;
     let mut ewma_basis: Option<crate::types::PriceBasisEwma> = None;
     let ma_basis = if market.basis_mode == crate::types::BASIS_MODE_EWMA {
@@ -625,8 +636,8 @@ fn compute_mark_inputs<H: PerpHost>(
             }
             basis.last_sample_ts = effective_timestamp;
         }
-        // Clamp price2's INPUT, never the mark's output: `contract_price` stays free, so the
-        // mark still follows real trades at the real price.
+        // De-scaled with its own rounding and bounded (`effective_basis` applies `bound_basis`
+        // itself, so the bound below is a no-op on this branch's result).
         let b = crate::math::effective_basis(basis.basis_scaled, index_price);
         ewma_basis = Some(basis);
         b
@@ -638,12 +649,21 @@ fn compute_mark_inputs<H: PerpHost>(
         // interval allows (SIDE-1: right after a `priceUpdateInterval` raise that count is below
         // what the finer old cadence left inside the window).
         index_history.push_retaining(prev_index_state, max_index_checkpoints, effective_timestamp);
+        // Raw: the average truncates toward zero and is bounded after it (Q3).
         let b = window.moving_average_basis(&index_history, effective_timestamp)?;
         legacy_history = Some((index_history, max_index_checkpoints));
         b
     };
+    // v44 V1 (owner decision 2026-12-13): ONE bound for both modes, ±`MAX_BASIS_BPS` of the index
+    // this update publishes. It clamps price2's INPUT, not the mark: `contract_price` still votes,
+    // but the median lies between price1 and price2, so the mark follows trades only within ±3%.
+    let ma_basis = crate::math::bound_basis(i128::from(ma_basis), index_price);
     let index_price_i64 = checked_u64_to_i64(index_price, "index price update: indexPrice")?;
     let price2 = index_price_i64.saturating_add(ma_basis).max(1) as u64;
+    debug_assert!(
+        price2.abs_diff(index_price) <= crate::math::basis_bound(index_price),
+        "price2 {price2} is outside index {index_price} ± the basis bound"
+    );
     Ok(MarkInputs { price1, price2, legacy_history, ewma_basis })
 }
 
