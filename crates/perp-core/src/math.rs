@@ -2909,8 +2909,8 @@ mod mark_band_bounds_tests {
     fn the_widest_valid_band_keeps_both_edges() {
         use super::{MAX_PRICE_BAND_BPS, MIN_PRICE_BAND_BPS};
         assert_eq!((MIN_PRICE_BAND_BPS, MAX_PRICE_BAND_BPS), (100, 5_000));
-        assert!(DEFAULT_PRICE_BAND_BPS >= MIN_PRICE_BAND_BPS);
-        assert!(DEFAULT_PRICE_BAND_BPS <= MAX_PRICE_BAND_BPS);
+        const { assert!(DEFAULT_PRICE_BAND_BPS >= MIN_PRICE_BAND_BPS) };
+        const { assert!(DEFAULT_PRICE_BAND_BPS <= MAX_PRICE_BAND_BPS) };
         assert_eq!(mark_band_bounds(100, MIN_PRICE_BAND_BPS), (101, 99));
         assert_eq!(mark_band_bounds(100, MAX_PRICE_BAND_BPS), (150, 50));
         assert_eq!(mark_band_bounds(2, MAX_PRICE_BAND_BPS), (3, 1));
@@ -2932,7 +2932,7 @@ mod mark_band_bounds_tests {
         assert_eq!(QUOTE_DECIMALS, 6);
         assert_eq!(DEFAULT_MIN_NOTIONAL, 10 * 10u64.pow(QUOTE_DECIMALS));
         assert_eq!(MAX_MIN_NOTIONAL, 100_000 * 10u64.pow(QUOTE_DECIMALS));
-        assert!(DEFAULT_MIN_NOTIONAL <= MAX_MIN_NOTIONAL);
+        const { assert!(DEFAULT_MIN_NOTIONAL <= MAX_MIN_NOTIONAL) };
         // A minimum at the cap is representable as a notional `calc_value` can produce.
         assert!(MAX_MIN_NOTIONAL < i64::MAX as u64);
     }
