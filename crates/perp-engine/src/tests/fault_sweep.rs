@@ -855,19 +855,37 @@ fn assert_skip_exact<H: SweepHost>(
         }
         SkipKind::BandExpiry => {
             assert!(!rec.quarantined, "{what}: only a liquidation candidate is quarantined");
-            // The order STAYS resting: no `OrderCancelled` of it, and its record survives.
-            assert!(
-                trial_logs
-                    .iter()
-                    .filter_map(|l| IPerpDex::OrderCancelled::decode_log_data(&l.data).ok())
-                    .all(|c| c.orderId.0 != rec.item_id),
-                "{what}: the skipped expiry cancelled its order"
-            );
-            let mut h = reference.fork();
-            assert!(
-                crate::storage::load_order(&mut h, &rec.item_id).unwrap().is_some(),
-                "{what}: the skipped order no longer rests"
-            );
+            // The order STAYS resting through the skip: no expiry of it, and its record survives.
+            // A LATER step of the same call may still cancel it for a reason of its own — an ADL
+            // or liquidation cancel-all of its owner (reasons 8 / 3), after the skip row — which
+            // is not the skipped expiry; then the record is gone for that reason.
+            let at = trial_logs
+                .iter()
+                .position(|l| IPerpDex::SweepItemSkipped::decode_log_data(&l.data).is_ok())
+                .unwrap();
+            let cancels: Vec<(usize, u8)> = trial_logs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    IPerpDex::OrderCancelled::decode_log_data(&l.data)
+                        .ok()
+                        .filter(|c| c.orderId.0 == rec.item_id)
+                        .map(|c| (i, c.reason))
+                })
+                .collect();
+            for &(i, reason) in &cancels {
+                assert!(
+                    i > at && reason != crate::types::CancelReason::PriceBandExpiry as u8,
+                    "{what}: the skipped expiry cancelled its order (log {i}, reason {reason})"
+                );
+            }
+            if cancels.is_empty() {
+                let mut h = reference.fork();
+                assert!(
+                    crate::storage::load_order(&mut h, &rec.item_id).unwrap().is_some(),
+                    "{what}: the skipped order no longer rests"
+                );
+            }
         }
     }
 }
