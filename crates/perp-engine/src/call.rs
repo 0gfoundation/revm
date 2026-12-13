@@ -592,15 +592,19 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // under the STP mode it inherited, and under `EXPIRE_MAKER` there is no per-order cancel
         // limit: one fire cancels every own order it meets on the opposite side, at most
         // `MAX_OPEN_ORDERS_PER_MARKET` - 1 = 199 (the conditional counted against its owner's 200
-        // and left its list before it was placed). The trigger leg spends the same
-        // `MAX_SWEEP_ACTIONS_PER_UPDATE` = 50 budget as the liquidations, so STP adds at most
-        // 50 × 199 = 9_950 cancel-sized operations per tick (and per `drainDeferredWork`, which
-        // runs the same sweeps). That is the same order as the liquidation leg's cancel-all — up to
-        // 200 orders for each of 50 liquidated owners — and it is bounded by the per-market
-        // open-order cap. Unlike that leg it needs no insolvency: anyone holding a conditional and
-        // opposite-side orders can queue the work into the oracle transaction. But every unit of
-        // it removes an order that already paid `PLACE_ORDER_GAS` to rest, which is more than the
-        // cancel costs. Deliberately not priced, for the reasons above.
+        // and left its list before it was placed). The trigger leg places at most
+        // `MAX_TRIGGER_ACTIONS_PER_UPDATE` = 30 orders per call (v44 V3; the liquidations get the
+        // rest of `MAX_SWEEP_ACTIONS_PER_UPDATE` = 50), so STP adds at most 30 × 199 = 5_970
+        // cancel-sized operations per tick (and per `drainDeferredWork`, which runs the same
+        // sweeps). That is the same order as the liquidation leg's cancel-all — up to 200 orders
+        // for each of 50 liquidated owners — and it is bounded by the per-market open-order cap.
+        // Unlike that leg it needs no insolvency: anyone holding a conditional and opposite-side
+        // orders can queue the work into the oracle transaction. But every unit of it removes an
+        // order that already paid `PLACE_ORDER_GAS` to rest, which is more than the cancel costs.
+        // Deliberately not priced, for the reasons above. A fire that places nothing walks no book
+        // and adds no STP; those are capped on their own at `MAX_NOOP_FIRES_PER_UPDATE` = 64 per
+        // call (v44 V3), each a level rewrite, a per-user list write, a delete and two logs with no
+        // matching — at most 64 retirements, the size of the band GC above, and not priced either.
         m.insert(updateIndexPriceCall::SELECTOR, (50_000, false));
         // Same 50_000 as `updateIndexPrice`: the two run the IDENTICAL downstream tail (mark
         // recompute, premium accumulation, band expiry, liquidation sweep), and the book path

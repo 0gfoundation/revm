@@ -54,8 +54,9 @@
 //!
 //! # Bounded, and resumable
 //!
-//! Every step spends the caller's step budget (the sweep's `MAX_SWEEP_ACTIONS_PER_UPDATE`, shared
-//! with the trigger legs; a fresh `MANUAL_CROSS_STEP_BUDGET` for `liquidate()`) and every ADL fill
+//! Every step spends the caller's step budget (the sweep's `MAX_SWEEP_ACTIONS_PER_UPDATE` less the
+//! trigger legs' placing fires, so at least 20 (v44 V3); a fresh `MANUAL_CROSS_STEP_BUDGET` for
+//! `liquidate()`) and every ADL fill
 //! the shared ADL budget, so per-tick work keeps the bound it had. Out of budget, the episode
 //! records a CONTINUATION through the existing deferred-work mechanism — `Market::deferred_work`
 //! on the next market in its order that still holds a cross position — and the next tick or

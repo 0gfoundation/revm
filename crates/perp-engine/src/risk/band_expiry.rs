@@ -17,14 +17,17 @@ use crate::sweep_skip::{record_sweep_skip, skip_log, Skip, SkipKind, SkipLocals}
 /// account but not the number of accounts, so the out-of-band prefix is unbounded. If
 /// draining it could exceed the block gas limit, `updateIndexPrice` would stop landing — and with it
 /// the mark, funding and every liquidation. Cheap housekeeping must never be able to take the price
-/// feed down; this is the same reasoning that caps the neighbouring sweep at
-/// [`MAX_SWEEP_ACTIONS_PER_UPDATE`] and ADL at [`ADL_BUDGET_PER_UPDATE`].
+/// feed down; this is the same reasoning that caps the neighbouring sweeps at
+/// [`MAX_SWEEP_ACTIONS_PER_UPDATE`] (of which at most [`MAX_TRIGGER_ACTIONS_PER_UPDATE`] placing
+/// trigger fires, plus [`MAX_NOOP_FIRES_PER_UPDATE`] fires that place nothing) and ADL at
+/// [`ADL_BUDGET_PER_UPDATE`].
 ///
 /// **Why 64.** It is [`crate::batch::MAX_BATCH_PLACE`] — the number of orders the gas table already
 /// accepts one transaction may touch (and each of those may sweep the book, so 64 expiries is
 /// strictly less work than one accepted `batchPlaceOrders`). It is also small next to what this
-/// selector's budget already contains: 64 cancel-shaped removals are far cheaper than 50
-/// liquidations, so the GC never becomes the dominant term in `updateIndexPrice`.
+/// selector's budget already contains: 64 cancel-shaped removals are far cheaper than the 50
+/// liquidations a call may run (all 50 when no trigger placed an order), so the GC never becomes
+/// the dominant term in `updateIndexPrice`.
 ///
 /// **When it is hit:** the sweep STOPS and the rest of the prefix keeps resting, unchanged. It is
 /// not lost work — the sweep re-runs on the next oracle update (every block), and every unit of

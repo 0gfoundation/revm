@@ -751,7 +751,34 @@ pub(crate) const LIQUIDATE_CROSS_HEALTHY_REJECT: &str =
 /// liquidatable candidates. Overflow of THIS cap defers to the next update: the
 /// registry is re-scanned every update and un-liquidated candidates stay underwater
 /// until the mark moves, so nothing is permanently missed.
+///
+/// v44 (V3): this is the per-call total of PLACING trigger fires and liquidation steps. Trigger
+/// fires that place an order spend at most [`MAX_TRIGGER_ACTIONS_PER_UPDATE`] of it, and the
+/// liquidation sweep gets `50 − placing fires` (so never fewer than 20); fires that place nothing
+/// are charged to [`MAX_NOOP_FIRES_PER_UPDATE`] instead (`run_deferred_sweeps`).
 pub(super) const MAX_SWEEP_ACTIONS_PER_UPDATE: u32 = 50;
+
+/// Max trigger fires that PLACE a child order — fixed stop-loss / take-profit conditionals and
+/// trailing stops, combined — per `updateIndexPrice` / `drainDeferredWork` sweep (v44 V3, owner
+/// 2026-12-13: "once 30 stops have triggered, start on the liquidations"). A placing fire is any
+/// fire that reached the child's placement, whatever happened there: a fill, an unfilled expiry, a
+/// matcher refusal (`TriggerRejected`), a faulted placement (`TriggerFaulted`), a touch-capped or
+/// tranche re-arm. It is carved out of [`MAX_SWEEP_ACTIONS_PER_UPDATE`]: the liquidation sweep gets
+/// what the placing fires left, at least `50 − 30 = 20`, so a crowd of stops can no longer starve
+/// liquidations. `pub(crate)` so the trading-side tests can name it.
+pub(crate) const MAX_TRIGGER_ACTIONS_PER_UPDATE: u32 = 30;
+
+/// Max trigger fires that place NOTHING per sweep (v44 V3, Q19): the fired order had nothing to
+/// close — its position-bound position ended (`AlgoOrderCancelled` 11, `PositionClosed`), or its
+/// position is flat, flipped or fully committed ahead of it (6, `ReduceOnlyWouldOpen`) — so it was
+/// retired right after `AlgoOrderTriggered`. Its OWN cap, outside the 50: a reduce-only conditional
+/// needs no position or margin at placement, so charging these to the 30 would let a zero-capital
+/// account rest dummies one tick past the mark and push every real stop to the drain. Each costs a
+/// level rewrite, a per-user list write, a delete and two logs (no matching), so 64 — the band GC's
+/// and the trailing activations' cap — bounds them the same way.
+pub(crate) const MAX_NOOP_FIRES_PER_UPDATE: u32 = 64;
+
+const _: () = assert!(MAX_TRIGGER_ACTIONS_PER_UPDATE <= MAX_SWEEP_ACTIONS_PER_UPDATE);
 
 /// Total ADL fills allowed across ONE `updateIndexPrice` (shared by every liquidation
 /// in the sweep). ADL closes a book-unfillable residual as forced trades against
@@ -834,9 +861,11 @@ fn run_liquidation_sweep<H: PerpHost>(
     market_id: u64,
     market: &crate::types::Market,
     mark_price: u64,
-    // Shared with the trigger sweep, which runs FIRST and eats from the same pot — see
-    // `run_deferred_sweeps`. Being starved here is safe (a liquidation deferred is a liquidation
-    // delayed); being starved there is a user's stop-loss not firing.
+    // What the trigger leg's PLACING fires left of `MAX_SWEEP_ACTIONS_PER_UPDATE`, never less than
+    // `50 − MAX_TRIGGER_ACTIONS_PER_UPDATE` = 20 — see `run_deferred_sweeps`. The owner's rule
+    // (v44 V3): triggers go first, but at most 30 placing fires per call, then liquidations; a stop
+    // past the 30th whose owner is below maintenance is liquidated here, and the cancel-all spends
+    // that stop (reason 3).
     budget: &mut u32,
     // This market's mark was published by THIS transaction (an oracle tick) — exempt from the
     // cross episode's stale-mark guard. `false` on a drain.
@@ -1279,17 +1308,20 @@ pub(super) fn run_deferred_sweeps<H: PerpHost>(
 
     let gc_deferred = run_out_of_band_expiry_sweep(context, market_id, market)?;
 
-    // ── ONE budget, consumed in order: triggers, then liquidations ───────────────────────────
+    // ── Triggers first, at most 30 placing fires, then liquidations on the rest of 50 (v44 V3) ──
     //
-    // Triggers go first, and not merely out of politeness to the user. A stop-loss that executes
-    // REMOVES the position the liquidation sweep would otherwise have had to handle, so the two
-    // are not competing for the same work — spending here reduces what is left to spend below.
-    // The reverse order is strictly worse: a user whose stop did not fire BECAUSE we spent the
-    // budget liquidating them is the one outcome nobody can defend.
-    //
-    // Sharing one counter rather than giving triggers their own cap keeps the per-tick gas bound
-    // a single number, so the argument for it does not have to be re-derived.
-    let mut budget = MAX_SWEEP_ACTIONS_PER_UPDATE;
+    // Triggers go first: a stop-loss that executes REMOVES the position the liquidation sweep
+    // would otherwise have had to handle, so spending here reduces what is left to do below. But
+    // they no longer share one pot with the liquidations. Owner, 2026-12-13: "once 30 stops have
+    // triggered, start on the liquidations, so at most 30 stops per round". Fires that PLACE a
+    // child spend `MAX_TRIGGER_ACTIONS_PER_UPDATE` (30); fires that place nothing (position gone or
+    // fully committed: reason 6 / 11) spend their own `MAX_NOOP_FIRES_PER_UPDATE` (64), so a crowd
+    // of zero-capital dummies cannot take real stops' slots (Q19). Either counter at 0 stops both
+    // walks with a deferral. The liquidation sweep gets `50 − placing fires`, never less than 20,
+    // so no crowd of stops can starve it either. The accepted consequence (owner): a stop past the
+    // 30th placing fire whose owner is below maintenance is liquidated in this call, and the
+    // liquidation's cancel-all spends that stop (`AlgoOrderCancelled` reason 3).
+    let mut triggers = crate::trading::algo::TriggerBudgets::per_update();
     // A HALTED market never gets here (the guard above), and that is what keeps every conditional
     // it holds alive through the halt: a fired conditional IS a new order, `place_order_core` would
     // refuse it write-clean ("market halted"), and `fire` treats a refusal as an OUTCOME — the
@@ -1300,19 +1332,21 @@ pub(super) fn run_deferred_sweeps<H: PerpHost>(
             market_id,
             market,
             mark_price,
-            &mut budget,
+            &mut triggers,
         )?;
-    // Trailing fires share the pot, after the fixed triggers (no price-priority merge between
-    // the two: it would only matter on overflow, which the drain finishes at the same mark). A
-    // SEPARATE call, because the fixed sweep returns early when the budget runs out.
+    // Trailing fires share both counters, after the fixed triggers (no price-priority merge
+    // between the two: it would only matter on overflow, which the drain finishes at the same
+    // mark). A SEPARATE call, because the fixed sweep returns early when a counter runs out.
     let trailing_deferred =
         crate::trading::algo::trailing::run_fire_sweep(
             context,
             market_id,
             market,
             mark_price,
-            &mut budget,
+            &mut triggers,
         )?;
+    // PLACING fires only: a no-op fire is no liquidation-sized work and takes nothing from the 50.
+    let fires = MAX_TRIGGER_ACTIONS_PER_UPDATE - triggers.placing;
     // Activations on their OWN cap: a crowd of crossing activation prices must not spend the
     // budget stop-losses and liquidations need. AFTER the fire walk, and the order is
     // load-bearing: a fire in this tick can END a position — as the taker, or as the maker
@@ -1331,6 +1365,8 @@ pub(super) fn run_deferred_sweeps<H: PerpHost>(
         mark_price,
         &mut activation_cap,
     )?;
+    // At least `50 − 30` = 20 (the const assertion next to the caps).
+    let mut budget = MAX_SWEEP_ACTIONS_PER_UPDATE - fires;
     let sweep_deferred =
         run_liquidation_sweep(context, market_id, market, mark_price, &mut budget, fresh_mark)?;
     let deferred = gc_deferred

@@ -1284,13 +1284,13 @@ sol! {
         ///
         /// # Why it exists
         ///
-        /// Every sweep is capped per run (50 actions shared by trigger fires and liquidations, 64
-        /// trailing activations, 128 ADL fills, 64 band expiries, 128 distinct makers per
-        /// liquidation close) and its overflow is deferred, not recorded — the next run re-derives
-        /// its candidates from scratch. But they only run inside `updateIndexPrice`, which is
-        /// itself rate-limited to one effective call per `priceUpdateInterval`, so a backlog
-        /// drained at most once per interval however deep it was. This decouples the two: the
-        /// backlog can be drained every block.
+        /// Every sweep is capped per run (30 placing trigger fires (no-op fires: own cap 64), then
+        /// liquidations on the remaining ≥ 20 of 50 (v44); 64 trailing activations, 128 ADL fills,
+        /// 64 band expiries, 128 distinct makers per liquidation close) and its overflow is
+        /// deferred, not recorded — the next run re-derives its candidates from scratch. But they
+        /// only run inside `updateIndexPrice`, which is itself rate-limited to one effective call
+        /// per `priceUpdateInterval`, so a backlog drained at most once per interval however deep
+        /// it was. This decouples the two: the backlog can be drained every block.
         ///
         /// A liquidation close stopped by its maker cap after filling something leaves the rest of
         /// the position open and does NOT ADL it — the book still holds liquidity for it — and a
@@ -1470,9 +1470,11 @@ sol! {
         ///     reconstructs it exactly as `H = max(AlgoOrderActivated.markPrice, every later
         ///     MarkPriceUpdated.markPrice of the market)` (min for a BUY). There is no per-tick
         ///     event.
-        ///   * ⚠️ NOT LATCHED, like every conditional here. Fires share the oracle tick's
-        ///     50-action budget with the fixed conditionals (served first) and the liquidation
-        ///     sweep; activations have a cap of their own (64), so crossings that need no position
+        ///   * ⚠️ NOT LATCHED, like every conditional here. Fires share the oracle tick's trigger
+        ///     caps with the fixed conditionals (served first): at most 30 fires that place an
+        ///     order, and at most 64 that place nothing (`AlgoOrderCancelled` 6 or 11 right after
+        ///     `AlgoOrderTriggered`); the liquidation sweep then gets the rest of 50, at least 20
+        ///     (v44). Activations have a cap of their own (64), so crossings that need no position
         ///     cannot starve stop-losses or liquidations. Overflow sets the deferred-work flag and
         ///     `drainDeferredWork` finishes it at the SAME mark — for trailing stops, which cross
         ///     together, overflow is the normal case, so keepers should drain. A fire nobody drains

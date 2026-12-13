@@ -125,9 +125,12 @@ const R_RO_WOULD_OPEN: u8 = 6;
 const R_STP: u8 = 9;
 const R_POSITION_CLOSED: u8 = 11;
 
-/// The shared sweep budget (fixed triggers + trailing fires + liquidations) and the trailing
-/// activation cap, as the ABI docs state them.
-const BUDGET: usize = 50;
+/// The per-call trigger caps (v44 V3), as the ABI docs state them: fires that PLACE an order
+/// (fixed triggers + trailing fires, combined) at most 30, fires that place nothing (spent as 6 or
+/// 11) at most 64; the liquidations get the rest of the 50-step sweep budget. And the trailing
+/// activation cap.
+const TRIGGER_BUDGET: usize = 30;
+const NOOP_BUDGET: usize = 64;
 const ACTIVATION_CAP: usize = 64;
 
 // Reject reasons (the ABI docs' wording).
@@ -1740,69 +1743,70 @@ fn crowd(ctx: &mut TestCtx, n: usize, activation: u64) -> Vec<Id> {
     ids
 }
 
-/// 60 stops crossing together: the tick fires the first 50 (the shared budget) in activation
-/// order and sets the deferred-work flag; ONE drain at the same mark finishes the other 10 and
-/// clears it; a second drain is a no-op with no log.
+/// 60 stops crossing together: the tick fires the first 30 (the placing-fire cap: every one places
+/// a market child) in activation order and sets the deferred-work flag; ONE drain at the same mark
+/// finishes the other 30 and clears it; a second drain is a no-op with no log.
 #[test]
 fn t_budget_overflow_is_finished_by_the_drain_at_the_same_mark() {
     let mut ctx = fresh();
     let ids = crowd(&mut ctx, 60, 0);
     let c = tick(&mut ctx, 9_900);
     let want: Vec<(Id, u64, u64)> = ids.iter().map(|id| (*id, 9_900, 9_900)).collect();
-    assert_eq!(triggered(&c.logs), want[..BUDGET].to_vec());
+    assert_eq!(triggered(&c.logs), want[..TRIGGER_BUDGET].to_vec());
     assert!(deferred(&mut ctx));
-    for id in &ids[BUDGET..] {
+    for id in &ids[TRIGGER_BUDGET..] {
         assert_eq!(trail_state(&mut ctx, *id), (true, MARK, 9_900), "deferred, still trailing");
     }
     let (more, c) = drain(&mut ctx);
     assert!(!more);
-    assert_eq!(triggered(&c.logs), want[BUDGET..].to_vec(), "same mark, same stop");
+    assert_eq!(triggered(&c.logs), want[TRIGGER_BUDGET..].to_vec(), "same mark, same stop");
     assert!(!deferred(&mut ctx));
     let (more, c) = drain(&mut ctx);
     assert!(!more && c.logs.is_empty());
 }
 
-/// Exactly 50: all fire on the tick. The flag is CONSERVATIVE here (the ABI docs: the shared
-/// budget ran out with liquidation candidates unexamined), so a keeper's drain finds nothing to
-/// fire and reports `false`.
+/// Exactly 30 (v44 V3, test d): all fire on the tick and NO flag is raised — the walk ends on a
+/// stop that does not fire, not on the spent cap, and the liquidation sweep still has its 20 for a
+/// book of healthy 1x longs. (Before v44, 50 fires left the liquidations a spent shared budget and
+/// a CONSERVATIVE flag.) A keeper's drain is the read-only no-op.
 #[test]
 fn t_exactly_the_budget_fires_on_the_tick() {
     let mut ctx = fresh();
-    let ids = crowd(&mut ctx, BUDGET, 0);
+    let ids = crowd(&mut ctx, TRIGGER_BUDGET, 0);
     let c = tick(&mut ctx, 9_900);
     assert_eq!(ids_of(&triggered(&c.logs)), ids);
+    assert!(!deferred(&mut ctx), "exactly the cap, nothing left: no deferral");
     let (more, c) = drain(&mut ctx);
-    assert!(!more);
-    assert!(triggered(&c.logs).is_empty());
+    assert!(!more && c.logs.is_empty());
     assert!(!deferred(&mut ctx));
 }
 
-/// Fixed triggers are served FIRST from the shared budget: 45 fixed stops (trigger 9_950) and 10
-/// trailing ones (stop 9_900) crossing on one tick → the 45 fixed (in index FIFO order) then 5
-/// trailing; the drain fires the last 5.
+/// Fixed triggers are served FIRST from the placing-fire cap (v44 V3, test e): 20 fixed stops
+/// (trigger 9_950) and 20 trailing ones (stop 9_900), every one placing a child, crossing on one
+/// tick → the 20 fixed (in index FIFO order) then 10 trailing; the drain fires the last 10.
 #[test]
 fn t_fixed_triggers_spend_the_shared_budget_before_trailing_fires() {
     let mut ctx = fresh();
     let mut fixed = Vec::new();
-    for (k, n) in [(0u16, 30usize), (1, 15)] {
-        let u = new_user(&mut ctx, 100 + k);
-        seed_pos(&mut ctx, u, 100, 1);
-        for _ in 0..n {
-            fixed.push(place_algo(&mut ctx, u, &ro_stop_call(SELL, 9_950, 1)).0);
-        }
+    let u = new_user(&mut ctx, 100);
+    seed_pos(&mut ctx, u, 100, 1);
+    for _ in 0..20 {
+        fixed.push(place_algo(&mut ctx, u, &ro_stop_call(SELL, 9_950, 1)).0);
     }
-    let trailing = crowd(&mut ctx, 10, 0);
+    let trailing = crowd(&mut ctx, 20, 0);
     let c = tick(&mut ctx, 9_900);
     let mut want: Vec<(Id, u64, u64)> = fixed.iter().map(|id| (*id, 9_950, 9_900)).collect();
-    want.extend(trailing[..5].iter().map(|id| (*id, 9_900, 9_900)));
+    want.extend(trailing[..10].iter().map(|id| (*id, 9_900, 9_900)));
     assert_eq!(triggered(&c.logs), want);
+    assert_eq!(want.len(), TRIGGER_BUDGET);
     assert!(deferred(&mut ctx));
     let (more, c) = drain(&mut ctx);
     assert!(!more);
     assert_eq!(
         triggered(&c.logs),
-        trailing[5..].iter().map(|id| (*id, 9_900, 9_900)).collect::<Vec<_>>()
+        trailing[10..].iter().map(|id| (*id, 9_900, 9_900)).collect::<Vec<_>>()
     );
+    assert!(!deferred(&mut ctx));
 }
 
 /// Decision 7, NOT latched: a fire the budget deferred and nobody drained is re-tested at the next
@@ -1817,27 +1821,28 @@ fn t_an_undrained_fire_is_retested_at_the_next_mark() {
     let c = tick(&mut ctx, 9_950);
     assert!(triggered(&c.logs).is_empty(), "bounced above the stop: no fire");
     assert!(!deferred(&mut ctx));
-    for id in &ids[..BUDGET] {
+    for id in &ids[..TRIGGER_BUDGET] {
         algo_gone(&mut ctx, *id);
     }
-    for id in &ids[BUDGET..] {
+    for id in &ids[TRIGGER_BUDGET..] {
         assert_eq!(trail_state(&mut ctx, *id), (true, MARK, 9_900));
     }
     tick(&mut ctx, 10_100);
-    for id in &ids[BUDGET..] {
+    for id in &ids[TRIGGER_BUDGET..] {
         assert_eq!(trail_state(&mut ctx, *id), (true, 10_100, 9_999));
     }
+    // The 30 left are exactly one cap's worth: all fire on this one tick.
     let c = tick(&mut ctx, 9_999);
     assert_eq!(
         triggered(&c.logs),
-        ids[BUDGET..].iter().map(|id| (*id, 9_999, 9_999)).collect::<Vec<_>>()
+        ids[TRIGGER_BUDGET..].iter().map(|id| (*id, 9_999, 9_999)).collect::<Vec<_>>()
     );
 }
 
 /// Activations have their OWN cap (64): 70 pending orders reached together → 64 activate on the
 /// tick (FIFO at the level), the flag is set, the drain activates the other 6 at the SAME mark.
 /// All 70 then share one history: a high of 10_200 and a drop to its stop (10_098) fire them in
-/// activation order, 50 + a drain of 20.
+/// activation order, 30 on the tick and the rest by drains until `moreRemaining` is false (30, 10).
 #[test]
 fn t_activations_have_their_own_cap_and_the_drain_finishes_them() {
     let mut ctx = fresh();
@@ -1858,10 +1863,25 @@ fn t_activations_have_their_own_cap_and_the_drain_finishes_them() {
         assert_eq!(trail_state(&mut ctx, *id), (true, 10_200, 10_098));
     }
     let c = tick(&mut ctx, 10_098);
-    assert_eq!(ids_of(&triggered(&c.logs)), ids[..BUDGET].to_vec());
-    let (more, c) = drain(&mut ctx);
-    assert!(!more);
-    assert_eq!(ids_of(&triggered(&c.logs)), ids[BUDGET..].to_vec());
+    assert_eq!(ids_of(&triggered(&c.logs)), ids[..TRIGGER_BUDGET].to_vec());
+    assert_eq!(drain_all_fires(&mut ctx), (ids[TRIGGER_BUDGET..].to_vec(), 2));
+}
+
+/// Drains until `moreRemaining` is false: the ids every drain fired, in stream order, and how many
+/// drains that took. Each drain fires at most the placing cap here (every fire places a child).
+fn drain_all_fires(ctx: &mut TestCtx) -> (Vec<Id>, usize) {
+    let (mut fired, mut drains) = (Vec::new(), 0);
+    loop {
+        let (more, c) = drain(ctx);
+        drains += 1;
+        let batch = ids_of(&triggered(&c.logs));
+        assert!(batch.len() <= TRIGGER_BUDGET, "one drain fired {} > the cap", batch.len());
+        fired.extend(batch);
+        if !more {
+            return (fired, drains);
+        }
+        assert!(drains < 100, "the drain loop did not end");
+    }
 }
 
 /// An activation carried past a tick with no drain activates at THAT tick's mark if its price is
@@ -1884,11 +1904,11 @@ fn t_an_activation_carried_past_a_tick_activates_at_that_ticks_mark() {
         assert_eq!(trail_state(&mut ctx, *id), (true, 10_150, 10_048));
     }
     let c = tick(&mut ctx, 10_048);
-    assert_eq!(ids_of(&triggered(&c.logs)), ids[..BUDGET].to_vec());
-    let (_, c) = drain(&mut ctx);
-    let mut rest: Vec<Id> = ids[BUDGET..ACTIVATION_CAP].to_vec();
+    assert_eq!(ids_of(&triggered(&c.logs)), ids[..TRIGGER_BUDGET].to_vec());
+    let mut rest: Vec<Id> = ids[TRIGGER_BUDGET..ACTIVATION_CAP].to_vec();
     rest.extend_from_slice(&ids[ACTIVATION_CAP..]);
-    assert_eq!(ids_of(&triggered(&c.logs)), rest, "the late tag fires after the 64");
+    let (fired, _) = drain_all_fires(&mut ctx);
+    assert_eq!(fired, rest, "the late tag fires after the 64");
 
     // Fallen back: 10_050 < 10_100 — the 6 keep waiting, then activate at 10_120 (stop 10_018).
     let mut ctx = fresh();
@@ -2556,7 +2576,8 @@ fn decline_then_spike(d: usize) -> (Cost, Cost, Counting, Vec<Id>) {
 /// of 64) than for a 16-entry one (1 page), and its extra writes are only the lazy garbage
 /// collection's (≤ 8 + 8 page deletes per tick); the next quiet tick is identical. After it every
 /// order's peak is the spike (stop 9_450), and the drop to 9_450 fires all 400 in activation
-/// order, 50 per sweep. When they are all gone and the GC has run, no trailing object is left.
+/// order, 30 per sweep (the placing-fire cap). When they are all gone and the GC has run, no
+/// trailing object is left.
 #[test]
 fn t_decline_then_spike_costs_log_pages_and_collects_its_garbage() {
     let (s16, q16, _, _) = decline_then_spike(16);
@@ -2577,14 +2598,14 @@ fn t_decline_then_spike_costs_log_pages_and_collects_its_garbage() {
     let l0 = h.inner.logs.len();
     h_tick(&mut h, 9_450);
     let mut fired = ids_of(&triggered(&h.inner.logs[l0..]));
-    assert_eq!(fired.len(), BUDGET);
+    assert_eq!(fired.len(), TRIGGER_BUDGET);
     loop {
         let l = h.inner.logs.len();
         let out = h_ok(&mut h, ERIN, &drainDeferredWorkCall { marketId: MARKET_ID }.abi_encode());
         let more = drainDeferredWorkCall::abi_decode_returns(&out.bytes).unwrap();
         let batch = triggered(&h.inner.logs[l..]);
         assert!(batch.iter().all(|t| t.1 == 9_450 && t.2 == 9_450));
-        assert!(batch.len() <= BUDGET);
+        assert!(batch.len() <= TRIGGER_BUDGET);
         fired.extend(ids_of(&batch));
         if !more {
             break;
@@ -2612,14 +2633,16 @@ fn t_decline_then_spike_costs_log_pages_and_collects_its_garbage() {
 // The model is the spec read literally: every activated order carries its own peak, updated on
 // every sweep BEFORE anything fires; the firing set is the u128 predicate; the fire order is the
 // memo's directory order (threshold best-first, activation tick, callback, then activation FIFO),
-// SELL side then BUY side, on the shared 50 budget; activations FIFO per price (SELL ascending,
-// BUY descending) on their own 64 cap; the deferred flag is any cap stopped with work left, or
-// the shared budget spent with liquidation candidates (every account here holds a position)
-// unexamined; a drain with the flag clear does nothing. No order ever fills (there is no book).
+// SELL side then BUY side, on the two trigger caps (v44 V3: 30 fires that place a child, 64 that
+// place nothing, either one at 0 stopping the walk); activations FIFO per price (SELL ascending,
+// BUY descending) on their own 64 cap; the deferred flag is any cap stopped with work left (the
+// liquidation sweep keeps at least 20 of its 50 and every account here is healthy, so it never
+// adds one); a drain with the flag clear does nothing. No order ever fills (there is no book), but
+// every fire whose position is live places a market child that expires: a placing fire.
 // Positions end only when the run itself closes and reopens one (decision 1): the model keeps a
 // per-account generation, and an order placed under an older one is spent with 11 where it would
 // act — at activation (no `AlgoOrderActivated`, a cap unit spent) or at fire (`AlgoOrderTriggered`
-// as usual, a budget unit spent).
+// as usual, a no-op unit spent).
 
 #[derive(Clone, Debug)]
 struct MOrd {
@@ -2688,7 +2711,7 @@ impl Model {
         for o in self.orders.iter_mut().filter(|o| o.active) {
             o.peak = if o.sell { o.peak.max(m) } else { o.peak.min(m) };
         }
-        let mut budget = BUDGET;
+        let (mut placing, mut noop) = (TRIGGER_BUDGET, NOOP_BUDGET);
         let mut deferred = false;
         let mut fires = Vec::new();
         let mut spent = Vec::new();
@@ -2704,16 +2727,18 @@ impl Model {
                 (if sell { u64::MAX - t } else { t }, o.tag, o.cb, o.ord)
             });
             for o in cand {
-                if budget == 0 {
+                if placing == 0 || noop == 0 {
                     deferred = true;
                     break;
                 }
                 fires.push((o.id, spec_stop(sell, o.peak, o.cb, 1), m));
                 if o.gen != self.gen(o.owner) {
                     spent.push(o.id);
+                    noop -= 1;
+                } else {
+                    placing -= 1;
                 }
                 self.cancel(o.id);
-                budget -= 1;
             }
         }
         let mut cap = ACTIVATION_CAP;
@@ -2746,9 +2771,6 @@ impl Model {
                 o.ord = ord;
                 acts.push((o.id, m, spec_stop(sell, m, o.cb, 1)));
             }
-        }
-        if budget == 0 {
-            deferred = true; // the liquidation sweep stops on the spent budget
         }
         self.flag = deferred;
         (fires, acts, spent)
@@ -2962,8 +2984,10 @@ fn run_differential(seed: u64, steps: usize, cov: &mut Coverage) {
             assert_eq!(spent_ids(&c.logs), x, "{tag}: expiries @ {m}");
             assert!(algo_cancels(&c.logs).iter().all(|x| x.1 != R_USER), "{tag}");
             cov.spent(&f, &x);
+            // A firing order left after the walk: a trigger cap stopped it (an activation in this
+            // sweep cannot fire on its own tick).
             let left = model.orders.iter().any(|o| o.active && spec_fires(o.sell, m, o.peak, o.cb));
-            if f.len() == BUDGET && left {
+            if left {
                 cov.fire_overflows += 1;
             }
             if a.len() == ACTIVATION_CAP && model.flag {
@@ -3133,7 +3157,8 @@ fn t_the_activation_cap_splits_across_levels_in_price_order() {
 /// decline (order k activated at 10_000 − k, b 1000), the first 300 cancelled → one quiet tick
 /// later only the stack pages holding entries 300..399 (pages 4, 5, 6 of 64) are left, and the 100
 /// survivors are exact: peak 9_700 − j, then a partial new high (9_650 lifts only those below it),
-/// then a spike and a fire of all 100 in activation order.
+/// then a spike and a fire of all 100 in activation order (the tick and then drains until
+/// `moreRemaining` is false: 30 per call).
 #[test]
 fn t_the_oldest_orders_leaving_frees_the_low_history_and_the_rest_stay_exact() {
     let (mut h, longs, _) = h_setup(13, 0);
@@ -3170,7 +3195,12 @@ fn t_the_oldest_orders_leaving_frees_the_low_history_and_the_rest_stay_exact() {
     h_tick(&mut h, 10_500);
     let l0 = h.inner.logs.len();
     h_tick(&mut h, 9_450);
-    h_ok(&mut h, ERIN, &drainDeferredWorkCall { marketId: MARKET_ID }.abi_encode());
+    loop {
+        let out = h_ok(&mut h, ERIN, &drainDeferredWorkCall { marketId: MARKET_ID }.abi_encode());
+        if !drainDeferredWorkCall::abi_decode_returns(&out.bytes).unwrap() {
+            break;
+        }
+    }
     let fired = triggered(&h.inner.logs[l0..]);
     assert_eq!(ids_of(&fired), survivors);
     assert!(fired.iter().all(|t| (t.1, t.2) == (9_450, 9_450)));
@@ -3456,12 +3486,12 @@ fn a_halted_market_fires_and_activates_nothing_until_resumed(global: bool) {
 }
 
 /// **A halt holds a budget overflow until the market resumes** (emergency stop, spec §4–§5). 60
-/// trailers cross on one tick at 9_900: the tick fires the first 50 (the shared budget) and sets
-/// the deferred-work flag — and the market is then HALTED (its own status, or the global one).
+/// trailers cross on one tick at 9_900: the tick fires the first 30 (the placing-fire cap) and
+/// sets the deferred-work flag — and the market is then HALTED (its own status, or the global one).
 /// Every stop left is still crossed by the stored mark, so this is exactly the work a drain would
 /// do, and it does none of it: `false`, no log, NO perp write, so a keeper's `while (drain())`
 /// ends at once. A halted tick (the index at 9_000) fires nothing either and leaves the flag as
-/// it was. Resumed, ONE drain fires the other 10 at the stored mark and clears the flag.
+/// it was. Resumed, ONE drain fires the other 30 at the stored mark and clears the flag.
 #[test]
 fn a_halt_holds_a_budget_overflow_until_the_market_resumes() {
     for global in [false, true] {
@@ -3469,7 +3499,7 @@ fn a_halt_holds_a_budget_overflow_until_the_market_resumes() {
         let ids = crowd(&mut ctx, 60, 0);
         let c = tick(&mut ctx, 9_900);
         let want: Vec<(Id, u64, u64)> = ids.iter().map(|id| (*id, 9_900, 9_900)).collect();
-        assert_eq!(triggered(&c.logs), want[..BUDGET].to_vec());
+        assert_eq!(triggered(&c.logs), want[..TRIGGER_BUDGET].to_vec());
         assert!(deferred(&mut ctx));
         set_halted(&mut ctx, global, true);
 
@@ -3482,14 +3512,18 @@ fn a_halt_holds_a_budget_overflow_until_the_market_resumes() {
         let c = halted_tick(&mut ctx, 9_000);
         assert!(triggered(&c.logs).is_empty() && trades(&c.logs).is_empty(), "[global {global}]");
         assert!(deferred(&mut ctx), "[global {global}] a halted tick leaves the flag alone");
-        for id in &ids[BUDGET..] {
+        for id in &ids[TRIGGER_BUDGET..] {
             assert_eq!(trail_state(&mut ctx, *id), (true, MARK, 9_900), "[global {global}]");
         }
 
         set_halted(&mut ctx, global, false);
         let (more, c) = drain(&mut ctx);
         assert!(!more, "[global {global}]");
-        assert_eq!(triggered(&c.logs), want[BUDGET..].to_vec(), "[global {global}] stored mark");
+        assert_eq!(
+            triggered(&c.logs),
+            want[TRIGGER_BUDGET..].to_vec(),
+            "[global {global}] stored mark"
+        );
         assert!(!deferred(&mut ctx), "[global {global}]");
     }
 }
@@ -3603,17 +3637,17 @@ fn kill_c2j_a_maker_closed_by_a_liquidation_ends_its_position_for_bound_orders()
 }
 
 /// Kills T34 — "trailing fire deferral not propagated to `deferred_work`". In every bracket-style
-/// test the liquidation sweep's CONSERVATIVE deferral (budget 0 with an open position left in the
-/// registry) masks it. Here nothing is open at all: 60 activated trailers outlived their positions
-/// (both owners closed against ERIN, who is flat too), so the tick spends its 50 actions expiring
-/// 50 of them (`AlgoOrderTriggered` + 11) with an EMPTY position registry — the trailing leg is the
-/// only one that can raise the flag, and the drain must find the other 10.
+/// test another leg's deferral can mask it. Here nothing is open at all: 70 activated trailers
+/// outlived their positions (all three owners closed against ERIN, who is flat too), so every fire
+/// is a NO-OP (`AlgoOrderTriggered` + 11, nothing placed) and the tick spends its no-op cap (64,
+/// v44 V3) on 64 of them with an EMPTY position registry — the trailing leg is the only one that can
+/// raise the flag, and the drain must find the other 6.
 #[test]
 fn kill_t34_a_trailing_overflow_alone_raises_the_deferred_flag() {
     let mut ctx = fresh();
-    let ids = crowd(&mut ctx, 60, 0);
-    seed_pos(&mut ctx, ERIN, -200, 1);
-    for k in 0..2u16 {
+    let ids = crowd(&mut ctx, NOOP_BUDGET + 6, 0);
+    seed_pos(&mut ctx, ERIN, -300, 1);
+    for k in 0..3u16 {
         let u = extra(k);
         rest(&mut ctx, u, SELL, MARK, 100);
         take(&mut ctx, ERIN, BUY, 100);
@@ -3624,15 +3658,16 @@ fn kill_t34_a_trailing_overflow_alone_raises_the_deferred_flag() {
 
     let c = tick(&mut ctx, 9_900);
     let want: Vec<(Id, u64, u64)> = ids.iter().map(|id| (*id, 9_900, 9_900)).collect();
-    assert_eq!(triggered(&c.logs), want[..BUDGET].to_vec());
+    assert_eq!(triggered(&c.logs), want[..NOOP_BUDGET].to_vec());
     assert_eq!(
         algo_cancels(&c.logs),
-        ids[..BUDGET].iter().map(|id| (*id, R_POSITION_CLOSED)).collect::<Vec<_>>()
+        ids[..NOOP_BUDGET].iter().map(|id| (*id, R_POSITION_CLOSED)).collect::<Vec<_>>()
     );
-    assert!(deferred(&mut ctx), "10 due trailers left on the budget: deferred work");
+    assert!(placed(&c.logs).is_empty(), "no-op fires place nothing");
+    assert!(deferred(&mut ctx), "6 due trailers left on the no-op cap: deferred work");
     let (more, c) = drain(&mut ctx);
     assert!(!more);
-    assert_eq!(triggered(&c.logs), want[BUDGET..].to_vec());
+    assert_eq!(triggered(&c.logs), want[NOOP_BUDGET..].to_vec());
     assert!(!deferred(&mut ctx));
 }
 
@@ -3787,7 +3822,7 @@ fn ro_cap_a_market_stop_still_closes_at_the_cap() {
 // T4: a trailing fire whose placement FAULTS after writing
 // ═════════════════════════════════════════════════════════════════════════════════════════════
 
-/// **G (trailing).** Fifty stops (the shared budget) fire on the tick and defer two more: F's and
+/// **G (trailing).** Thirty stops (the placing-fire cap) fire on the tick and defer two more: F's and
 /// G's. Before the drain the test-only post-flush failpoint (`trading::post_flush_fault`) is armed
 /// for F (it used to be a 1% taker fee with the fee recipient unset, a refusal the freeze round
 /// moved pre-write — spec Q35), so F's fired market sell fails AFTER its fill was flushed
@@ -3803,7 +3838,7 @@ fn t4_a_faulted_trailing_fire_is_spent_with_12_and_the_walk_continues() {
     let _lock = crate::trading::tests::lock_tripwire_counter();
     let _allow = crate::sweep_skip::allow_sweep_skip();
     let mut ctx = fresh();
-    let crowd_ids = crowd(&mut ctx, BUDGET, 0);
+    let crowd_ids = crowd(&mut ctx, TRIGGER_BUDGET, 0);
     let f = new_user(&mut ctx, 200);
     let g = new_user(&mut ctx, 201);
     seed_pos(&mut ctx, f, 100, 1);

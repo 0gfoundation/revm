@@ -132,9 +132,10 @@ pub mod trailing;
 /// many of a user's OWN orders a single taker can meet on the opposite side of the book, and so
 /// how many self-trade prevention can cancel, since STP has no per-order cancel limit: at most 200
 /// for one `EXPIRE_MAKER` taker, and 199 for a fired conditional, which left its own count before
-/// it was placed. The trigger leg of one oracle tick fires at most `MAX_SWEEP_ACTIONS_PER_UPDATE`
-/// = 50 of them, so STP adds at most 50 × 199 cancels to `updateIndexPrice` (the gas note there,
-/// in `call.rs`, says why that is not priced).
+/// it was placed. The trigger leg of one oracle tick places at most
+/// `MAX_TRIGGER_ACTIONS_PER_UPDATE` = 30 of them (a fire that places nothing walks no book), so
+/// STP adds at most 30 × 199 = 5_970 cancels to `updateIndexPrice` (the gas note there, in
+/// `call.rs`, says why that is not priced).
 ///
 /// # Where it is enforced
 ///
@@ -947,6 +948,65 @@ pub(crate) fn trigger_fires(trigger_up: bool, trigger_price: u64, mark: u64) -> 
     }
 }
 
+/// What one fire did, for the sweep's two per-call counters (v44 V3, Q19).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FireOutcome {
+    /// Nothing was placed: the fired order had nothing to close (`qty == 0`) and was spent as
+    /// `ReduceOnlyWouldOpen` (6) or `PositionClosed` (11) right after `AlgoOrderTriggered`.
+    /// Charged to [`TriggerBudgets::noop`].
+    NoOp,
+    /// The fire reached the child's placement, whatever happened there: a fill, an unfilled
+    /// expiry, a matcher refusal (`TriggerRejected`, 10), a faulted placement (`TriggerFaulted`,
+    /// 12, the forced fault-sweep skip included), or a re-arm (`rearmed`: the Q1 touch cap or a
+    /// Q3 tranche left more to close — deferred work). Charged to [`TriggerBudgets::placing`].
+    Placed { rearmed: bool },
+}
+
+impl FireOutcome {
+    /// Whether the fire re-armed its conditional — the sweep then reports deferred work.
+    pub(crate) fn rearmed(self) -> bool {
+        matches!(self, FireOutcome::Placed { rearmed: true })
+    }
+}
+
+/// The trigger leg's two per-call counters (v44 V3), shared in order by the fixed walk
+/// ([`run_trigger_sweep`]: the up-list, then the down-list) and the trailing fire walk
+/// (`trailing::run_fire_sweep`: SELL, then BUY). Each walk stops at its loop top, with a deferral,
+/// once EITHER counter is 0, so the per-call work stays bounded by both; stale index entries and
+/// already-triggered entries cost nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TriggerBudgets {
+    /// Fires left that may place a child order (of `MAX_TRIGGER_ACTIONS_PER_UPDATE`).
+    pub(crate) placing: u32,
+    /// Fires left that may place nothing (of `MAX_NOOP_FIRES_PER_UPDATE`).
+    pub(crate) noop: u32,
+}
+
+impl TriggerBudgets {
+    /// A fresh call's counters: 30 placing fires, 64 no-op fires.
+    pub(crate) fn per_update() -> Self {
+        Self {
+            placing: crate::risk::MAX_TRIGGER_ACTIONS_PER_UPDATE,
+            noop: crate::risk::MAX_NOOP_FIRES_PER_UPDATE,
+        }
+    }
+
+    /// Either counter is spent: the walk stops here and reports the rest as deferred work.
+    pub(crate) fn exhausted(&self) -> bool {
+        self.placing == 0 || self.noop == 0
+    }
+
+    /// Charge one fire by what it did. Only called after `!exhausted()`, so neither counter can
+    /// underflow.
+    pub(crate) fn charge(&mut self, outcome: FireOutcome) {
+        debug_assert!(!self.exhausted(), "a fire was charged to a spent trigger budget");
+        match outcome {
+            FireOutcome::NoOp => self.noop -= 1,
+            FireOutcome::Placed { .. } => self.placing -= 1,
+        }
+    }
+}
+
 /// Walk the trigger index and execute whatever the current mark fires.
 ///
 /// # NOT latched — the condition must hold at EXECUTION time
@@ -967,12 +1027,19 @@ pub(crate) fn trigger_fires(trigger_up: bool, trigger_price: u64, mark: u64) -> 
 ///
 /// Both index lists are sorted so the firing end is the FRONT, and the walk stops at the first
 /// price that does not fire — so this costs what the mark MOVED, not what the market HOLDS.
+///
+/// # Budget (v44 V3)
+///
+/// `budgets` is the call's [`TriggerBudgets`], shared with the trailing fire walk that runs after
+/// this one: each fire is charged by its [`FireOutcome`] — a placing fire one of the 30, a no-op
+/// fire one of the 64 — and the walk stops, deferred, at the first entry it reaches with either
+/// counter at 0.
 pub(crate) fn run_trigger_sweep<H: PerpHost>(
     context: &mut H,
     market_id: u64,
     market: &crate::types::Market,
     mark_price: u64,
-    budget: &mut u32,
+    budgets: &mut TriggerBudgets,
 ) -> Result<bool, PerpError> {
     // A fire the Q1 touch cap stopped, or a Q3 `maxQuantity` tranche: its conditional is re-armed
     // (`rearm`), and the rest is deferred work a drain at this same mark can finish.
@@ -988,7 +1055,7 @@ pub(crate) fn run_trigger_sweep<H: PerpHost>(
                 break; // sorted: nothing further along this list can fire either
             }
             for algo_id in storage::load_algo_level(context, market_id, trigger_up, trigger_price)? {
-                if *budget == 0 {
+                if budgets.exhausted() {
                     // Budget, not the market, stopped us: a later attempt IN THIS BLOCK finishes
                     // it at this same mark, which is what `deferred_work` is for.
                     return Ok(true);
@@ -1010,29 +1077,32 @@ pub(crate) fn run_trigger_sweep<H: PerpHost>(
                 }
                 // A re-armed id lands at the END of this level, which was read before the loop
                 // (and its price, if new, in a list read before that), so it does not fire again in
-                // this pass — the 50-action budget bounds the pass regardless.
-                if fire(context, market_id, market, mark_price, &algo_id, &order, FireFrom::Index)? {
+                // this pass — the two trigger counters bound the pass regardless.
+                let outcome =
+                    fire(context, market_id, market, mark_price, &algo_id, &order, FireFrom::Index)?;
+                if outcome.rearmed() {
                     deferred = true;
                 }
-                *budget -= 1;
+                budgets.charge(outcome);
             }
         }
     }
-    // Three things defer: the budget (the early `return Ok(true)` above), a fire the Q1 touch cap
-    // stopped (its conditional re-armed with the remainder — a cap, not the market, stopped it), and
-    // a Q3 `maxQuantity` tranche that filled in full with more to close (re-armed for the next
-    // tranche — `maxQuantity`, not the market, stopped it). Nothing else in here is a deferral: a
-    // stale index entry is cleaned up in passing, a trigger that fired but could not fill is EXPIRED
-    // by the ordinary market path, one the matcher REFUSED is cancelled (`TriggerRejected`), and one
-    // whose placement FAULTED after writing is rolled back and cancelled (`TriggerFaulted`, 12, T4 —
-    // a drain would only meet the same fault) — each a final outcome, not a backlog.
+    // Three things defer: either trigger counter (the early `return Ok(true)` above), a fire the
+    // Q1 touch cap stopped (its conditional re-armed with the remainder — a cap, not the market,
+    // stopped it), and a Q3 `maxQuantity` tranche that filled in full with more to close (re-armed
+    // for the next tranche — `maxQuantity`, not the market, stopped it). Nothing else in here is a
+    // deferral: a stale index entry is cleaned up in passing, a trigger that fired but could not
+    // fill is EXPIRED by the ordinary market path, one the matcher REFUSED is cancelled
+    // (`TriggerRejected`), and one whose placement FAULTED after writing is rolled back and
+    // cancelled (`TriggerFaulted`, 12, T4 — a drain would only meet the same fault) — each a final
+    // outcome, not a backlog.
     //
     // Termination: each call fires a re-armed id at most once (above) and every fire costs one unit
-    // of the shared budget. Across calls at a fixed mark, every capped fire removed exactly
-    // `MAX_TAKER_MAKER_TOUCHES` live makers from the book (`match_order`), and every tranche re-arm
-    // cut its owner's |position| by `maxQuantity` ≥ one step (a reduce-only fill only closes, and
-    // STP rules out a self-fill), so a keeper's `while (drain())` ends after at most
-    // Σ ⌈|position_i| / maxQuantity⌉ + book / 64 fires, plus one final fire per conditional.
+    // of one of the two trigger counters. Across calls at a fixed mark, every capped fire removed
+    // exactly `MAX_TAKER_MAKER_TOUCHES` live makers from the book (`match_order`), and every
+    // tranche re-arm cut its owner's |position| by `maxQuantity` ≥ one step (a reduce-only fill
+    // only closes, and STP rules out a self-fill), so a keeper's `while (drain())` ends after at
+    // most Σ ⌈|position_i| / maxQuantity⌉ + book / 64 fires, plus one final fire per conditional.
     Ok(deferred)
 }
 
@@ -1048,8 +1118,8 @@ enum FireFrom {
     Trailing { stop: u64 },
 }
 
-/// `fire` for an order the trailing fire walk has just unlinked. Returns whether it was re-armed
-/// (see [`fire`]).
+/// `fire` for an order the trailing fire walk has just unlinked. Returns what the fire did (see
+/// [`fire`]), for the walk to charge.
 pub(crate) fn fire_trailing<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -1058,7 +1128,7 @@ pub(crate) fn fire_trailing<H: PerpHost>(
     algo_id: &[u8; 32],
     order: &Order,
     stop: u64,
-) -> Result<bool, PerpError> {
+) -> Result<FireOutcome, PerpError> {
     debug_assert!(order.is_trailing());
     fire(context, market_id, market, mark_price, algo_id, order, FireFrom::Trailing { stop })
 }
@@ -1102,7 +1172,7 @@ pub(crate) fn fire_trailing<H: PerpHost>(
 /// `AccountBalanceChanged`, its touched and settle marks) — the conditional record left under the
 /// id is deleted, and `AlgoOrderCancelled(TriggerFaulted = 12)` follows `AlgoOrderTriggered`, then
 /// `SweepItemSkipped` (kind 2, the reason text). The tick, its prices and every later item stand;
-/// the sweep charges the fire its one budget unit as usual and reports no deferral for it
+/// the sweep charges the fire one PLACING unit as usual (v44 V3) and reports no deferral for it
 /// (`sweep_skip::record_sweep_skip` counts it, and in the engine's own tests the strict check
 /// panics). A `Fatal` (a node-local storage fault) is never caught: the checkpoint is closed and it
 /// propagates.
@@ -1123,8 +1193,8 @@ pub(crate) fn fire_trailing<H: PerpHost>(
 /// The child walks under the ordinary 64-touch cap (`MAX_TAKER_MAKER_TOUCHES`). A market / IOC /
 /// GTC child the cap stops fills up to it and its remainder EXPIRES (`OrderExpired`, reason 0);
 /// the conditional is then RE-ARMED in the fixed trigger index for what is left ([`rearm`]) and
-/// this returns `true`, which the sweep reports as deferred work, so `drainDeferredWork` finishes
-/// it at the same mark. Each chunk emits another `AlgoOrderTriggered` and another child
+/// this returns `Placed { rearmed: true }`, which the sweep reports as deferred work, so
+/// `drainDeferredWork` finishes it at the same mark. Each chunk emits another `AlgoOrderTriggered` and another child
 /// `OrderExpired(0)` under the same id; there is no separate "re-armed" event. A re-armed trailing
 /// stop becomes a FIXED stop at the price that fired it: it no longer trails, but keeps
 /// `trail_bps` and so stays position-bound. A FOK child cannot fill "up to the cap" — it is
@@ -1137,8 +1207,8 @@ pub(crate) fn fire_trailing<H: PerpHost>(
 /// `maxQuantity` (`validate_place_order`), and placing `|position|` would have been refused there
 /// write-clean and voided the stop as `TriggerRejected`, closing nothing. When that clamp binds,
 /// the fire is a TRANCHE: a tranche whose child FILLED IN FULL is re-armed exactly like a capped
-/// fire ([`rearm`]: same id, quantity still 0, same trigger) and this returns `true`, so
-/// `drainDeferredWork` fires the next tranche at the same mark; the last tranche (`|position| ≤
+/// fire ([`rearm`]: same id, quantity still 0, same trigger) and this returns
+/// `Placed { rearmed: true }`, so `drainDeferredWork` fires the next tranche at the same mark; the last tranche (`|position| ≤
 /// maxQuantity`) is an ordinary fire and ends the conditional. A tranche whose child did NOT fill in
 /// full for any reason but the touch cap — the book or the band ran out, an STP `EXPIRE_TAKER`
 /// stop — is TERMINAL, as any closePosition fire at or below `maxQuantity` is (Binance's
@@ -1159,7 +1229,9 @@ pub(crate) fn fire_trailing<H: PerpHost>(
 /// PostOnly child (it would hold the id the re-arm needs) is placed whole, refused, and voided as
 /// `TriggerRejected`.
 ///
-/// Returns whether the order was re-armed.
+/// Returns what the fire did ([`FireOutcome`], v44 V3): [`FireOutcome::NoOp`] when it placed nothing
+/// (the `qty == 0` exit below), else [`FireOutcome::Placed`] with whether the order was re-armed —
+/// on every path through the placement, a refused or faulted one included.
 fn fire<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -1168,7 +1240,7 @@ fn fire<H: PerpHost>(
     algo_id: &[u8; 32],
     order: &Order,
     from: FireFrom,
-) -> Result<bool, PerpError> {
+) -> Result<FireOutcome, PerpError> {
     let owner = Address::from(order.owner);
     let pos = storage::load_position_ref(context, owner, market_id)?;
 
@@ -1305,7 +1377,8 @@ fn fire<H: PerpHost>(
             }
             .to_log_data(),
         });
-        return Ok(false);
+        // Nothing placed: charged to the no-op cap, not the 30 (Q19).
+        return Ok(FireOutcome::NoOp);
     }
     // The market's OWN status only. The global half is the caller's: `run_deferred_sweeps` runs
     // no leg at all on a market whose EFFECTIVE status is halted, and reading the global blob here
@@ -1342,7 +1415,7 @@ fn fire<H: PerpHost>(
     match placed {
         Ok(rearmed) => {
             context.checkpoint_commit();
-            Ok(rearmed)
+            Ok(FireOutcome::Placed { rearmed })
         }
         Err(PerpError::Reject(msg)) => {
             // The write witness is monotonic across rollbacks, so it is read BEFORE the revert.
@@ -1397,8 +1470,9 @@ fn fire<H: PerpHost>(
                     locals: sweep_skip::SkipLocals::default(),
                 });
             }
-            // Spent either way: never a deferral.
-            Ok(false)
+            // Spent either way: never a deferral. It reached the placement, so it is a PLACING
+            // fire (one of the 30), refused or faulted.
+            Ok(FireOutcome::Placed { rearmed: false })
         }
         Err(e) => {
             // `Fatal` (a node-local storage fault) and the shell-only variants: never caught.

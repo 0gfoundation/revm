@@ -358,9 +358,11 @@ fn a_market_stop_the_band_blocks_expires_rather_than_resting() {
 /// removed a dead `deferred` local could just as easily have removed the `return Ok(true)`
 /// and every test would still have passed.
 ///
-/// The fixture is deliberately cheap: these stops have no position to protect, so each one
-/// fires, finds zero capacity and EXPIRES. That still costs one unit of budget apiece, which
-/// is exactly what is being measured — the budget meters trigger EXECUTIONS, not fills.
+/// Since v44 (V3) the budget that stops the walk here is the PLACING-fire cap,
+/// `MAX_TRIGGER_ACTIONS_PER_UPDATE` = 30. Every stop here belongs to a healthy 1x long, so each
+/// fire places a market child that EXPIRES unfilled (there is no book) — still one unit apiece:
+/// the cap meters fires that reach a placement, not fills. (A stop with no position to protect
+/// fires as a no-op and is charged to its own cap of 64 instead; `trigger_budget` covers that.)
 ///
 /// It also pins the hand-off to the drain: hitting the budget must set `deferred_work`, or a
 /// keeper has no way to learn there is anything left to finish.
@@ -368,9 +370,10 @@ fn a_market_stop_the_band_blocks_expires_rather_than_resting() {
 fn exhausting_the_sweep_budget_defers_the_rest_and_arms_the_drain() {
     let mut ctx = make_ctx();
     setup_market(&mut ctx);
-    let n = crate::risk::MAX_SWEEP_ACTIONS_PER_UPDATE + 5;
+    let n = crate::risk::MAX_TRIGGER_ACTIONS_PER_UPDATE + 5;
     for i in 1..=n {
         let user = Address::from([i as u8; 20]);
+        seed_position_account(&mut ctx, user, QTY, -ENTRY_VALUE, ENTRY_VALUE, 1, 0);
         stop_market(&mut ctx, user, 9_500, QTY as u64);
     }
     assert_eq!(
@@ -384,7 +387,7 @@ fn exhausting_the_sweep_budget_defers_the_rest_and_arms_the_drain() {
     let left = storage::load_algo_level(&mut ctx, MARKET_ID, false, 9_500).unwrap().len();
     assert_eq!(
         left as u32,
-        n - crate::risk::MAX_SWEEP_ACTIONS_PER_UPDATE,
+        n - crate::risk::MAX_TRIGGER_ACTIONS_PER_UPDATE,
         "exactly the budget's worth fired; the remainder is still indexed"
     );
     assert_eq!(
@@ -406,7 +409,8 @@ fn exhausting_the_sweep_budget_defers_the_rest_and_arms_the_drain() {
     );
 }
 
-/// Triggers are served BEFORE liquidations out of the shared budget. Not politeness: a stop
+/// Triggers are served BEFORE liquidations (v44 V3: at most 30 placing fires, then the
+/// liquidations on the rest of the 50). Not politeness: a stop
 /// that executes removes the position the liquidation sweep would otherwise have had to
 /// handle, so spending on triggers reduces what is left to spend on liquidations.
 #[test]

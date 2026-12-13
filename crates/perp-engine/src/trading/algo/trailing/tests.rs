@@ -260,13 +260,27 @@ fn read_pass(logs: &[Log]) -> Pass {
     p
 }
 
+/// The per-call trigger counters `run_deferred_sweeps` starts from (v44 V3): 30 placing fires,
+/// 64 that place nothing.
+const PLACING: u32 = crate::risk::MAX_TRIGGER_ACTIONS_PER_UPDATE;
+const NOOPS: u32 = crate::risk::MAX_NOOP_FIRES_PER_UPDATE;
+
 /// One pass of the per-tick trailing legs in `run_deferred_sweeps`' order — the fire walk on
-/// `budget`, then the activation walk on `cap` — with the stack step before it.
-fn run_legs(h: &mut InMemoryHost, seq: u64, mark: u64, budget: u32, cap: u32) -> Pass {
+/// `placing` / `noop` (v44 V3: a fire that places a child takes one of `placing`, one spent as
+/// `PositionClosed` one of `noop`), then the activation walk on `cap` — with the stack step before
+/// it.
+fn run_legs(
+    h: &mut InMemoryHost,
+    seq: u64,
+    mark: u64,
+    placing: u32,
+    noop: u32,
+    cap: u32,
+) -> Pass {
     on_mark(h, MKT, seq, mark).unwrap();
     let m = market(h);
     let from = h.logs.len();
-    let mut b = budget;
+    let mut b = crate::trading::algo::TriggerBudgets { placing, noop };
     let fd = run_fire_sweep(h, MKT, &m, mark, &mut b).unwrap();
     let mut c = cap;
     let ad = run_activation_sweep(h, MKT, &m, seq, mark, &mut c).unwrap();
@@ -597,7 +611,15 @@ impl Model {
     }
 
     /// Scan everything; fire in priority order on `budget`.
-    fn fire_sweep(&mut self, mark: u64, budget: &mut u32) -> (Vec<(Id, u64, u64)>, Vec<Id>, bool) {
+    /// `placing` / `noop`: the two trigger counters (v44 V3). Every fire here places a child (the
+    /// positions are far larger than any order) unless its position ended — spent as
+    /// `PositionClosed`, a no-op fire. Either counter at 0 stops the walk, deferred.
+    fn fire_sweep(
+        &mut self,
+        mark: u64,
+        placing: &mut u32,
+        noop: &mut u32,
+    ) -> (Vec<(Id, u64, u64)>, Vec<Id>, bool) {
         let (mut fired, mut expired, mut deferred) = (Vec::new(), Vec::new(), false);
         for side in SIDES {
             // The documented priority, written out independently of `front_key`: the threshold
@@ -621,15 +643,17 @@ impl Model {
                 .collect();
             c.sort_by_key(|x| x.1);
             for (id, _) in c {
-                if *budget == 0 {
+                if *placing == 0 || *noop == 0 {
                     deferred = true;
                     break;
                 }
-                *budget -= 1;
                 let o = self.orders.remove(&id).unwrap();
                 fired.push((id, display_stop(side, o.peak, o.cb, TICK), mark));
                 if self.gen[&o.owner] != o.gen {
                     expired.push(id);
+                    *noop -= 1;
+                } else {
+                    *placing -= 1;
                 }
             }
         }
@@ -676,10 +700,10 @@ impl Model {
         (out, deferred)
     }
 
-    fn pass(&mut self, seq: u64, mark: u64, budget: u32, cap: u32) -> Pass {
+    fn pass(&mut self, seq: u64, mark: u64, placing: u32, noop: u32, cap: u32) -> Pass {
         self.on_mark(mark);
-        let mut b = budget;
-        let (fired, fired_expired, fire_deferred) = self.fire_sweep(mark, &mut b);
+        let (mut b, mut n) = (placing, noop);
+        let (fired, fired_expired, fire_deferred) = self.fire_sweep(mark, &mut b, &mut n);
         let mut c = cap;
         let (activations, act_deferred) = self.activation_sweep(seq, mark, &mut c);
         Pass { fired, fired_expired, activations, fire_deferred, act_deferred }
@@ -1030,6 +1054,8 @@ fn differential_random_budgets() {
             let mut round = 0;
             loop {
                 let (budget, cap) = (w.r.below(7) as u32, w.r.below(5) as u32);
+                // The no-op counter, drawn on its own: both counters reach 0 in some passes.
+                let noop = w.r.below(7) as u32;
                 if round > 0 {
                     // A drain re-runs the stack step at the same (seq, mark): it must change
                     // nothing but the lazy GC's progress — no live entry, front or cache moves.
@@ -1042,10 +1068,14 @@ fn differential_random_budgets() {
                     assert_eq!(kv0, kv1, "seed {seed} step {step}: step 1 not idempotent");
                     assert_eq!(without_gc(m0), without_gc(m1), "seed {seed} step {step}: step 1 not idempotent");
                 }
-                let got = run_legs(&mut w.h, w.seq, w.mark, budget, cap);
+                let got = run_legs(&mut w.h, w.seq, w.mark, budget, noop, cap);
                 let from = w.sources(&got.fired);
-                let want = w.m.pass(w.seq, w.mark, budget, cap);
-                assert_eq!(got, want, "seed {seed} step {step} round {round} (budget {budget}, cap {cap})");
+                let want = w.m.pass(w.seq, w.mark, budget, noop, cap);
+                assert_eq!(
+                    got,
+                    want,
+                    "seed {seed} step {step} round {round} (budget {budget}, noop {noop}, cap {cap})"
+                );
                 w.st.pass(&w.m, &got, late || round > 0, &from);
                 w.note_stack();
                 compare(&mut w.h, &w.m, &w.users, false);
@@ -1070,16 +1100,18 @@ fn differential_random_budgets() {
 }
 
 /// `deferred_work` after a full `run_deferred_sweeps` in which only trailing orders act: the two
-/// trailing bits, plus the liquidation sweep's CONSERVATIVE report — it says "deferred" whenever
-/// it finds the shared budget already spent with a registered position unexamined (every account
-/// here holds one), even if nothing is liquidatable.
+/// trailing bits. Since v44 (V3) the liquidation sweep always keeps at least 20 of its 50 steps
+/// (placing fires take at most 30), so it never meets a spent budget, and every account here is
+/// healthy: it adds nothing. (Before v44 a fire leg that spent all 50 left it the CONSERVATIVE
+/// "deferred" for an unexamined registered position.)
 fn oracle_deferred(p: &Pass) -> bool {
-    p.fire_deferred || p.act_deferred || p.fired.len() >= 50
+    p.fire_deferred || p.act_deferred
 }
 
 /// The same comparison through the production path: `updateIndexPrice` (mark = index here: no
-/// funding, no book) runs `run_deferred_sweeps` with the real 50 / 64 budgets, and
-/// `drainDeferredWork` re-runs it. Big gaps and many orders make overflow routine.
+/// funding, no book) runs `run_deferred_sweeps` with the real 30 / 64 trigger counters and the
+/// 64 activation cap, and `drainDeferredWork` re-runs it. Big gaps and many orders make overflow
+/// routine.
 #[test]
 fn differential_through_the_oracle_path() {
     let seeds: u64 = std::env::var("TRAIL_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(12);
@@ -1097,7 +1129,7 @@ fn differential_through_the_oracle_path() {
             assert_eq!(mk.mark_price, index, "fixture: the mark is the index");
             w.mark = index;
             let mut got = read_pass(&w.h.logs[from..]);
-            let want = w.m.pass(w.seq, w.mark, 50, MAX_TRAILING_ACTIVATIONS_PER_UPDATE);
+            let want = w.m.pass(w.seq, w.mark, PLACING, NOOPS, MAX_TRAILING_ACTIVATIONS_PER_UPDATE);
             let deferred = oracle_deferred(&want);
             got.fire_deferred = want.fire_deferred;
             got.act_deferred = want.act_deferred;
@@ -1109,7 +1141,8 @@ fn differential_through_the_oracle_path() {
                 let from = w.h.logs.len();
                 let still = drain(&mut w.h);
                 let mut got = read_pass(&w.h.logs[from..]);
-                let want = w.m.pass(w.seq, w.mark, 50, MAX_TRAILING_ACTIVATIONS_PER_UPDATE);
+                let want =
+                    w.m.pass(w.seq, w.mark, PLACING, NOOPS, MAX_TRAILING_ACTIVATIONS_PER_UPDATE);
                 more = oracle_deferred(&want);
                 got.fire_deferred = want.fire_deferred;
                 got.act_deferred = want.act_deferred;
@@ -1138,7 +1171,7 @@ fn decline(d: usize) -> (InMemoryHost, u64, u64) {
         seq += 15;
         mark -= TICK;
         set_mark(&mut h, seq, mark);
-        let p = run_legs(&mut h, seq, mark, 50, MAX_TRAILING_ACTIVATIONS_PER_UPDATE);
+        let p = run_legs(&mut h, seq, mark, PLACING, NOOPS, MAX_TRAILING_ACTIVATIONS_PER_UPDATE);
         assert!(p.fired.is_empty());
         place(
             &mut h,
@@ -1165,7 +1198,7 @@ fn decline_then_spike(d: usize) -> (u64, ops::Ops, InMemoryHost) {
     let spike = 11_000_000;
     set_mark(&mut h, seq, spike);
     let before = ops::snapshot();
-    let p = run_legs(&mut h, seq, spike, 50, MAX_TRAILING_ACTIVATIONS_PER_UPDATE);
+    let p = run_legs(&mut h, seq, spike, PLACING, NOOPS, MAX_TRAILING_ACTIVATIONS_PER_UPDATE);
     let o = ops::since(before);
     assert!(p.fired.is_empty() && p.activations.is_empty());
     (s, o, h)
@@ -1196,7 +1229,7 @@ fn decline_then_spike_costs_log_pages_not_n() {
     for _ in 0..garbage_ticks {
         seq += 15;
         set_mark(&mut h, seq, mark);
-        run_legs(&mut h, seq, mark, 50, 64);
+        run_legs(&mut h, seq, mark, PLACING, NOOPS, 64);
     }
     let pages = stored(&h).keys().filter(|k| is_family(k, b"trls", Some(Side::Sell))).count();
     assert_eq!(pages, 1, "all garbage pages collected");
@@ -1204,7 +1237,7 @@ fn decline_then_spike_costs_log_pages_not_n() {
     seq += 15;
     set_mark(&mut h, seq, mark);
     let before = ops::snapshot();
-    run_legs(&mut h, seq, mark, 50, 64);
+    run_legs(&mut h, seq, mark, PLACING, NOOPS, 64);
     let o = ops::since(before);
     // One read of the meta key per leg (stack step, fire walk, activation walk), nothing else.
     assert_eq!((o.writes, o.deletes), (0, 0), "a quiet tick writes nothing: {o:?}");
@@ -1235,7 +1268,8 @@ fn per_fire_and_per_activation_cost_is_constant() {
     let mut worst = ops::Ops::default();
     for _ in 0..40 {
         let before = ops::snapshot();
-        let mut budget = 1;
+        // One fire of either kind per call (v44 V3: both counters at 1).
+        let mut budget = crate::trading::algo::TriggerBudgets { placing: 1, noop: 1 };
         let from = h.logs.len();
         assert!(run_fire_sweep(&mut h, MKT, &mk, crash, &mut budget).unwrap(), "more to fire");
         let o = ops::since(before);
@@ -1533,8 +1567,9 @@ fn cancel_all_removes_pending_and_active_trailing_orders() {
     }
 }
 
-/// More than the shared budget fires on one tick: 50 go, `deferred_work` is set, and the drain —
-/// same block, same mark — finishes them. The fired order closes against the book.
+/// More than the placing-fire cap fires on one tick: 30 go (v44 V3; each fire places a child, so
+/// each takes one of the 30), `deferred_work` is set, and the drain — same block, same mark —
+/// finishes the other 30. The fired order closes against the book.
 #[test]
 fn a_budget_overflow_defers_to_the_drain() {
     let mut h = scenario(20_000);
@@ -1549,11 +1584,12 @@ fn a_budget_overflow_defers_to_the_drain() {
     let from = h.logs.len();
     oracle(&mut h, 19_000, 15);
     let p = take_pass(&mut h, from);
-    assert_eq!(p.fired.len(), 50);
+    assert_eq!(p.fired.len(), PLACING as usize);
+    assert_eq!(p.fired.iter().map(|f| f.0).collect::<Vec<_>>(), ids[..30].to_vec());
     assert_eq!(market(&mut h).deferred_work, 1);
     let from = h.logs.len();
     assert!(!drain(&mut h));
-    assert_eq!(take_pass(&mut h, from).fired.len(), 10);
+    assert_eq!(take_pass(&mut h, from).fired.iter().map(|f| f.0).collect::<Vec<_>>(), ids[30..]);
     assert_eq!(market(&mut h).deferred_work, 0);
     check_structure(&mut h);
 }
@@ -1586,7 +1622,8 @@ fn an_activation_overflow_defers_to_the_drain() {
     assert!(w.active[Side::Sell as usize].values().all(|&(_, tag)| tag == 15));
 }
 
-/// Fixed triggers are served first from the shared budget, then trailing fires.
+/// Fixed triggers are served first from the placing-fire cap, then trailing fires: 30 fixed stops
+/// spend all 30 (v44 V3), so the 30 trailing ones wait for the drain at the same mark.
 #[test]
 fn fixed_triggers_spend_the_shared_budget_first() {
     let mut h = scenario(20_000);
@@ -1621,9 +1658,12 @@ fn fixed_triggers_spend_the_shared_budget_first() {
     let from = h.logs.len();
     oracle(&mut h, 19_000, 15);
     let fired: Vec<Id> = take_pass(&mut h, from).fired.iter().map(|f| f.0).collect();
-    assert_eq!(fired[..30], fixed[..]);
-    assert_eq!(fired[30..], trailing[..20]);
+    assert_eq!(fired, fixed);
+    assert_eq!(market(&mut h).deferred_work, 1);
+    let from = h.logs.len();
     assert!(drain(&mut h) == false);
+    let fired: Vec<Id> = take_pass(&mut h, from).fired.iter().map(|f| f.0).collect();
+    assert_eq!(fired, trailing);
 }
 
 /// The not-latched rule: a fire the budget deferred and nobody drained is re-tested at the next

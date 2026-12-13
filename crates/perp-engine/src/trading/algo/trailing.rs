@@ -78,9 +78,10 @@
 //!    directory is touched only if a front's element was popped (`max_front`). Then a bounded
 //!    lazy GC of pages that left the live range.
 //! 2. band GC, 3. fixed triggers (`algo::run_trigger_sweep`) — unchanged.
-//! 4. [`run_fire_sweep`] — on the SAME 50-action budget as the fixed triggers and liquidations,
-//!    SELL side first, then BUY; a separate call because the fixed sweep returns early when the
-//!    budget runs out.
+//! 4. [`run_fire_sweep`] — on the SAME two counters as the fixed triggers (v44 V3: at most 30
+//!    fires that place an order, at most 64 that place nothing), SELL side first, then BUY; a
+//!    separate call because the fixed sweep returns early when a counter runs out. The
+//!    liquidations get `50 − placing fires`.
 //! 5. [`run_activation_sweep`] — its OWN cap, [`MAX_TRAILING_ACTIVATIONS_PER_UPDATE`], so
 //!    position-free crossings cannot eat the stop-loss and liquidation budget.
 //! 6. liquidations.
@@ -101,20 +102,21 @@
 //! | new extreme, no front popped | + ≤ ⌈log2 Pg⌉ + 1 pages | the cut page, meta |
 //! | new extreme, fronts popped | + directory | + directory (CPU O(100)) |
 //! | lazy GC | 0 | ≤ 8 + 8 page deletes per side |
-//! | each fire (≤ 50, shared with the fixed triggers) | ≤ 8 + ⌈log2 Pg⌉ + 1 pages | ≤ 5 |
+//! | each fire (≤ 30 + 64, shared with the fixed triggers) | ≤ 8 + ⌈log2 Pg⌉ + 1 pages | ≤ 5 |
 //! | each activation (≤ 64) | ≤ 10 + the order and the position | ≤ 9 |
 //! | any activation due on a side | + the pending price list, O(P) bytes | + ≤ 1 rewrite of it |
 //!
 //! (Pinned by `tests::per_fire_and_per_activation_cost_is_constant` and
 //! `tests::decline_then_spike_costs_log_pages_not_n`.) None of it depends on N, the number of
 //! trailing orders: the stack is the only per-side state that grows, and it is searched, never
-//! scanned. So one tick costs at most ~2·(2 + ⌈log2 Pg⌉) + 50·(13 + ⌈log2 Pg⌉) + 64·19 + 32
-//! trailing storage operations plus `fire()` itself — about 2k at a year-long stack — whatever N
-//! is. The one term that is not constant in BYTES is the pending price list: 8 bytes per DISTINCT
-//! pending activation price, read once and written at most once on a tick where an activation is
-//! due (never on a quiet tick, `pend_front`). It is the fixed-trigger index's own shape
-//! (`aupp`/`adnp`, which today's sweep reads in full on EVERY tick), reused here as specified;
-//! every per-ORDER operation on it is O(1).
+//! scanned. So one tick costs at most ~2·(2 + ⌈log2 Pg⌉) + (30 + 64)·(13 + ⌈log2 Pg⌉) + 64·19 +
+//! 32 trailing storage operations plus `fire()` itself (30 placing fires and 64 that place nothing,
+//! v44 V3) — about 4k at a year-long stack — whatever N is. The one term that is not constant in
+//! BYTES is the pending price list: 8 bytes per DISTINCT pending activation price, read once and
+//! written at most once on a tick where an activation is due (never on a quiet tick,
+//! `pend_front`). It is the fixed-trigger index's own shape (`aupp`/`adnp`, which today's sweep
+//! reads in full on EVERY tick), reused here as specified; every per-ORDER operation on it is
+//! O(1).
 //!
 //! `S` grows only by an activation at a mark strictly worse than the top — at most one entry per
 //! tick per side, since one tick is one `seq` — and every new extreme shrinks it. An attacker who
@@ -149,9 +151,10 @@ pub const CALLBACK_MAX_BPS: u16 = 1000;
 pub const CALLBACK_STEP_BPS: u16 = 10;
 
 /// Trailing activations (pending → activated, or pending → spent because the position ended) one
-/// sweep may perform. Its OWN cap rather than the shared 50: activation needs no position to
-/// arrange, so sharing would let a crowd of crossings starve stop-losses and liquidations. 64 is
-/// `batch::MAX_BATCH_PLACE`, the same "orders one transaction may touch" unit the band GC uses.
+/// sweep may perform. Its OWN cap rather than the fire counters or the liquidations' 50: activation
+/// needs no position to arrange, so sharing would let a crowd of crossings starve stop-losses and
+/// liquidations. 64 is `batch::MAX_BATCH_PLACE`, the same "orders one transaction may touch" unit
+/// the band GC uses.
 pub const MAX_TRAILING_ACTIVATIONS_PER_UPDATE: u32 = 64;
 
 /// Stack entries per page key.
@@ -1117,15 +1120,17 @@ pub(crate) fn on_mark<H: PerpHost>(
     Ok(())
 }
 
-/// The trailing fire walk, on the shared sweep budget: per side (SELL, then BUY) pop the
-/// directory's first front while it fires. Returns whether the budget stopped it with a firing
-/// front left, or a fire was capped by the Q1 touch cap (re-armed into the fixed index).
+/// The trailing fire walk, on the trigger leg's two counters (v44 V3), after the fixed triggers:
+/// per side (SELL, then BUY) pop the directory's first front while it fires, charging each fire by
+/// what it did — a placing fire one of the 30, a no-op fire (reason 11 or 6, nothing placed) one
+/// of the 64. Returns whether either counter stopped it with a firing front left, or a fire was
+/// capped by the Q1 touch cap (re-armed into the fixed index).
 pub(crate) fn run_fire_sweep<H: PerpHost>(
     context: &mut H,
     market_id: u64,
     market: &Market,
     mark: u64,
-    budget: &mut u32,
+    budgets: &mut crate::trading::algo::TriggerBudgets,
 ) -> Result<bool, PerpError> {
     let mut deferred = false;
     let mut meta = load_meta(context, market_id)?;
@@ -1135,7 +1140,7 @@ pub(crate) fn run_fire_sweep<H: PerpHost>(
             if sm.dir_len == 0 || !fires_thr(side, mark, sm.best_thr) {
                 break; // L2: the best front does not fire, so nothing on this side does
             }
-            if *budget == 0 {
+            if budgets.exhausted() {
                 deferred = true;
                 break;
             }
@@ -1149,26 +1154,34 @@ pub(crate) fn run_fire_sweep<H: PerpHost>(
             let link = load_link(context, &id)?.ok_or_else(|| corrupt("head link"))?;
             unlink_active(context, market_id, side, sm, &id, &link, f.cb)?;
             save_meta(context, market_id, &meta)?;
-            *budget -= 1;
             let stop = display_stop(side, f.peak, f.cb, market.tick_size);
             // Outside the fire's item (its checkpoint opens inside `fire_trailing`): a stop record
             // that does not decode fails the whole tick — a known structural mode (amendment A11,
             // listed in `sweep_skip`), like the fixed trigger's `load_order`.
-            match storage::load_order(context, &id)? {
+            let outcome = match storage::load_order(context, &id)? {
                 Some(order) => {
                     // Re-armed by the Q1 touch cap (into the FIXED index): the rest is deferred.
                     // A fire whose placement faulted after writing is rolled back by the fire's own
                     // checkpoint and spent (`TriggerFaulted`, T4): the unlink and the meta save
                     // above stay, exactly as for any spent fire, and the walk goes on.
-                    if crate::trading::algo::fire_trailing(
+                    let outcome = crate::trading::algo::fire_trailing(
                         context, market_id, market, mark, &id, &order, stop,
-                    )? {
+                    )?;
+                    if outcome.rearmed() {
                         deferred = true;
                     }
+                    outcome
                 }
-                // Every removal path unlinks, so the structure never holds a dangling id.
-                None => debug_assert!(false, "trailing: dangling id in a bucket"),
-            }
+                // Every removal path unlinks, so the structure never holds a dangling id. Were one
+                // reached anyway, the unlink above was its only work: charged as a no-op, so the
+                // per-call bound holds even then.
+                None => {
+                    debug_assert!(false, "trailing: dangling id in a bucket");
+                    crate::trading::algo::FireOutcome::NoOp
+                }
+            };
+            // Charged AFTER the fire, by what it did (v44 V3).
+            budgets.charge(outcome);
             // Re-read rather than trust the copy across `fire`: it runs the whole ordinary
             // placement path, and nothing there may be assumed not to reach this structure.
             meta = load_meta(context, market_id)?;
