@@ -451,21 +451,10 @@ fn is_batch(sel: [u8; 4]) -> bool {
     .contains(&sel)
 }
 
+/// A signed selector — the shell's own list (`call::SIGNED_SELECTORS`, eleven since v44 V5a's
+/// `cancelAllOrdersSigned`), so a new one is swept as signed without being listed here too.
 fn is_signed(sel: [u8; 4]) -> bool {
-    use IPerpDex::*;
-    [
-        placeOrderSignedCall::SELECTOR,
-        cancelOrderSignedCall::SELECTOR,
-        batchPlaceOrdersSignedCall::SELECTOR,
-        batchCancelOrdersSignedCall::SELECTOR,
-        setLeverageSignedCall::SELECTOR,
-        setMarginTypeSignedCall::SELECTOR,
-        transferToPerpSignedCall::SELECTOR,
-        transferFromPerpSignedCall::SELECTOR,
-        placeAlgoOrderSignedCall::SELECTOR,
-        cancelAlgoOrderSignedCall::SELECTOR,
-    ]
-    .contains(&sel)
+    crate::call::is_signed_selector(sel)
 }
 
 fn revert_reason(out: &PerpOutput) -> String {
@@ -1306,6 +1295,16 @@ mod reads {
         report("reads v44 min notional selectors", &s);
         assert_read_covered("v44 min notional selectors", &s);
         assert_eq!((s.calls, s.swept), (V44_MIN_NOTIONAL_CALLS, V44_MIN_NOTIONAL_CALLS));
+    }
+
+    /// v44 V5a's cancel-all selectors ([`super::v44_cancel_all_selectors`]) — the order lists,
+    /// levels, records and the replay guard — every read of every call failed in turn.
+    #[test]
+    fn v44_cancel_all_selectors() {
+        let s = super::v44_cancel_all_selectors_swept(Sweeping::start_reads(1));
+        report("reads v44 cancel-all selectors", &s);
+        assert_read_covered("v44 cancel-all selectors", &s);
+        assert_eq!((s.calls, s.swept), (V44_CANCEL_ALL_CALLS, V44_CANCEL_ALL_CALLS));
     }
 
     /// The freeze round's limit and OI selectors ([`super::freeze_limit_selectors`]) — the `wdlm`
@@ -2186,6 +2185,141 @@ fn v44_min_notional_selectors_swept(sweeping: Sweeping) -> Stats {
     let s = sweeping.finish();
     assert_eq!(calls, V44_MIN_NOTIONAL_CALLS);
     assert_eq!(storage::load_market(&mut h, MARKET_ID).unwrap().unwrap().min_notional, 0);
+    s
+}
+
+// ── v44 V5a: the user cancel-all ───────────────────────────────────────────────────────────────
+
+/// Calls in [`v44_cancel_all_selectors_swept`].
+const V44_CANCEL_ALL_CALLS: u64 = 8;
+
+/// v44 V5a's selectors, each swept in full on the standalone host: BOB arms a reduce-only stop
+/// (his world ask and bid rest already), `cancelAllOrders` cancels all three (book both sides and
+/// the conditional, one walk), a repeat finds nothing and writes nothing, an unknown market is
+/// refused write-free; ALICE rests a bid, and `cancelAllOrdersSigned` (relayed by BOB) cancels it
+/// after the sticky burn, then an unknown market is refused AFTER its burn (the burn kept through
+/// the rollback) and a resend of the first signature is a duplicate. A `Reject` after any write
+/// must revert the whole call exactly — the cancel-all is one walk with no per-item checkpoint —
+/// and a `Fatal` discard exactly.
+#[test]
+fn v44_cancel_all_selectors() {
+    let s = v44_cancel_all_selectors_swept(Sweeping::start(1));
+    report("v44 cancel-all selectors", &s);
+    assert_covered("v44 cancel-all selectors", &s);
+    assert_eq!((s.calls, s.swept), (V44_CANCEL_ALL_CALLS, V44_CANCEL_ALL_CALLS));
+    assert!(s.kept_burn > 0, "no signed cancel-all kept its burn through a rollback: {s:?}");
+}
+
+/// The scenario of [`v44_cancel_all_selectors`] under `sweeping` (the write or the READ
+/// failpoint); returns its totals. The world is [`super::undo_backstop::world`]'s (BOB's ask of 3
+/// at `PRICE` and bid of 2 at `PRICE − 100` resting), with the mark set to `PRICE` and an API key
+/// for ALICE.
+fn v44_cancel_all_selectors_swept(sweeping: Sweeping) -> Stats {
+    use super::undo_backstop::{world, ALICE, BOB, GAS, MARKET_ID, PRICE};
+    use crate::account::signing::{put, write_signed_header};
+    use crate::storage;
+    use ed25519_dalek::{Signer, SigningKey};
+    use IPerpDex::*;
+
+    const RECV: u64 = 60;
+    let sk = SigningKey::from_bytes(&[0x7c; 32]);
+    let mut h = world();
+    storage::save_mark_price(&mut h, MARKET_ID, PRICE).unwrap();
+    let key = crate::types::ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 };
+    storage::save_api_key(&mut h, ALICE, 0, key).unwrap();
+    h.commit_tx();
+    h.end_block();
+    let (chain, now) = (h.chain_id, h.now);
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    let mut calls = 0;
+    // One transaction (swept on copies first), its own block; returns its writes and output.
+    let mut send = |h: &mut InMemoryHost, caller: Address, input: &[u8], expect: Option<&str>| {
+        calls += 1;
+        maybe_sweep(h, caller, input, GAS);
+        let writes = h.perp_write_count();
+        let out = run_perp_dex_call(input, GAS, caller, U256::ZERO, false, h)
+            .unwrap_or_else(|e| panic!("hard failure {e:?}"));
+        match expect {
+            None => assert!(!out.reverted, "reverted: {}", revert_reason(&out)),
+            Some(want) => assert_eq!(revert_reason(&out), want),
+        }
+        let writes = h.perp_write_count() - writes;
+        h.commit_tx();
+        h.end_block();
+        (writes, out)
+    };
+    let counts = |out: &PerpOutput| {
+        let r = cancelAllOrdersCall::abi_decode_returns(&out.bytes).unwrap();
+        (r.cancelledOrders, r.cancelledAlgoOrders)
+    };
+    let signed = |market_id: u64, recv: u64| {
+        let mut msg = [0u8; 75];
+        let mut c = write_signed_header(&mut msg, b"perpdex_v1_mass_cancel", chain);
+        c = put(&mut msg, c, ALICE.as_slice());
+        c = put(&mut msg, c, &market_id.to_be_bytes());
+        c = put(&mut msg, c, &now.to_be_bytes());
+        c = put(&mut msg, c, &recv.to_be_bytes());
+        c = put(&mut msg, c, &[0]);
+        assert_eq!(c, 75);
+        cancelAllOrdersSignedCall {
+            account: ALICE,
+            marketId: market_id,
+            timestamp: now,
+            recvWindow: recv,
+            keyId: 0,
+            signature: sk.sign(&msg).to_bytes().to_vec().into(),
+        }
+        .abi_encode()
+    };
+    let cancel_all = cancelAllOrdersCall { marketId: MARKET_ID }.abi_encode();
+
+    // BOB: a reduce-only BUY stop far above the mark, next to his two resting orders.
+    let stop = placeAlgoOrderCall {
+        algoType: 0,
+        marketId: MARKET_ID,
+        side: 0,
+        orderType: crate::types::AlgoOrderType::StopMarket as u8,
+        triggerPrice: PRICE + 1_000,
+        price: 0,
+        quantity: 1,
+        tif: 0,
+        workingType: 0,
+        clientAlgoId: primitives::FixedBytes::default(),
+        flags: 1,
+    };
+    send(&mut h, BOB, &stop.abi_encode(), None);
+    let (_, out) = send(&mut h, BOB, &cancel_all, None);
+    assert_eq!(counts(&out), (2, 1));
+    let (writes, out) = send(&mut h, BOB, &cancel_all, None);
+    assert_eq!((counts(&out), writes), ((0, 0), 0), "nothing left: nothing written");
+    let unknown = cancelAllOrdersCall { marketId: 99 }.abi_encode();
+    let (writes, _) = send(&mut h, BOB, &unknown, Some("cancelAllOrders: unknown market"));
+    assert_eq!(writes, 0);
+    // ALICE's bid, cancelled by her signed cancel-all (relayed by BOB).
+    let bid = placeOrderCall {
+        marketId: MARKET_ID,
+        side: 0,
+        price: PRICE - 200,
+        quantity: 1_000,
+        orderType: 0,
+        tif: 0,
+        clientOrderId: primitives::FixedBytes::default(),
+        flags: 0,
+    };
+    send(&mut h, ALICE, &bid.abi_encode(), None);
+    let first = signed(MARKET_ID, RECV);
+    let (_, out) = send(&mut h, BOB, &first, None);
+    assert_eq!(counts(&out), (1, 0));
+    send(&mut h, BOB, &signed(99, RECV), Some("cancelAllOrdersSigned: unknown market"));
+    let dup = Some("cancelAllOrdersSigned: duplicate signature (already submitted)");
+    send(&mut h, BOB, &first, dup);
+    let s = sweeping.finish();
+    assert_eq!(calls, V44_CANCEL_ALL_CALLS);
+    for u in [ALICE, BOB] {
+        assert!(!storage::has_open_orders(&mut h, u, MARKET_ID).unwrap(), "{u}");
+    }
+    assert!(storage::load_bid_prices(&mut h, MARKET_ID).unwrap().is_empty());
+    assert!(storage::load_ask_prices(&mut h, MARKET_ID).unwrap().is_empty());
     s
 }
 

@@ -691,6 +691,40 @@ fn the_insurance_fund_withdrawal_rolls_back_from_every_host_fault() {
     }
 }
 
+/// **v44 V5a: a fault anywhere in a cancel-all rolls the whole call back** (spec §7.2 V5a item 8,
+/// Q45's rule for the user's cancel-all too: one walk, no per-item checkpoint). BOB holds his world
+/// ask and bid and a reduce-only stop; every host access of his `cancelAllOrders` is failed in
+/// turn, as a `Reject` and as a `Fatal` — including the ones MID-LOOP, after the walk has already
+/// deleted orders, decremented levels and logged — and each leaves the host exactly as before, the
+/// call then running identically.
+#[test]
+fn a_cancel_all_rolls_back_from_every_host_fault() {
+    use crate::interface::IPerpDex::{cancelAllOrdersCall, placeAlgoOrderCall};
+    let mut base = world();
+    storage::save_mark_price(&mut base, MARKET_ID, PRICE).unwrap();
+    base.commit_tx();
+    let stop = placeAlgoOrderCall {
+        algoType: 0,
+        marketId: MARKET_ID,
+        side: 0,
+        orderType: crate::types::AlgoOrderType::StopMarket as u8,
+        triggerPrice: PRICE + 1_000,
+        price: 0,
+        quantity: 1,
+        tif: 0,
+        workingType: 0,
+        clientAlgoId: FixedBytes::default(),
+        flags: 1,
+    };
+    let (o, _) = tx(&mut base, BOB, &stop.abi_encode());
+    assert!(!o.reverted);
+    base.end_block();
+    let input = cancelAllOrdersCall { marketId: MARKET_ID }.abi_encode();
+    let s = swept(|| sweep(&base, BOB, &input, false));
+    println!("cancelAllOrders {s:?}");
+    assert!(s.after_writes > 0, "no fault landed mid-walk, after a write: {s:?}");
+}
+
 #[test]
 fn a_crossing_placement_rolls_back_from_every_host_fault() {
     let base = world();

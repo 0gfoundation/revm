@@ -6788,6 +6788,12 @@ mod trading_status_freeze;
 #[cfg(test)]
 mod basis_clamp;
 
+/// v44 V5a: the user cancel-all — `cancelAllOrders` and its signed twin, every order kind, the
+/// write set (nothing for a side, or an account, with nothing to cancel), every trading status,
+/// `asSubAccount`, the 200-order worst case, and the reasons liquidation and ADL keep.
+#[cfg(test)]
+mod cancel_all;
+
 /// Emergency stop, the spec's rule table (spec §9): EVERY selector of the shell × every effective
 /// status (normal, reduce-only, halted — by the market's own status and by the global one) × the
 /// withdrawal pause, allowed or refused with the exact text; the role matrix of the four setters;
