@@ -190,7 +190,7 @@ call_table!(
     updateIndexPriceFromBookCall, getIndexPriceCall, getIndexModeCall, getFundingStateCall,
     registerApiKeyCall, revokeApiKeyCall, getApiKeyCall, getApiKeysCall, placeOrderSignedCall,
     cancelOrderSignedCall, batchCancelOrdersSignedCall, batchPlaceOrdersSignedCall,
-    cancelAllOrdersCall, cancelAllOrdersSignedCall,
+    cancelAllOrdersCall, cancelAllOrdersSignedCall, cancelMarketOrdersCall,
 );
 
 macro_rules! event_table {
@@ -216,6 +216,7 @@ event_table!(
     InsuranceFundDepleted, InsuranceFundWithdrawalProposed, InsuranceFundWithdrawalCancelled,
     InsuranceFundWithdrawalExecuted, MarketManagerUpdated, OracleAddressUpdated, GuardianUpdated,
     MarketStatusChanged, GlobalStatusChanged, WithdrawalsPausedChanged, FundingRateComputed,
+    MarketOrdersCancelled,
 );
 
 fn call_name(sel: [u8; 4]) -> &'static str {

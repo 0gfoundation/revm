@@ -2779,6 +2779,57 @@ pub fn algo_index_remove<H: PerpHost>(
     Ok(())
 }
 
+/// Drop the FIRST `n` ids of the trigger level at (`trigger_up`, `trigger_price`) in ONE level
+/// write — the market-wide cancel's level drain (v44 V5b, spec Q46), where
+/// [`algo_index_remove`] would rewrite the level once per id (O(K·L) on a crowded round-number
+/// level). An emptied level is DELETED and its price dropped from the direction's sorted list.
+/// `n == 0` writes nothing; `n` past the level's length is `[INVARIANT]` (the caller counted ids it
+/// read from this very level).
+pub fn algo_index_remove_front<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+    trigger_up: bool,
+    trigger_price: u64,
+    n: usize,
+) -> Result<(), PerpError> {
+    if n == 0 {
+        return Ok(());
+    }
+    let mut level = load_algo_level(context, market_id, trigger_up, trigger_price)?;
+    if n > level.len() {
+        return Err(perp_invariant_err(format!(
+            "algo_index_remove_front: {n} ids to drop from a level of {} (market {market_id}, \
+             price {trigger_price}, up: {trigger_up})",
+            level.len()
+        )));
+    }
+    level.drain(..n);
+    if !level.is_empty() {
+        return save_algo_level(context, market_id, trigger_up, trigger_price, &level);
+    }
+    let key = if trigger_up {
+        algo_up_level_key(market_id, trigger_price)
+    } else {
+        algo_down_level_key(market_id, trigger_price)
+    };
+    store_blob(context, key, &[])?;
+    let mut prices = if trigger_up {
+        load_algo_up_prices(context, market_id)?
+    } else {
+        load_algo_down_prices(context, market_id)?
+    };
+    let pos = if trigger_up {
+        prices.binary_search(&trigger_price)
+    } else {
+        prices.binary_search_by(|p| trigger_price.cmp(p))
+    };
+    if let Ok(i) = pos {
+        prices.remove(i);
+        save_algo_prices(context, market_id, trigger_up, &prices)?;
+    }
+    Ok(())
+}
+
 /// Live algo order ids a user holds in a market.
 pub fn load_user_algo_orders<H: PerpHost>(
     context: &mut H,
@@ -3665,6 +3716,26 @@ pub fn save_price_basis_window<H: PerpHost>(
 ) -> Result<(), PerpError> {
     let buf = encode(window)?;
     store_blob(context, price_basis_window_key(market_id), &buf)
+}
+
+/// Clear `market_id`'s price2 basis state — the 30 s mid window and the EWMA basis — the basis reset
+/// of a market-wide cancel that ends `done` (v44 V5b, spec Q47). Writes only a blob that is
+/// PRESENT (an empty write deletes the key), so a repeated `done` call writes nothing; absent,
+/// they read back as an empty window and `{basis_scaled: 0, last_sample_ts: 0}`, so the next push
+/// computes price2 = index until a real quote is sampled. The index history, the last traded price
+/// and the mark are left alone. Returns how many blobs it deleted.
+pub fn clear_price_basis<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+) -> Result<u32, PerpError> {
+    let mut deleted = 0;
+    for key in [price_basis_window_key(market_id), price_basis_ewma_key(market_id)] {
+        if !load_blob(context, key)?.is_empty() {
+            store_blob(context, key, &[])?;
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
 }
 
 // ── Last traded price (contract price) ───────────────────────────────────────

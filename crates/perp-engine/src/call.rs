@@ -25,7 +25,7 @@ use crate::{
     interface::IPerpDex::{
         addMarketCall, addPositionMarginCall, asSubAccountCall, batchCancelOrdersCall,
         batchCancelOrdersSignedCall, batchPlaceOrdersCall, batchPlaceOrdersSignedCall,
-        cancelAllOrdersCall, cancelAllOrdersSignedCall,
+        cancelAllOrdersCall, cancelAllOrdersSignedCall, cancelMarketOrdersCall,
         cancelOrderCall, cancelOrderSignedCall, createSubAccountCall,
         depositInsuranceFundCall, getMasterCall, getSubAccountsCall, internalTransferCall,
         getAccountCall, getAccountMarginCall, getAdminCall, getApiKeyCall, getApiKeysCall,
@@ -83,7 +83,7 @@ use crate::{
         run_get_pending_insurance_fund_withdrawal, run_propose_insurance_fund_withdrawal,
         run_get_fee_recipient, run_get_market_fee_rates, run_set_fee_recipient,
         run_set_market_fee_rates, run_get_withdrawal_limit, run_set_withdrawal_limit,
-        run_get_market_min_notional, run_set_market_min_notional,
+        run_get_market_min_notional, run_set_market_min_notional, run_cancel_market_orders,
     },
     trading::{
         run_batch_cancel_orders, run_batch_cancel_orders_signed, run_batch_place_orders,
@@ -415,6 +415,15 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         m.insert(setGlobalStatusCall::SELECTOR, (30_000, false));
         m.insert(setWithdrawalsPausedCall::SELECTOR, (30_000, false));
         m.insert(getTradingStatusCall::SELECTOR, (5_000, true));
+        // v44 V5b (spec §2.9 — a placeholder in an existing tier; the chain team decides): the
+        // subsidised sweep tier of `updateIndexPrice` (oracle-only) and `drainDeferredWork`
+        // (permissionless), 50_000, below. FLAT for up to `MAX_MARKET_CANCEL_PER_CALL` = 256
+        // removals — each a cancel-sized operation (a book detach or a conditional retire, an
+        // order delete, one log), no matching, no settlement — plus at most one rewrite per
+        // trigger level and the basis reset. Callable only by the admin or the guardian, only on a
+        // HALTED market, and every unit of it is permanent progress: the drain converges in
+        // ⌈live / 256⌉ calls and then pays 50_000 for a few reads.
+        m.insert(cancelMarketOrdersCall::SELECTOR, (50_000, false));
         // Market management
         m.insert(addMarketCall::SELECTOR, (100_000, false));
         m.insert(updateMarketCall::SELECTOR, (50_000, false));
@@ -1093,6 +1102,9 @@ pub(crate) fn dispatch<H: PerpHost>(
             run_set_withdrawals_paused(input_bytes, caller, context)
         }
         s if s == getTradingStatusCall::SELECTOR => run_get_trading_status(input_bytes, context),
+        s if s == cancelMarketOrdersCall::SELECTOR => {
+            run_cancel_market_orders(input_bytes, caller, context)
+        }
         // Market management
         s if s == addMarketCall::SELECTOR => run_add_market(input_bytes, caller, context),
         s if s == updateMarketCall::SELECTOR => run_update_market(input_bytes, caller, context),

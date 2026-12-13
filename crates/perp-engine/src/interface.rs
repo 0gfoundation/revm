@@ -2863,8 +2863,8 @@ sol! {
         /// Emits `GuardianUpdated` (also when the address is unchanged, like `setOracleAddress`).
         /// The guardian may call exactly the emergency switches — `setMarketStatus`,
         /// `setGlobalStatus` and `setWithdrawalsPaused`, in either direction (stricter, or back to
-        /// normal) — and `cancelVaultChange` and `cancelInsuranceFundWithdrawal`, and no other
-        /// admin selector. It may be a contract (a multisig): see the caller gate on contract
+        /// normal) — `cancelMarketOrders` (v44: clear a HALTED market's orders), and
+        /// `cancelVaultChange` and `cancelInsuranceFundWithdrawal`, and no other admin selector. It may be a contract (a multisig): see the caller gate on contract
         /// callers. ⚠️ The admin can replace the guardian at once, so its cancels guard against a
         /// mistaken proposal, or an attacker who did not replace it first — alert on
         /// `GuardianUpdated` too.
@@ -2902,7 +2902,8 @@ sol! {
         //     `addPositionMargin` is never refused;
         //   * `liquidate(user, marketId)`: refused when halted (`liquidate: market halted`);
         //   * orders already resting stay in the book under either status (under reduce-only they
-        //     still match; on a halted market nothing can take them).
+        //     still match; on a halted market nothing can take them) — until the admin or the
+        //     guardian clears a HALTED market with `cancelMarketOrders` (v44; reason 13).
         // A HALTED market is FROZEN — its price, its funding and its liquidations:
         //   * `updateIndexPrice` is authorised and validated exactly as before (the same refusals,
         //     the same stale-window no-op) and an accepted push records the INDEX only:
@@ -3007,6 +3008,43 @@ sol! {
         /// status, the EFFECTIVE status (`max` of the two — the stricter, the one every rule
         /// reads) and whether withdrawals are paused. Reverts `getTradingStatus: unknown market`.
         function getTradingStatus(uint64 marketId) external view returns (uint8 marketStatus, uint8 globalStatus, uint8 effectiveStatus, bool withdrawalsPaused);
+        /// ⚠️ ABI CHANGE (v44, V5b): NEW. Cancel EVERY order of a HALTED market — every user's
+        /// book orders on both sides and conditional orders of every kind (fixed, closePosition,
+        /// pending / activated / re-armed trailing) — at most 256 per call, for an emergency or
+        /// ahead of a settlement. Admin, or the guardian when one is set (the market manager may
+        /// not). Only while the market's EFFECTIVE status is halted (its own halt or the global
+        /// one): nothing can be placed then, so the set only shrinks and the drain converges. The
+        /// operator sequence is halt → `cancelMarketOrders` until `done` → resume / reduce-only /
+        /// settle.
+        ///
+        /// Each call walks from the far end with no stored cursor: asks from the highest level,
+        /// then bids from the lowest (FIFO within a level), then the conditional index (the
+        /// trigger-up prices ascending, then the trigger-down prices descending), then the
+        /// trailing stops (SELL, then BUY). Each order is cancelled exactly as its owner's cancel
+        /// would be — `OrderCancelled` / `AlgoOrderCancelled` with reason 13 (`MarketCancel`), the
+        /// owner's open-order requirement released, no money moved and no `AccountBalanceChanged`
+        /// — and costs one of the 256; an id left behind by a filled or cancelled order costs
+        /// nothing. A call that cancelled at least one order emits one `MarketOrdersCancelled`
+        /// with its counts and `done`.
+        ///
+        /// `done` is true when the market holds no order any more (both book sides, both trigger
+        /// lists and the trailing stops are empty). The call that ends `done` also RESETS the
+        /// market's price2 basis (the 30 s mid window and the EWMA basis), so the first push
+        /// after the resume publishes price2 = index instead of the last one-sided quote of the
+        /// drain; the index, the last traded price and the mark are left alone. Reading `done`
+        /// from a mined call: return data is not in the receipt, so read
+        /// `MarketOrdersCancelled.done` — and a successful call that emits NO event left the
+        /// market done (a call ends `done = false` only when its 256 ran out, so it cancelled 256
+        /// and emitted). A call with nothing live returns `(0, 0, true)`, emits nothing, and
+        /// writes only what it drops (stale index entries) or resets (the basis); a repeat writes
+        /// nothing. Gas: a flat 50_000.
+        ///
+        /// Reverts, nothing written, in this order: `cancelMarketOrders: invalid calldata`,
+        /// `not authorised: admin not initialised` / `not authorised: caller is not admin or
+        /// guardian`, `cancelMarketOrders: unknown market`, `cancelMarketOrders: market is not
+        /// halted`. A corrupt book, conditional index or trailing structure reverts the whole
+        /// call with an `[INVARIANT] …` reason: page an operator (nothing trades meanwhile).
+        function cancelMarketOrders(uint64 marketId) external returns (uint32 cancelledOrders, uint32 cancelledAlgoOrders, bool done);
 
         /// Push a new index price and recompute the mark price using:
         ///   Mark Price = Median(Price1, Price2, ContractPrice)
@@ -3674,6 +3712,9 @@ sol! {
         /// A trailing stop still WAITING for its activation price can also be spent with 11, when
         /// that price is reached: then no `AlgoOrderTriggered` precedes it, since it never
         /// triggered (nor activated).
+        /// 13 (`MarketCancel`, v44) — the admin or the guardian cleared the HALTED market with
+        /// `cancelMarketOrders` (an untriggered conditional of any kind; the call's
+        /// `MarketOrdersCancelled` follows its cancels).
         event AlgoOrderCancelled(address indexed user, uint64 indexed marketId, bytes32 indexed algoId, uint8 reason);
 
         // Emitted when a limit order rests in the book (after any immediate fills).
@@ -3725,7 +3766,8 @@ sol! {
         // cancelled — the stream's `X = EXPIRED_IN_MATCH`), 10 = a triggered conditional order was
         // rejected by the matcher, 11 = a position-bound conditional's (closePosition or trailing
         // stop) position had closed or flipped since placement (10 and 11 on `AlgoOrderCancelled`
-        // only).
+        // only), 13 = the admin or the guardian cleared the HALTED market with `cancelMarketOrders`
+        // (v44; on both events).
         //
         // Without it this event was byte-identical for a user cancel and a protocol kill (three
         // indexed fields, no data) and — under delete-on-terminal — `getOrder` answers "not found"
@@ -4414,6 +4456,13 @@ sol! {
         event GlobalStatusChanged(uint8 previousStatus, uint8 newStatus, address indexed by);
         // `WithdrawalsPausedChanged`: `paused` is the NEW value (`vaultWithdraw` refused while true).
         event WithdrawalsPausedChanged(bool paused, address indexed by);
+        /// ⚠️ ABI CHANGE (v44, V5b): NEW. One `cancelMarketOrders` call that cancelled at least one
+        /// order: how many book orders (`OrderCancelled`) and conditional orders
+        /// (`AlgoOrderCancelled`) it cancelled — each with reason 13, all logged before this —
+        /// whether the market is now `done` (holds no order; the call then also reset its
+        /// price2 basis), and `by`, the admin or the guardian. A successful call that emits NONE
+        /// cancelled nothing and left the market done (see `cancelMarketOrders`).
+        event MarketOrdersCancelled(uint64 indexed marketId, uint32 cancelledOrders, uint32 cancelledAlgoOrders, bool done, address indexed by);
 
         // (`IndexPriceUpdated` used to live here. It was merged into `MarkPriceUpdated` above —
         //  index price, mark price, price1, price2 and the floored window timestamp are all fields

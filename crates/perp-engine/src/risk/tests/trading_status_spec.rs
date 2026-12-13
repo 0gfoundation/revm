@@ -26,6 +26,7 @@
 //! ReduceOnlyOrder      yes      yes                         `…market halted` (17) yes
 //! BatchPlace           both     plain 36, reduce-only yes   both 17               yes
 //! HaltRefuses(text)    yes      yes                         text                  yes
+//! OnlyWhenHalted(text) text     text                        yes                   yes
 //! PauseRefuses(text)   yes      yes                         yes                   text
 //! OraclePush           mark moves                           index only, mark kept yes
 //! BookPush             mark moves                           stored index re-      yes
@@ -80,7 +81,7 @@ use crate::interface::IPerpDex::{
     getOpenInterestCall, getWithdrawalLimitCall, setWithdrawalLimitCall, WithdrawalLimitUpdated,
     getPriceBandCall, getPendingAdminTransferCall, getMarketMinNotionalCall,
     setMarketMinNotionalCall, MarketMinNotionalUpdated, cancelAllOrdersCall,
-    cancelAllOrdersSignedCall,
+    cancelAllOrdersSignedCall, cancelMarketOrdersCall, MarketOrdersCancelled,
 };
 use crate::tests::test_vault::{
     install_test_vault, vault_deposit_input, vault_withdraw_input, TEST_VAULT, TEST_VAULT_CODE,
@@ -132,6 +133,7 @@ const E_EXECUTE_PAUSED: &str = "executeVaultChange: withdrawals are paused";
 const E_NOT_ADMIN: &str = "not authorised: caller is not admin";
 const E_NOT_ADMIN_OR_GUARDIAN: &str = "not authorised: caller is not admin or guardian";
 const E_NOT_SWITCH_ROLE: &str = "not authorised: caller is not admin, guardian or market manager";
+const E_MARKET_CANCEL_NOT_HALTED: &str = "cancelMarketOrders: market is not halted";
 
 /// A batch status record's `(tag, reason)`.
 const ACCEPTED: (u8, u8) = (1, 0);
@@ -179,6 +181,9 @@ enum Rule {
     /// `drainDeferredWork`: succeeds always; on a halted market it returns `false`, writes nothing
     /// and keeps the `deferred_work` bit.
     Drain,
+    /// Allowed ONLY when halted, refused with exactly this text under normal and reduce-only — the
+    /// pause plays no part (v44 V5b, `cancelMarketOrders`, spec Q41).
+    OnlyWhenHalted(&'static str),
 }
 
 /// What a cell must see.
@@ -209,6 +214,8 @@ fn want(rule: Rule, effective: u8, paused: bool) -> Want {
         Rule::BatchPlace => Want::Items([ACCEPTED, ACCEPTED]),
         Rule::PauseRefuses(text) if paused => Want::Refused(text),
         Rule::PauseRefuses(_) => Want::Ok,
+        Rule::OnlyWhenHalted(_) if halted => Want::Ok,
+        Rule::OnlyWhenHalted(text) => Want::Refused(text),
     }
 }
 
@@ -716,6 +723,27 @@ fn spec_table() -> Vec<Row> {
         }),
         // Each switch can be LIFTED from any state, and by a different holder than the one that
         // threw it (the cells throw as the guardian).
+        // v44 V5b (spec Q41): the market-wide cancel works ONLY on a halted market — the admin
+        // or the guardian clears ALICE's book order and conditional, placed while normal, in one
+        // call that ends `done`.
+        row(
+            "cancelMarketOrders",
+            cancelMarketOrdersCall::SELECTOR,
+            OnlyWhenHalted(E_MARKET_CANCEL_NOT_HALTED),
+            |ctx, _| {
+                let (id, algo) = (rest_bid(ctx), rest_algo(ctx));
+                act(GUARDIAN, cancelMarketOrdersCall { marketId: MARKET_ID }.abi_encode()).then(
+                    move |ctx, d| {
+                        assert!(d.halted(), "only a halted cell may succeed");
+                        let r = cancelMarketOrdersCall::abi_decode_returns(d.ret).unwrap();
+                        let got = (r.cancelledOrders, r.cancelledAlgoOrders, r.done);
+                        assert_eq!(got, (1, 1, true));
+                        assert_gone(ctx, id);
+                        assert_gone(ctx, algo);
+                    },
+                )
+            },
+        ),
         row("setMarketStatus", setMarketStatusCall::SELECTOR, Unaffected, |_, _| {
             let input = setMarketStatusCall { marketId: MARKET_ID, status: 0 }.abi_encode();
             act(MANAGER, input).then(|ctx, _| assert_eq!(trading_status(ctx).0, 0, "lifted"))
@@ -1604,9 +1632,9 @@ fn every_selector_follows_the_spec_rule_table() {
     // +setMarketFeeRates +getMarketFeeRates +getEffectiveFeeRates +setFeeRecipient
     // +getFeeRecipient +setWithdrawalLimit +getWithdrawalLimit +getOpenInterest, then v44's
     // +getPriceBand +getPendingAdminTransfer +setMarketMinNotional +getMarketMinNotional
-    // +cancelAllOrders +cancelAllOrdersSigned); placeOrder and placeOrderSigned twice (plain and
-    // reduce-only).
-    assert_eq!((shell.len(), table.len()), (105, 107));
+    // +cancelAllOrders +cancelAllOrdersSigned +cancelMarketOrders); placeOrder and placeOrderSigned
+    // twice (plain and reduce-only).
+    assert_eq!((shell.len(), table.len()), (106, 108));
     for r in &table {
         let is_static = selectors_map()[&r.selector].1;
         assert_eq!(matches!(r.rule, Rule::View), is_static, "{}: view iff static", r.name);
@@ -1634,6 +1662,7 @@ fn the_verdicts_are_the_spec_section_4_table() {
         assert_eq!(w(PlainOrder), [Yes, No(E_REDUCE_ONLY), No(E_HALTED)]);
         assert_eq!(w(ReduceOnlyOrder), [Yes, Yes, No(E_HALTED)]);
         assert_eq!(w(HaltRefuses(t)), [Yes, Yes, No(t)]);
+        assert_eq!(w(OnlyWhenHalted(t)), [No(t), No(t), Yes]);
         assert_eq!(
             w(BatchPlace),
             [
@@ -2180,6 +2209,52 @@ fn the_v44_cancel_all_abi_delta_is_pinned() {
         },
     );
     assert_eq!(ret, want, "cancelAllOrdersSigned");
+}
+
+/// **v44's market-wide cancel ABI delta, pinned literally** (`docs/perpdex-v44-spec.md` §3.1–§3.3,
+/// §2.9, §3.6; keccak256 computed OUTSIDE this codebase, ethers v6 `id()`): the selector, its gas /
+/// static flags and that it is not signed, its three-word return, the event's topic0 and shape
+/// (`marketId` and `by` indexed; the two counts and `done` data words), and `CancelReason` 13.
+#[test]
+fn the_v44_market_cancel_abi_delta_is_pinned() {
+    use alloy_primitives::IntoLogData;
+    use primitives::{hex, B256};
+    let sel = cancelMarketOrdersCall::SELECTOR;
+    assert_eq!(sel, hex!("4f31f3b2"), "cancelMarketOrders(uint64)");
+    assert_eq!(selectors_map()[&sel], (50_000, false), "cancelMarketOrders: gas / static");
+    assert!(!crate::call::is_signed_selector(sel), "a contract (a multisig guardian) may call it");
+    assert_eq!(
+        MarketOrdersCancelled::SIGNATURE_HASH.0,
+        hex!("411e79a786da7dee5aa3ee12cbf1d95ccbf5ae43bf9a6339fbaf2fc61265e14b"),
+        "MarketOrdersCancelled(uint64,uint32,uint32,bool,address)"
+    );
+    let uint = |v: u64| B256::from(U256::from(v));
+    let by = address!("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1");
+    let log = MarketOrdersCancelled {
+        marketId: 7,
+        cancelledOrders: 200,
+        cancelledAlgoOrders: 56,
+        done: false,
+        by,
+    }
+    .to_log_data();
+    assert_eq!(
+        log.topics(),
+        &[MarketOrdersCancelled::SIGNATURE_HASH, uint(7), B256::left_padding_from(by.as_slice())],
+        "MarketOrdersCancelled: topics (indexed parameters)"
+    );
+    let data: Vec<u8> = [uint(200), uint(56), uint(0)].iter().flat_map(|w| w.0).collect();
+    assert_eq!(log.data.as_ref(), data.as_slice(), "MarketOrdersCancelled: data");
+    let ret = cancelMarketOrdersCall::abi_encode_returns(
+        &crate::interface::IPerpDex::cancelMarketOrdersReturn {
+            cancelledOrders: 3,
+            cancelledAlgoOrders: 2,
+            done: true,
+        },
+    );
+    let want: Vec<u8> = [uint(3), uint(2), uint(1)].iter().flat_map(|w| w.0).collect();
+    assert_eq!(ret, want, "cancelMarketOrders");
+    assert_eq!(crate::types::CancelReason::MarketCancel as u8, 13);
 }
 
 /// **The vault round's event and getter SHAPES, pinned word by word** — which parameters are

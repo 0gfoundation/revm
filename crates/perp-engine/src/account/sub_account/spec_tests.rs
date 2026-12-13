@@ -65,7 +65,7 @@ use crate::interface::IPerpDex::{
     proposeVaultChangeCall, getEffectiveFeeRatesCall, getFeeRecipientCall, getMarketFeeRatesCall,
     setFeeRecipientCall, setMarketFeeRatesCall, getOpenInterestCall, getWithdrawalLimitCall,
     setWithdrawalLimitCall, getPriceBandCall, getPendingAdminTransferCall, cancelAllOrdersCall,
-    cancelAllOrdersSignedCall,
+    cancelAllOrdersSignedCall, cancelMarketOrdersCall,
     getMarketMinNotionalCall, setMarketMinNotionalCall,
     AccountBalanceChanged, ApiKeyRegistered, InternalTransfer, Liquidation, OrderPlaced,
     PlaceItem, PositionChanged, SubAccountCreated, Trade, TransferToPerp, UserFeeRatesUpdated,
@@ -1089,6 +1089,8 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         ("setMarketStatus", setMarketStatusCall::SELECTOR, Deny),
         ("setGlobalStatus", setGlobalStatusCall::SELECTOR, Deny),
         ("setWithdrawalsPaused", setWithdrawalsPausedCall::SELECTOR, Deny),
+        // v44 V5b (spec §3.6): the market-wide cancel is an admin / guardian role.
+        ("cancelMarketOrders", cancelMarketOrdersCall::SELECTOR, Deny),
         ("addMarket", addMarketCall::SELECTOR, Deny),
         ("updateMarket", updateMarketCall::SELECTOR, Deny),
         ("setMarginTiers", setMarginTiersCall::SELECTOR, Deny),
@@ -1182,8 +1184,8 @@ fn the_as_sub_account_whitelist_matches_the_spec_for_every_selector_in_the_table
     // S2: +setWithdrawalLimit +getWithdrawalLimit +getOpenInterest, all DENY; then v44 V2a:
     // +getPriceBand, DENY; then v44 V2c: +getPendingAdminTransfer, DENY; then v44 V4:
     // +setMarketMinNotional +getMarketMinNotional, DENY; then v44 V5a: +cancelAllOrders, ALLOW,
-    // +cancelAllOrdersSigned, DENY.
-    assert_eq!(table.len(), 105);
+    // +cancelAllOrdersSigned, DENY; then v44 V5b: +cancelMarketOrders, DENY.
+    assert_eq!(table.len(), 106);
     assert_eq!(table.iter().filter(|r| matches!(r.2, Wrap::Allow { .. })).count(), 16);
     // `internalTransfer` is not key-signable (spec §5): no signed twin exists.
     assert!(!names.iter().any(|n| n.starts_with("internalTransfer") && n.ends_with("Signed")));

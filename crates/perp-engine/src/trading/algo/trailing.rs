@@ -1096,6 +1096,69 @@ pub(crate) fn remove<H: PerpHost>(
     save_meta(context, market_id, &meta)
 }
 
+/// Take the HEAD of `side`'s structure out THROUGH the structure — the market-wide cancel's
+/// trailing leg (v44 V5b, spec Q48) — and return it with its order: the directory's first bucket
+/// head while `dir_len > 0` (unlinked as `run_fire_sweep` pops a firing front), else the first
+/// pending level's head while `pend_front != 0` (unlinked as `run_activation_sweep` takes one,
+/// the level's price dropped and `pend_front` moved when it empties). `None` once the side holds
+/// nothing. The caller retires the returned order.
+///
+/// Every pass unlinks one order, so a loop over it strictly shrinks the structure. Anything the
+/// walk cannot reach — a missing directory entry, queue, link or order record, a link in the wrong
+/// state, a record that is not this side's trailing stop — is `corrupt(..)`, an `[INVARIANT]`:
+/// unlike [`remove`], which returns quietly on a missing link (and a loop of "first id → `remove`
+/// → retire" would then never progress), nothing here is skipped silently.
+pub(crate) fn drain_head<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+    side: Side,
+) -> Result<Option<([u8; 32], Order)>, PerpError> {
+    let mut meta = load_meta(context, market_id)?;
+    let sm = &mut meta.sides[side as usize];
+    let id = if sm.dir_len > 0 {
+        let f = *load_dir(context, market_id, side)?
+            .first()
+            .ok_or_else(|| corrupt("directory (empty, dir_len > 0)"))?;
+        let q = load_queue(context, trail_bucket_key(market_id, side as u8, f.cb))?
+            .ok_or_else(|| corrupt("bucket (front without queue)"))?;
+        let id = q.head;
+        let link = load_link(context, &id)?.ok_or_else(|| corrupt("head link"))?;
+        if !link.active {
+            return Err(corrupt("head link (a pending link in a bucket)"));
+        }
+        unlink_active(context, market_id, side, sm, &id, &link, f.cb)?;
+        id
+    } else if sm.pend_front != 0 {
+        let price = sm.pend_front;
+        let q = load_queue(context, trail_pending_level_key(market_id, side as u8, price))?
+            .ok_or_else(|| corrupt("pending level"))?;
+        let id = q.head;
+        let link = load_link(context, &id)?.ok_or_else(|| corrupt("pending link"))?;
+        if link.active {
+            return Err(corrupt("pending link (an active link in a pending level)"));
+        }
+        pending_remove(context, market_id, side, sm, price, &id, &link)?;
+        id
+    } else {
+        return Ok(None);
+    };
+    save_meta(context, market_id, &meta)?;
+    let order = storage::load_order(context, &id)?
+        .ok_or_else(|| corrupt("trailing id without order"))?;
+    if order.market_id != market_id || order.side != side || !order.is_trailing() {
+        return Err(corrupt("trailing id naming another order"));
+    }
+    Ok(Some((id, order)))
+}
+
+/// Whether `market_id`'s structure holds no order: no directory entry and nothing pending on
+/// either side (`dir_len == 0 && pend_front == 0`). Garbage stack pages may remain (the lazy GC's,
+/// on the next tick). One meta read — the market-wide cancel's `done` test (v44 V5b).
+pub(crate) fn is_empty<H: PerpHost>(context: &mut H, market_id: u64) -> Result<bool, PerpError> {
+    let meta = load_meta(context, market_id)?;
+    Ok(meta.sides.iter().all(|s| s.dir_len == 0 && s.pend_front == 0))
+}
+
 /// Step 1 of the per-tick legs: fold the stored mark into both sides' stacks, then the lazy GC.
 /// Unbudgeted and idempotent at a fixed `(seq, mark)`; one meta read when nothing moves.
 pub(crate) fn on_mark<H: PerpHost>(
