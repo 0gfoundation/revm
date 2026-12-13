@@ -39,7 +39,8 @@ use crate::{
         getSymbolConfigCall, getTradingStatusCall,
         getMaxMakerRebateCall, getUserFeeRatesCall,
         getEffectiveFeeRatesCall, getFeeRecipientCall, getMarketFeeRatesCall,
-        setFeeRecipientCall, setMarketFeeRatesCall,
+        setFeeRecipientCall, setMarketFeeRatesCall, getMarketMinNotionalCall,
+        setMarketMinNotionalCall,
         getOpenInterestCall, getWithdrawalLimitCall, setWithdrawalLimitCall,
         initAdminCall, liquidateCall, placeOrderCall, placeOrderSignedCall, registerApiKeyCall,
         removePositionMarginCall, revokeApiKeyCall, setLeverageCall, setLeverageSignedCall,
@@ -81,6 +82,7 @@ use crate::{
         run_get_pending_insurance_fund_withdrawal, run_propose_insurance_fund_withdrawal,
         run_get_fee_recipient, run_get_market_fee_rates, run_set_fee_recipient,
         run_set_market_fee_rates, run_get_withdrawal_limit, run_set_withdrawal_limit,
+        run_get_market_min_notional, run_set_market_min_notional,
     },
     trading::{
         run_batch_cancel_orders, run_batch_cancel_orders_signed, run_batch_place_orders,
@@ -330,6 +332,13 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         m.insert(getEffectiveFeeRatesCall::SELECTOR, (5_000, true));
         m.insert(setFeeRecipientCall::SELECTOR, (30_000, false));
         m.insert(getFeeRecipientCall::SELECTOR, (5_000, true));
+        // v44 V4 (spec §2.9). `setMarketMinNotional`: one load-modify-save of the `Market` blob and
+        // one log — `setMarketFeeRates`' 50_000. `getMarketMinNotional`: one `Market` `_ref` — the
+        // 5_000 scalar-getter tier of `getMarketFeeRates`. Neither signed (a multisig may CALL
+        // them). The placement check itself adds one `calc_value` on the already-loaded market and
+        // no read, so `placeOrder` and the batch prices are unchanged.
+        m.insert(setMarketMinNotionalCall::SELECTOR, (50_000, false));
+        m.insert(getMarketMinNotionalCall::SELECTOR, (5_000, true));
         // Freeze round D2 / D3 (spec Q20, Q25). `setWithdrawalLimit`: one scalar-blob
         // load-modify-save and one log — the 30_000 admin-setter tier. `getWithdrawalLimit`: one
         // blob read (and `pvlt` when a limit is set) — the 5_000 scalar-getter tier, like
@@ -1004,6 +1013,13 @@ pub(crate) fn dispatch<H: PerpHost>(
             run_set_market_fee_rates(input_bytes, caller, context)
         }
         s if s == getMarketFeeRatesCall::SELECTOR => run_get_market_fee_rates(input_bytes, context),
+        // v44 V4: the market's minimum order notional
+        s if s == setMarketMinNotionalCall::SELECTOR => {
+            run_set_market_min_notional(input_bytes, caller, context)
+        }
+        s if s == getMarketMinNotionalCall::SELECTOR => {
+            run_get_market_min_notional(input_bytes, context)
+        }
         s if s == getEffectiveFeeRatesCall::SELECTOR => {
             run_get_effective_fee_rates(input_bytes, context)
         }

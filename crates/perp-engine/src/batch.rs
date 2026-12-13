@@ -351,6 +351,14 @@ pub enum PerpBatchReason {
     ///
     /// ⚠️ ABI CHANGE (emergency stop): a new reason value a status decoder must learn.
     MarketReduceOnly = 36,
+    /// `placeOrder: notional below minimum` (`trading::MIN_NOTIONAL_REJECT`) — the item does not
+    /// carry the reduce-only flag and is worth less than the market's minimum order notional
+    /// (`getMarketMinNotional`), valued at the less aggressive of its limit and the mark (a
+    /// market item at the mark), capped at `maxPrice`. Every item of a batch is valued against the
+    /// same mark: nothing in a batch can move it.
+    ///
+    /// ⚠️ ABI CHANGE (v44, V4): a new reason value a status decoder must learn.
+    NotionalBelowMinimum = 37,
     /// An arithmetic overflow: `arithmetic overflow (<site>)` (`perp_core::error::perp_overflow`,
     /// matched by its prefix before any other text test, so a site name can never bleed into another
     /// code). The legacy structural texts (`… overflow` / `… underflow` / `exceeds i64…`) are kept
@@ -464,6 +472,9 @@ fn place_reason(rest: &str) -> PerpBatchReason {
         "invalid self-trade prevention mode" => PerpBatchReason::InvalidStpMode,
         r if Some(r) == crate::trading::IN_LIQUIDATION_REJECT.strip_prefix("placeOrder: ") => {
             PerpBatchReason::UserInLiquidation
+        }
+        r if Some(r) == crate::trading::MIN_NOTIONAL_REJECT.strip_prefix("placeOrder: ") => {
+            PerpBatchReason::NotionalBelowMinimum
         }
         other if is_arith_guard(other) => PerpBatchReason::ArithmeticGuard,
         _ => PerpBatchReason::Other,

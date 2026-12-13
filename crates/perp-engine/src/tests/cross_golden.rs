@@ -235,8 +235,14 @@ const fn px(dollars: u64) -> u64 {
 /// writes 0 at this commit; the check and the 10 USDC default come in the next). Nothing else
 /// moves. `CrossSnapshot` UNCHANGED (VERIFIED). Prior value
 /// 0xea251b0029325d534b4c59fb06b28b4b0227883f1d5a92b8436f270ecaf872d9 (44, V2a).
+///
+/// RE-PIN within 44 for V4 (the minimum order notional, spec Q24–Q32, §4): `addMarket` stores the
+/// 10 USDC default in each of the three `mkt` blobs (`mn` 0 → 10_000_000). The scenario keeps it:
+/// its smallest non-reduce-only order is ALICE's 1 @ $50 on M1 ($50), so every placement runs the
+/// check and passes; nothing else moves. `CrossSnapshot` UNCHANGED (VERIFIED). Prior value
+/// 0x8b3405ada7b363d80a71e6a667bcbe1ce638a506d0bdeb391b6033a1b96e5395 (44, V4's layout).
 pub(crate) const CROSS_GOLDEN_COMMITMENT: B256 =
-    b256!("0x8b3405ada7b363d80a71e6a667bcbe1ce638a506d0bdeb391b6033a1b96e5395");
+    b256!("0xd012595a2a68764ecf936ec0bc03fae524e3fd082d8a9ca711d8b4f83e2e860c");
 
 /// The business end state, read back through the views (and the liquidation flag, which no view
 /// reports, from the account record). Pins cross margin's semantics independently of the hash.

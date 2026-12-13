@@ -78,7 +78,8 @@ use crate::interface::IPerpDex::{
     getEffectiveFeeRatesCall, getFeeRecipientCall, getMarketFeeRatesCall, setFeeRecipientCall,
     setMarketFeeRatesCall, FeeRecipientUpdated, MarketFeeRatesUpdated,
     getOpenInterestCall, getWithdrawalLimitCall, setWithdrawalLimitCall, WithdrawalLimitUpdated,
-    getPriceBandCall, getPendingAdminTransferCall,
+    getPriceBandCall, getPendingAdminTransferCall, getMarketMinNotionalCall,
+    setMarketMinNotionalCall, MarketMinNotionalUpdated,
 };
 use crate::tests::test_vault::{
     install_test_vault, vault_deposit_input, vault_withdraw_input, TEST_VAULT, TEST_VAULT_CODE,
@@ -661,6 +662,14 @@ fn spec_table() -> Vec<Row> {
                 assert_eq!((m.maker_fee_ppm, m.taker_fee_ppm), (200, 500));
             })
         }),
+        // v44 V4: the market's minimum order notional — configuration no switch refuses.
+        row("setMarketMinNotional", setMarketMinNotionalCall::SELECTOR, Unaffected, |_, _| {
+            let input = setMarketMinNotionalCall { marketId: MARKET_ID, minNotional: 25_000_000 };
+            act(MANAGER, input.abi_encode()).then(|ctx, _| {
+                let m = storage::load_market(ctx, MARKET_ID).unwrap().unwrap();
+                assert_eq!(m.min_notional, 25_000_000);
+            })
+        }),
         row("setFeeRecipient", setFeeRecipientCall::SELECTOR, Unaffected, |_, _| {
             act(ADMIN, setFeeRecipientCall { recipient: KEEPER }.abi_encode())
                 .then(|ctx, _| assert_eq!(storage::load_fee_recipient(ctx).unwrap(), KEEPER))
@@ -813,6 +822,9 @@ fn spec_table() -> Vec<Row> {
         }),
         row("getMarketFeeRates", getMarketFeeRatesCall::SELECTOR, View, |_, _| {
             query(getMarketFeeRatesCall { marketId: MARKET_ID }.abi_encode())
+        }),
+        row("getMarketMinNotional", getMarketMinNotionalCall::SELECTOR, View, |_, _| {
+            query(getMarketMinNotionalCall { marketId: MARKET_ID }.abi_encode())
         }),
         row("getEffectiveFeeRates", getEffectiveFeeRatesCall::SELECTOR, View, |_, _| {
             query(getEffectiveFeeRatesCall { user: ALICE, marketId: MARKET_ID }.abi_encode())
@@ -1551,9 +1563,9 @@ fn every_selector_follows_the_spec_rule_table() {
     // +executeInsuranceFundWithdrawal +getPendingInsuranceFundWithdrawal, then the freeze round's
     // +setMarketFeeRates +getMarketFeeRates +getEffectiveFeeRates +setFeeRecipient
     // +getFeeRecipient +setWithdrawalLimit +getWithdrawalLimit +getOpenInterest, then v44's
-    // +getPriceBand +getPendingAdminTransfer); placeOrder and placeOrderSigned twice (plain and
-    // reduce-only).
-    assert_eq!((shell.len(), table.len()), (101, 103));
+    // +getPriceBand +getPendingAdminTransfer +setMarketMinNotional +getMarketMinNotional);
+    // placeOrder and placeOrderSigned twice (plain and reduce-only).
+    assert_eq!((shell.len(), table.len()), (103, 105));
     for r in &table {
         let is_static = selectors_map()[&r.selector].1;
         assert_eq!(matches!(r.rule, Rule::View), is_static, "{}: view iff static", r.name);
@@ -2042,6 +2054,53 @@ fn the_v44_admin_hardening_abi_delta_is_pinned() {
         .flat_map(|w| w.0)
         .collect();
     assert_eq!(ret, want, "getPendingAdminTransfer");
+}
+
+/// **v44's minimum-notional ABI delta, pinned literally** (`docs/perpdex-v44-spec.md` §3.1–§3.3,
+/// §2.9; keccak256 computed OUTSIDE this codebase, ethers v6 `id()`): the setter and the getter,
+/// their gas / static flags, neither signed (§3.6) nor whitelisted for `asSubAccount` (the
+/// sub-account spec table), the event's topic0 and shape (`marketId` and `by` indexed, the value
+/// a data word), the getter's return word, and batch reason 37.
+#[test]
+fn the_v44_min_notional_abi_delta_is_pinned() {
+    use alloy_primitives::IntoLogData;
+    use primitives::{hex, B256};
+    for (name, got, want, gas) in [
+        (
+            "setMarketMinNotional(uint64,uint64)",
+            setMarketMinNotionalCall::SELECTOR,
+            hex!("1dc43ceb"),
+            (50_000, false),
+        ),
+        (
+            "getMarketMinNotional(uint64)",
+            getMarketMinNotionalCall::SELECTOR,
+            hex!("2b5fd4b0"),
+            (5_000, true),
+        ),
+    ] {
+        assert_eq!(got, want, "{name}");
+        assert_eq!(selectors_map()[&got], gas, "{name}: gas / static");
+        assert!(!crate::call::is_signed_selector(got), "{name} must stay callable by a contract");
+    }
+    assert_eq!(
+        MarketMinNotionalUpdated::SIGNATURE_HASH.0,
+        hex!("3d17fa6009b7f5ec612a11fd179c5e69a82ef83a5ec51dce937efe4f2750d2f6"),
+        "MarketMinNotionalUpdated(uint64,uint64,address)"
+    );
+    let a = address!("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1");
+    let uint = |v: u64| B256::from(U256::from(v));
+    let log = MarketMinNotionalUpdated { marketId: 7, minNotional: 10_000_000, by: a }.to_log_data();
+    assert_eq!(
+        log.topics(),
+        &[MarketMinNotionalUpdated::SIGNATURE_HASH, uint(7), B256::left_padding_from(a.as_slice())],
+        "MarketMinNotionalUpdated: topics (indexed parameters)"
+    );
+    assert_eq!(log.data.as_ref(), uint(10_000_000).0.as_slice(), "MarketMinNotionalUpdated: data");
+    // `getMarketMinNotional`: one `uint64` word.
+    let ret = getMarketMinNotionalCall::abi_encode_returns(&10_000_000u64);
+    assert_eq!(ret, uint(10_000_000).0.to_vec(), "getMarketMinNotional");
+    assert_eq!(crate::batch::PerpBatchReason::NotionalBelowMinimum as u8, 37);
 }
 
 /// **The vault round's event and getter SHAPES, pinned word by word** — which parameters are

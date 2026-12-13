@@ -14,7 +14,8 @@ use crate::{
         updateMarketCall, proposeInsuranceFundWithdrawalCall, getAdminCall, getPendingAdminCall,
         getPendingInsuranceFundWithdrawalCall, getPendingVaultChangeCall, getVaultAddressCall,
         getFeeRecipientCall, getMarketFeeRatesCall, getOpenInterestCall, getWithdrawalLimitCall,
-        setFeeRecipientCall, setMarketFeeRatesCall, setWithdrawalLimitCall,
+        setFeeRecipientCall, setMarketFeeRatesCall, setMarketMinNotionalCall,
+        setWithdrawalLimitCall,
     },
     run_perp_dex_call,
     storage::keys as storage_keys,
@@ -630,8 +631,16 @@ const TESTNET_WITHDRAWAL_LIMIT: u128 = 1_000_000_000_000_000;
 /// this commit; the check and the 10 USDC default come in the next). Nothing else moves.
 /// `BusinessSnapshot` UNCHANGED (VERIFIED). Prior value
 /// 0x53cfa9d16c5fd908db192af54540022859f15a4488e22dc06f7400f98de1691c (44, V2a).
+///
+/// RE-PIN within 44 for V4 (the minimum order notional, spec Q24–Q32, §4): `addMarket` stores the
+/// 10 USDC default, and Phase 1 then lowers it with `setMarketMinNotional(1, 700_000)` ($0.70, the
+/// scenario's smallest non-reduce-only order: three 0.01 bids valued at $70 pass at exactly the
+/// minimum) — one more `mkt` write in the same block, and the block's final `mn` is 700_000. A
+/// test-input change: every order of the scenario is still accepted, so execution is unchanged.
+/// `BusinessSnapshot` UNCHANGED (VERIFIED). Prior value
+/// 0xbf8b9c5716541f26ca69dae302cd8b2d2f1cb84f13a446cc1c6fe58899f5d801 (44, V4's layout).
 pub(crate) const GOLDEN_COMMITMENT: B256 =
-    b256!("0xbf8b9c5716541f26ca69dae302cd8b2d2f1cb84f13a446cc1c6fe58899f5d801");
+    b256!("0x8a908233237c1ccadf60200ce08a98bafd3bf0987170cd05cf3e550ecb21979c");
 
 /// Business end-state read back through view calls after the scenario.
 /// Pins semantics independently of the commitment hash construction.
@@ -1207,6 +1216,17 @@ fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
             priceBandBps: crate::math::MAX_PRICE_BAND_BPS,
         }
         .abi_encode(),
+    );
+    // v44 V4: `addMarket` stores the 10 USDC minimum order notional, and this scenario trades
+    // 0.01-unit lots worth $0.70–$5. The manager lowers it to $0.70 (700_000 quote units), the
+    // largest value at or below the scenario's smallest non-reduce-only order, so the check runs on
+    // every placement: Phase 9's 0.01 bid limited at $70, and Phase 9b's two 0.01 bids limited at
+    // $80 under the $70 mark (valued at the mark, the less aggressive price), pass at exactly the
+    // minimum.
+    dex_call(
+        &mut ctx,
+        MANAGER,
+        &setMarketMinNotionalCall { marketId: MARKET_ID, minNotional: 700_000 }.abi_encode(),
     );
     dex_call(
         &mut ctx,

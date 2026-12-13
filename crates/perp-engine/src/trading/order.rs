@@ -658,7 +658,67 @@ fn validate_place_order<H: PerpHost>(
         // sanity cap (`price > market.max_price`) above still prevents absurd book pollution.
     }
 
+    // ── Minimum order notional (v44 V4, spec Q27–Q30) ──────────────────────────────────────────
+    // The LAST validation step, on the already-loaded market: no storage read. Reduce-only is
+    // exempt by its FLAG (Q28), the same test as `min_quantity` above — so every fired conditional
+    // (placed reduce-only) passes, and a plain order that would merely close dust does not. Checked
+    // ONCE, on the whole submitted quantity (Q29): neither a GTC remainder after a partial fill nor
+    // a resting maker is ever re-checked, which keeps the matching path untouched.
+    //
+    // Being last fixes two orders, both pinned by tests: an order below both `minQuantity` and
+    // this reports reason 21; a too-small non-reduce-only order from an account in liquidation
+    // reports 37, not 35 (`refuse_unless_reducing_in_liquidation` runs after validation).
+    //
+    // `calc_value` cannot overflow here: `quantity ≤ maxQuantity` and the reference price is at
+    // most `maxPrice`, and `validate_market_bounds` keeps `calc_value(maxPrice, maxQuantity)`
+    // within `i64::MAX`. If it ever did, the `?` fails the transaction (the overflow rule).
+    if !reduce_only && market.min_notional > 0 {
+        let p_ref = min_notional_reference_price(&market, side, kind, price);
+        let notional = calc_value(p_ref, quantity, market.base_decimals, market.price_decimals)?;
+        if notional < market.min_notional {
+            return Err(perp_err(MIN_NOTIONAL_REJECT));
+        }
+    }
+
     Ok(ValidatedOrder { market, side, kind, reduce_only, stp })
+}
+
+/// A non-reduce-only order worth less than its market's minimum order notional (v44 V4, spec Q31)
+/// — batch reason 37, `NotionalBelowMinimum`. Static text: the batch reason table matches it
+/// exactly.
+pub(crate) const MIN_NOTIONAL_REJECT: &str = "placeOrder: notional below minimum";
+
+/// **The price a new order is valued at for the minimum notional** (v44 V4, spec Q27): the LESS
+/// aggressive of its limit and the mark — a BUY limit at `min(price, mark)`, a SELL limit at
+/// `max(price, mark)` — and a MARKET order at the mark (its ABI price is ignored); then capped at
+/// `maxPrice`.
+///
+/// * A PASSIVE order is valued at exactly the price it would fill at (its limit).
+/// * An AGGRESSIVE order fills near the mark, so a dust buy limited at `maxPrice` cannot pass on its
+///   limit price. How far below the minimum it can still fill is bounded by the fill-time band
+///   (there is no placement-time band to lean on).
+/// * Not the band edge: for a market order that would overvalue a buy and undervalue a sell.
+/// * Not the best quote: an extra read, and nothing on an empty book.
+/// * The `maxPrice` cap covers the window after `updateMarket` lowered `maxPrice` under the stored
+///   mark (a limit is already `≤ maxPrice`, so only the mark can exceed it).
+///
+/// The mark is never 0 on an `addMarket` market (`initialMarkPrice > 0`). Pure.
+fn min_notional_reference_price(
+    market: &crate::types::Market,
+    side: Side,
+    kind: OrderKind,
+    price: u64,
+) -> u64 {
+    let mark = market.mark_price;
+    let p_ref = if kind.is_limit() {
+        match side {
+            Side::Buy => price.min(mark),
+            Side::Sell => price.max(mark),
+        }
+    } else {
+        mark
+    };
+    p_ref.min(market.max_price)
 }
 
 /// The `OrderPlaced` log of a placement that is not yet known-accepted.

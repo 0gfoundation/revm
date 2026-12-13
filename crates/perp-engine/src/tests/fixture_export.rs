@@ -128,7 +128,7 @@ use crate::interface::IPerpDex::{
     acceptAdminCall, cancelInsuranceFundWithdrawalCall, executeInsuranceFundWithdrawalCall,
     getPendingInsuranceFundWithdrawalCall, proposeInsuranceFundWithdrawalCall,
     getFeeRecipientCall, getMarketFeeRatesCall, getOpenInterestCall, getWithdrawalLimitCall,
-    setFeeRecipientCall, setMarketFeeRatesCall, setWithdrawalLimitCall,
+    setFeeRecipientCall, setMarketFeeRatesCall, setMarketMinNotionalCall, setWithdrawalLimitCall,
 };
 use crate::tests::test_vault::{
     set_test_vault_code, vault_deposit_input, vault_withdraw_input, TEST_VAULT,
@@ -168,6 +168,7 @@ call_table!(
     transferFromPerpCall, transferToPerpSignedCall, transferFromPerpSignedCall, getAccountCall,
     setUserFeeRatesCall, getUserFeeRatesCall, getMarketFeeTotalCall, setMaxMakerRebateCall,
     getMaxMakerRebateCall, setMarketFeeRatesCall, getMarketFeeRatesCall,
+    setMarketMinNotionalCall, getMarketMinNotionalCall,
     getEffectiveFeeRatesCall, setFeeRecipientCall, getFeeRecipientCall, setWithdrawalLimitCall,
     getWithdrawalLimitCall, getOpenInterestCall, createSubAccountCall,
     asSubAccountCall, internalTransferCall, getSubAccountsCall, getMasterCall, addMarketCall,
@@ -204,7 +205,8 @@ event_table!(
     AdminInitialized, AdminTransferStarted, AdminTransferred, ApiKeyRegistered, ApiKeyRevoked,
     Deposit, Withdraw, VaultChanged, VaultChangeProposed, VaultChangeCancelled,
     TransferToPerp, TransferFromPerp, SubAccountCreated, InternalTransfer, AccountBalanceChanged,
-    UserFeeRatesUpdated, MaxMakerRebateUpdated, MarketFeeRatesUpdated, FeeRecipientUpdated,
+    UserFeeRatesUpdated, MaxMakerRebateUpdated, MarketFeeRatesUpdated, MarketMinNotionalUpdated,
+    FeeRecipientUpdated,
     WithdrawalLimitUpdated, OrderPlaced, AlgoOrderPlaced, AlgoOrderTriggered,
     AlgoOrderActivated, AlgoOrderCancelled, OrderRested, OrderCancelled, OrderExpired, Trade,
     PositionChanged, PositionMarginAdjusted, LeverageChanged, MarginTypeChanged, Liquidation,
@@ -1271,6 +1273,9 @@ mod isolated_golden {
             priceBandBps: crate::math::MAX_PRICE_BAND_BPS,
         };
         r.ok(MANAGER, &add.abi_encode());
+        // v44 V4: the golden's $0.70 minimum order notional (its smallest order; see the golden).
+        let min = setMarketMinNotionalCall { marketId: MARKET_ID, minNotional: 700_000 };
+        r.ok(MANAGER, &min.abi_encode());
         let update = updateMarketCall {
             marketId: MARKET_ID,
             tickSize: TICK,
@@ -2013,6 +2018,11 @@ mod random_trace {
                     initialMarkPrice: s.mark0,
                     priceBandBps: s.band_bps,
                 };
+                // Each market keeps `addMarket`'s 10 USDC minimum order notional (v44 V4), as the
+                // devnet does. `rand_qty` draws from one unit up, so now and then a random
+                // non-reduce-only order is worth less and is refused `placeOrder: notional below
+                // minimum` (batch reason 37): one in mixed_random, one in isolated_random, none in
+                // isolated_random_m2 at the pinned seeds, the coverage floors unchanged.
                 g.r.ok(ADMIN, &add.abi_encode());
                 if !s.tiers.is_empty() {
                     let tiers = setMarginTiersCall {

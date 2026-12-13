@@ -108,9 +108,11 @@ pub fn run_add_market<H: PerpHost>(
         // NORMAL, with an initial mark), so a maker that rests before it snapshots maker rate 0.
         maker_fee_ppm: 0,
         taker_fee_ppm: 0,
-        // v44 V4: no minimum order notional yet; the 10 USDC default and its check arrive with
-        // `setMarketMinNotional`.
-        min_notional: 0,
+        // v44 V4 (spec Q25): every new market starts at the 10 USDC minimum order notional, stored
+        // as the value in force (no "0 means default" convention), so `getMarketMinNotional`
+        // always reports what applies. No event announces it — like the tiers, the basis mode and
+        // the 0 / 0 fee rates above. Provisioning retunes it with `setMarketMinNotional`.
+        min_notional: DEFAULT_MIN_NOTIONAL,
     };
     storage::save_market(context, &market)?;
 
@@ -527,6 +529,63 @@ pub fn run_get_market_fee_rates<H: PerpHost>(
         makerFeePpm: u64::from(market.maker_fee_ppm),
         takerFeePpm: u64::from(market.taker_fee_ppm),
     })))
+}
+
+// ── Minimum order notional (v44 V4) ───────────────────────────────────────────
+
+/// `setMarketMinNotional(uint64 marketId, uint64 minNotional)` (v44 V4, spec Q26) — admin or
+/// market manager, the gate of every other market parameter. Sets the market's minimum order
+/// notional in quote units; `0` disables it.
+///
+/// Checked in the spec's order, every reject before the one write: the calldata, the role, the
+/// bound (`minNotional ≤ MAX_MIN_NOTIONAL`, 100_000 USDC — a typo guard, e.g. a value entered in
+/// 18 decimals), then the market. A load-modify-save of the `Market` blob — the only key written.
+/// Applies only to orders submitted afterwards (Q32): the check runs once, at placement, so resting
+/// orders and armed conditionals are untouched. Emits `MarketMinNotionalUpdated` on every success,
+/// the value unchanged included, as `setMarketFeeRates` does.
+pub fn run_set_market_min_notional<H: PerpHost>(
+    input_bytes: &[u8],
+    caller: Address,
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    let args = setMarketMinNotionalCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("setMarketMinNotional: invalid calldata"))?;
+
+    require_admin_or_market_manager(caller, context)?;
+
+    if args.minNotional > MAX_MIN_NOTIONAL {
+        return Err(perp_err("setMarketMinNotional: minNotional exceeds 100000 USDC"));
+    }
+    let mut market = storage::load_market(context, args.marketId)?
+        .ok_or_else(|| perp_err("setMarketMinNotional: unknown market"))?;
+
+    // ── APPLY ──
+    market.min_notional = args.minNotional;
+    storage::save_market(context, &market)?;
+    context.log(Log {
+        address: PERP_DEX_ADDRESS,
+        data: IPerpDex::MarketMinNotionalUpdated {
+            marketId: args.marketId,
+            minNotional: args.minNotional,
+            by: caller,
+        }
+        .to_log_data(),
+    });
+    Ok(Bytes::new())
+}
+
+/// `getMarketMinNotional(uint64 marketId) returns (uint64 minNotional)` (v44 V4) — the market's
+/// minimum order notional in quote units, the value in force (`addMarket` stores 10 USDC; `0` =
+/// none). An unknown market is refused.
+pub fn run_get_market_min_notional<H: PerpHost>(
+    input_bytes: &[u8],
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    let args = getMarketMinNotionalCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("getMarketMinNotional: invalid calldata"))?;
+    let market = storage::load_market_ref(context, args.marketId)?
+        .ok_or_else(|| perp_err("getMarketMinNotional: unknown market"))?;
+    Ok(Bytes::from(getMarketMinNotionalCall::abi_encode_returns(&market.min_notional)))
 }
 
 /// `getPriceBand(uint64 marketId) returns (uint32 storedBps, uint32 effectiveBps)` (v44 V2a, spec

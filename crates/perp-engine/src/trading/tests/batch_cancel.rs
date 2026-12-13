@@ -982,6 +982,8 @@ fn reason_code_table_is_pinned() {
             "invalid self-trade prevention mode",
             PerpBatchReason::InvalidStpMode,
         ),
+        // v44 V4: the minimum order notional.
+        ("notional below minimum", PerpBatchReason::NotionalBelowMinimum),
         ("reserve delta overflow", PerpBatchReason::ArithmeticGuard),
         ("fee reserve overflow", PerpBatchReason::ArithmeticGuard),
         (
@@ -1011,6 +1013,8 @@ fn reason_code_table_is_pinned() {
         // The emergency stop's two placement refusals, by their engine constants.
         (crate::trading::MARKET_HALTED_REJECT, PerpBatchReason::MarketHalted),
         (crate::trading::MARKET_REDUCE_ONLY_REJECT, PerpBatchReason::MarketReduceOnly),
+        // v44 V4's placement refusal, by its engine constant.
+        (crate::trading::MIN_NOTIONAL_REJECT, PerpBatchReason::NotionalBelowMinimum),
     ] {
         assert_eq!(reason_code(&perp_err(msg)), want, "{msg}");
     }
@@ -1112,13 +1116,14 @@ fn reason_code_table_is_pinned() {
             PerpBatchReason::InvalidStpMode as u8,
             PerpBatchReason::UserInLiquidation as u8,
             PerpBatchReason::MarketReduceOnly as u8,
+            PerpBatchReason::NotionalBelowMinimum as u8,
             PerpBatchReason::ArithmeticGuard as u8,
             PerpBatchReason::Invariant as u8,
             PerpBatchReason::Other as u8,
         ],
         [
             0, 1, 2, 3, 4, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
-            33, 34, 35, 36, 253, 254, 255
+            33, 34, 35, 36, 37, 253, 254, 255
         ]
     );
 }

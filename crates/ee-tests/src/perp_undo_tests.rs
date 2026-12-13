@@ -405,12 +405,16 @@ pub(crate) fn world() -> PerpEvm {
         ADMIN,
         &addMarketCall {
             marketId: MARKET_ID,
-            baseDecimals: 5,
+            // One step is 0.1 units, $50 at `PRICE`: every order here is worth at least the 10 USDC
+            // minimum order notional `addMarket` stores (v44 V4). (At 5 decimals a 1–3 step order
+            // was worth a few cents and is refused now.) `maxQuantity` is cut with it, so the
+            // market's position bound `maxPrice × maxQuantity` stays within `int64`.
+            baseDecimals: 1,
             priceDecimals: 2,
             tickSize: 10,
             stepSize: 1,
             minQuantity: 1,
-            maxQuantity: 100_000_000,
+            maxQuantity: 1_000_000,
             maxPrice: 1_000_000_000,
             priceUpdateInterval: 15,
             fundingInterval: 0,

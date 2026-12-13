@@ -65,6 +65,7 @@ use crate::interface::IPerpDex::{
     proposeVaultChangeCall, getEffectiveFeeRatesCall, getFeeRecipientCall, getMarketFeeRatesCall,
     setFeeRecipientCall, setMarketFeeRatesCall, getOpenInterestCall, getWithdrawalLimitCall,
     setWithdrawalLimitCall, getPriceBandCall, getPendingAdminTransferCall,
+    getMarketMinNotionalCall, setMarketMinNotionalCall,
     AccountBalanceChanged, ApiKeyRegistered, InternalTransfer, Liquidation, OrderPlaced,
     PlaceItem, PositionChanged, SubAccountCreated, Trade, TransferToPerp, UserFeeRatesUpdated,
 };
@@ -1075,6 +1076,8 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         // Freeze round (spec Q38): market default fee rates and the fee recipient — admin /
         // market-manager calls, never through the wrapper.
         ("setMarketFeeRates", setMarketFeeRatesCall::SELECTOR, Deny),
+        // v44 V4 (spec §3.6): the minimum order notional is market configuration.
+        ("setMarketMinNotional", setMarketMinNotionalCall::SELECTOR, Deny),
         ("setFeeRecipient", setFeeRecipientCall::SELECTOR, Deny),
         // Freeze round S2: the global withdrawal limit — an admin call, never through the wrapper.
         ("setWithdrawalLimit", setWithdrawalLimitCall::SELECTOR, Deny),
@@ -1112,6 +1115,7 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         ("getMaxMakerRebate", getMaxMakerRebateCall::SELECTOR, Deny),
         ("getMarketFeeTotal", getMarketFeeTotalCall::SELECTOR, Deny),
         ("getMarketFeeRates", getMarketFeeRatesCall::SELECTOR, Deny),
+        ("getMarketMinNotional", getMarketMinNotionalCall::SELECTOR, Deny),
         ("getEffectiveFeeRates", getEffectiveFeeRatesCall::SELECTOR, Deny),
         ("getFeeRecipient", getFeeRecipientCall::SELECTOR, Deny),
         ("getWithdrawalLimit", getWithdrawalLimitCall::SELECTOR, Deny),
@@ -1172,8 +1176,9 @@ fn the_as_sub_account_whitelist_matches_the_spec_for_every_selector_in_the_table
     // +getPendingInsuranceFundWithdrawal, all DENY; then the freeze round's S1: +setMarketFeeRates
     // +getMarketFeeRates +getEffectiveFeeRates +setFeeRecipient +getFeeRecipient, all DENY; then
     // S2: +setWithdrawalLimit +getWithdrawalLimit +getOpenInterest, all DENY; then v44 V2a:
-    // +getPriceBand, DENY; then v44 V2c: +getPendingAdminTransfer, DENY.
-    assert_eq!(table.len(), 101);
+    // +getPriceBand, DENY; then v44 V2c: +getPendingAdminTransfer, DENY; then v44 V4:
+    // +setMarketMinNotional +getMarketMinNotional, DENY.
+    assert_eq!(table.len(), 103);
     assert_eq!(table.iter().filter(|r| matches!(r.2, Wrap::Allow { .. })).count(), 15);
     // `internalTransfer` is not key-signable (spec §5): no signed twin exists.
     assert!(!names.iter().any(|n| n.starts_with("internalTransfer") && n.ends_with("Signed")));

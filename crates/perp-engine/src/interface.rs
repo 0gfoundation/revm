@@ -945,6 +945,24 @@ sol! {
         /// A market's default fee rates in ppm (`setMarketFeeRates`); `(0, 0)` until set.
         /// Reverts: `getMarketFeeRates: invalid calldata`, `getMarketFeeRates: unknown market`.
         function getMarketFeeRates(uint64 marketId) external view returns (uint64 makerFeePpm, uint64 takerFeePpm);
+        /// ⚠️ ABI CHANGE (v44, V4): NEW. Set a market's MINIMUM ORDER NOTIONAL, in quote units
+        /// (6 decimals: 10_000_000 = 10 USDC). Admin or market manager. `0` = no minimum; at most
+        /// 100_000_000_000 (100_000 USDC — a typo guard). A new market starts at 10 USDC
+        /// (`addMarket`), and `updateMarket` and the oracle keep it. Applies only to orders
+        /// SUBMITTED afterwards: resting orders and armed conditionals are never re-checked (see
+        /// `placeOrder` for the rule). Emits `MarketMinNotionalUpdated` on every success, the
+        /// value unchanged included.
+        /// Reverts, nothing written, in this order: `setMarketMinNotional: invalid calldata`,
+        /// `not authorised: admin not initialised` / `not authorised: caller is not admin or market
+        /// manager`, `setMarketMinNotional: minNotional exceeds 100000 USDC`,
+        /// `setMarketMinNotional: unknown market`.
+        function setMarketMinNotional(uint64 marketId, uint64 minNotional) external;
+        /// ⚠️ ABI CHANGE (v44, V4): NEW. A market's minimum order notional in quote units
+        /// (`setMarketMinNotional`; 10_000_000 = 10 USDC for a new market, `0` = none) — the value
+        /// in force, never a "0 means default" placeholder.
+        /// Reverts: `getMarketMinNotional: invalid calldata`, `getMarketMinNotional: unknown
+        /// market`.
+        function getMarketMinNotional(uint64 marketId) external view returns (uint64 minNotional);
         /// The fee rates `user` actually pays in `marketId`, in ppm, merged PER FIELD: the
         /// account's own rate when it is non-zero (a negative maker rate is a rebate), else the
         /// market's. Not included: the taker fee a liquidation close waives (a per-order
@@ -1146,6 +1164,12 @@ sol! {
         /// written, checked right after `liquidationFeeRateBps`. The values `>= 10_000` that used
         /// to disable the band's lower edge (`1_000_000` in older scripts) are refused. Read a
         /// market's band with `getPriceBand`.
+        ///
+        /// ⚠️ v44 (V4): a new market's MINIMUM ORDER NOTIONAL is 10 USDC (10_000_000 quote units),
+        /// stored as the value in force: a non-reduce-only order worth less is refused (see
+        /// `placeOrder`). Not a parameter here and announced by no event; retune it with
+        /// `setMarketMinNotional` right after this call, read it with `getMarketMinNotional`.
+        /// `updateMarket` and the oracle keep it.
         function addMarket(uint64 marketId, uint32 baseDecimals, uint32 priceDecimals, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps, uint64 initialMarkPrice, uint32 priceBandBps) external;
         /// Update mutable market parameters (tick/step/quantity/price limits and funding config).
         /// The market's trading status is NOT a parameter here and is left as it is: it is set by
@@ -2115,6 +2139,22 @@ sol! {
         /// ⚠️ ABI CHANGE (emergency stop): the halted text was `placeOrder: market not active`
         /// (batch reason 17, then `MarketNotActive`); reason 36 is new.
         ///
+        /// ⚠️ v44 (V4) Minimum notional: an order WITHOUT the reduce-only flag (bit 0) worth less
+        /// than the market's minimum (`getMarketMinNotional`; 10 USDC on a new market, `0` = none)
+        /// is refused `placeOrder: notional below minimum` (batch reason 37), before any write, on
+        /// every placement entrypoint (on `placeOrderSigned` after its signature is spent). The
+        /// order is valued on its WHOLE submitted quantity at the LESS aggressive of its limit and
+        /// the current mark — a buy at `min(price, mark)`, a sell at `max(price, mark)`, a MARKET
+        /// order at the mark (its `price` is ignored) — capped at `maxPrice`, rounded down, and
+        /// passes at exactly the minimum. So the verdict of a market order or a crossing limit
+        /// depends on the mark when the order executes. A reduce-only order is exempt, and so is
+        /// every fired conditional (stop / take-profit / closePosition / trailing — all placed
+        /// reduce-only); a plain order that would only close is NOT, so a client closing dust sets
+        /// the flag. Checked once: a remainder left after a partial fill, and a resting order, are
+        /// never re-checked, and a change of the minimum touches neither. It is the last validation
+        /// step: an order also below `minQuantity` reports that (reason 21), and a too-small order
+        /// from an account in liquidation reports this (37), not `-2023` (35).
+        ///
         /// Margin refusals. ISOLATED: `placeOrder: insufficient perp wallet for margin` (batch
         /// reason 29) and `placeOrder: open would breach maintenance margin` (K9, 30).
         /// ⚠️ ABI CHANGE (cross P2) — on a position CROSSED in force (or an account holding one),
@@ -2205,7 +2245,9 @@ sol! {
         /// (unknown market, a halted market (reason 17), a non-reduce-only item on a reduce-only
         /// market (reason 36), bad side/orderType/tif, an illegal
         /// (orderType, tif) pair, qty or price
-        /// out of range, the open-order cap (counting the items before it that rested), the
+        /// out of range, a non-reduce-only item below the market's minimum notional (reason 37,
+        /// v44; every item is valued against the same mark — nothing in a batch moves it), the
+        /// open-order cap (counting the items before it that rested), the
         /// reduce-only cap (likewise; reason 255 — see `placeOrder` flags bit 0), PostOnly
         /// would cross, FOK unfillable, insufficient margin, K9
         /// open-into-insolvency, and — cross P2 — the cross margin refusals listed on `placeOrder`
@@ -3491,6 +3533,11 @@ sol! {
         /// `setMarketFeeRates`: the market's new default rates in ppm, and the caller (the admin or
         /// the market manager). Emitted on every success, the rates unchanged included.
         event MarketFeeRatesUpdated(uint64 indexed marketId, uint64 makerFeePpm, uint64 takerFeePpm, address indexed by);
+        /// ⚠️ ABI CHANGE (v44, V4): NEW. `setMarketMinNotional`: the market's new minimum order
+        /// notional in quote units (`0` = none), and the caller (the admin or the market manager).
+        /// Emitted on every success, the value unchanged included. `addMarket`'s 10 USDC default
+        /// is announced by no event: read it with `getMarketMinNotional`.
+        event MarketMinNotionalUpdated(uint64 indexed marketId, uint64 minNotional, address indexed by);
         /// `setFeeRecipient`: the STORED recipient before and after — zero means "none set, the
         /// fees follow the admin", so the effective recipient is `newRecipient` when non-zero, else
         /// the CURRENT admin (an indexer tracks `AdminTransferred` for the latter; `acceptAdmin`

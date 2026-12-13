@@ -66,8 +66,8 @@ use crate::interface::IPerpDex::{
     createSubAccountCall, depositInsuranceFundCall, drainDeferredWorkCall,
     getAccountCall, getAccountReturn, initAdminCall, internalTransferCall, liquidateCall,
     placeAlgoOrderCall, placeOrderCall, removePositionMarginCall, setLeverageCall,
-    setMarginTiersCall, setMarginTypeCall, setOracleAddressCall, setUserFeeRatesCall,
-    transferFromPerpCall,
+    setMarginTiersCall, setMarginTypeCall, setMarketMinNotionalCall, setOracleAddressCall,
+    setUserFeeRatesCall, transferFromPerpCall,
     transferToPerpCall, updateIndexPriceCall, AccountBalanceChanged, Adl, AlgoOrderTriggered,
     CrossLiquidationEnded, CrossLiquidationStarted, FundingSettled, Liquidation, OrderCancelled,
     PlaceItem, Trade,
@@ -858,6 +858,10 @@ fn route_funding_pending_settled_and_zero_payment_reanchor() {
     // which floors to 0. (At +1 ppm it would OWE that fraction and pay a whole unit.)
     fs.funding = Some(-1);
     let mut w = World::new(vec![fs, Spec::whole(M1, 1_000, &T10)]);
+    // The 0.001 long IS the subject (its funding credit floors to zero), and every order that
+    // opens or touches it is worth about $0.10 — far below the 10 USDC minimum order notional
+    // `addMarket` stores (v44 V4). Market F runs without one (`0`), a test input only.
+    w.ok(ADMIN, &setMarketMinNotionalCall { marketId: F, minNotional: 0 }.abi_encode());
     for u in [ALICE, BOB] {
         w.enroll(u, d(1_000_000));
         w.set_lev(u, F, 10);

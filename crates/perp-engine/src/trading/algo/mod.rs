@@ -331,6 +331,13 @@ fn validate(
         // ⚠️ No minQuantity check: a reduce-only order is exempt from the minimum, measured on
         // Binance (R16) — a single step against a 5-unit floor was accepted. The whole point is to
         // be able to close a dust remainder.
+        //
+        // ⚠️ No minimum-NOTIONAL check either (v44 V4), for the same reason: every conditional this
+        // build accepts is reduce-only or closePosition (the phase scope above), and its fired
+        // child is placed reduce-only, which `validate_place_order` exempts. If that scope is ever
+        // lifted, a non-reduce-only conditional needs its own minimum check HERE, at placement;
+        // its fired child would then be re-checked automatically by `validate_place_order` and,
+        // when too small at the mark of the fire, voided as `TriggerRejected` (reason 10).
     }
 
     // The "would immediately trigger" refusal and the activate-now mark check read the STORED
