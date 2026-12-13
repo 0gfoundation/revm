@@ -64,7 +64,8 @@ use crate::interface::IPerpDex::{
     cancelVaultChangeCall, executeVaultChangeCall, getPendingAdminCall, getPendingVaultChangeCall,
     proposeVaultChangeCall, getEffectiveFeeRatesCall, getFeeRecipientCall, getMarketFeeRatesCall,
     setFeeRecipientCall, setMarketFeeRatesCall, getOpenInterestCall, getWithdrawalLimitCall,
-    setWithdrawalLimitCall, getPriceBandCall, getPendingAdminTransferCall,
+    setWithdrawalLimitCall, getPriceBandCall, getPendingAdminTransferCall, cancelAllOrdersCall,
+    cancelAllOrdersSignedCall,
     getMarketMinNotionalCall, setMarketMinNotionalCall,
     AccountBalanceChanged, ApiKeyRegistered, InternalTransfer, Liquidation, OrderPlaced,
     PlaceItem, PositionChanged, SubAccountCreated, Trade, TransferToPerp, UserFeeRatesUpdated,
@@ -1030,6 +1031,8 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         // A bare selector has no length word, so the batch bills only its 20_000 floor.
         ("batchPlaceOrders", batchPlaceOrdersCall::SELECTOR, allow("batch: truncated calldata (array head)", 20_000)),
         ("batchCancelOrders", batchCancelOrdersCall::SELECTOR, allow("batch: truncated calldata (array head)", 20_000)),
+        // v44 V5a (spec Q35): the user cancel-all, keyed by the caller like `cancelOrder`.
+        ("cancelAllOrders", cancelAllOrdersCall::SELECTOR, allow("cancelAllOrders: invalid calldata", 200_000)),
         ("placeAlgoOrder", placeAlgoOrderCall::SELECTOR, allow("placeAlgoOrder: invalid calldata", 200_000)),
         ("cancelAlgoOrder", cancelAlgoOrderCall::SELECTOR, allow("cancelAlgoOrder: invalid calldata", 80_000)),
         ("setLeverage", setLeverageCall::SELECTOR, allow("setLeverage: invalid calldata", 30_000)),
@@ -1060,6 +1063,7 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         ("batchCancelOrdersSigned", batchCancelOrdersSignedCall::SELECTOR, Deny),
         ("placeAlgoOrderSigned", placeAlgoOrderSignedCall::SELECTOR, Deny),
         ("cancelAlgoOrderSigned", cancelAlgoOrderSignedCall::SELECTOR, Deny),
+        ("cancelAllOrdersSigned", cancelAllOrdersSignedCall::SELECTOR, Deny),
         ("setLeverageSigned", setLeverageSignedCall::SELECTOR, Deny),
         ("setMarginTypeSigned", setMarginTypeSignedCall::SELECTOR, Deny),
         ("transferToPerpSigned", transferToPerpSignedCall::SELECTOR, Deny),
@@ -1177,9 +1181,10 @@ fn the_as_sub_account_whitelist_matches_the_spec_for_every_selector_in_the_table
     // +getMarketFeeRates +getEffectiveFeeRates +setFeeRecipient +getFeeRecipient, all DENY; then
     // S2: +setWithdrawalLimit +getWithdrawalLimit +getOpenInterest, all DENY; then v44 V2a:
     // +getPriceBand, DENY; then v44 V2c: +getPendingAdminTransfer, DENY; then v44 V4:
-    // +setMarketMinNotional +getMarketMinNotional, DENY.
-    assert_eq!(table.len(), 103);
-    assert_eq!(table.iter().filter(|r| matches!(r.2, Wrap::Allow { .. })).count(), 15);
+    // +setMarketMinNotional +getMarketMinNotional, DENY; then v44 V5a: +cancelAllOrders, ALLOW,
+    // +cancelAllOrdersSigned, DENY.
+    assert_eq!(table.len(), 105);
+    assert_eq!(table.iter().filter(|r| matches!(r.2, Wrap::Allow { .. })).count(), 16);
     // `internalTransfer` is not key-signable (spec §5): no signed twin exists.
     assert!(!names.iter().any(|n| n.starts_with("internalTransfer") && n.ends_with("Signed")));
 

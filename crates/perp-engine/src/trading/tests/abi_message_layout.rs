@@ -47,6 +47,8 @@ fn the_documented_widths_sum_to_the_real_message_lengths() {
         ("perpdex_v1_xfer_to", 71),
         ("perpdex_v1_xfer_from", 73),
         ("perpdex_v1_margintype", 75),
+        // v44 V5a.
+        ("perpdex_v1_mass_cancel", 75),
     ] {
         assert_eq!(
             declared_width(prefix),

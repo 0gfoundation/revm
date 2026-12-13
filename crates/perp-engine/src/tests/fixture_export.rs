@@ -190,6 +190,7 @@ call_table!(
     updateIndexPriceFromBookCall, getIndexPriceCall, getIndexModeCall, getFundingStateCall,
     registerApiKeyCall, revokeApiKeyCall, getApiKeyCall, getApiKeysCall, placeOrderSignedCall,
     cancelOrderSignedCall, batchCancelOrdersSignedCall, batchPlaceOrdersSignedCall,
+    cancelAllOrdersCall, cancelAllOrdersSignedCall,
 );
 
 macro_rules! event_table {

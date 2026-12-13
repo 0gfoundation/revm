@@ -79,7 +79,8 @@ use crate::interface::IPerpDex::{
     setMarketFeeRatesCall, FeeRecipientUpdated, MarketFeeRatesUpdated,
     getOpenInterestCall, getWithdrawalLimitCall, setWithdrawalLimitCall, WithdrawalLimitUpdated,
     getPriceBandCall, getPendingAdminTransferCall, getMarketMinNotionalCall,
-    setMarketMinNotionalCall, MarketMinNotionalUpdated,
+    setMarketMinNotionalCall, MarketMinNotionalUpdated, cancelAllOrdersCall,
+    cancelAllOrdersSignedCall,
 };
 use crate::tests::test_vault::{
     install_test_vault, vault_deposit_input, vault_withdraw_input, TEST_VAULT, TEST_VAULT_CODE,
@@ -369,6 +370,19 @@ fn spec_table() -> Vec<Row> {
         row("cancelAlgoOrderSigned", cancelAlgoOrderSignedCall::SELECTOR, Unaffected, |ctx, sk| {
             let id = rest_algo(ctx);
             relayed(signed_algo_cancel(ctx, sk, id)).then(move |ctx, _| assert_gone(ctx, id))
+        }),
+        // v44 V5a (spec Q37): the cancel-all is a cancel — never refused, the book order and the
+        // conditional placed while normal.
+        row("cancelAllOrders", cancelAllOrdersCall::SELECTOR, Unaffected, |ctx, _| {
+            let (id, algo) = (rest_bid(ctx), rest_algo(ctx));
+            act(ALICE, cancelAllOrdersCall { marketId: MARKET_ID }.abi_encode())
+                .then(move |ctx, d| assert_all_cancelled(ctx, d.ret, id, algo))
+        }),
+        row("cancelAllOrdersSigned", cancelAllOrdersSignedCall::SELECTOR, Unaffected, |ctx, sk| {
+            let (id, algo) = (rest_bid(ctx), rest_algo(ctx));
+            relayed(signed_cancel_all(ctx, sk)).then(move |ctx, d| {
+                assert_all_cancelled(ctx, d.ret, id, algo)
+            })
         }),
         // ── margin, leverage, margin type, liquidation ──
         row("addPositionMargin", addPositionMarginCall::SELECTOR, Unaffected, |ctx, _| {
@@ -1144,6 +1158,15 @@ fn assert_gone(ctx: &mut TestCtx, id: [u8; 32]) {
     assert!(storage::load_order(ctx, &id).unwrap().is_none(), "the cancelled order is gone");
 }
 
+/// A cancel-all of ALICE's book order `id` and conditional `algo` (her only orders): both gone,
+/// and the return counts them, `(1, 1)`.
+fn assert_all_cancelled(ctx: &mut TestCtx, ret: &Bytes, id: [u8; 32], algo: [u8; 32]) {
+    let r = cancelAllOrdersCall::abi_decode_returns(ret).unwrap();
+    assert_eq!((r.cancelledOrders, r.cancelledAlgoOrders), (1, 1));
+    assert_gone(ctx, id);
+    assert_gone(ctx, algo);
+}
+
 /// Every item a batch ACCEPTED rests on the book under the id its record carries, with the
 /// item's reduce-only flag (`batch_items`: a plain BUY, then a reduce-only SELL).
 fn assert_accepted_items_rest(ctx: &mut TestCtx, ret: &Bytes) {
@@ -1401,6 +1424,23 @@ fn signed_algo_cancel(ctx: &TestCtx, sk: &SigningKey, id: [u8; 32]) -> Signed {
     signed(input, &signature)
 }
 
+/// ALICE's signed `cancelAllOrders(MARKET_ID)` (v44 V5a, prefix `perpdex_v1_mass_cancel`).
+fn signed_cancel_all(ctx: &TestCtx, sk: &SigningKey) -> Signed {
+    let fields: [&[u8]; 5] =
+        [ALICE.as_slice(), &MARKET_ID.to_be_bytes(), &T.to_be_bytes(), &RECV.to_be_bytes(), &[0]];
+    let signature = sign(ctx, sk, b"perpdex_v1_mass_cancel", &fields);
+    let input = cancelAllOrdersSignedCall {
+        account: ALICE,
+        marketId: MARKET_ID,
+        timestamp: T,
+        recvWindow: RECV,
+        keyId: 0,
+        signature: signature.clone(),
+    }
+    .abi_encode();
+    signed(input, &signature)
+}
+
 /// ALICE's signed `setLeverage(MARKET_ID, leverage)`.
 fn signed_leverage(ctx: &TestCtx, sk: &SigningKey, leverage: u64) -> Signed {
     let fields: [&[u8]; 6] = [
@@ -1563,9 +1603,10 @@ fn every_selector_follows_the_spec_rule_table() {
     // +executeInsuranceFundWithdrawal +getPendingInsuranceFundWithdrawal, then the freeze round's
     // +setMarketFeeRates +getMarketFeeRates +getEffectiveFeeRates +setFeeRecipient
     // +getFeeRecipient +setWithdrawalLimit +getWithdrawalLimit +getOpenInterest, then v44's
-    // +getPriceBand +getPendingAdminTransfer +setMarketMinNotional +getMarketMinNotional);
-    // placeOrder and placeOrderSigned twice (plain and reduce-only).
-    assert_eq!((shell.len(), table.len()), (103, 105));
+    // +getPriceBand +getPendingAdminTransfer +setMarketMinNotional +getMarketMinNotional
+    // +cancelAllOrders +cancelAllOrdersSigned); placeOrder and placeOrderSigned twice (plain and
+    // reduce-only).
+    assert_eq!((shell.len(), table.len()), (105, 107));
     for r in &table {
         let is_static = selectors_map()[&r.selector].1;
         assert_eq!(matches!(r.rule, Rule::View), is_static, "{}: view iff static", r.name);
@@ -2101,6 +2142,44 @@ fn the_v44_min_notional_abi_delta_is_pinned() {
     let ret = getMarketMinNotionalCall::abi_encode_returns(&10_000_000u64);
     assert_eq!(ret, uint(10_000_000).0.to_vec(), "getMarketMinNotional");
     assert_eq!(crate::batch::PerpBatchReason::NotionalBelowMinimum as u8, 37);
+}
+
+/// **v44's user cancel-all ABI delta, pinned literally** (`docs/perpdex-v44-spec.md` §3.1, §2.9,
+/// §3.6; keccak256 computed OUTSIDE this codebase, ethers v6 `id()`): the two selectors, their
+/// gas / static flags, which one is signed (the signed twin is EOA-direct only), and the shared
+/// return — two `uint32` words, the book count first.
+#[test]
+fn the_v44_cancel_all_abi_delta_is_pinned() {
+    use primitives::{hex, B256};
+    for (name, got, want, signed) in [
+        ("cancelAllOrders(uint64)", cancelAllOrdersCall::SELECTOR, hex!("73b92455"), false),
+        (
+            "cancelAllOrdersSigned(address,uint64,uint64,uint64,uint8,bytes)",
+            cancelAllOrdersSignedCall::SELECTOR,
+            hex!("8c03f535"),
+            true,
+        ),
+    ] {
+        assert_eq!(got, want, "{name}");
+        assert_eq!(selectors_map()[&got], (200_000, false), "{name}: gas / static");
+        assert_eq!(crate::call::is_signed_selector(got), signed, "{name}: signed");
+    }
+    let uint = |v: u64| B256::from(U256::from(v));
+    let want: Vec<u8> = [uint(3), uint(2)].iter().flat_map(|w| w.0).collect();
+    let ret = cancelAllOrdersCall::abi_encode_returns(
+        &crate::interface::IPerpDex::cancelAllOrdersReturn {
+            cancelledOrders: 3,
+            cancelledAlgoOrders: 2,
+        },
+    );
+    assert_eq!(ret, want, "cancelAllOrders");
+    let ret = cancelAllOrdersSignedCall::abi_encode_returns(
+        &crate::interface::IPerpDex::cancelAllOrdersSignedReturn {
+            cancelledOrders: 3,
+            cancelledAlgoOrders: 2,
+        },
+    );
+    assert_eq!(ret, want, "cancelAllOrdersSigned");
 }
 
 /// **The vault round's event and getter SHAPES, pinned word by word** — which parameters are

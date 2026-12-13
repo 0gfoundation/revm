@@ -329,7 +329,9 @@ sol! {
         /// prefix would make a signature over "move 100 in" byte-identical to one over
         /// "move 100 out", so a relayer could submit either against whichever selector it liked.
         /// Any future signed selector must keep its prefix distinct from all of these, and must not
-        /// be a proper prefix of another.
+        /// be a proper prefix of another — unless both messages have a FIXED length and the two
+        /// lengths differ, so neither can be read as the other (the one such pair today:
+        /// `perpdex_v1_algo`, 114 bytes, and `perpdex_v1_algocancel`, 106).
         ///
         /// This is the money-OUT direction of the pair: it is gated on the withdrawable balance
         /// `getAccount.maxWithdrawAmount` (`X`, `margin::view::derived_withdrawable_balance` —
@@ -1048,10 +1050,10 @@ sol! {
         ///
         /// `data` is a complete inner calldata (4-byte selector + ABI args) for one of the
         /// whitelisted direct per-user selectors — placeOrder, cancelOrder, batchPlaceOrders,
-        /// batchCancelOrders, placeAlgoOrder, cancelAlgoOrder, setLeverage, setMarginType,
-        /// addPositionMargin, removePositionMargin, transferToPerp, transferFromPerp,
-        /// registerApiKey, revokeApiKey, internalTransfer — which then runs exactly as if
-        /// `subAccount` had called it directly.
+        /// batchCancelOrders, cancelAllOrders (v44), placeAlgoOrder, cancelAlgoOrder, setLeverage,
+        /// setMarginType, addPositionMargin, removePositionMargin, transferToPerp,
+        /// transferFromPerp, registerApiKey, revokeApiKey, internalTransfer — which then runs
+        /// exactly as if `subAccount` had called it directly.
         /// Everything else is rejected: the custody calls (`vaultDeposit` / `vaultWithdraw` take the
         /// vault as their caller, never a user; a sub's money leaves through its master via
         /// `internalTransfer`), createSubAccount, asSubAccount, every `*Signed`
@@ -2223,6 +2225,23 @@ sol! {
         /// Reverts as a whole (zero writes) for: bad calldata, N == 0, N > 256, insufficient gas, and
         /// an item that fails after writing (above).
         function batchCancelOrders(bytes32[] orderIds) external returns (bytes statuses);
+        /// ⚠️ ABI CHANGE (v44, V5a): NEW. Cancel ALL of the caller's open orders in `marketId`:
+        /// its resting book orders on both sides AND every untriggered conditional (algo) order
+        /// it holds there — STOP / TAKE_PROFIT (market and limit), closePosition, and trailing
+        /// stops pending, activated or re-armed. Returns how many of each it cancelled.
+        /// Every order emits the usual `OrderCancelled` / `AlgoOrderCancelled` with reason 0
+        /// (User), in a fixed order: the buys, then the sells (each in the account's stored
+        /// order), then the conditionals. No summary event, and no `AccountBalanceChanged`: no
+        /// money moves — the available balance rises as the derived open-order requirement falls.
+        /// Nothing to cancel returns `(0, 0)` and writes nothing.
+        /// Allowed under every trading status (normal, reduce-only, halted, the global halt),
+        /// under the withdrawal pause, and while the account is being liquidated: a cancel is
+        /// always allowed. Allowed through `asSubAccount` (the sub's own orders only); a contract
+        /// cancels its own orders by CALL. At most 200 removals (`MAX_OPEN_ORDERS_PER_MARKET`
+        /// counts book and conditional orders together), at a flat 200_000 gas.
+        /// Reverts, nothing written: `cancelAllOrders: invalid calldata`,
+        /// `cancelAllOrders: unknown market`.
+        function cancelAllOrders(uint64 marketId) external returns (uint32 cancelledOrders, uint32 cancelledAlgoOrders);
         /// One order of a batch placement — the same eight arguments `placeOrder` takes. All fields
         /// are STATIC, so `PlaceItem[]` encodes as an offset word, a length word, then N * 256
         /// bytes inline (8 words per item, no per-element offset table).
@@ -3239,6 +3258,36 @@ sol! {
             bytes calldata signature
         ) external returns (bytes statuses);
 
+        /// ⚠️ ABI CHANGE (v44, V5a): NEW. `cancelAllOrders` for `account`, authenticated by
+        /// ed25519 signature — the API-key path (Binance's `DELETE allOpenOrders`). Same effect,
+        /// events and return.
+        /// Message: "perpdex_v1_mass_cancel"(22) || chainId(8) || account(20) || marketId(8)
+        ///          || timestamp(8) || recvWindow(8) || keyId(1)
+        /// timestamp: Unix seconds. recvWindow: max age in seconds (capped at 60).
+        /// keyId: which API key slot to verify against.
+        /// A signature is single-use and spent by SUBMISSION, as on `placeOrderSigned`: the checks
+        /// before the burn are the key, the window, the key's expiry, the signature and the
+        /// duplicate probe; an unknown market is refused AFTER it
+        /// (`cancelAllOrdersSigned: unknown market`), and an account with nothing to cancel gets
+        /// `(0, 0)` with the signature spent.
+        /// ONE SIGNATURE PER PAYLOAD PER SECOND (the replay rule, stated on `placeOrderSigned`): a
+        /// cancel-all has no client id, so the same one signed twice within one second is the same
+        /// signature, and the second reverts "duplicate signature". Change `recvWindow` to sign
+        /// another within that second.
+        /// ⚠️ It cancels what the account holds WHEN IT RUNS — orders placed after it was signed
+        /// included. A relay delayed by up to the window (60 s, plus the 5 s clock allowance)
+        /// therefore also cancels those: sign with a short `recvWindow`.
+        /// EOA-direct only, like every signed selector; refused through `asSubAccount` (a sub's own
+        /// API key signs for the sub).
+        function cancelAllOrdersSigned(
+            address account,
+            uint64 marketId,
+            uint64 timestamp,
+            uint64 recvWindow,
+            uint8 keyId,
+            bytes calldata signature
+        ) external returns (uint32 cancelledOrders, uint32 cancelledAlgoOrders);
+
         /// Place up to MAX_BATCH_PLACE (64) orders for `account`, authenticated by ONE ed25519
         /// signature covering the whole batch.
         ///
@@ -3606,7 +3655,8 @@ sol! {
 
         /// A conditional order was removed. `reason` shares the `CancelReason` space with
         /// `OrderCancelled` so one decoder covers both. Usually an UNTRIGGERED one (0 = its owner
-        /// cancelled it, …). Four reasons instead follow a FIRED trigger (`AlgoOrderTriggered`
+        /// cancelled it — `cancelAlgoOrder(+Signed)`, or v44's `cancelAllOrders(+Signed)` —, …).
+        /// Four reasons instead follow a FIRED trigger (`AlgoOrderTriggered`
         /// immediately precedes them) and mean the trigger is spent with nothing placed (no
         /// `OrderPlaced`):
         ///   * 6 (`ReduceOnlyWouldOpen`) — nothing was left to reduce at trigger time;
@@ -3663,7 +3713,8 @@ sol! {
         // Feeds: /openOrders (remove), /allOrders (status=CANCELED, updateTime)
         //
         // `reason` is `CancelReason` (perp-core `types::order`): 0 = the owner asked (cancelOrder /
-        // cancelOrderSigned / batchCancelOrders), 1 = taker margin cover mid-match, 2 = maker fill
+        // cancelOrderSigned / batchCancelOrders / cancelAllOrders(+Signed), the last two v44),
+        // 1 = taker margin cover mid-match, 2 = maker fill
         // rejected as opening-into-insolvency (an ISOLATED open below maintenance or past its tier,
         // or — cross P3 — a CROSSED open on a wallet with no cash: at or below zero after the
         // fill's own close leg), 3 = the owner was liquidated, 4 = the order was

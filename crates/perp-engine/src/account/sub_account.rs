@@ -26,7 +26,8 @@ use crate::{
     host::PerpHost,
     interface::IPerpDex::{
         self, addPositionMarginCall, asSubAccountCall, batchCancelOrdersCall,
-        batchPlaceOrdersCall, cancelAlgoOrderCall, cancelOrderCall, createSubAccountCall,
+        batchPlaceOrdersCall, cancelAlgoOrderCall, cancelAllOrdersCall, cancelOrderCall,
+        createSubAccountCall,
         getMasterCall, getSubAccountsCall, internalTransferCall, placeAlgoOrderCall,
         placeOrderCall, registerApiKeyCall, removePositionMarginCall, revokeApiKeyCall,
         setLeverageCall, setMarginTypeCall, transferFromPerpCall, transferToPerpCall,
@@ -79,6 +80,7 @@ pub const AS_SUB_ACCOUNT_OVERHEAD_GAS: u64 = 5_000;
 /// | `cancelOrder` | ownership is checked against `caller`, so only the sub's own orders can be cancelled |
 /// | `batchPlaceOrders` | the batch driver's single owner is `caller`; gas includes its per-item cost |
 /// | `batchCancelOrders` | same owner rule as `cancelOrder`, per item |
+/// | `cancelAllOrders` | (v44 V5a) walks only `caller`'s own order lists, so only the sub's orders are cancelled |
 /// | `placeAlgoOrder` | conditional order keyed by `caller`, id from the sub's nonce |
 /// | `cancelAlgoOrder` | ownership checked against `caller` |
 /// | `setLeverage` | the sub's own position in that market |
@@ -119,6 +121,7 @@ pub fn sub_account_selector_allowed(selector: [u8; 4]) -> bool {
         cancelOrderCall::SELECTOR,
         batchPlaceOrdersCall::SELECTOR,
         batchCancelOrdersCall::SELECTOR,
+        cancelAllOrdersCall::SELECTOR,
         placeAlgoOrderCall::SELECTOR,
         cancelAlgoOrderCall::SELECTOR,
         setLeverageCall::SELECTOR,

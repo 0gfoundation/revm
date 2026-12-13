@@ -6,8 +6,9 @@
 //! page's bucket is `R` buckets behind the block (`storage::seen_log`, about 90–105 s), and it may
 //! drop it then ONLY because every site runs the window check BEFORE the probe: a signature old
 //! enough to be collected is refused as expired before its missing marker could matter (the safety
-//! argument at the head of `storage/seen_log.rs`). Each of the ten sites calls the check itself, so
-//! each is pinned here, all ten in one table:
+//! argument at the head of `storage/seen_log.rs`). Each of the eleven sites calls the check itself,
+//! so each is pinned here, all eleven in one table — which is held to `call::SIGNED_SELECTORS`, so
+//! the next signed selector cannot silently miss it:
 //! * outside its window a signature is refused — `<selector>: timestamp expired (outside
 //!   recvWindow)` or `<selector>: timestamp is in the future` — and nothing is written, the marker
 //!   included; both edges of the window are inclusive;
@@ -27,7 +28,7 @@ use super::*;
 use crate::account::signing::{put, write_signed_header};
 use crate::interface::IPerpDex::{
     batchCancelOrdersSignedCall, batchPlaceOrdersSignedCall, cancelAlgoOrderSignedCall,
-    cancelOrderSignedCall, placeAlgoOrderSignedCall, placeOrderSignedCall, setLeverageSignedCall,
+    cancelAllOrdersSignedCall, cancelOrderSignedCall, placeAlgoOrderSignedCall, placeOrderSignedCall, setLeverageSignedCall,
     setMarginTypeSignedCall, transferFromPerpSignedCall, transferToPerpSignedCall, PlaceItem,
 };
 use crate::storage::{SEEN_BUCKET_WIDTH_SECS as W, SEEN_RETENTION_BUCKETS as R};
@@ -338,8 +339,27 @@ fn cancel_algo(sk: &SigningKey, ts: u64, recv: u64) -> Signed {
     signed(input, &signature)
 }
 
-/// All ten signed selectors.
-const SELECTORS: [Selector; 10] = [
+/// `cancelAllOrdersSigned` (v44 V5a): ALICE holds nothing, so it passes with `(0, 0)`.
+fn cancel_all_orders(sk: &SigningKey, ts: u64, recv: u64) -> Signed {
+    let signature = sign(
+        sk,
+        b"perpdex_v1_mass_cancel",
+        &[ALICE.as_slice(), &MARKET_ID.to_be_bytes(), &ts.to_be_bytes(), &recv.to_be_bytes(), &[0]],
+    );
+    let input = cancelAllOrdersSignedCall {
+        account: ALICE,
+        marketId: MARKET_ID,
+        timestamp: ts,
+        recvWindow: recv,
+        keyId: 0,
+        signature: signature.clone(),
+    }
+    .abi_encode();
+    signed(input, &signature)
+}
+
+/// All eleven signed selectors.
+const SELECTORS: [Selector; 11] = [
     Selector { name: "placeOrderSigned", build: place_order },
     Selector { name: "cancelOrderSigned", build: cancel_order },
     Selector { name: "batchPlaceOrdersSigned", build: batch_place },
@@ -350,7 +370,23 @@ const SELECTORS: [Selector; 10] = [
     Selector { name: "setMarginTypeSigned", build: set_margin_type },
     Selector { name: "transferToPerpSigned", build: transfer_to_perp },
     Selector { name: "transferFromPerpSigned", build: transfer_from_perp },
+    Selector { name: "cancelAllOrdersSigned", build: cancel_all_orders },
 ];
+
+/// The table is EVERY signed selector — the shell's own list, `call::SIGNED_SELECTORS` — so a new
+/// signed selector cannot ship without its recvWindow / clock-skew rows here.
+#[test]
+fn the_table_is_exactly_the_shells_signed_selectors() {
+    let sk = SigningKey::from_bytes(&[0x3c; 32]);
+    let ours: std::collections::BTreeSet<[u8; 4]> = SELECTORS
+        .iter()
+        .map(|s| (s.build)(&sk, T0, RECV).input[..4].try_into().unwrap())
+        .collect();
+    let shell: std::collections::BTreeSet<[u8; 4]> =
+        crate::call::SIGNED_SELECTORS.iter().copied().collect();
+    assert_eq!(ours.len(), SELECTORS.len(), "a selector is in the table twice");
+    assert_eq!(ours, shell, "the recvWindow table and call::SIGNED_SELECTORS differ");
+}
 
 /// The market and ALICE's key, at block time `T0`.
 fn world() -> (TestCtx, SigningKey) {

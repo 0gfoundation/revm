@@ -430,7 +430,8 @@ pub enum ExpiryReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CancelReason {
-    /// The owner asked: `cancelOrder` / `cancelOrderSigned` / `batchCancelOrders`.
+    /// The owner asked: `cancelOrder` / `cancelOrderSigned` / `batchCancelOrders`, and v44's
+    /// `cancelAllOrders` / `cancelAllOrdersSigned` (book and conditional orders alike).
     User = 0,
     /// Mid-match cover: the taker's own same-side resting orders are cancelled from the back of
     /// their price-sorted list — farthest from the touch first and, at one price, the last placed

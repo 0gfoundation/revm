@@ -677,26 +677,40 @@ fn every_signed_entrypoint_binds_the_chain_id() {
 /// field, so an A-verifier would accept bytes the owner signed as a B. Checking only
 /// `a != b` would pass that and still be exploitable.
 ///
-/// Anything added to this list must be added here too.
+/// NESTING IS ALLOWED ONLY WHEN BOTH MESSAGES HAVE A FIXED LENGTH AND THE TWO LENGTHS DIFFER: a
+/// verifier then builds exactly its own length, so no B message is ever the bytes of an A. The one
+/// such pair is `perpdex_v1_algo` (114 bytes) and `perpdex_v1_algocancel` (106). A variable-length
+/// message (the two batches, `None` below) may nest with nothing.
+///
+/// Every signed selector's prefix is listed — the count is pinned to `call::SIGNED_SELECTORS` —
+/// so anything added to that list must be added here too.
 #[test]
 fn signed_domain_prefixes_are_pairwise_distinct_and_non_nesting() {
-    let prefixes: &[&[u8]] = &[
-        b"perpdex_v1_order",
-        b"perpdex_v1_cancel",
-        b"perpdex_v1_leverage",
-        b"perpdex_v1_batch_cancel",
-        b"perpdex_v1_batch_order",
-        b"perpdex_v1_xfer_to",
-        b"perpdex_v1_xfer_from",
-        b"perpdex_v1_margintype",
+    // (prefix, the message's fixed length — `None` for a variable-length one).
+    let prefixes: &[(&[u8], Option<usize>)] = &[
+        (b"perpdex_v1_order", Some(105)),
+        (b"perpdex_v1_cancel", Some(102)),
+        (b"perpdex_v1_leverage", Some(80)),
+        (b"perpdex_v1_batch_cancel", None),
+        (b"perpdex_v1_batch_order", None),
+        (b"perpdex_v1_xfer_to", Some(71)),
+        (b"perpdex_v1_xfer_from", Some(73)),
+        (b"perpdex_v1_margintype", Some(75)),
+        (b"perpdex_v1_algo", Some(114)),
+        (b"perpdex_v1_algocancel", Some(106)),
+        // v44 V5a: `perpdex_v1_cancel_all` would have nested with `perpdex_v1_cancel`.
+        (b"perpdex_v1_mass_cancel", Some(75)),
     ];
-    for (i, a) in prefixes.iter().enumerate() {
-        for (j, b) in prefixes.iter().enumerate() {
+    assert_eq!(prefixes.len(), crate::call::SIGNED_SELECTORS.len(), "one prefix per signed selector");
+    for (i, (a, a_len)) in prefixes.iter().enumerate() {
+        for (j, (b, b_len)) in prefixes.iter().enumerate() {
             if i == j {
                 continue;
             }
+            assert_ne!(a, b, "{} is used twice", String::from_utf8_lossy(a));
+            let lengths_tell_apart = matches!((a_len, b_len), (Some(x), Some(y)) if x != y);
             assert!(
-                !b.starts_with(a),
+                !b.starts_with(a) || lengths_tell_apart,
                 "{} is a prefix of {} — a {} message could be read as a {}",
                 String::from_utf8_lossy(a),
                 String::from_utf8_lossy(b),

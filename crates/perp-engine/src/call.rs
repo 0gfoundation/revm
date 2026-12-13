@@ -25,6 +25,7 @@ use crate::{
     interface::IPerpDex::{
         addMarketCall, addPositionMarginCall, asSubAccountCall, batchCancelOrdersCall,
         batchCancelOrdersSignedCall, batchPlaceOrdersCall, batchPlaceOrdersSignedCall,
+        cancelAllOrdersCall, cancelAllOrdersSignedCall,
         cancelOrderCall, cancelOrderSignedCall, createSubAccountCall,
         depositInsuranceFundCall, getMasterCall, getSubAccountsCall, internalTransferCall,
         getAccountCall, getAccountMarginCall, getAdminCall, getApiKeyCall, getApiKeysCall,
@@ -86,7 +87,8 @@ use crate::{
     },
     trading::{
         run_batch_cancel_orders, run_batch_cancel_orders_signed, run_batch_place_orders,
-        run_batch_place_orders_signed, run_cancel_order, run_cancel_order_signed,
+        run_batch_place_orders_signed, run_cancel_all_orders, run_cancel_all_orders_signed,
+        run_cancel_order, run_cancel_order_signed,
         run_get_book_level, run_get_book_prices, run_get_market_fee_total, run_get_open_interest,
         run_get_open_orders, run_get_order, run_place_order, run_place_order_signed,
     },
@@ -118,10 +120,10 @@ impl PerpOutput {
 
 // ── Signed selectors ──────────────────────────────────────────────────────────
 
-/// The ten signed selectors: each authenticates an explicit `account` by an ed25519 signature
+/// The eleven signed selectors: each authenticates an explicit `account` by an ed25519 signature
 /// and burns that signature with a STICKY write (the replay guard). [`run_perp_dex_call`] admits
 /// them only as a transaction's own call (EOA-direct) — see its caller gate.
-pub const SIGNED_SELECTORS: [[u8; 4]; 10] = [
+pub const SIGNED_SELECTORS: [[u8; 4]; 11] = [
     placeOrderSignedCall::SELECTOR,
     cancelOrderSignedCall::SELECTOR,
     batchPlaceOrdersSignedCall::SELECTOR,
@@ -132,6 +134,8 @@ pub const SIGNED_SELECTORS: [[u8; 4]; 10] = [
     transferFromPerpSignedCall::SELECTOR,
     placeAlgoOrderSignedCall::SELECTOR,
     cancelAlgoOrderSignedCall::SELECTOR,
+    // v44 V5a.
+    cancelAllOrdersSignedCall::SELECTOR,
 ];
 
 /// Whether `selector` is one of the [`SIGNED_SELECTORS`].
@@ -236,7 +240,7 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // strictly more work — one ed25519 `verify_strict` plus the burn (two or three seen-log
         // writes) and the seen log's bounded GC (at most 11 more) — so
         // parity is a standing under-charge across the whole signed surface, not something these two
-        // introduce. Worth revisiting as one decision for all ten signed selectors rather than
+        // introduce. Worth revisiting as one decision for all eleven signed selectors rather than
         // diverging here; the note at `transferToPerp` about `(1)`-sized calls being freely
         // spammable applies to these too.
         m.insert(transferToPerpSignedCall::SELECTOR, (30_000, false));
@@ -491,6 +495,19 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         //   If the flat-vs-N mismatch is to be priced, it should be priced as such, not here.
         m.insert(placeOrderCall::SELECTOR, (PLACE_ORDER_GAS, false));
         m.insert(cancelOrderCall::SELECTOR, (CANCEL_ORDER_GAS, false));
+        // v44 V5a (spec §2.9 — a placeholder in an existing tier; the chain team decides). FLAT,
+        // anchored on `liquidate` (150_000), which runs the same `cancel_all_orders_for_market`
+        // (≤ 200 removals: `MAX_OPEN_ORDERS_PER_MARKET` counts book and conditional orders
+        // together) plus a close.
+        //
+        // ⚠️ DELIBERATELY much cheaper per removal than the other cancel selectors: 200 removals
+        // cost 200_000 here against `BASE_BATCH_GAS + 200 × CANCEL_ORDER_GAS` = 20_000 + 200 ×
+        // 80_000 = 16_020_000 through `batchCancelOrders` — same caller, same removals, about 80×
+        // less per removal. The justification is the STP precedent (the `updateIndexPrice` note
+        // below): every removed order already paid at least `PLACE_ORDER_GAS` (200_000) to rest,
+        // more than its cancel costs. An empty call is ≤ 3 reads. A per-order price would make the
+        // emergency "cancel everything" button the most expensive way to reduce risk.
+        m.insert(cancelAllOrdersCall::SELECTOR, (200_000, false));
         // Batch place / cancel: floor only — see the doc comment on SELECTORS.
         m.insert(
             batchCancelOrdersCall::SELECTOR,
@@ -552,6 +569,9 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // Signed order submission (relayer path)
         m.insert(placeOrderSignedCall::SELECTOR, (PLACE_ORDER_GAS, false));
         m.insert(cancelOrderSignedCall::SELECTOR, (CANCEL_ORDER_GAS, false));
+        // v44 V5a: at parity with `cancelAllOrders` (the signed-parity convention above; see the
+        // `cancelAllOrders` entry for why 200_000 is flat).
+        m.insert(cancelAllOrdersSignedCall::SELECTOR, (200_000, false));
         // Batch place / cancel (signed): floor only — see the doc comment on SELECTORS.
         m.insert(
             batchCancelOrdersSignedCall::SELECTOR,
@@ -1095,6 +1115,9 @@ pub(crate) fn dispatch<H: PerpHost>(
         // Trading
         s if s == placeOrderCall::SELECTOR => run_place_order(input_bytes, caller, context),
         s if s == cancelOrderCall::SELECTOR => run_cancel_order(input_bytes, caller, context),
+        s if s == cancelAllOrdersCall::SELECTOR => {
+            run_cancel_all_orders(input_bytes, caller, context)
+        }
         s if s == batchCancelOrdersCall::SELECTOR => {
             run_batch_cancel_orders(input_bytes, caller, context)
         }
@@ -1133,6 +1156,9 @@ pub(crate) fn dispatch<H: PerpHost>(
         // Signed order submission (relayer path)
         s if s == placeOrderSignedCall::SELECTOR => run_place_order_signed(input_bytes, context),
         s if s == cancelOrderSignedCall::SELECTOR => run_cancel_order_signed(input_bytes, context),
+        s if s == cancelAllOrdersSignedCall::SELECTOR => {
+            run_cancel_all_orders_signed(input_bytes, context)
+        }
         // Insurance Fund
         s if s == depositInsuranceFundCall::SELECTOR => {
             run_deposit_insurance_fund(input_bytes, caller, context)
