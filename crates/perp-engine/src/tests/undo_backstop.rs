@@ -728,38 +728,73 @@ fn a_cancel_all_rolls_back_from_every_host_fault() {
 /// **v44 V5b: a fault anywhere in a market-wide cancel rolls the whole call back** (spec §7.2 V5b
 /// item 9, Q45: no per-item checkpoint — a fault here is an engine bug the operator must see, and
 /// the call is idempotent on a halted market). The market halted with BOB's world ask and bid and a
-/// reduce-only stop of his; every host access of the admin's `cancelMarketOrders` — the book walk,
-/// the trigger-level drain, the trailing meta, the `done` probe and the basis reset — is failed in
-/// turn, as a `Reject` and as a `Fatal`, and each leaves the host exactly as before.
+/// reduce-only stop of his — and, in the second world, BOB short 1 (ALICE lifted 1 of his ask)
+/// with an ACTIVE and a PENDING trailing BUY, so the trailing leg's own reads after the book and
+/// fixed legs' writes (`trailing::drain_head`: the meta, the directory and bucket queue, the
+/// links, the pending prices and level) are failed too. Every host access of the admin's
+/// `cancelMarketOrders` — the book walk, the trigger-level drain, the trailing drain, the `done`
+/// probe and the basis reset — is failed in turn, as a `Reject` and as a `Fatal`, and each leaves
+/// the host exactly as before.
 #[test]
 fn a_market_cancel_rolls_back_from_every_host_fault() {
     use crate::interface::IPerpDex::{cancelMarketOrdersCall, placeAlgoOrderCall};
-    let mut base = world();
-    storage::save_mark_price(&mut base, MARKET_ID, PRICE).unwrap();
-    base.commit_tx();
-    let stop = placeAlgoOrderCall {
+    use crate::types::AlgoOrderType;
+    let conditional = |kind: AlgoOrderType, trigger: u64, price: u64| placeAlgoOrderCall {
         algoType: 0,
         marketId: MARKET_ID,
         side: 0,
-        orderType: crate::types::AlgoOrderType::StopMarket as u8,
-        triggerPrice: PRICE + 1_000,
-        price: 0,
+        orderType: kind as u8,
+        triggerPrice: trigger,
+        price,
         quantity: 1,
         tif: 0,
         workingType: 0,
         clientAlgoId: FixedBytes::default(),
         flags: 1,
     };
-    let (o, _) = tx(&mut base, BOB, &stop.abi_encode());
-    assert!(!o.reverted);
-    let mut m = storage::load_market(&mut base, MARKET_ID).unwrap().unwrap();
-    m.status = crate::types::TRADING_STATUS_HALTED;
-    storage::save_market(&mut base, &m).unwrap();
-    base.end_block();
     let input = cancelMarketOrdersCall { marketId: MARKET_ID }.abi_encode();
-    let s = swept(|| sweep(&base, ADMIN, &input, false));
-    println!("cancelMarketOrders {s:?}");
-    assert!(s.after_writes > 0, "no fault landed mid-walk, after a write: {s:?}");
+    let mut after_writes = Vec::new();
+    for with_trailing in [false, true] {
+        let mut base = world();
+        storage::save_mark_price(&mut base, MARKET_ID, PRICE).unwrap();
+        base.commit_tx();
+        let stop = conditional(AlgoOrderType::StopMarket, PRICE + 1_000, 0);
+        let (o, _) = tx(&mut base, BOB, &stop.abi_encode());
+        assert!(!o.reverted);
+        if with_trailing {
+            let (o, _) = tx(&mut base, ALICE, &place_input(0, PRICE, 1));
+            assert!(!o.reverted);
+            // Callback 1% (`price` carries the callback bps); active now, and pending until the
+            // mark falls to `PRICE − 1_000`.
+            for trigger in [0, PRICE - 1_000] {
+                let trail = conditional(AlgoOrderType::TrailingStopMarket, trigger, 100);
+                let (o, _) = tx(&mut base, BOB, &trail.abi_encode());
+                assert!(!o.reverted, "{:?}", o);
+            }
+            assert!(!crate::trading::algo::trailing::is_empty(&mut base, MARKET_ID).unwrap());
+        }
+        let mut m = storage::load_market(&mut base, MARKET_ID).unwrap().unwrap();
+        m.status = crate::types::TRADING_STATUS_HALTED;
+        storage::save_market(&mut base, &m).unwrap();
+        base.end_block();
+
+        // The un-armed call drains every order, the trailing ones included.
+        let mut reference = base.clone();
+        let (o, _) = tx(&mut reference, ADMIN, &input);
+        let r = cancelMarketOrdersCall::abi_decode_returns(&o.bytes).unwrap();
+        let algo = if with_trailing { 3 } else { 1 };
+        assert_eq!((r.cancelledOrders, r.cancelledAlgoOrders, r.done), (2, algo, true));
+        assert!(crate::trading::algo::trailing::is_empty(&mut reference, MARKET_ID).unwrap());
+
+        let s = swept(|| sweep(&base, ADMIN, &input, false));
+        println!("cancelMarketOrders (trailing: {with_trailing}) {s:?}");
+        assert!(s.after_writes > 0, "no fault landed mid-walk, after a write: {s:?}");
+        after_writes.push(s.after_writes);
+    }
+    assert!(
+        after_writes[1] > after_writes[0],
+        "the trailing leg added no access failed after a write: {after_writes:?}"
+    );
 }
 
 #[test]

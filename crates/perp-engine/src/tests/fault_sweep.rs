@@ -2337,15 +2337,17 @@ fn v44_cancel_all_selectors_swept(sweeping: Sweeping) -> Stats {
 // ── v44 V5b: the market-wide cancel ────────────────────────────────────────────────────────────
 
 /// Calls in [`v44_market_cancel_selectors_swept`].
-const V44_MARKET_CANCEL_CALLS: u64 = 6;
+const V44_MARKET_CANCEL_CALLS: u64 = 9;
 
 /// v44 V5b's selector, swept in full on the standalone host: BOB arms a reduce-only stop next to
-/// his world ask and bid; `cancelMarketOrders` is refused on the open market (not halted) and from
+/// his world ask and bid; ALICE lifts 1 of his ask, so BOB is short 1 and arms an ACTIVE and a
+/// PENDING trailing BUY; `cancelMarketOrders` is refused on the open market (not halted) and from
 /// a trader (the role), both write-free; the admin halts the market; `cancelMarketOrders` cancels
-/// all three — the book walk, the trigger-level drain, the summary event, the `done` probe and the
-/// basis reset in one call — and a repeat finds the market done and writes nothing. A `Reject`
-/// after any write must revert the whole call exactly (no per-item checkpoint, Q45), a `Fatal`
-/// discard exactly.
+/// all five — the book walk, the trigger-level drain, the trailing drain (`trailing::drain_head`'s
+/// queue and link unlinks, the meta, the pending level, price and `pend_front` writes), the summary
+/// event, the `done` probe and the basis reset in one call — and a repeat finds the market done
+/// and writes nothing. A `Reject` after any write must revert the whole call exactly (no per-item
+/// checkpoint, Q45), a `Fatal` discard exactly.
 #[test]
 fn v44_market_cancel_selectors() {
     let s = v44_market_cancel_selectors_swept(Sweeping::start(1));
@@ -2404,6 +2406,29 @@ fn v44_market_cancel_selectors_swept(sweeping: Sweeping) -> Stats {
         flags: 1,
     };
     send(&mut h, BOB, &stop.abi_encode(), None);
+    let lift = placeOrderCall {
+        marketId: MARKET_ID,
+        side: 0,
+        price: PRICE,
+        quantity: 1,
+        orderType: 0,
+        tif: 0,
+        clientOrderId: primitives::FixedBytes::default(),
+        flags: 0,
+    };
+    send(&mut h, ALICE, &lift.abi_encode(), None);
+    // Callback 1% (`price` carries the callback bps): active now, and pending until the mark falls
+    // to `PRICE − 1_000`.
+    for trigger in [0, PRICE - 1_000] {
+        let trail = placeAlgoOrderCall {
+            orderType: crate::types::AlgoOrderType::TrailingStopMarket as u8,
+            triggerPrice: trigger,
+            price: 100,
+            ..stop.clone()
+        };
+        send(&mut h, BOB, &trail.abi_encode(), None);
+    }
+    assert!(!crate::trading::algo::trailing::is_empty(&mut h, MARKET_ID).unwrap());
     let (writes, _) =
         send(&mut h, ADMIN, &cancel, Some("cancelMarketOrders: market is not halted"));
     assert_eq!(writes, 0);
@@ -2413,7 +2438,8 @@ fn v44_market_cancel_selectors_swept(sweeping: Sweeping) -> Stats {
     let halt = setMarketStatusCall { marketId: MARKET_ID, status: 2 };
     send(&mut h, ADMIN, &halt.abi_encode(), None);
     let (_, out) = send(&mut h, ADMIN, &cancel, None);
-    assert_eq!(result(&out), (2, 1, true));
+    assert_eq!(result(&out), (2, 3, true));
+    assert!(crate::trading::algo::trailing::is_empty(&mut h, MARKET_ID).unwrap());
     let (writes, out) = send(&mut h, ADMIN, &cancel, None);
     assert_eq!((result(&out), writes), ((0, 0, true), 0), "done: a repeat writes nothing");
     let s = sweeping.finish();
