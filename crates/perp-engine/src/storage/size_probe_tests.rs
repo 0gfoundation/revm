@@ -140,7 +140,8 @@ fn probe_encoded_sizes() {
         cumulative_funding_index: 0,
         maker_fee_ppm: 0,
         taker_fee_ppm: 0,
-        min_notional: 0,
+        // v44 V4: what `addMarket` stores (10 USDC, 5 bytes on the wire).
+        min_notional: crate::math::DEFAULT_MIN_NOTIONAL,
     };
     let buf = encode(&market).unwrap();
     println!("Market: {} bytes", buf.len());

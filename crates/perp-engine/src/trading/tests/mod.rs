@@ -5961,6 +5961,11 @@ mod rebate_spec;
 #[cfg(test)]
 mod freeze_fee_spec;
 
+/// v44 V4: the per-market minimum order notional — the placement check, its exemptions and the
+/// setter / getter — through the shell.
+#[cfg(test)]
+mod min_notional_spec;
+
 /// Cross margin P2b: money movement on a CROSSED position — fills, funding, liquidation and ADL
 /// next to cross positions, J6 and the negative-wallet audit — under the custody identity.
 #[cfg(test)]

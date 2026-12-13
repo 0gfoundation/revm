@@ -1291,6 +1291,17 @@ mod reads {
         assert_eq!((s.calls, s.swept), (FREEZE_FEE_CALLS, FREEZE_FEE_CALLS));
     }
 
+    /// v44 V4's selectors and placement check ([`super::v44_min_notional_selectors`]) — the
+    /// `Market` reads of the setter, the getter and every placement — every read of every call
+    /// failed in turn.
+    #[test]
+    fn v44_min_notional_selectors() {
+        let s = super::v44_min_notional_selectors_swept(Sweeping::start_reads(1));
+        report("reads v44 min notional selectors", &s);
+        assert_read_covered("v44 min notional selectors", &s);
+        assert_eq!((s.calls, s.swept), (V44_MIN_NOTIONAL_CALLS, V44_MIN_NOTIONAL_CALLS));
+    }
+
     /// The freeze round's limit and OI selectors ([`super::freeze_limit_selectors`]) — the `wdlm`
     /// and `pvlt` reads of the limit's check and of a deposit's record, the `mhot` read of the
     /// getter — every read of every call failed in turn.
@@ -2078,6 +2089,97 @@ fn freeze_fee_selectors_swept(sweeping: Sweeping) -> Stats {
     // `n = 49_950 · 1_000 · 1e6 / (1e2 · 1e5)` = 4_995_000: the taker's 500 ppm and the maker's 200.
     assert_eq!(fees, 2_497 + 999, "both fees reached the separate recipient");
     assert_eq!(storage::load_fee_recipient(&mut h).unwrap(), ADMIN, "cleared: the admin again");
+    s
+}
+
+// ── v44 V4: the minimum order notional ──────────────────────────────────────────────────────────
+
+/// Calls in [`v44_min_notional_selectors_swept`].
+const V44_MIN_NOTIONAL_CALLS: u64 = 8;
+
+/// v44 V4's selectors and its placement check, each swept in full on the standalone host (the
+/// isolated golden reaches the setter too, in Phase 1, but not every path below):
+/// `setMarketMinNotional` (the one `Market` write, after the role gate), a refused one (over the
+/// cap), the getter, a plain order below the minimum (refused write-free), a market buy valued at
+/// the mark that fills, a batch whose first item is refused with reason 37 while the second rests,
+/// a reduce-only market sell below the minimum that fills (exempt), and the minimum set back to 0.
+/// A `Reject` after any write must revert the whole call exactly, a `Fatal` discard exactly.
+#[test]
+fn v44_min_notional_selectors() {
+    let s = v44_min_notional_selectors_swept(Sweeping::start(1));
+    report("v44 min notional selectors", &s);
+    assert_covered("v44 min notional selectors", &s);
+    assert_eq!((s.calls, s.swept), (V44_MIN_NOTIONAL_CALLS, V44_MIN_NOTIONAL_CALLS));
+}
+
+/// The scenario of [`v44_min_notional_selectors`] under `sweeping` (the write or the READ
+/// failpoint); returns its totals. The world is [`super::undo_backstop::world`]'s (base 5 / price
+/// 2 decimals, so 1_000 steps at `PRICE` are $5 and 100 are $0.50; BOB's ask of 3 at `PRICE` and
+/// bid of 2 at `PRICE − 100` resting), with the mark set to `PRICE` (the world never ticks).
+fn v44_min_notional_selectors_swept(sweeping: Sweeping) -> Stats {
+    use super::undo_backstop::{item, world, ADMIN, ALICE, GAS, MARKET_ID, PRICE};
+    use crate::storage;
+    use IPerpDex::*;
+
+    let mut h = world();
+    storage::save_mark_price(&mut h, MARKET_ID, PRICE).unwrap();
+    h.commit_tx();
+    h.end_block();
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    let mut calls = 0;
+    // One transaction (swept on copies first), its own block; returns its writes.
+    let mut send = |h: &mut InMemoryHost, caller: Address, input: &[u8], expect: Option<&str>| {
+        calls += 1;
+        maybe_sweep(h, caller, input, GAS);
+        let writes = h.perp_write_count();
+        let out = run_perp_dex_call(input, GAS, caller, U256::ZERO, false, h)
+            .unwrap_or_else(|e| panic!("hard failure {e:?}"));
+        match expect {
+            None => assert!(!out.reverted, "reverted: {}", revert_reason(&out)),
+            Some(want) => assert_eq!(revert_reason(&out), want),
+        }
+        let writes = h.perp_write_count() - writes;
+        h.commit_tx();
+        h.end_block();
+        writes
+    };
+    let order = |side: u8, price: u64, qty: u64, order_type: u8, flags: u8| placeOrderCall {
+        marketId: MARKET_ID,
+        side,
+        price,
+        quantity: qty,
+        orderType: order_type,
+        tif: 0,
+        clientOrderId: primitives::FixedBytes::default(),
+        flags,
+    };
+    const E_MIN: &str = "placeOrder: notional below minimum";
+
+    // $1 minimum.
+    let set = setMarketMinNotionalCall { marketId: MARKET_ID, minNotional: 1_000_000 };
+    assert_eq!(send(&mut h, ADMIN, &set.abi_encode(), None), 1);
+    let over = setMarketMinNotionalCall { marketId: MARKET_ID, minNotional: u64::MAX };
+    let refused = Some("setMarketMinNotional: minNotional exceeds 100000 USDC");
+    assert_eq!(send(&mut h, ADMIN, &over.abi_encode(), refused), 0);
+    let get = getMarketMinNotionalCall { marketId: MARKET_ID };
+    assert_eq!(send(&mut h, ALICE, &get.abi_encode(), None), 0);
+    // $0.50 sell: refused before any write.
+    let small = order(1, PRICE + 50, 100, 0, 0);
+    assert_eq!(send(&mut h, ALICE, &small.abi_encode(), Some(E_MIN)), 0);
+    // A $5 market buy, valued at the mark, takes BOB's ask of 3.
+    send(&mut h, ALICE, &order(0, 0, 1_000, 1, 0).abi_encode(), None);
+    assert_eq!(storage::load_position(&mut h, ALICE, MARKET_ID).unwrap().amount, 3);
+    // A batch: the $0.50 item is refused (37), the $5 item rests.
+    let items = vec![item(1, PRICE + 50, 100), item(1, PRICE + 50, 1_000)];
+    send(&mut h, ALICE, &batchPlaceOrdersCall { orders: items }.abi_encode(), None);
+    // Reduce-only: a $0.01 market sell closes 2 of ALICE's 3 into BOB's bid.
+    send(&mut h, ALICE, &order(1, 0, 2, 1, 0b01).abi_encode(), None);
+    assert_eq!(storage::load_position(&mut h, ALICE, MARKET_ID).unwrap().amount, 1);
+    let clear = setMarketMinNotionalCall { marketId: MARKET_ID, minNotional: 0 };
+    assert_eq!(send(&mut h, ADMIN, &clear.abi_encode(), None), 1);
+    let s = sweeping.finish();
+    assert_eq!(calls, V44_MIN_NOTIONAL_CALLS);
+    assert_eq!(storage::load_market(&mut h, MARKET_ID).unwrap().unwrap().min_notional, 0);
     s
 }
 
