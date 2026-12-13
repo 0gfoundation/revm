@@ -445,6 +445,25 @@ fn an_unknown_market_is_refused_as_a_pure_read() {
     assert_eq!(writes(&mut ctx), w);
 }
 
+/// **A conditional id whose record is gone is dropped from the owner's list** (spec Q38 (5);
+/// unreachable while the invariants hold — it used to be skipped and kept for ever): ALICE's list
+/// names her stop and an id whose record was deleted under it. `cancelAllOrders` cancels the stop,
+/// counts only it, logs nothing for the missing one, and leaves her list empty.
+#[test]
+fn a_conditional_id_without_a_record_is_dropped_from_the_list() {
+    let mut ctx = fixture(10);
+    let stop = arm(&mut ctx, ALICE, AlgoOrderType::StopMarket, SELL, 9_000, 0, 1, RO);
+    let ghost = arm(&mut ctx, ALICE, AlgoOrderType::StopMarket, SELL, 8_900, 0, 1, RO);
+    storage::delete_order(&mut ctx, &ghost).unwrap();
+    let list = storage::load_user_algo_orders(&mut ctx, ALICE, MARKET_ID).unwrap();
+    assert_eq!(list, vec![stop, ghost]);
+    let (counts, logs) = cancel_all(&mut ctx, ALICE, MARKET_ID);
+    assert_eq!(counts, (0, 1));
+    assert_eq!(cancels(&logs, ALICE, CancelReason::User), (vec![], vec![stop]));
+    assert_eq!(logs.len(), 1);
+    assert!(storage::load_user_algo_orders(&mut ctx, ALICE, MARKET_ID).unwrap().is_empty());
+}
+
 // ── §7.2 V5a item 5: every trading status ────────────────────────────────────────────────────
 
 /// **A cancel is always allowed** (spec Q37): with the market reduce-only or halted (its own
