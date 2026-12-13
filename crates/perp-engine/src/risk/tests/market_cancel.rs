@@ -424,6 +424,100 @@ fn every_conditional_kind_goes_with_reason_13_and_the_trailing_structure_empties
     assert!(book_is_empty(&mut ctx));
 }
 
+/// **The 256 budget is shared with the conditional legs, and runs out inside them without a
+/// cursor** (Q42, Q46, Q48). Ten users' 250 book orders take the first 250 units; then the fixed
+/// leg meets ALICE's ten reduce-only stops queued at 9_000 and her two active trailing stops wait
+/// behind them.
+///
+/// * Budget out in the FIXED leg: the first call cancels the 250 and the first six stops in FIFO
+///   order — `(250, 6, false)` — and the level keeps exactly the four it could not pay for, each
+///   still armed and still in her list (dropping one with the prefix would orphan it: no index
+///   entry, so it could never fire nor be drained, while `done` came back true). The trailing leg
+///   is not reached. The second call takes the last four stops, then both trailing stops (directory
+///   head first): `(0, 6, true)`.
+/// * Budget out in the TRAILING leg: 254 book orders and three active trailing stops. The first
+///   call cancels the 254 and the first two trailing stops — `(254, 2, false)` — and the third
+///   keeps its record and its link; the second call takes it: `(0, 1, true)`.
+#[test]
+fn the_budget_runs_out_inside_the_fixed_and_the_trailing_legs() {
+    // Out in the fixed leg.
+    let mut ctx = world(100);
+    let book = seed_book(&mut ctx, 10);
+    let stops: Vec<[u8; 32]> = (0..10)
+        .map(|_| arm(&mut ctx, ALICE, AlgoOrderType::StopMarket, SELL, 9_000, 0, 1, RO))
+        .collect();
+    let t1 = arm(&mut ctx, ALICE, AlgoOrderType::TrailingStopMarket, SELL, 0, 100, 1, RO);
+    let t2 = arm(&mut ctx, ALICE, AlgoOrderType::TrailingStopMarket, SELL, 0, 200, 1, RO);
+    halt(&mut ctx);
+
+    let (got, _, logs) = cancel_market(&mut ctx, GUARDIAN);
+    assert_eq!(got, (250, 6, false));
+    assert_eq!(book_cancels(&logs), book);
+    let alice = |ids: &[[u8; 32]]| ids.iter().map(|id| (ALICE, *id)).collect::<Vec<_>>();
+    assert_eq!(algo_cancels(&logs), alice(&stops[..6]), "the first six, in FIFO order");
+    assert_eq!(summaries(&logs), vec![(MARKET_ID, 250, 6, false, GUARDIAN)]);
+    assert_eq!(storage::load_algo_level(&mut ctx, MARKET_ID, false, 9_000).unwrap(), stops[6..]);
+    assert_eq!(storage::load_algo_down_prices(&mut ctx, MARKET_ID).unwrap(), vec![9_000]);
+    for id in &stops[6..] {
+        let r = storage::load_order(&mut ctx, id).unwrap().expect("still armed");
+        assert_eq!((r.trigger_price, r.trigger_up), (9_000, false));
+    }
+    let mut left = stops[6..].to_vec();
+    left.extend([t1, t2]);
+    assert_eq!(open_algo_orders(&mut ctx, ALICE), left, "the four stops, then both trailing");
+    assert!(!trailing::is_empty(&mut ctx, MARKET_ID).unwrap(), "the trailing leg not reached");
+
+    let (got, _, logs) = cancel_market(&mut ctx, GUARDIAN);
+    assert_eq!(got, (0, 6, true));
+    assert_eq!(algo_cancels(&logs), alice(&left));
+    assert_eq!(summaries(&logs), vec![(MARKET_ID, 0, 6, true, GUARDIAN)]);
+    assert!(storage::load_algo_down_prices(&mut ctx, MARKET_ID).unwrap().is_empty());
+    assert!(storage::load_algo_level(&mut ctx, MARKET_ID, false, 9_000).unwrap().is_empty());
+    assert!(trailing::is_empty(&mut ctx, MARKET_ID).unwrap());
+    for id in &left {
+        assert!(storage::load_order(&mut ctx, id).unwrap().is_none());
+        assert!(trailing::load_link(&mut ctx, id).unwrap().is_none());
+    }
+    assert!(open_algo_orders(&mut ctx, ALICE).is_empty());
+
+    // Out in the trailing leg.
+    let mut ctx = world(100);
+    let mut book = seed_book(&mut ctx, 10);
+    for _ in 0..4 {
+        book.push((MAKER, rest(&mut ctx, MAKER, BUY, BID, 1)));
+    }
+    // The walk's order (a stable sort keeps each level's FIFO): asks highest first, then bids
+    // lowest first, MAKER's four behind the ten at 9_500.
+    book.sort_by_key(|&(_, id)| {
+        let o = storage::load_order(&mut ctx, &id).unwrap().unwrap();
+        (o.side == Side::Buy, if o.side == Side::Sell { u64::MAX - o.price } else { o.price })
+    });
+    let trailing_ids: Vec<[u8; 32]> = [100u64, 200, 300]
+        .into_iter()
+        .map(|cb| arm(&mut ctx, ALICE, AlgoOrderType::TrailingStopMarket, SELL, 0, cb, 1, RO))
+        .collect();
+    halt(&mut ctx);
+
+    let (got, _, logs) = cancel_market(&mut ctx, GUARDIAN);
+    assert_eq!(got, (254, 2, false));
+    assert_eq!(book_cancels(&logs), book);
+    assert_eq!(algo_cancels(&logs), alice(&trailing_ids[..2]));
+    assert_eq!(summaries(&logs), vec![(MARKET_ID, 254, 2, false, GUARDIAN)]);
+    let last = trailing_ids[2];
+    assert!(storage::load_order(&mut ctx, &last).unwrap().is_some(), "the third keeps its record");
+    assert!(trailing::load_link(&mut ctx, &last).unwrap().is_some(), "… and its link");
+    assert_eq!(open_algo_orders(&mut ctx, ALICE), vec![last]);
+    assert!(!trailing::is_empty(&mut ctx, MARKET_ID).unwrap());
+
+    let (got, _, logs) = cancel_market(&mut ctx, GUARDIAN);
+    assert_eq!(got, (0, 1, true));
+    assert_eq!(algo_cancels(&logs), alice(&[last]));
+    assert!(trailing::is_empty(&mut ctx, MARKET_ID).unwrap());
+    assert!(trailing::load_link(&mut ctx, &last).unwrap().is_none());
+    assert!(storage::load_order(&mut ctx, &last).unwrap().is_none());
+    assert!(book_is_empty(&mut ctx));
+}
+
 // ── §7.2 V5b item 6: the level drain ─────────────────────────────────────────────────────────
 
 /// **The fixed-level drain writes each level ONCE** (Q46): dropping a prefix of a level is one
