@@ -276,6 +276,47 @@ fn more_than_256_orders_drain_far_to_near_in_capped_calls() {
     }
 }
 
+/// **A call that stops mid-level trims that level's FIFO, so no call re-reads the ids the calls
+/// before it cancelled** (review GAS-1). Three accounts rest 200 single-lot bids each at 9_500: one
+/// level of 600, FIFO by account. The ordinary cancel only lowers a level's live count and leaves
+/// the id in its FIFO (lazy queue), so without the trim call `k` would re-probe the `(k − 1) · 256`
+/// ids the calls before it cancelled — the last call here 512 dead records before its 88 live
+/// ones. A call reads the records of its snapshot of the FIFO from the front, so the FIFO each call
+/// leaves is what the next one reads: here exactly the live ids, in order, under the same live
+/// count — 344 after the first call, 88 after the second — and the third drains the level.
+#[test]
+fn a_call_that_stops_mid_level_trims_that_levels_fifo() {
+    let mut ctx = world(10);
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        let u = user(i);
+        fund(&mut ctx, u);
+        for _ in 0..crate::trading::algo::MAX_OPEN_ORDERS_PER_MARKET {
+            ids.push(rest(&mut ctx, u, BUY, BID, 1));
+        }
+    }
+    assert_eq!(storage::load_bid_level(&mut ctx, MARKET_ID, BID).unwrap(), ids);
+    halt(&mut ctx);
+    let level = |ctx: &mut TestCtx| {
+        let fifo = storage::load_bid_level(ctx, MARKET_ID, BID).unwrap();
+        (fifo, storage::load_bid_count(ctx, MARKET_ID, BID).unwrap())
+    };
+
+    let (got, _, logs) = cancel_market(&mut ctx, GUARDIAN);
+    assert_eq!(got, (256, 0, false));
+    let cancelled: Vec<[u8; 32]> = book_cancels(&logs).into_iter().map(|(_, id)| id).collect();
+    assert_eq!(cancelled, ids[..256].to_vec());
+    assert_eq!(level(&mut ctx), (ids[256..].to_vec(), 344), "trimmed to the live ids");
+    let (got, _, _) = cancel_market(&mut ctx, GUARDIAN);
+    assert_eq!(got, (256, 0, false));
+    assert_eq!(level(&mut ctx), (ids[512..].to_vec(), 88), "trimmed again");
+    let (got, _, logs) = cancel_market(&mut ctx, GUARDIAN);
+    assert_eq!(got, (88, 0, true));
+    assert_eq!(summaries(&logs), vec![(MARKET_ID, 88, 0, true, GUARDIAN)]);
+    assert_eq!(level(&mut ctx), (Vec::new(), 0));
+    assert!(book_is_empty(&mut ctx));
+}
+
 // ── §7.2 V5b item 4: stale ids are free ──────────────────────────────────────────────────────
 
 /// **Stale ids cost nothing** (Q42): MAKER's 40 cancelled bids leave 40 stale ids AHEAD of

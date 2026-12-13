@@ -12,14 +12,14 @@
 //! # Why it converges (and never loops)
 //!
 //! While halted nothing can be placed, so the set only shrinks. Every LIVE removal costs one unit
-//! of the budget; a stale id costs nothing but is dropped (or, in a book FIFO, re-probed at most
-//! once per call per partly drained level). The price indexes list only live levels (the band-GC
-//! invariant), so each call re-finds the remaining work from the far end. Anything that would
-//! break that — a book id whose record is not resting there (Q49), a fixed-index entry naming
-//! another trigger (Q46), a trailing head the structure cannot reach (Q48), a level whose live
-//! count outlives its ids, a listed trigger price with no id behind it — is `[INVARIANT]`, and the
-//! whole call reverts (Q45): a corrupt market must be seen, not skipped, and it can neither hang
-//! the call nor make `done` unreachable silently.
+//! of the budget; a stale id costs nothing but is dropped (in a book FIFO, the level the walk stops
+//! in is trimmed to start at its next live id, so no dead id is read twice). The price indexes
+//! list only live levels (the band-GC invariant), so each call re-finds the remaining work from
+//! the far end. Anything that would break that — a book id whose record is not resting there
+//! (Q49), a fixed-index entry naming another trigger (Q46), a trailing head the structure cannot
+//! reach (Q48), a level whose live count outlives its ids, a listed trigger price with no id behind
+//! it — is `[INVARIANT]`, and the whole call reverts (Q45): a corrupt market must be seen, not
+//! skipped, and it can neither hang the call nor make `done` unreachable silently.
 
 use super::*;
 use crate::interface::IPerpDex::{cancelMarketOrdersCall, cancelMarketOrdersReturn};
@@ -105,7 +105,8 @@ pub fn run_cancel_market_orders<H: PerpHost>(
 /// and skipped for free (as the matcher and the band GC do), even once the budget is spent; a live
 /// one goes through the ordinary cancel (`execute_order_cancellation`: level count, price index,
 /// best, the owner's entry and aggregates, the record, `OrderCancelled(13)`). Returns `false` at
-/// the first live id the spent budget cannot pay for.
+/// the first live id the spent budget cannot pay for, after trimming that level's FIFO to start
+/// there ([`trim_level_front`]).
 fn drain_book<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -125,7 +126,7 @@ fn drain_book<H: PerpHost>(
             Side::Buy => storage::load_bid_level_arc(context, market_id, price)?,
             Side::Sell => storage::load_ask_level_arc(context, market_id, price)?,
         };
-        for id in level.ids.iter() {
+        for (at, id) in level.ids.iter().enumerate() {
             let Some(order) = storage::load_order(context, id)? else {
                 continue; // stale: filled or cancelled, its id left behind (lazy queue)
             };
@@ -148,6 +149,7 @@ fn drain_book<H: PerpHost>(
             }
             // Only a LIVE removal is charged, so the budget stops the walk here, at a live id.
             if walk.budget == 0 {
+                trim_level_front(context, market_id, side, price, &level.ids, at)?;
                 return Ok(false);
             }
             let owner = Address::from(order.owner);
@@ -181,6 +183,44 @@ fn drain_book<H: PerpHost>(
         }
     }
     Ok(true)
+}
+
+/// Drops the first `at` ids of the `side` level at `price` — the walk stopped at `ids[at]`, a live
+/// id the spent budget could not pay for — in ONE level write, keeping its live count. Every id
+/// before it is dead: a stale id the walk skipped, or a live one it cancelled, whose id the
+/// ordinary cancel leaves in the FIFO (lazy queue: only the count moves). Without the trim the
+/// next call would re-probe all of them before reaching a live order, so call `k` on one deep level
+/// would read about `(k − 1) · 256` dead records and a drain of `N` orders `O(N² / 512)`: per-call
+/// work bounded by the level's depth, not by the budget. With it each dead id is read in one call
+/// only. The book-side counterpart of [`storage::algo_index_remove_front`]; `at == 0` writes
+/// nothing. A level whose live count already reached 0 is not rewritten (that write would put its
+/// ids back under a count of 0).
+fn trim_level_front<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+    side: Side,
+    price: u64,
+    ids: &[[u8; 32]],
+    at: usize,
+) -> Result<(), PerpError> {
+    if at == 0 {
+        return Ok(());
+    }
+    match side {
+        Side::Buy => {
+            let count = storage::load_bid_count(context, market_id, price)?;
+            if count != 0 {
+                storage::save_bid_level(context, market_id, price, count, &ids[at..])?;
+            }
+        }
+        Side::Sell => {
+            let count = storage::load_ask_count(context, market_id, price)?;
+            if count != 0 {
+                storage::save_ask_level(context, market_id, price, count, &ids[at..])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The fixed-conditional leg for one direction, front first (the up list ascending, the down list
