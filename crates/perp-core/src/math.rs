@@ -193,8 +193,9 @@ pub const INDEX_RAMP_SECS: u64 = 300;
 // ── Price-2 basis EWMA (markets on BASIS_MODE_EWMA only) ──────────────────────
 //
 // For markets whose index can come from their own book. The USD-M markets stay on the
-// 30-second time-weighted window (`PriceBasisWindow::moving_average_basis`) and are not
-// touched by anything below.
+// 30-second time-weighted window (`PriceBasisWindow::moving_average_basis`), which nothing below
+// computes — except the bound: [`MAX_BASIS_BPS`] / [`bound_basis`] clamp the basis of BOTH modes
+// (v44 V1, owner decision 2026-12-13).
 
 /// Basis EWMA time constant in seconds.
 ///
@@ -202,14 +203,19 @@ pub const INDEX_RAMP_SECS: u64 = 300;
 /// trade.xyz's mark basis EWMA is τ = 150 s.
 pub const BASIS_TAU_SECS: i128 = 150;
 
-/// Ceiling on |basis| as a fraction of the index, in basis points.
+/// Ceiling on |basis| as a fraction of the index, in basis points — for BOTH basis modes: the
+/// EWMA basis ([`effective_basis`]) and, since v44 (V1, owner decision 2026-12-13), the 30-second
+/// WINDOW basis too. One bound, applied by [`bound_basis`]; no per-market parameter.
 ///
 /// This clamps price2's INPUT, deliberately not the mark's output. `contract_price` stays
-/// unclamped, so the mark still follows real trades at the real price — the vote that costs an
-/// attacker a fee, a position and the fill-time band. Clamping the mark instead would compose
-/// with that band and the out-of-band expiry sweep into a standing trading ceiling: every order
-/// at the true price force-cancelled each block, freezing the market exactly when a gap made it
-/// most necessary.
+/// unclamped and still votes, but the median of (price1, price2, contract price) always lies
+/// between price1 and price2, so with price1 within ±0.75% of the index (the funding-rate clamp)
+/// and price2 within ±3%, the mark follows real trades only INSIDE ±3% of the index the push
+/// publishes: a trade further away pulls the mark to the band edge price2 sets, no further. That
+/// is the point — on a thin book, whoever can move the top-of-book mid can no longer drag the
+/// mark further than this. Clamping the mark itself instead would compose with the fill-time band
+/// and the out-of-band expiry sweep into a standing trading ceiling: every order at the true price
+/// force-cancelled each block, freezing the market exactly when a gap made it most necessary.
 pub const MAX_BASIS_BPS: u32 = 300;
 
 /// EWMA weight for the basis over `dt_secs`, linearised like [`ewma_alpha`] but against
@@ -246,13 +252,15 @@ pub fn step_price_basis(basis_scaled: i128, dt_secs: u64, mid: u64, index_price:
     basis_scaled.saturating_add(delta)
 }
 
-/// The basis price2 uses: de-scaled and bounded to ±[`MAX_BASIS_BPS`] of the index.
+/// The EWMA basis price2 uses: de-scaled and bounded to ±[`MAX_BASIS_BPS`] of the index
+/// ([`bound_basis`]).
 ///
 /// De-scaling ROUNDS half away from zero rather than truncating. Integer division in Rust
 /// truncates toward zero, which is not symmetric about it: an EWMA converging on −100 sits at
 /// −99.9999… and would report −99, while one converging on +50 reports +50. That would bias
 /// every discount basis one unit toward zero and leave premiums untouched — a systematic tilt
-/// in price2, not a rounding detail.
+/// in price2, not a rounding detail. (The WINDOW basis keeps its own truncation toward zero and
+/// is bounded after it, v44 Q3: rounding stays EWMA-only.)
 #[inline]
 pub fn effective_basis(basis_scaled: i128, index_price: u64) -> i64 {
     let scale = INDEX_SCALE as i128;
@@ -262,8 +270,31 @@ pub fn effective_basis(basis_scaled: i128, index_price: u64) -> i64 {
     } else {
         (basis_scaled - half) / scale
     };
-    let bound = (index_price as i128).saturating_mul(MAX_BASIS_BPS as i128) / 10_000;
-    basis.clamp(-bound, bound).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    bound_basis(basis, index_price)
+}
+
+/// The largest |basis| price2 may carry at `index_price`: `⌊index · MAX_BASIS_BPS / 10_000⌋`, in
+/// price units. 0 for an index below 34 (`⌊33 · 300 / 10_000⌋ = 0`), so price2 is the index there.
+/// At most `⌊u64::MAX · 3 / 100⌋`, far inside `i64`.
+#[inline]
+pub fn basis_bound(index_price: u64) -> u64 {
+    // Exact: `u64::MAX · 300` fits `u128`, and the quotient is below `u64::MAX`.
+    ((index_price as u128) * MAX_BASIS_BPS as u128 / 10_000) as u64
+}
+
+/// Clamps a price2 basis to ±[`basis_bound`]`(index_price)` — the one bound both basis modes
+/// share (v44 V1, Q1). `index_price` is the index the push PUBLISHES (v44 Q2): the ramp-blended
+/// external value, or the book-derived one, as handed to the mark computation — not the historical
+/// checkpoints a window average was taken against.
+///
+/// Idempotent, symmetric, inclusive: a basis of exactly ±bound passes unchanged, anything beyond
+/// becomes ±bound. Total on every `i128` (an extreme saturates to the bound), and the result
+/// always fits `i64` because the bound does.
+#[inline]
+pub fn bound_basis(basis: i128, index_price: u64) -> i64 {
+    let bound = basis_bound(index_price) as i128;
+    // `bound <= u64::MAX · 3 / 100 < i64::MAX`, so the clamped value narrows losslessly.
+    basis.clamp(-bound, bound) as i64
 }
 
 /// EWMA weight for a gap of `dt_secs`: `1 − exp(−Δt/τ)`, linearised and capped.
@@ -5082,6 +5113,130 @@ mod price_basis_ewma_tests {
             -20,
             "a day-old basis is discarded, not averaged in"
         );
+    }
+}
+
+/// v44 V1: [`bound_basis`], the one bound both basis modes share (`docs/perpdex-v44-spec.md` §2.1,
+/// §7.2 V1 item 1). `effective_basis` keeps its results: `price_basis_ewma_tests` above pins them
+/// unchanged, and the last test here checks the two forms against each other directly.
+#[cfg(test)]
+mod bound_basis_tests {
+    use super::*;
+
+    #[test]
+    fn the_bound_is_symmetric_and_inclusive() {
+        // index 10_000: bound ⌊10_000 · 300 / 10_000⌋ = 300.
+        assert_eq!(basis_bound(10_000), 300);
+        for (basis, want) in [
+            (0, 0),
+            (299, 299),
+            (300, 300),
+            (301, 300),
+            (1_000, 300),
+            (-299, -299),
+            (-300, -300),
+            (-301, -300),
+            (-1_000, -300),
+        ] {
+            assert_eq!(bound_basis(basis, 10_000), want, "basis {basis}");
+            assert_eq!(bound_basis(-basis, 10_000), -want, "symmetric at {basis}");
+        }
+    }
+
+    #[test]
+    fn the_bound_floors() {
+        // ⌊10_033 · 3 / 100⌋ = ⌊300.99⌋ = 300; ⌊10_034 · 3 / 100⌋ = ⌊301.02⌋ = 301.
+        assert_eq!(basis_bound(10_033), 300);
+        assert_eq!(bound_basis(1_000, 10_033), 300);
+        assert_eq!(bound_basis(-1_000, 10_033), -300);
+        assert_eq!(basis_bound(10_034), 301);
+        assert_eq!(bound_basis(1_000, 10_034), 301);
+    }
+
+    #[test]
+    fn an_index_below_34_bounds_the_basis_to_zero() {
+        // ⌊33 · 300 / 10_000⌋ = 0, ⌊34 · 300 / 10_000⌋ = 1: price2 is the index below 34.
+        for index in [0u64, 1, 2, 33] {
+            assert_eq!(basis_bound(index), 0, "index {index}");
+            assert_eq!(bound_basis(5, index), 0, "index {index}");
+            assert_eq!(bound_basis(-5, index), 0, "index {index}");
+            assert_eq!(bound_basis(i128::MAX, index), 0, "index {index}");
+            assert_eq!(bound_basis(i128::MIN, index), 0, "index {index}");
+        }
+        assert_eq!(basis_bound(34), 1);
+        assert_eq!(bound_basis(5, 34), 1);
+        assert_eq!(bound_basis(-5, 34), -1);
+    }
+
+    #[test]
+    fn i128_extremes_saturate_to_the_bound() {
+        let top = basis_bound(u64::MAX);
+        // ⌊u64::MAX · 3 / 100⌋, exact; far inside i64.
+        assert_eq!(top as u128, (u64::MAX as u128) * 3 / 100);
+        assert!(top < i64::MAX as u64);
+        assert_eq!(bound_basis(i128::MAX, u64::MAX), top as i64);
+        assert_eq!(bound_basis(i128::MIN, u64::MAX), -(top as i64));
+        assert_eq!(bound_basis(i128::MAX, 10_000), 300);
+        assert_eq!(bound_basis(i128::MIN, 10_000), -300);
+        // A basis already inside the bound passes through unchanged at any index.
+        assert_eq!(bound_basis(i64::MAX as i128, u64::MAX), top as i64);
+        assert_eq!(bound_basis(-12_345, u64::MAX), -12_345);
+    }
+
+    #[test]
+    fn bound_basis_is_idempotent() {
+        for index in [0u64, 33, 34, 10_000, 10_033, 1_000_000, u64::MAX] {
+            for basis in [i128::MIN, -1_000_000, -301, -1, 0, 1, 301, 1_000_000, i128::MAX] {
+                let once = bound_basis(basis, index);
+                assert_eq!(bound_basis(i128::from(once), index), once, "{basis} @ {index}");
+            }
+        }
+    }
+
+    /// `effective_basis` = round-half-away de-scaling, then `bound_basis`: the same values as the
+    /// v43 inline clamp (`clamp(±⌊index · 300 / 10_000⌋)` on `i128`, then to `i64`) over a spread
+    /// of scaled bases and indexes, the bound's edges included.
+    #[test]
+    fn effective_basis_keeps_the_v43_results() {
+        fn v43(basis_scaled: i128, index_price: u64) -> i64 {
+            let scale = INDEX_SCALE as i128;
+            let half = scale / 2;
+            let basis = if basis_scaled >= 0 {
+                (basis_scaled + half) / scale
+            } else {
+                (basis_scaled - half) / scale
+            };
+            let bound = (index_price as i128).saturating_mul(MAX_BASIS_BPS as i128) / 10_000;
+            basis.clamp(-bound, bound).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+        }
+        let scale = INDEX_SCALE as i128;
+        for index in [0u64, 1, 33, 34, 10_000, 10_033, 36_600, 1_000_000, u64::MAX] {
+            let bound = basis_bound(index) as i128;
+            for basis_scaled in [
+                0,
+                1,
+                -1,
+                scale / 2,
+                -(scale / 2),
+                scale / 2 - 1,
+                -(scale / 2) + 1,
+                bound * scale,
+                -bound * scale,
+                (bound + 1) * scale,
+                -(bound + 1) * scale,
+                bound * scale + scale / 2,
+                -bound * scale - scale / 2,
+                1_000_000 * scale,
+                i64::MAX as i128 * scale,
+                i64::MIN as i128 * scale,
+            ] {
+                assert_eq!(
+                    effective_basis(basis_scaled, index),
+                    v43(basis_scaled, index),
+                    "{basis_scaled} @ {index}"
+                );
+            }
+        }
     }
 }
 
