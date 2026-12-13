@@ -171,7 +171,7 @@ call_table!(
     getWithdrawalLimitCall, getOpenInterestCall, createSubAccountCall,
     asSubAccountCall, internalTransferCall, getSubAccountsCall, getMasterCall, addMarketCall,
     updateMarketCall, getMarkPriceCall,
-    getMarketCall, drainDeferredWorkCall, placeAlgoOrderCall, cancelAlgoOrderCall,
+    getMarketCall, getPriceBandCall, drainDeferredWorkCall, placeAlgoOrderCall, cancelAlgoOrderCall,
     getAlgoOrderCall, getOpenAlgoOrdersCall, placeAlgoOrderSignedCall, cancelAlgoOrderSignedCall,
     getAveragePremiumIndexCall, setMarginTiersCall, setBasisModeCall, getMarginTiersCall,
     setLeverageCall, setLeverageSignedCall, getSymbolConfigCall, setMarginTypeCall,
@@ -1267,7 +1267,7 @@ mod isolated_golden {
             interestRate: 100,
             liquidationFeeRateBps: 5_000,
             initialMarkPrice: PRICE,
-            priceBandBps: 1_000_000,
+            priceBandBps: crate::math::MAX_PRICE_BAND_BPS,
         };
         r.ok(MANAGER, &add.abi_encode());
         let update = updateMarketCall {
@@ -1281,7 +1281,7 @@ mod isolated_golden {
             fundingInterval: 3_600,
             interestRate: 100,
             liquidationFeeRateBps: 5_000,
-            priceBandBps: 1_000_000,
+            priceBandBps: crate::math::MAX_PRICE_BAND_BPS,
         };
         r.ok(ADMIN, &update.abi_encode());
         for user in [ALICE, BOB] {
@@ -1568,7 +1568,7 @@ mod cross_golden {
                 interestRate: 100,
                 liquidationFeeRateBps: 5_000,
                 initialMarkPrice: px(100),
-                priceBandBps: 1_000_000,
+                priceBandBps: crate::math::MAX_PRICE_BAND_BPS,
             };
             r.ok(ADMIN, &add.abi_encode());
             let rates = setMarketFeeRatesCall { marketId: m, makerFeePpm: 100, takerFeePpm: 400 };
@@ -1630,14 +1630,18 @@ mod cross_golden {
         r.ok(BOB, &order(M3, BUY, px(100), 10, GTC, 0));
         r.ok(DAVE, &order(M3, SELL, px(100), 10, IOC, 0));
         r.ok(MAKER, &order(M3, SELL, px(190), 6, GTC, 0));
-        r.ok(ERIN, &order(M3, BUY, px(190), 6, IOC, 0));
         r.ok(ALICE, &order(M1, BUY, px(50), 1, GTC, 0));
         r.ok(ALICE, &order(M2, BUY, px(60), 1, GTC, 0));
         r.ok(MAKER, &order(M1, BUY, px(70), 4, GTC, 0));
+        // t = 915: M3's mark is lifted to $128 (band [$64, $192], v44 V2a) so ERIN's $190 IOC
+        // fills inside the ±50% band, as in the cross golden.
+        tick(r, split, M3, 128, 915, l0);
+        r.ok(ERIN, &order(M3, BUY, px(190), 6, IOC, 0));
 
         // Phase 5 — M1's funding epoch.
-        tick(r, split, M1, 100, 1_800, l0);
-        tick(r, split, M3, 100, 1_800, l0);
+        let l915 = "t=915: M3 ticked to $128; ERIN's IOC buy fills MAKER's $190 ask";
+        tick(r, split, M1, 100, 1_800, l915);
+        tick(r, split, M3, 100, 1_800, l915);
         let l1 = "t=1800: mid-epoch ticks on M1 and M3";
         tick(r, split, M1, 100, 4_500, l1);
         tick(r, split, M3, 100, 4_500, l1);
@@ -1687,7 +1691,8 @@ pub(super) fn fixture_export_cross_golden() {
         "t=4545 (end): DAVE refused (-2023), closes his last leg reduce-only; the episode ends and \
          the insurance fund clears his negative wallet",
     );
-    assert_eq!(r.blocks.len(), 6);
+    // Seven: v44's M3 tick at t = 915 (ERIN's $190 fill inside the ±50% band) is its own block.
+    assert_eq!(r.blocks.len(), 7);
     let (a, b) = (&pin.checkpoints[0].reads, &r.checkpoints.last().unwrap().reads);
     assert_eq!(a.len(), b.len());
     for (x, y) in a.iter().zip(b) {
@@ -1705,6 +1710,8 @@ pub(super) fn fixture_export_cross_golden() {
          liquidation with cancel-all (her ISOLATED market's order too), DAVE bankrupt with ADL \
          against an isolated winner, a stale market skipped (Q10), -2023, the flag ended by a \
          reduce-only close, and the negative-wallet clearance (AccountBalanceChanged reason 7). \
+         v44: every market's band is the widest valid one (5000 bps), and M3 is ticked to $128 at \
+         t = 915 so ERIN's $190 buy fills inside it. \
          Freeze round (v43): every market's default fee rates are 100 / 400 ppm, which DAVE, ERIN \
          and MAKER pay (ALICE and BOB have their own 200 / 500); every fee is credited to a \
          separate fee recipient (fee_sink); a $150 withdrawal limit on the net outflow admits \
@@ -1768,8 +1775,8 @@ mod random_trace {
     }
 
     /// A market: shaped like the devnet's BTC / ETH / SOL (`scripts/setup.js`), with funding fast
-    /// enough to roll over inside the trace, the clearance fee on two of them, and a live price
-    /// band on one. All three on the harness's 3 / 2 decimals (the devnet SOL is 2 / 2): its shadow
+    /// enough to roll over inside the trace, the clearance fee on two of them, and a ±10% price
+    /// band on one (the other two run the widest band the ABI accepts, ±50%, v44 V2a). All three on the harness's 3 / 2 decimals (the devnet SOL is 2 / 2): its shadow
     /// ledger values every notional with ONE decimals pair per run.
     #[derive(Clone, Copy)]
     struct Spec {
@@ -1801,7 +1808,7 @@ mod random_trace {
             funding_interval: 3_600,
             interest: 100,
             fee_bps: 5_000,
-            band_bps: 1_000_000,
+            band_bps: crate::math::MAX_PRICE_BAND_BPS,
             tiers: &[(0, 20), (50_000, 10), (250_000, 5)],
         },
         Spec {
@@ -1829,7 +1836,7 @@ mod random_trace {
             funding_interval: 0,
             interest: 0,
             fee_bps: 0,
-            band_bps: 1_000_000,
+            band_bps: crate::math::MAX_PRICE_BAND_BPS,
             tiers: &[],
         },
     ];
@@ -2526,7 +2533,10 @@ mod random_trace {
                 }
                 let mk = self.mark(s.id);
                 let k = SPECS.iter().position(|x| x.id == s.id).unwrap();
-                let bps = 1_500 + self.rng.below(4_000);
+                // Clipped, not re-drawn, so the RNG stream and every later step stay the same:
+                // beyond 50% off the mark (v44 V2a's widest band) the reduce-only close would be
+                // refused as a too-good best.
+                let bps = (1_500 + self.rng.below(4_000)).min(4_900);
                 let side = if a > 0 { SELL } else { BUY };
                 let price = off(k, mk, bps, a < 0);
                 for id in self.open_orders(u, s.id) {
@@ -2935,9 +2945,10 @@ mod cross_scenes {
     /// The two ADL markets: a 20% band, one 20x tier.
     const M20: u64 = 20;
     const M23: u64 = 23;
-    /// Wide band, one 20x tier: the winners' second legs, the cash-less maker, the stale id.
+    /// The widest band (±50%, v44 V2a), one 20x tier: the winners' second legs, the cash-less
+    /// maker, the stale id.
     const M21: u64 = 21;
-    /// Wide band, 20x below $5k and 5x above: the tier refusal.
+    /// The widest band, 20x below $5k and 5x above: the tier refusal.
     const M22: u64 = 22;
     const MARKETS: [u64; 4] = [M20, M21, M22, M23];
     const USD: u64 = 1_000_000;
@@ -2991,8 +3002,15 @@ mod cross_scenes {
         r.last_ret[..32].try_into().unwrap()
     }
 
-    /// The ADL scene on `m`: `loser` short 150 at $100 against `winner`'s long; `winner` then
-    /// loses $3,600 on a reduce-only fat-finger of a second long (M21), which leaves it at
+    /// A trader's perp wallet: $1,000, and $1,200 for the two under-water winners, whose M21 loss
+    /// (76 units, so the sale stays inside the ±50% band) needs $380 of IM next to their $750 leg.
+    fn wallet(u: Address) -> u64 {
+        if u == W1 || u == W2 { 1_200 * USD } else { 1_000 * USD }
+    }
+
+    /// The ADL scene on `m`: `loser` short 150 at $100 against `winner`'s long; `winner` (with
+    /// $1,200 in its wallet) then loses $3,800 on a reduce-only fat-finger of a second long (M21:
+    /// 76 bought at $100, sold back at $50 — M21's lower band edge, v44 V2a), which leaves it at
     /// `E = −$2,600`. A spike to $116 takes the loser to `E = −$1,400` and the winner up to
     /// `−$200`: the sweep closes the loser at its MM-share bankruptcy price ($106.66 — inside the
     /// 20% band, so not clamped; no book), ADL-ing the winner — fallback tier, under water — whose
@@ -3005,11 +3023,11 @@ mod cross_scenes {
         // The loser rests first, so it is ahead of the winner in the market's registry.
         r.ok(loser, &limit(m, SELL, px(100), 150, 0));
         r.ok(winner, &market(m, BUY, 150));
-        r.ok(LP, &limit(M21, SELL, px(100), 40, 0));
-        r.ok(winner, &market(M21, BUY, 40));
+        r.ok(LP, &limit(M21, SELL, px(100), 76, 0));
+        r.ok(winner, &market(M21, BUY, 76));
         r.next_block(t + 3);
-        r.ok(winner, &limit(M21, SELL, px(10), 40, RO));
-        r.ok(LP, &market(M21, BUY, 40));
+        r.ok(winner, &limit(M21, SELL, px(50), 76, RO));
+        r.ok(LP, &market(M21, BUY, 76));
         let e = r.view(&getAccountCall { user: winner }).crossMarginBalance;
         assert_eq!(e, -2_600 * i128::from(USD), "the winner is under water before the spike");
         r.next_block(t + 15);
@@ -3039,13 +3057,13 @@ mod cross_scenes {
         r.mint(ADMIN, 2_000_000 * USD);
         r.mint(LP, 10_000_000 * USD);
         for u in TRADERS {
-            r.mint(u, 1_000 * USD);
+            r.mint(u, wallet(u));
         }
         r.ok(ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
         r.init_vault(ADMIN);
         r.ok(ADMIN, &setOracleAddressCall { oracle: ORACLE }.abi_encode());
         for m in MARKETS {
-            let band = if m == M20 || m == M23 { 2_000 } else { 1_000_000 };
+            let band = if m == M20 || m == M23 { 2_000 } else { crate::math::MAX_PRICE_BAND_BPS };
             let add = addMarketCall {
                 marketId: m,
                 baseDecimals: 0,
@@ -3080,8 +3098,8 @@ mod cross_scenes {
         r.deposit(LP, 5_000_000 * USD);
         r.ok(LP, &transferToPerpCall { amount: 5_000_000 * USD }.abi_encode());
         for u in TRADERS {
-            r.deposit(u, 1_000 * USD);
-            r.ok(u, &transferToPerpCall { amount: 1_000 * USD }.abi_encode());
+            r.deposit(u, wallet(u));
+            r.ok(u, &transferToPerpCall { amount: wallet(u) }.abi_encode());
         }
         for m in MARKETS {
             r.ok(LP, &setMarginTypeCall { marketId: m, marginType: ISOLATED }.abi_encode());
@@ -3117,7 +3135,8 @@ mod cross_scenes {
         r.ok(C, &limit(M21, BUY, px(90), 10, 0));
         r.ok(LP, &limit(M22, SELL, px(100), 40, 0));
         r.ok(C, &market(M22, BUY, 40));
-        r.ok(C, &limit(M22, SELL, px(10), 40, RO));
+        // Sold back at $50, M22's lower band edge: −$1,000, which the fund clears.
+        r.ok(C, &limit(M22, SELL, px(50), 40, RO));
         r.ok(LP, &market(M22, BUY, 40));
         let c = r.view(&getAccountCall { user: C });
         assert_eq!(c.totalCrossWalletBalance, 0, "Q8 cleared C (its bid holds no position)");
@@ -3312,7 +3331,9 @@ mod cross_episodes {
                 interestRate: if funded { 300 } else { 0 },
                 liquidationFeeRateBps: 5_000,
                 initialMarkPrice: px(100),
-                priceBandBps: 1_000_000,
+                // The widest band the ABI accepts (v44 V2a, ±50%): the crashes (12%, 6.5%, 30%)
+                // and their bankruptcy prices (within 8% of the mark) all lie inside it.
+                priceBandBps: crate::math::MAX_PRICE_BAND_BPS,
             };
             r.ok(ADMIN, &add.abi_encode());
             let tiers = setMarginTiersCall {
@@ -3449,7 +3470,9 @@ pub(super) fn fixture_export_cross_episodes() {
 /// fills a cross loser at `min(its price, maxPrice)`. The price differs only in the WINDOW between
 /// an `updateMarket` that lowers `maxPrice` under the stored mark and the next oracle update, where
 /// `liquidate()` runs on the stored mark. Each scene opens its accounts at $100 on the window
-/// market MW, ticks MW at $100, sets the CROSSED loser's (3x) wallet by a realized loss on ML,
+/// market MW, ticks MW at $100, sets the CROSSED loser's (3x) wallet by a realized loss on ML (a
+/// round trip from $100 down to a reduce-only sell at $50 or $51, inside ML's ±50% band — v44
+/// V2a; ML has one 20x tier so the larger legs fit next to the scenes' other legs),
 /// lowers MW's `maxPrice`, and has KEEPER `liquidate()` it: the book is empty, so the rest is ADL'd
 /// at the episode's price held at `maxPrice`. Then MW's `maxPrice` (and fee) go back, so every scene
 /// runs on the same market, flat between scenes.
@@ -3584,13 +3607,18 @@ mod cross_adl_window {
             fundingInterval: 0,
             interestRate: 0,
             liquidationFeeRateBps: fee_bps,
-            priceBandBps: 10_000,
+            // The widest band the ABI accepts (v44 V2a, ±50%): the clamp's upper edge is
+            // `maxPrice` in every window here, as it was at the old 10_000.
+            priceBandBps: crate::math::MAX_PRICE_BAND_BPS,
         };
         r.ok(ADMIN, &u.abi_encode());
         assert_eq!(r.view(&getMarkPriceCall { marketId: MW }), px(100), "the stored mark stays");
     }
 
     /// `user` buys `qty` on ML at $100 from LP and sells it back reduce-only at `price` (cents).
+    /// The sell rests no lower than $50, ML's lower band edge at its $100 mark (v44 V2a: a band
+    /// is at most ±50%; $50 itself is in band, so it rests and fills): a loss of $900 is 18 @ $50,
+    /// $980 is 20 @ $51, $1,550 is 31 @ $50 (each was 10 or 20 units at $10, $2 or $22.50).
     fn realize_loss(r: &mut Recorder, user: Address, qty: u64, price: u64) {
         r.ok(LP, &limit(ML, SELL, px(100), qty, 0));
         r.ok(user, &market(ML, BUY, qty));
@@ -3638,7 +3666,7 @@ mod cross_adl_window {
         r.next_block(t);
         open(r, MW, loser, side, winner, 10, 3);
         tick(r, MW);
-        realize_loss(r, loser, 10, px(10));
+        realize_loss(r, loser, 18, px(50));
         assert_eq!(w_e(r, loser), (100 * i128::from(USD), 100 * i128::from(USD)));
         set_max(r, max_price, fee_bps);
         let a = liquidate(r, loser);
@@ -3707,10 +3735,21 @@ mod cross_adl_window {
                 interestRate: 0,
                 liquidationFeeRateBps: 0,
                 initialMarkPrice: px(100),
-                priceBandBps: 10_000,
+                priceBandBps: crate::math::MAX_PRICE_BAND_BPS,
             };
             r.ok(ADMIN, &add.abi_encode());
         }
+        // ML's one 20x tier: at $5 of IM a unit every `realize_loss` round trip fits next to the
+        // scenes' other legs (S5's tightest: $666.67 + $90 against $1,100). ML positions open and
+        // close inside `realize_loss`, so its maintenance margin never reaches an asserted number.
+        let tiers = setMarginTiersCall {
+            marketId: ML,
+            lowerBounds: vec![0],
+            maxLeverages: vec![20],
+            maintMarginRatesPpm: vec![0],
+            notionalCap: 0,
+        };
+        r.ok(ADMIN, &tiers.abi_encode());
         r.deposit(ADMIN, 1_000_000 * USD);
         r.ok(ADMIN, &transferToPerpCall { amount: 500_000 * USD }.abi_encode());
         r.ok(ADMIN, &depositInsuranceFundCall { amount: 1_000 * USD }.abi_encode());
@@ -3730,7 +3769,8 @@ mod cross_adl_window {
             r.deposit(u, amt * USD);
             r.ok(u, &transferToPerpCall { amount: amt * USD }.abi_encode());
             for m in MARKETS {
-                r.ok(u, &setLeverageCall { marketId: m, leverage: 3 }.abi_encode());
+                let leverage = if m == ML { 20 } else { 3 };
+                r.ok(u, &setLeverageCall { marketId: m, leverage }.abi_encode());
             }
         }
         r.checkpoint("setup: roles, four markets at $100 (MW 40, MG 41, MS 42, ML 49), money in");
@@ -3752,7 +3792,7 @@ mod cross_adl_window {
         open(r, MW, A4, SELL, B4, 5, 3);
         open(r, MW, A4, SELL, C4, 5, 1);
         tick(r, MW);
-        realize_loss(r, A4, 10, px(10));
+        realize_loss(r, A4, 18, px(50));
         set_max(r, px(60), 0);
         let a = liquidate(r, A4);
         set_max(r, MAXP, 0);
@@ -3767,7 +3807,7 @@ mod cross_adl_window {
         open(r, MG, A5, BUY, C5, 10, 3);
         tick(r, MW);
         tick(r, MG);
-        realize_loss(r, A5, 10, px(10));
+        realize_loss(r, A5, 18, px(50));
         assert_eq!(w_e(r, A5), (200 * i128::from(USD), 200 * i128::from(USD)));
         set_max(r, px(70), 0);
         let a = liquidate(r, A5);
@@ -3782,8 +3822,8 @@ mod cross_adl_window {
         r.ok(D6, &market(MG, BUY, 1));
         tick(r, MW);
         tick(r, MG);
-        realize_loss(r, A6, 10, px(10));
-        realize_loss(r, D6, 10, px(2));
+        realize_loss(r, A6, 18, px(50));
+        realize_loss(r, D6, 20, px(51));
         assert_eq!(w_e(r, D6), (20 * i128::from(USD), 20 * i128::from(USD)));
         set_max(r, px(60), 0);
         let a = liquidate(r, A6);
@@ -3798,8 +3838,8 @@ mod cross_adl_window {
         r.ok(A7, &market(MW, BUY, 5));
         open(r, MW, A7, BUY, B7, 5, 3);
         tick(r, MW);
-        realize_loss(r, A7, 10, px(10));
-        realize_loss(r, D7, 10, px(2));
+        realize_loss(r, A7, 18, px(50));
+        realize_loss(r, D7, 20, px(51));
         set_max(r, px(95), 0);
         let fund = r.view(&getInsuranceFundCall {});
         let a = liquidate(r, A7);
@@ -3812,7 +3852,7 @@ mod cross_adl_window {
         open(r, MW, A8, BUY, B8, 10, 3);
         open(r, MS, A8, BUY, B8, 10, 3);
         tick(r, MW);
-        realize_loss(r, A8, 20, 2_250);
+        realize_loss(r, A8, 31, px(50));
         assert_eq!(w_e(r, A8), (-50 * i128::from(USD), -50 * i128::from(USD)));
         set_max(r, px(70), 0);
         let a = liquidate(r, A8);

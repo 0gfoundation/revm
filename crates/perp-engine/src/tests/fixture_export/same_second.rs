@@ -139,7 +139,7 @@ fn update_market(m: u64, interval: u64) -> Vec<u8> {
         fundingInterval: if funded { 60 } else { 0 },
         interestRate: if m == FUND { 100 } else { 0 },
         liquidationFeeRateBps: if m == LIQ { 5_000 } else { 0 },
-        priceBandBps: 1_000_000,
+        priceBandBps: crate::math::MAX_PRICE_BAND_BPS,
     }
     .abi_encode()
 }
@@ -547,7 +547,7 @@ pub(super) fn scenario() -> Recorder {
             // LIQ charges the testnet clearance fee: half of what a close leaves (O17, Q36).
             liquidationFeeRateBps: if m == LIQ { 5_000 } else { 0 },
             initialMarkPrice: px(100),
-            priceBandBps: 1_000_000,
+            priceBandBps: crate::math::MAX_PRICE_BAND_BPS,
         };
         r.ok(ADMIN, &add.abi_encode());
         let tiers = setMarginTiersCall {

@@ -218,8 +218,19 @@ const fn px(dollars: u64) -> u64 {
 /// landed FIRST, on the v43 engine with the scenario unchanged: only the version byte moves it.
 /// `CrossSnapshot` UNCHANGED. The round's items re-pin within 44 in their own commits. Prior
 /// value 0x0e9b8cee8207f3e5e345664d33735cbfbf6b01494d0f7e6f1d240ec1d2c60c6a (43, net outflow).
+///
+/// RE-PIN within 44 for V2a (the `priceBandBps` range, spec Q6, §4): the three markets' band moves
+/// from the disabled 1_000_000 to `MAX_PRICE_BAND_BPS` = 5_000 (±50%), and Phase 4's M3 scene is
+/// rewritten to stay inside it — test inputs, not business. ERIN's IOC buy 6 @ $190 was 90% above
+/// M3's $100 mark; it now follows one more M3 tick, at $128 and t = 915 (mark $128, band [$64,
+/// $192]), so her long exists at the same price. The tick writes M3's index state and mark, and
+/// the band literal changes every `mkt` blob. The mark at t = 1_800 is still $100 (the window
+/// basis −$28 is clamped to −$3 by V1), and every later mark, position, wallet, fee and open
+/// interest is unchanged: `CrossSnapshot` UNCHANGED (VERIFIED). Prior value
+/// 0x64526d5d7d5e706b7a890641f9324d444b48e11fb463d35de7af2dd0a6d63eee (44, the version byte
+/// alone).
 pub(crate) const CROSS_GOLDEN_COMMITMENT: B256 =
-    b256!("0x64526d5d7d5e706b7a890641f9324d444b48e11fb463d35de7af2dd0a6d63eee");
+    b256!("0xea251b0029325d534b4c59fb06b28b4b0227883f1d5a92b8436f270ecaf872d9");
 
 /// The business end state, read back through the views (and the liquidation flag, which no view
 /// reports, from the account record). Pins cross margin's semantics independently of the hash.
@@ -444,7 +455,10 @@ fn run_cross_golden_scenario_inner() -> (B256, CrossSnapshot) {
             // The testnet clearance fee: 50% of what a liquidation's close leaves (O17, Q36).
             liquidationFeeRateBps: 5_000,
             initialMarkPrice: px(100),
-            priceBandBps: 1_000_000,
+            // The widest band the ABI accepts (v44 V2a: ±50%). Every fill, resting best and
+            // clamped liquidation price below lies inside it at the mark in force — ERIN's $190
+            // M3 fill only because Phase 4 lifts M3's mark to $128 first.
+            priceBandBps: crate::math::MAX_PRICE_BAND_BPS,
         };
         run(ctx, ADMIN, &add.abi_encode());
         // The market's default rates right after its `addMarket`, as the deployment does (spec
@@ -520,16 +534,26 @@ fn run_cross_golden_scenario_inner() -> (B256, CrossSnapshot) {
     run(ctx, DAVE, &order(M2, BUY, px(100), 10, IOC, 0));
     run(ctx, ERIN, &order(M2, BUY, px(100), 2, GTC, 0));
     run(ctx, ALICE, &order(M2, SELL, px(100), 2, IOC, 0));
-    //   M3: DAVE CROSSED short 10 @ $100 against BOB's ISOLATED long; ERIN CROSSED long 6 @ $190.
+    //   M3: DAVE CROSSED short 10 @ $100 against BOB's ISOLATED long; MAKER's ask 6 @ $190 rests
+    //   (not the first M3 best-quote change of this second — BOB's bid was — so no mid sample).
     run(ctx, BOB, &order(M3, BUY, px(100), 10, GTC, 0));
     run(ctx, DAVE, &order(M3, SELL, px(100), 10, IOC, 0));
     run(ctx, MAKER, &order(M3, SELL, px(190), 6, GTC, 0));
-    run(ctx, ERIN, &order(M3, BUY, px(190), 6, IOC, 0));
     //   Resting: ALICE bids on M1 and on her ISOLATED M2 (a closing bid against her short);
     //   MAKER bids 4 @ $70 on M1.
     run(ctx, ALICE, &order(M1, BUY, px(50), 1, GTC, 0));
     run(ctx, ALICE, &order(M2, BUY, px(60), 1, GTC, 0));
     run(ctx, MAKER, &order(M1, BUY, px(70), 4, GTC, 0));
+    //   M3 (t = 915): ERIN CROSSED long 6 @ $190, which must exist and be at a loss at Phase 7's
+    //   $180 mark (that ranks BOB ahead of her). $190 is 90% above a $100 mark, past the ±50%
+    //   band (v44 V2a), so M3's mark is lifted for the fill instead: the next 15 s window's tick
+    //   at $128 publishes median($128, $128 + window basis 0, last trade $100) = $128 (funding is
+    //   off on M3), whose band is [$64, $192]. Nobody is liquidated at $128 (DAVE: E $419.20
+    //   against Σ MM $380). By Phase 5 the tick's trace is gone: at t = 1_800 the window basis
+    //   $100 − $128 is clamped to −$3 (V1) and the mark is median($100, $97, $190) = $100, as
+    //   before; from t = 4_500 the basis is 0 again.
+    tick(ctx, M3, 128, 915);
+    run(ctx, ERIN, &order(M3, BUY, px(190), 6, IOC, 0));
 
     // Phase 5 — M1's funding epoch: a mid-epoch tick, then the boundary (t = 4500). The index
     // steps; nobody's funding is settled yet — it is lazy, paid at the position's next touch.

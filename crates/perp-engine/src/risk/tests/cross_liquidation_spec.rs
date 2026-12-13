@@ -177,7 +177,9 @@ impl Spec {
             mark0,
             tiers: tiers.to_vec(),
             interval: 15,
-            band_bps: 10_000,
+            // The widest band `updateMarket` accepts (v44 V2a: ±50%), which `update_market`
+            // re-sends; it used to be 10_000.
+            band_bps: crate::math::MAX_PRICE_BAND_BPS,
             fee_bps: 0,
             funding: None,
         }
@@ -963,7 +965,7 @@ fn binance_example() -> World {
         mark0,
         tiers: tiers.to_vec(),
         interval: 15,
-        band_bps: 10_000,
+        band_bps: crate::math::MAX_PRICE_BAND_BPS,
         fee_bps: 0,
         funding: None,
     };
@@ -2005,9 +2007,11 @@ fn rest_an_opening_order_rests_only_at_cross_maintenance() {
     w.rest(BOB, M5, SELL, 1_000, 19);
     w.ok(ALICE, &mkt(M5, BUY, 19));
     w.tick(M5, 2_500);
-    w.fill(ALICE, M1, 30, 1_000);
+    // The $27,000 maker loss is 60 sold back at 550, inside M1's ±50% band (v44 V2a; it was 30 at
+    // 100, past the band's $500 lower edge).
+    w.fill(ALICE, M1, 60, 1_000);
     w.set_wallet(ALICE, d(3_425));
-    w.make(ALICE, M1, -30, 100, RO);
+    w.make(ALICE, M1, -60, 550, RO);
     let a = w.acct(ALICE);
     assert_eq!((a.e, a.cmm), (d(4_925), d(5_125)));
     let v = w.account_view(ALICE);
@@ -2336,7 +2340,10 @@ fn fuzz_specs(n: u64) -> Vec<Spec> {
         &T10,
     ];
     let marks = [1_000, 500, 200, 100, 50];
-    let bands = [10_000, 500, 1_000, 10_000, 300];
+    // The funded markets' bands are re-sent by `update_market`, so the wide ones are the widest
+    // valid band (v44 V2a), not the 10_000 they used to be.
+    let wide = crate::math::MAX_PRICE_BAND_BPS;
+    let bands = [wide, 500, 1_000, wide, 300];
     let fees = [5_000, 0, 5_000, 0, 5_000];
     let funding = [Some(300), Some(-200), None, Some(100), None];
     (0..n)

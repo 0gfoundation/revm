@@ -615,8 +615,17 @@ const TESTNET_WITHDRAWAL_LIMIT: u128 = 1_000_000_000_000_000;
 /// landed FIRST, on the v43 engine with the scenario unchanged: only the version byte moves it.
 /// `BusinessSnapshot` UNCHANGED. The round's items re-pin within 44 in their own commits. Prior
 /// value 0x8d2d441c3e7f222004f5ccca03df4eec9efbb3bfdd9113bb25774423ac79dc70 (43, net outflow).
+///
+/// RE-PIN within 44 for V2a (the `priceBandBps` range, spec Q6): `addMarket` / `updateMarket`
+/// accept only 0 or [100, 5_000], so the scenario's band moves from the disabled 1_000_000 to
+/// `MAX_PRICE_BAND_BPS` = 5_000 (±50%) — a test-input change, not a business one. Every fill and
+/// resting best lies inside ±50% of the mark in force (the tightest is Phase 9's $80 bid at the
+/// $70 mark, upper edge $105) and the band GC expires nothing at any tick, so execution is
+/// unchanged; only the stored `pb` of the `mkt` blob moves. `BusinessSnapshot` UNCHANGED
+/// (VERIFIED). Prior value 0x3faf9d719be2a323c58171fb8d0cb12b99b08b8fd4235065fa7906234b5924fc
+/// (44, the version byte alone).
 pub(crate) const GOLDEN_COMMITMENT: B256 =
-    b256!("0x3faf9d719be2a323c58171fb8d0cb12b99b08b8fd4235065fa7906234b5924fc");
+    b256!("0x53cfa9d16c5fd908db192af54540022859f15a4488e22dc06f7400f98de1691c");
 
 /// Business end-state read back through view calls after the scenario.
 /// Pins semantics independently of the commitment hash construction.
@@ -1183,10 +1192,13 @@ fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
             // The testnet clearance fee: 50% of what a liquidation's close leaves (O17, Q36).
             liquidationFeeRateBps: 5_000,
             initialMarkPrice: PRICE,
-            // Disabled band (>> this scenario's max price = 10x mark): the golden
-            // scenario is the matching/settlement/commitment regression, not a band
-            // test. Band enforcement is exercised by dedicated tests below.
-            priceBandBps: 1_000_000,
+            // The widest band the ABI accepts (v44 V2a: ±50%, lower edge ⌊mark/2⌋, upper edge
+            // ⌊mark × 1.5⌋): the golden scenario is the matching/settlement/commitment
+            // regression, not a band test, and every fill and resting best in it lies well
+            // inside ±50% of the mark in force (marks $100, $101, $70, $90; prices $70-$110).
+            // It ran with the band DISABLED (1_000_000) until v44 refused that value. Band
+            // enforcement is exercised by dedicated tests below.
+            priceBandBps: crate::math::MAX_PRICE_BAND_BPS,
         }
         .abi_encode(),
     );
@@ -1204,7 +1216,8 @@ fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
             fundingInterval: 3_600,
             interestRate: 100,
             liquidationFeeRateBps: 5_000,
-            priceBandBps: 1_000_000, // keep the golden band disabled (see addMarket above)
+            // Keep the golden's ±50% band (see addMarket above).
+            priceBandBps: crate::math::MAX_PRICE_BAND_BPS,
         }
         .abi_encode(),
     );
@@ -1621,8 +1634,9 @@ fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
     // `margin − loss` vs the `notional/6` threshold), so $80 — which liquidated the
     // pre-cap 5x long exactly — no longer does. $70 clears it with margin rather than
     // sitting on the boundary, so the scenario is not knife-edge. BOB's bid at $80 is
-    // still crossable (the golden market runs with the band disabled), so the sweep
-    // keeps closing 3×QTY through the book and settling the residual at mark.
+    // still crossable (the golden market runs the widest band, ±50%: at the $70 mark its
+    // upper edge is $105), so the sweep keeps closing 3×QTY through the book and settling
+    // the residual at mark.
     dex_call(
         &mut ctx,
         ORACLE,

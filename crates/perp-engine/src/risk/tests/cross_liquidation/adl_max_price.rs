@@ -29,14 +29,18 @@
 //! D2-continuation-1; pinned as it stands).
 //!
 //! ALICE is the CROSSED account (3x), every other holder ISOLATED unless a test says otherwise. Fees
-//! are 0 and the band is off, so every number is exact, and every step is checked against the
-//! custody identity.
+//! are 0, and every number is exact, every step checked against the custody identity. The shared
+//! fixture's band is off (a struct-literal 10_000); the first `updateMarket` here sends the widest
+//! band the ABI accepts instead (v44 V2a: ±50%), whose upper edge is `maxPrice` in every window
+//! below — so a bankruptcy-price ADL is clamped exactly as with the band off.
 
 use super::*;
 use crate::interface::IPerpDex::updateMarketCall;
 
-/// `updateMarket(m)` by ADMIN: the fixture's market with `maxPrice` = `max_price`. A lowering is
-/// always accepted, and the stored mark stays where it is until the next oracle update.
+/// `updateMarket(m)` by ADMIN: the fixture's market with `maxPrice` = `max_price` and the widest
+/// band the ABI accepts (v44 V2a: `MAX_PRICE_BAND_BPS`, ±50% — the fixture's struct-literal
+/// 10_000 is no longer settable). A lowering is always accepted, and the stored mark stays where
+/// it is until the next oracle update.
 fn set_max_price(ctx: &mut TestCtx, m: u64, max_price: u64) {
     let mark = storage::load_mark_price(ctx, m).unwrap();
     let mk = market(m);
@@ -54,7 +58,7 @@ fn set_max_price(ctx: &mut TestCtx, m: u64, max_price: u64) {
             fundingInterval: mk.funding_interval,
             interestRate: mk.interest_rate,
             liquidationFeeRateBps: mk.liquidation_fee_rate_bps,
-            priceBandBps: mk.price_band_bps,
+            priceBandBps: crate::math::MAX_PRICE_BAND_BPS,
         }
         .abi_encode(),
     );
@@ -562,9 +566,9 @@ fn set_max_price_and_band(ctx: &mut TestCtx, m: u64, max_price: u64, band_bps: u
 ///
 /// * still in the window: the band's upper edge is $90 — 2 @ $90, wallet −$300, flat: the fund pays
 ///   $300 (Q8). In all, the fund pays `(mark − maxPrice) × 130 − her $1,000`;
-/// * `maxPrice` raised back ($1,000,000) before the drain, the band 100%: upper edge $200 — 2 @ $200,
-///   the 2 remaining winners −$100 each (their whole silo; clean: equity 0 at the fill), ALICE +$200,
-///   the fund pays $80;
+/// * `maxPrice` raised back ($1,000,000) before the drain, the band at its widest, 50% (v44 V2a; it
+///   was 100% and upper edge $200 before the cap): upper edge $150 — 2 @ $150, the 2 remaining
+///   winners −$50 each (half their silo), ALICE +$100, the fund pays $180;
 /// * the same with a 5% band: upper edge $105 — 2 @ $105, each remaining winner −$5, the fund $270.
 ///
 /// So after a raise the last winners pay ABOVE the mark for the first winners' windfall (bounded by
@@ -573,8 +577,8 @@ fn set_max_price_and_band(ctx: &mut TestCtx, m: u64, max_price: u64, band_bps: u
 #[test]
 fn a_capped_cross_long_adl_cut_short_prices_its_gap_into_the_next_pass_of_the_same_leg() {
     for (raise_to, band_bps, pass2_price, fund_pays, remaining_each) in [
-        (None, 10_000u32, px(90), usd(300), usd(10)),
-        (Some(market(M1).max_price), 10_000, px(200), usd(80), usd(-100)),
+        (None, 5_000u32, px(90), usd(300), usd(10)),
+        (Some(market(M1).max_price), 5_000, px(150), usd(180), usd(-50)),
         (Some(market(M1).max_price), 500, px(105), usd(270), usd(-5)),
     ] {
         let mut ctx = make_ctx();

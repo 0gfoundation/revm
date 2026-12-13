@@ -75,10 +75,11 @@ pub(super) const EXPIRY_SKIPS_PER_SIDE: u32 = 4;
 /// less), and expiring them would mass-kill legitimate liquidity. Both walks therefore `take_while`
 /// and stop at the FIRST in-band level.
 ///
-/// A market with the band disabled (`price_band_bps >= 10_000`, e.g. the benches' and the golden
-/// scenario's `1_000_000`) GCs nothing for free: `market_band_bounds` returns `lower = 0` (no ask is
-/// below it) and an enormous `upper`, capped at `maxPrice` (no bid is above it: placement refuses
-/// one). Likewise `mark == 0` (band inactive) returns `(maxPrice, 0)`. The only bid that can sit
+/// A market with the band disabled (`price_band_bps >= 10_000`, e.g. the benches' `1_000_000`
+/// struct literals — the ABI has refused such a band since v44 V2a, so only a struct-literal market
+/// can hold one) GCs nothing for free: `market_band_bounds` returns `lower = 0` (no ask is below it)
+/// and an enormous `upper`, capped at `maxPrice` (no bid is above it: placement refuses one).
+/// Likewise `mark == 0` (band inactive) returns `(maxPrice, 0)`. The only bid that can sit
 /// above `maxPrice` is one left resting by an `updateMarket` that LOWERED it — it can never fill
 /// (no fill executes above `maxPrice`), so it is GC'd like any bid above the band.
 ///

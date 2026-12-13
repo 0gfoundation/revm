@@ -33,7 +33,7 @@ use crate::{
         getOpenAlgoOrdersCall, placeAlgoOrderCall, placeAlgoOrderSignedCall,
         getFundingStateCall, getGuardianAddressCall,
         getIndexModeCall, getIndexPriceCall, getInsuranceFundCall, getMarginTiersCall,
-        getMarkPriceCall, getMarketCall,
+        getMarkPriceCall, getMarketCall, getPriceBandCall,
         getMarketFeeTotalCall, getMarketManagerAddressCall, getOpenOrdersCall,
         getOracleAddressCall, getOrderCall, getPositionCall, getPositionRiskCall,
         getSymbolConfigCall, getTradingStatusCall,
@@ -64,6 +64,7 @@ use crate::{
         run_get_average_premium_index, run_get_funding_state, run_get_guardian_address,
         run_get_index_mode, run_get_index_price,
         run_get_insurance_fund, run_get_margin_tiers, run_get_mark_price, run_get_market,
+        run_get_price_band,
         run_get_market_manager, run_get_oracle_address, run_get_position, run_get_symbol_config,
         run_get_trading_status, run_get_vault_address, run_init_admin, run_init_vault,
         run_accept_admin, run_cancel_vault_change, run_execute_vault_change,
@@ -401,6 +402,9 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         m.insert(updateMarketCall::SELECTOR, (50_000, false));
         m.insert(getMarkPriceCall::SELECTOR, (5_000, true));
         m.insert(getMarketCall::SELECTOR, (5_000, true));
+        // v44 V2a (spec §2.9): one `Market` `_ref` for two words — the scalar-getter tier of
+        // `getMarketFeeRates`. Not signed (a multisig may CALL it).
+        m.insert(getPriceBandCall::SELECTOR, (5_000, true));
         // Risk table: setter mirrors addMarket's admin-write cost; getter is a plain view (its
         // derived effective-rate / `cum` / cap columns are arithmetic over the table already
         // inside the one `Market` blob it reads — no extra load).
@@ -1046,6 +1050,7 @@ pub(crate) fn dispatch<H: PerpHost>(
         s if s == updateMarketCall::SELECTOR => run_update_market(input_bytes, caller, context),
         s if s == getMarkPriceCall::SELECTOR => run_get_mark_price(input_bytes, context),
         s if s == getMarketCall::SELECTOR => run_get_market(input_bytes, context),
+        s if s == getPriceBandCall::SELECTOR => run_get_price_band(input_bytes, context),
         s if s == setMarginTiersCall::SELECTOR => {
             run_set_margin_tiers(input_bytes, caller, context)
         }

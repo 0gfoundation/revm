@@ -233,8 +233,10 @@ fn the_market(id: u64) -> Market {
         funding_interval: 0,
         interest_rate: 0,
         liquidation_fee_rate_bps: 0,
-        // ≥ 100 %: no fill-time band, so a scenario places liquidity anywhere around the mark.
-        price_band_bps: 10_000,
+        // The widest band `updateMarket` accepts (v44 V2a: ±50%; it used to be 10_000, no band),
+        // which `enable_funding` re-sends: every scenario's liquidity lies well inside it (the
+        // randomised walk's stress episode closes 15% through the mark).
+        price_band_bps: crate::math::MAX_PRICE_BAND_BPS,
         mark_price: 0,
         tiers: MarginTiers::default(),
         basis_mode: 0,
@@ -260,7 +262,7 @@ fn fresh() -> TestCtx {
         enroll(&mut ctx, u, BIG);
     }
     // A funded insurance fund: an isolated liquidation that closes past bankruptcy (the band is
-    // off here) is absorbed rather than left unbacked, so the identity closes on every path.
+    // ±50% here) is absorbed rather than left unbacked, so the identity closes on every path.
     storage::save_insurance_fund(&mut ctx, i128::from(BIG)).unwrap();
     for m in MARKETS {
         let t = table(m);

@@ -167,7 +167,8 @@ impl Spec {
             mark0,
             tiers: tiers.to_vec(),
             interval: 15,
-            band_bps: 10_000,
+            // The widest band `addMarket` accepts (v44 V2a: ±50%; it used to be 10_000).
+            band_bps: crate::math::MAX_PRICE_BAND_BPS,
             fee_bps: 0,
             funding: None,
         }
@@ -1446,13 +1447,13 @@ impl Rng {
     }
 }
 
-/// The fuzz's market table: whole-dollar markets of every tier shape, bands on and off, clearance
-/// fees, funding of either sign — and every fifth market a 3 / 2-decimal one, so that `N` and the
-/// slice form truncate and `PF` rounds (toward −∞).
+/// The fuzz's market table: whole-dollar markets of every tier shape, bands wide and narrow,
+/// clearance fees, funding of either sign — and every fifth market a 3 / 2-decimal one, so that `N`
+/// and the slice form truncate and `PF` rounds (toward −∞).
 fn fuzz_specs(n: u64) -> Vec<Spec> {
     let tiers: [&[Band]; 4] = [&T3, &T10, &TB, &[Band { lb: 0, lev: 5, ppm: 0 }]];
     let marks = [1_000, 500, 200, 100];
-    let bands = [10_000, 500, 1_000, 300];
+    let bands = [crate::math::MAX_PRICE_BAND_BPS, 500, 1_000, 300];
     let fees = [5_000, 0, 5_000, 0];
     let funding = [Some(300), Some(-200), None, Some(100)];
     (0..n)

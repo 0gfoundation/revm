@@ -464,7 +464,10 @@ fn market() -> Market {
         funding_interval: 0,
         interest_rate: 0,
         liquidation_fee_rate_bps: 0,
-        price_band_bps: 1_000_000, // disabled
+        // The widest band `updateMarket` accepts (v44 V2a: ±50%; it used to be 1_000_000,
+        // disabled), which the fault sweep's market selectors re-send. Every fill here is within
+        // 2% of `PRICE`.
+        price_band_bps: crate::math::MAX_PRICE_BAND_BPS,
         mark_price: 0,
         tiers: MarginTiers::default(),
         basis_mode: 0,

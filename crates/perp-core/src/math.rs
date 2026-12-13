@@ -84,6 +84,20 @@ pub const MAX_MAKER_REBATE_CEILING_PPM: u64 = 10_000;
 /// `price_band_bps` is left at `0`. 1_000 bps = ±10%.
 pub const DEFAULT_PRICE_BAND_BPS: u32 = 1_000;
 
+/// The narrowest non-zero `priceBandBps` that `addMarket` / `updateMarket` accept: 100 bps = ±1%
+/// (v44 V2a, `docs/perpdex-v44-spec.md` Q6). A typo guard: a band of `1` (meant as 1%) would
+/// expire the touch on every tick, misfire the PostOnly and too-good-best gates and send isolated
+/// liquidation closes straight to ADL. 100 still allows a Binance-style ±3%.
+pub const MIN_PRICE_BAND_BPS: u32 = 100;
+
+/// The widest `priceBandBps` that `addMarket` / `updateMarket` accept: 5_000 bps = ±50% (owner
+/// decision 2026-12-13, v44 spec Q6). Both band edges then always exist — the lower one is
+/// `⌊mark/2⌋`, the upper one `⌊mark × 1.5⌋` (held at `maxPrice`) — so no setting can remove the
+/// lower edge the way the `>= 10_000` form of [`mark_band_bounds`] does. Wider values, that form
+/// included, stay computable (Q8) but are reachable only from a `Market` struct literal (benches
+/// and tests), never through the ABI.
+pub const MAX_PRICE_BAND_BPS: u32 = 5_000;
+
 /// The largest `base_decimals + price_decimals` a market may have: `addMarket` refuses more
 /// (perp-engine `risk::market`), on top of its `<= 18` on each field. Owner decision 2026-11-20,
 /// replacing the 32 of the same day (the old funding denominator's `i128` edge) after an
@@ -378,8 +392,10 @@ pub fn index_ramp_blend(from: u64, to: u64, elapsed: u64, window: u64) -> u64 {
 }
 
 /// Resolve a market's stored `price_band_bps` to the effective value:
-/// `0` maps to [`DEFAULT_PRICE_BAND_BPS`], any other value is used verbatim
-/// (a large value such as `>= 10_000` effectively disables the band).
+/// `0` maps to [`DEFAULT_PRICE_BAND_BPS`], any other value is used verbatim. Through the ABI a
+/// stored value is `0` or within `[MIN_PRICE_BAND_BPS, MAX_PRICE_BAND_BPS]` (v44 V2a); a
+/// larger one (e.g. `>= 10_000`, which effectively disables the band's lower edge) is reachable
+/// only from a `Market` struct literal in benches and tests.
 #[inline]
 pub fn effective_price_band_bps(price_band_bps: u32) -> u32 {
     if price_band_bps == 0 {
@@ -395,7 +411,9 @@ pub fn effective_price_band_bps(price_band_bps: u32) -> u32 {
 /// book, but a taker/liquidation fill never executes farther than ±band from the CURRENT
 /// mark — which is immune to post-placement mark drift and lets harmless deep passive
 /// orders rest. `mark == 0` (unset) returns `(u128::MAX, 0)` = no band. `bps >= 10_000`
-/// widens the lower bound to `0` (matching [`effective_price_band_bps`] "disabled").
+/// widens the lower bound to `0` (matching [`effective_price_band_bps`] "disabled") — a branch
+/// only a struct-literal `Market` can reach: the ABI accepts at most [`MAX_PRICE_BAND_BPS`]
+/// (5_000), where both edges exist for every mark of at least 2 raw units.
 #[inline]
 pub fn mark_band_bounds(mark: u64, price_band_bps: u32) -> (u128, u128) {
     if mark == 0 {
@@ -2870,6 +2888,27 @@ mod mark_band_bounds_tests {
         let (upper, lower) = mark_band_bounds(100, 1_000_000);
         assert_eq!(lower, 0);
         assert_eq!(upper, 100 * (10_000 + 1_000_000) / 10_000);
+    }
+
+    /// v44 V2a: the ABI's valid range is 0 or [100, 5_000], and at its widest both edges exist:
+    /// `⌊mark/2⌋` below and `⌊mark × 1.5⌋` above, for every mark of at least 2 raw units.
+    #[test]
+    fn the_widest_valid_band_keeps_both_edges() {
+        use super::{MAX_PRICE_BAND_BPS, MIN_PRICE_BAND_BPS};
+        assert_eq!((MIN_PRICE_BAND_BPS, MAX_PRICE_BAND_BPS), (100, 5_000));
+        assert!(DEFAULT_PRICE_BAND_BPS >= MIN_PRICE_BAND_BPS);
+        assert!(DEFAULT_PRICE_BAND_BPS <= MAX_PRICE_BAND_BPS);
+        assert_eq!(mark_band_bounds(100, MIN_PRICE_BAND_BPS), (101, 99));
+        assert_eq!(mark_band_bounds(100, MAX_PRICE_BAND_BPS), (150, 50));
+        assert_eq!(mark_band_bounds(2, MAX_PRICE_BAND_BPS), (3, 1));
+        assert_eq!(mark_band_bounds(3, MAX_PRICE_BAND_BPS), (4, 1));
+        for mark in [2u64, 3, 7, 101, 99_999, 1 << 40, u64::MAX] {
+            let (upper, lower) = mark_band_bounds(mark, MAX_PRICE_BAND_BPS);
+            let m = u128::from(mark);
+            assert_eq!(lower, m / 2, "mark {mark}");
+            assert_eq!(upper, m * 3 / 2, "mark {mark}");
+            assert!(lower > 0, "mark {mark}: the lower edge exists");
+        }
     }
 
     #[test]

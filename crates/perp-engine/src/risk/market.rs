@@ -41,6 +41,7 @@ pub fn run_add_market<H: PerpHost>(
         args.interestRate,
     )?;
     validate_liquidation_fee_rate("addMarket", args.liquidationFeeRateBps)?;
+    validate_price_band("addMarket", args.priceBandBps)?;
     if args.maxQuantity < args.minQuantity {
         return Err(perp_err("addMarket: maxQuantity must be >= minQuantity"));
     }
@@ -189,6 +190,7 @@ pub fn run_update_market<H: PerpHost>(
         args.interestRate,
     )?;
     validate_liquidation_fee_rate("updateMarket", args.liquidationFeeRateBps)?;
+    validate_price_band("updateMarket", args.priceBandBps)?;
     if args.maxQuantity < args.minQuantity {
         return Err(perp_err("updateMarket: maxQuantity must be >= minQuantity"));
     }
@@ -524,6 +526,27 @@ pub fn run_get_market_fee_rates<H: PerpHost>(
     })))
 }
 
+/// `getPriceBand(uint64 marketId) returns (uint32 storedBps, uint32 effectiveBps)` (v44 V2a, spec
+/// Q9): the market's stored `priceBandBps` (0 = the default) and the half-width the band actually
+/// uses (`math::effective_price_band_bps`: 0 → 1_000 = ±10%). `getMarket` is frozen and does not
+/// carry the band; without this view it could only be read from `MarketAdded` / `MarketUpdated`
+/// logs, which a node may have pruned. A script that re-sends a market's band through
+/// `updateMarket` reads `storedBps` here rather than sending a literal. An unknown market is
+/// refused.
+pub fn run_get_price_band<H: PerpHost>(
+    input_bytes: &[u8],
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    let args = getPriceBandCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("getPriceBand: invalid calldata"))?;
+    let market = storage::load_market_ref(context, args.marketId)?
+        .ok_or_else(|| perp_err("getPriceBand: unknown market"))?;
+    Ok(Bytes::from(getPriceBandCall::abi_encode_returns(&getPriceBandReturn {
+        storedBps: market.price_band_bps,
+        effectiveBps: crate::math::effective_price_band_bps(market.price_band_bps),
+    })))
+}
+
 /// `getMarket(uint64 marketId) returns (uint32 baseDecimals, uint32 priceDecimals, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, uint8 status, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps)`
 ///
 /// `status` is the market's OWN trading status, not the effective one (`getTradingStatus`).
@@ -814,6 +837,25 @@ fn validate_liquidation_fee_rate(prefix: &str, bps: u32) -> Result<(), PerpError
     if bps > MAX_LIQUIDATION_FEE_RATE_BPS {
         return Err(perp_err(format!(
             "{prefix}: liquidationFeeRateBps must be <= {MAX_LIQUIDATION_FEE_RATE_BPS}"
+        )));
+    }
+    Ok(())
+}
+
+/// `priceBandBps` is `0` (the default ±10%) or within `[MIN_PRICE_BAND_BPS, MAX_PRICE_BAND_BPS]` =
+/// [100, 5_000] (`crate::math`) for `addMarket` / `updateMarket` (v44 V2a, spec Q6 / Q7; `prefix`
+/// names the selector). Checked right after the liquidation fee rate. Pure: the refusal is before
+/// the first write.
+///
+/// The cap keeps both band edges: at `>= 10_000` the lower edge disappeared
+/// (`math::mark_band_bounds`), at 5_000 a fill is held within `[⌊mark/2⌋, ⌊mark × 1.5⌋]`. The
+/// floor stops a typo such as `1` (meant as 1%). Values outside the range stay computable for a
+/// struct-literal `Market` (Q8); only this check refuses them.
+fn validate_price_band(prefix: &str, bps: u32) -> Result<(), PerpError> {
+    use crate::math::{MAX_PRICE_BAND_BPS, MIN_PRICE_BAND_BPS};
+    if bps != 0 && !(MIN_PRICE_BAND_BPS..=MAX_PRICE_BAND_BPS).contains(&bps) {
+        return Err(perp_err(format!(
+            "{prefix}: priceBandBps must be 0 or within [{MIN_PRICE_BAND_BPS}, {MAX_PRICE_BAND_BPS}]"
         )));
     }
     Ok(())

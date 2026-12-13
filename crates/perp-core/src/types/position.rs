@@ -716,10 +716,14 @@ pub struct Market {
     /// are unchanged.
     #[serde(default, rename = "lf")]
     pub liquidation_fee_rate_bps: u32,
-    /// Price band half-width in basis points (1 bps = 0.01%). A limit order is
-    /// rejected at placement if its price lies outside `mark ± price_band_bps`.
-    /// `0` means "use `DEFAULT_PRICE_BAND_BPS`"; a large value (e.g. `>= 10_000`)
-    /// effectively disables the band. Resolve via `crate::math::effective_price_band_bps`.
+    /// Price band half-width in basis points (1 bps = 0.01%). Enforced at FILL time, not at
+    /// placement: no taker or liquidation fill executes outside `mark ± price_band_bps`, a new
+    /// resting best beyond it is refused as too good, and the band GC expires orders stranded
+    /// outside it (`crate::math::market_band_bounds`). `0` means "use `DEFAULT_PRICE_BAND_BPS`"
+    /// (±10%); `addMarket` / `updateMarket` accept only `0` or a value within
+    /// `[MIN_PRICE_BAND_BPS, MAX_PRICE_BAND_BPS]` = [100, 5000] (v44 V2a). A larger value (e.g.
+    /// `>= 10_000`, which removes the lower edge) is reachable only from a struct literal.
+    /// Resolve via `crate::math::effective_price_band_bps`.
     #[serde(default, rename = "pb")]
     pub price_band_bps: u32,
     /// Mark price (oracle-driven, in `price_decimals` units). Lives in the Market blob — NOT in

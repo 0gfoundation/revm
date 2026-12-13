@@ -417,7 +417,8 @@ pub(crate) fn world() -> PerpEvm {
             interestRate: 0,
             liquidationFeeRateBps: 0,
             initialMarkPrice: PRICE,
-            priceBandBps: 1_000_000,
+            // The widest band `addMarket` accepts (v44: ±50%); every order here is at `PRICE`.
+            priceBandBps: 5_000,
         }
         .abi_encode(),
     );

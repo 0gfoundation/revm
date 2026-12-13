@@ -78,6 +78,7 @@ use crate::interface::IPerpDex::{
     getEffectiveFeeRatesCall, getFeeRecipientCall, getMarketFeeRatesCall, setFeeRecipientCall,
     setMarketFeeRatesCall, FeeRecipientUpdated, MarketFeeRatesUpdated,
     getOpenInterestCall, getWithdrawalLimitCall, setWithdrawalLimitCall, WithdrawalLimitUpdated,
+    getPriceBandCall,
 };
 use crate::tests::test_vault::{
     install_test_vault, vault_deposit_input, vault_withdraw_input, TEST_VAULT, TEST_VAULT_CODE,
@@ -845,6 +846,9 @@ fn spec_table() -> Vec<Row> {
         row("getMarket", getMarketCall::SELECTOR, View, |_, _| {
             query(getMarketCall { marketId: MARKET_ID }.abi_encode())
         }),
+        row("getPriceBand", getPriceBandCall::SELECTOR, View, |_, _| {
+            query(getPriceBandCall { marketId: MARKET_ID }.abi_encode())
+        }),
         row("getMarginTiers", getMarginTiersCall::SELECTOR, View, |_, _| {
             query(getMarginTiersCall { marketId: MARKET_ID }.abi_encode())
         }),
@@ -1542,9 +1546,9 @@ fn every_selector_follows_the_spec_rule_table() {
     // +proposeInsuranceFundWithdrawal +cancelInsuranceFundWithdrawal
     // +executeInsuranceFundWithdrawal +getPendingInsuranceFundWithdrawal, then the freeze round's
     // +setMarketFeeRates +getMarketFeeRates +getEffectiveFeeRates +setFeeRecipient
-    // +getFeeRecipient +setWithdrawalLimit +getWithdrawalLimit +getOpenInterest); placeOrder and
-    // placeOrderSigned twice (plain and reduce-only).
-    assert_eq!((shell.len(), table.len()), (99, 101));
+    // +getFeeRecipient +setWithdrawalLimit +getWithdrawalLimit +getOpenInterest, then v44's
+    // +getPriceBand); placeOrder and placeOrderSigned twice (plain and reduce-only).
+    assert_eq!((shell.len(), table.len()), (100, 102));
     for r in &table {
         let is_static = selectors_map()[&r.selector].1;
         assert_eq!(matches!(r.rule, Rule::View), is_static, "{}: view iff static", r.name);
@@ -1989,6 +1993,32 @@ fn the_freeze_round_limit_and_oi_abi_delta_is_pinned() {
     assert_eq!(ret, want);
     let ret = getOpenInterestCall::abi_encode_returns(&(u128::from(u64::MAX) + 1));
     assert_eq!(ret, uint(u128::from(u64::MAX) + 1).0.to_vec());
+}
+
+/// **v44's admin-hardening ABI delta, pinned literally** (`docs/perpdex-v44-spec.md` §3.1, §2.9;
+/// keccak256 computed OUTSIDE this codebase, ethers v6 `id()`): the new views, their gas / static
+/// flags, none signed (§3.6) and none whitelisted for `asSubAccount` (the sub-account spec table),
+/// plus their return words.
+#[test]
+fn the_v44_admin_hardening_abi_delta_is_pinned() {
+    use primitives::{hex, B256};
+    for (name, got, want, gas) in [(
+        "getPriceBand(uint64)",
+        getPriceBandCall::SELECTOR,
+        hex!("17add854"),
+        (5_000, true),
+    )] {
+        assert_eq!(got, want, "{name}");
+        assert_eq!(selectors_map()[&got], gas, "{name}: gas / static");
+        assert!(!crate::call::is_signed_selector(got), "{name} must stay callable by a contract");
+    }
+    // `getPriceBand`: two `uint32` words, `storedBps` first, then `effectiveBps`.
+    let uint = |v: u64| B256::from(U256::from(v));
+    let ret = getPriceBandCall::abi_encode_returns(
+        &crate::interface::IPerpDex::getPriceBandReturn { storedBps: 0, effectiveBps: 1_000 },
+    );
+    let want: Vec<u8> = [uint(0), uint(1_000)].iter().flat_map(|w| w.0).collect();
+    assert_eq!(ret, want, "getPriceBand");
 }
 
 /// **The vault round's event and getter SHAPES, pinned word by word** — which parameters are

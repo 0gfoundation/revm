@@ -1115,6 +1115,20 @@ sol! {
         /// positions the size bound admits — after the call's writes, as a reverted call that
         /// changed state, or, in the oracle's liquidation sweep, as a skipped and quarantined
         /// candidate (`SweepItemSkipped`). Both are fixed for the market's lifetime.
+        ///
+        /// `priceBandBps` — the price band's half-width around the mark, in basis points; `0`
+        /// means the default 1_000 (±10%). It is enforced at FILL time, not at placement: no
+        /// taker or liquidation fill executes outside `[mark × (1 − bps/10_000), mark × (1 +
+        /// bps/10_000)]` (the upper edge held at `maxPrice`), a resting order that would become
+        /// the best outside it is refused as too good (the placement reverts), and the band GC
+        /// expires orders stranded outside it at each oracle tick (`OrderCancelled` reason 4). The
+        /// same edges bound a cross liquidation's IOC limit and its bankruptcy-price ADL. ⚠️ v44
+        /// (V2a): it must be `0` or within [100, 5000] — at most ±50%, so a sell fills no lower
+        /// than `⌊mark/2⌋` and a buy no higher than `⌊mark × 1.5⌋`; anything else reverts
+        /// `addMarket: priceBandBps must be 0 or within [100, 5000]` (`updateMarket: …`), nothing
+        /// written, checked right after `liquidationFeeRateBps`. The values `>= 10_000` that used
+        /// to disable the band's lower edge (`1_000_000` in older scripts) are refused. Read a
+        /// market's band with `getPriceBand`.
         function addMarket(uint64 marketId, uint32 baseDecimals, uint32 priceDecimals, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps, uint64 initialMarkPrice, uint32 priceBandBps) external;
         /// Update mutable market parameters (tick/step/quantity/price limits and funding config).
         /// The market's trading status is NOT a parameter here and is left as it is: it is set by
@@ -1124,6 +1138,13 @@ sol! {
         /// lists are re-checked on the stored pair, which only a market stored before them can fail).
         /// `liquidationFeeRateBps`: a share of the value left after the close (⚠️ MEANING CHANGED,
         /// O17 — see `addMarket`).
+        ///
+        /// `priceBandBps`: `0` (the default ±10%) or within [100, 5000], as on `addMarket` (v44
+        /// V2a); anything else reverts `updateMarket: priceBandBps must be 0 or within [100,
+        /// 5000]`, nothing written. Every call REPLACES every field, the band included, so a
+        /// script that only means to change another parameter re-sends the market's own band, read
+        /// with `getPriceBand(marketId).storedBps` — never a literal. Narrowing the band strands
+        /// resting orders outside it; the band GC expires them, up to 64 per oracle tick.
         ///
         /// `maxPrice` bounds positions as well as prices: every opening fill keeps the position
         /// worth at most `int64` max quote units at `max(maxPrice, mark)` (`placeOrder`'s `-2027`;
@@ -1210,6 +1231,14 @@ sol! {
         function updateMarket(uint64 marketId, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps, uint32 priceBandBps) external;
         /// Read the current mark price for a market.
         function getMarkPrice(uint64 marketId) external view returns (uint64 price);
+        /// ⚠️ ABI CHANGE (v44, V2a): NEW. A market's price band: `storedBps` is the
+        /// `priceBandBps` last set by `addMarket` / `updateMarket` (`0` = the default) and
+        /// `effectiveBps` the half-width the band uses (`0` → 1_000 = ±10%; otherwise the stored
+        /// value, within [100, 5000]). `getMarket` and `MarketAdded` / `MarketUpdated` are
+        /// unchanged; this is the band's only view (the logs may be pruned). Read `storedBps` to
+        /// re-send a market's band through `updateMarket`. Reverts: `getPriceBand: invalid
+        /// calldata`, `getPriceBand: unknown market`.
+        function getPriceBand(uint64 marketId) external view returns (uint32 storedBps, uint32 effectiveBps);
         /// Read the configuration of a registered market. Reverts if the market does not exist.
         /// `liquidationFeeRateBps`: a share of the value left after the close (⚠️ MEANING CHANGED,
         /// O17 — see `addMarket`).
