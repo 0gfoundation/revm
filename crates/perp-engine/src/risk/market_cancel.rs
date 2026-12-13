@@ -17,9 +17,9 @@
 //! invariant), so each call re-finds the remaining work from the far end. Anything that would
 //! break that — a book id whose record is not resting there (Q49), a fixed-index entry naming
 //! another trigger (Q46), a trailing head the structure cannot reach (Q48), a level whose live
-//! count outlives its ids — is `[INVARIANT]`, and the whole call reverts (Q45): a corrupt market
-//! must be seen, not skipped, and it can neither hang the call nor make `done` unreachable
-//! silently.
+//! count outlives its ids, a listed trigger price with no id behind it — is `[INVARIANT]`, and the
+//! whole call reverts (Q45): a corrupt market must be seen, not skipped, and it can neither hang
+//! the call nor make `done` unreachable silently.
 
 use super::*;
 use crate::interface::IPerpDex::{cancelMarketOrdersCall, cancelMarketOrdersReturn};
@@ -189,7 +189,8 @@ fn drain_book<H: PerpHost>(
 /// `trigger_price == 0`) dropped for free — and [`storage::algo_index_remove_front`] removes it in
 /// one write, deleting the level and its price when it empties. A re-armed trailing stop is taken
 /// out of the trailing structure too (`trailing::remove`: a no-op, it has no link). A live record
-/// naming another market, direction or trigger price is `[INVARIANT]`.
+/// naming another market, direction or trigger price is `[INVARIANT]`, and so is a listed price
+/// with no id behind it (it would stay listed for ever, `done` never coming).
 fn drain_fixed<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -203,6 +204,16 @@ fn drain_fixed<H: PerpHost>(
     };
     for price in prices {
         let ids = storage::load_algo_level(context, market_id, trigger_up, price)?;
+        // A listed price always has ids behind it (`algo_index_remove` drops the price with the
+        // level's last id). One without would consume nothing, so `algo_index_remove_front` would
+        // drop nothing and the price would stay listed: every later call would walk it again,
+        // spend nothing, emit nothing and never come back `done`.
+        if ids.is_empty() {
+            return Err(perp_invariant_err(format!(
+                "cancelMarketOrders: the trigger level {price} (up: {trigger_up}) of market \
+                 {market_id} is listed but holds no id"
+            )));
+        }
         let mut consumed = 0usize;
         let mut spent = false;
         for id in ids.iter() {

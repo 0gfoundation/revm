@@ -2784,7 +2784,9 @@ pub fn algo_index_remove<H: PerpHost>(
 /// [`algo_index_remove`] would rewrite the level once per id (O(K·L) on a crowded round-number
 /// level). An emptied level is DELETED and its price dropped from the direction's sorted list.
 /// `n == 0` writes nothing; `n` past the level's length is `[INVARIANT]` (the caller counted ids it
-/// read from this very level).
+/// read from this very level), and so is an emptied level whose price the list does not hold (the
+/// caller walked that price off this very list, so a miss means the list is corrupt, and the price
+/// would stay listed over a deleted level).
 pub fn algo_index_remove_front<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -2823,11 +2825,14 @@ pub fn algo_index_remove_front<H: PerpHost>(
     } else {
         prices.binary_search_by(|p| trigger_price.cmp(p))
     };
-    if let Ok(i) = pos {
-        prices.remove(i);
-        save_algo_prices(context, market_id, trigger_up, &prices)?;
-    }
-    Ok(())
+    let Ok(i) = pos else {
+        return Err(perp_invariant_err(format!(
+            "algo_index_remove_front: the emptied level's price {trigger_price} is not in the \
+             sorted list (market {market_id}, up: {trigger_up})"
+        )));
+    };
+    prices.remove(i);
+    save_algo_prices(context, market_id, trigger_up, &prices)
 }
 
 /// Live algo order ids a user holds in a market.

@@ -412,6 +412,13 @@ fn the_level_drain_writes_each_level_once() {
     assert_eq!(storage::load_algo_up_prices(&mut ctx, MARKET_ID).unwrap(), vec![13_000]);
     let err = storage::algo_index_remove_front(&mut ctx, MARKET_ID, true, 13_000, 2).unwrap_err();
     assert!(format!("{err:?}").contains("[INVARIANT]"), "{err:?}");
+    // Emptying a level whose price the list does not hold (the list corrupted under it) is
+    // `[INVARIANT]` too: the level would be deleted with its price, if listed, left behind.
+    storage::algo_index_insert(&mut ctx, MARKET_ID, true, 14_000, [7; 32]).unwrap();
+    let up = crate::storage::keys::algo_up_prices_key(MARKET_ID);
+    storage::store_blob(&mut ctx, up, &storage::encode(&vec![13_000u64]).unwrap()).unwrap();
+    let err = storage::algo_index_remove_front(&mut ctx, MARKET_ID, true, 14_000, 1).unwrap_err();
+    assert!(format!("{err:?}").contains("is not in the sorted list"), "{err:?}");
 }
 
 // ── §7.2 V5b item 7: the summary event, an empty market, the basis reset ────────────────────
@@ -601,6 +608,35 @@ fn a_foreign_record_under_a_book_id_reverts_with_an_invariant() {
         reverts_invariant(&mut ctx, &state, "does not rest there", case);
         assert_eq!(storage::load_bid_count(&mut ctx, MARKET_ID, 9_800).unwrap(), 2);
     }
+}
+
+/// **A listed trigger price with no id behind it reverts the call with `[INVARIANT]`** (Q46, Q45).
+/// MAKER's bid comes first in the walk, then ALICE's stop at 9_000; the down list also lists 8_800,
+/// whose level was deleted under it. Consuming nothing there, the walk would drop nothing, the price
+/// would stay listed, and every call would end `done = false` having spent nothing and emitted
+/// nothing — the operator's loop would never end and never see an error. Instead the call reverts,
+/// and the revert restores MAKER's bid, the stop and both lists.
+#[test]
+fn a_listed_trigger_price_with_no_id_reverts_with_an_invariant() {
+    let mut ctx = world(10);
+    let maker = rest(&mut ctx, MAKER, BUY, 9_800, 1);
+    let stop = arm(&mut ctx, ALICE, AlgoOrderType::StopMarket, SELL, 9_000, 0, 1, RO);
+    storage::algo_index_insert(&mut ctx, MARKET_ID, false, 8_800, [0xee; 32]).unwrap();
+    let level = crate::storage::keys::algo_down_level_key(MARKET_ID, 8_800);
+    storage::store_blob(&mut ctx, level, &[]).unwrap();
+    assert_eq!(storage::load_algo_down_prices(&mut ctx, MARKET_ID).unwrap(), vec![9_000, 8_800]);
+    halt(&mut ctx);
+    let state = move |ctx: &mut TestCtx| -> Vec<String> {
+        vec![
+            format!("{:?}", storage::load_bid_prices(ctx, MARKET_ID).unwrap()),
+            format!("{:?}", storage::load_algo_down_prices(ctx, MARKET_ID).unwrap()),
+            format!("{:?}", storage::load_algo_level(ctx, MARKET_ID, false, 9_000).unwrap()),
+            format!("{:?}", storage::load_user_algo_orders(ctx, ALICE, MARKET_ID).unwrap()),
+            format!("{:?}", storage::load_order(ctx, &maker).unwrap()),
+            format!("{:?}", storage::load_order(ctx, &stop).unwrap()),
+        ]
+    };
+    reverts_invariant(&mut ctx, &state, "is listed but holds no id", "an empty listed level");
 }
 
 // ── §7.2 V5b item 12: `done` from the receipts ───────────────────────────────────────────────
