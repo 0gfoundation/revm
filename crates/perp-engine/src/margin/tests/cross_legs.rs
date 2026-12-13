@@ -97,6 +97,8 @@ fn make_ctx() -> TestCtx {
         JournalTr::load_account(ctx.journal_mut(), a).unwrap();
     }
     storage::save_admin(&mut ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut ctx, ADMIN).unwrap();
     for id in MARKETS {
         storage::save_market(&mut ctx, &market(id)).unwrap();
     }
@@ -524,6 +526,8 @@ fn a_multi_loser_adl_tick_is_the_same_with_and_without_the_memo() {
     // and 3; every loser goes long market 1 and is left with 20% of its notional.
     let mut world = InMemoryHost::new(T0);
     storage::save_admin(&mut world, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut world, ADMIN).unwrap();
     for m in MARKETS {
         storage::save_market(&mut world, &market(m)).unwrap();
     }

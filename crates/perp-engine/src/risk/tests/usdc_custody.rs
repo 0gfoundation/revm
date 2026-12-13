@@ -72,6 +72,8 @@ fn make_custody_ctx() -> TestCtx {
 /// every unit of collateral arrives through the vault's `vaultDeposit`.
 fn setup_market_no_funding(ctx: &mut TestCtx) {
     storage::save_admin(ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(ctx, ADMIN).unwrap();
     storage::save_market(
         ctx,
         &Market {
@@ -787,6 +789,8 @@ const F_SCALE: i128 = 100_000;
 /// every unit of collateral arrives through the vault's `vaultDeposit`.
 fn setup_funding_market(ctx: &mut TestCtx) {
     storage::save_admin(ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(ctx, ADMIN).unwrap();
     storage::save_market(
         ctx,
         &Market {

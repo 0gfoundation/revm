@@ -136,7 +136,7 @@ fn an_old_stamp_is_accepted_and_a_stale_window_still_ignored() {
 #[test]
 fn authorisation_is_checked_before_the_stamp() {
     let mut ctx = ctx_at(1_000_000);
-    refused_as(&mut ctx, ALICE, u64::MAX, "not authorised: caller is not admin or oracle");
+    refused_as(&mut ctx, ALICE, u64::MAX, "not authorised: caller is not oracle");
 }
 
 /// T5. The reject string states the constant it enforces.

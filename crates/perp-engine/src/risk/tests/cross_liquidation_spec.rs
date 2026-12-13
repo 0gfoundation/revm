@@ -407,6 +407,8 @@ impl World {
             JournalTr::load_account(ctx.journal_mut(), a).unwrap();
         }
         storage::save_admin(&mut ctx, ADMIN).unwrap();
+        // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+        storage::save_oracle(&mut ctx, ADMIN).unwrap();
         for s in &specs {
             storage::save_market(
                 &mut ctx,

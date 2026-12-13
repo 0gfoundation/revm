@@ -117,6 +117,8 @@ fn store_market(ctx: &mut TestCtx, id: u64, bd: u32, pd: u32, mark: u64) {
 fn add_market_refuses_a_decimals_sum_past_18_and_writes_nothing() {
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut ctx, ADMIN).unwrap();
     let past =
         [(10, 9), (9, 10), (18, 1), (1, 18), (18, 15), (15, 18), (17, 16), (16, 17), (18, 18)];
     for (id, (bd, pd)) in past.into_iter().enumerate() {
@@ -144,6 +146,8 @@ fn add_market_refuses_a_decimals_sum_past_18_and_writes_nothing() {
 fn add_market_accepts_a_decimals_sum_of_18_and_below() {
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut ctx, ADMIN).unwrap();
     assert_eq!(MAX_MARKET_DECIMALS_SUM, 18);
     // At the bound, then the pairs the repo's markets use (provisioning, golden, fixtures,
     // benches).
@@ -167,6 +171,8 @@ fn add_market_accepts_a_decimals_sum_of_18_and_below() {
 fn update_market_rechecks_the_stored_decimals_sum() {
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut ctx, ADMIN).unwrap();
     store_market(&mut ctx, M18, 9, 9, 500_000);
     store_market(&mut ctx, M19, 10, 9, 500_000);
 
@@ -244,6 +250,8 @@ impl AtTheBound {
     /// listing check admits at `maxPrice`), and checks `a_max` is the Q7 edge on the stored market.
     fn list(&self, h: &mut InMemoryHost, mark: u64) {
         storage::save_admin(h, ADMIN).unwrap();
+        // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+        storage::save_oracle(h, ADMIN).unwrap();
         let input = addMarketCall {
             marketId: PROBE,
             baseDecimals: self.bd,

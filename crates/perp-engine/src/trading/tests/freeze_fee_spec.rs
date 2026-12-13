@@ -100,6 +100,8 @@ fn make_ctx() -> TestCtx {
 fn fresh() -> TestCtx {
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut ctx, ADMIN).unwrap();
     storage::save_market_manager(&mut ctx, MANAGER).unwrap();
     storage::save_market(
         &mut ctx,

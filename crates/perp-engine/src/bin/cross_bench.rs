@@ -255,6 +255,8 @@ fn count<E: SolEvent>(logs: &[Log]) -> usize {
 fn base(k: u64) -> InMemoryHost {
     let mut h = InMemoryHost::new(T1);
     storage::save_admin(&mut h, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the bench ticks as ADMIN, so it is the oracle too.
+    storage::save_oracle(&mut h, ADMIN).unwrap();
     for m in 1..=k {
         storage::save_market(&mut h, &market(m)).unwrap();
     }

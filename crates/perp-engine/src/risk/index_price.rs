@@ -28,7 +28,9 @@ pub const ORACLE_FUTURE_TIMESTAMP_REJECT: &str =
 
 /// `updateIndexPrice(uint64 marketId, uint64 indexPrice, uint64 timestamp)`
 ///
-/// Callable by admin or the configured oracle address. A `timestamp` more than
+/// Callable by the configured oracle address ONLY (v44 V2b: `not authorised: oracle not set` /
+/// `not authorised: caller is not oracle`, checked before the market is read, on a halted market
+/// too). A `timestamp` more than
 /// [`MAX_ORACLE_FUTURE_SKEW_SECS`] ahead of the block is refused (Q2); any other is floored to the
 /// market's `priceUpdateInterval` and ignored when that window is not newer than the stored one.
 ///
@@ -56,7 +58,7 @@ pub fn run_update_index_price<H: PerpHost>(
     let args = updateIndexPriceCall::abi_decode_validate(input_bytes)
         .map_err(|_| perp_err("updateIndexPrice: invalid calldata"))?;
 
-    require_admin_or_oracle(caller, context)?;
+    require_oracle(caller, context)?;
 
     if args.indexPrice == 0 {
         return Err(perp_err("updateIndexPrice: indexPrice must be > 0"));
@@ -172,7 +174,9 @@ pub fn run_update_index_price_from_book<H: PerpHost>(
     let args = updateIndexPriceFromBookCall::abi_decode_validate(input_bytes)
         .map_err(|_| perp_err("updateIndexPriceFromBook: invalid calldata"))?;
 
-    require_admin_or_oracle(caller, context)?;
+    // Oracle-only, like `updateIndexPrice` (v44 V2b), before the market is read: the halted path
+    // below is gated too (Q11).
+    require_oracle(caller, context)?;
 
     let market = storage::load_market_ref(context, args.marketId)?
         .ok_or_else(|| perp_err("updateIndexPriceFromBook: unknown market"))?;

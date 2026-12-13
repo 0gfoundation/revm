@@ -579,6 +579,8 @@ fn perf_update_index_price_with_funding() {
 }
 
 fn run_update_index_price_loop(ctx: &mut TestCtx, label: &str) {
+    // Oracle-only price pushes (v44 V2b): the loop pushes as ADMIN, so it is the oracle too.
+    storage::save_oracle(ctx, ADMIN).unwrap();
     let warmup = 1_000u64;
     let iters = 20_000u64;
     let mut ts = 15u64;

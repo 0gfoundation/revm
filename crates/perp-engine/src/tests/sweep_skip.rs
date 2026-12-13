@@ -100,6 +100,8 @@ fn seed(h: &mut InMemoryHost, user: Address, amount: i64, wallet: i128, margin_t
 fn world() -> InMemoryHost {
     let mut h = InMemoryHost::new(T0);
     storage::save_admin(&mut h, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut h, ADMIN).unwrap();
     storage::save_market(&mut h, &market()).unwrap();
     for u in std::iter::once(VICTIM).chain(OTHERS) {
         seed(&mut h, u, 10, 0, MarginType::Isolated);
@@ -234,6 +236,8 @@ fn only_candidates_that_will_write_open_a_checkpoint() {
     let _gate = crate::margin::margin_type::test_gate::enable();
     let mut h = InMemoryHost::new(T0);
     storage::save_admin(&mut h, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut h, ADMIN).unwrap();
     storage::save_market(&mut h, &market()).unwrap();
     seed(&mut h, VICTIM, 10, 0, MarginType::Isolated);
     for i in 0..9u8 {
@@ -269,6 +273,8 @@ fn adl_holder_tick(
     let whale = address!("0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e");
     let mut h = InMemoryHost::new(T0);
     storage::save_admin(&mut h, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut h, ADMIN).unwrap();
     storage::save_market(&mut h, &market()).unwrap();
     for u in OTHERS {
         seed(&mut h, u, 10, 0, MarginType::Isolated);
@@ -366,6 +372,8 @@ fn an_undecodable_stranded_order_is_its_own_expiry_skip() {
     let _allow = crate::sweep_skip::allow_sweep_skip();
     let mut h = InMemoryHost::new(T0);
     storage::save_admin(&mut h, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut h, ADMIN).unwrap();
     // ±10%: the out-of-band expiry runs.
     storage::save_market(&mut h, &Market { price_band_bps: 1_000, ..market() }).unwrap();
     let a = UserAccount { perp_wallet_balance: 1_000_000_000_000, ..UserAccount::default() };

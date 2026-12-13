@@ -218,6 +218,8 @@ fn fresh() -> TestCtx {
     USERS.with(|u| *u.borrow_mut() = vec![ADMIN, Address::ZERO]);
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut ctx, ADMIN).unwrap();
     storage::save_market(&mut ctx, &the_market(M1, 0, 1_000_000)).unwrap();
     storage::save_market(&mut ctx, &the_market(M2, 0, 1_000_000)).unwrap();
     storage::save_market(&mut ctx, &the_market(TM, 4, 1 << 60)).unwrap();

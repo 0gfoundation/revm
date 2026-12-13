@@ -66,7 +66,8 @@ use crate::interface::IPerpDex::{
     createSubAccountCall, depositInsuranceFundCall, drainDeferredWorkCall,
     getAccountCall, getAccountReturn, initAdminCall, internalTransferCall, liquidateCall,
     placeAlgoOrderCall, placeOrderCall, removePositionMarginCall, setLeverageCall,
-    setMarginTiersCall, setMarginTypeCall, setUserFeeRatesCall, transferFromPerpCall,
+    setMarginTiersCall, setMarginTypeCall, setOracleAddressCall, setUserFeeRatesCall,
+    transferFromPerpCall,
     transferToPerpCall, updateIndexPriceCall, AccountBalanceChanged, Adl, AlgoOrderTriggered,
     CrossLiquidationEnded, CrossLiquidationStarted, FundingSettled, Liquidation, OrderCancelled,
     PlaceItem, Trade,
@@ -364,6 +365,8 @@ impl World {
             probing: false,
         };
         w.ok(ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
+        // Oracle-only price pushes (v44 V2b): the admin is this world's oracle too.
+        w.ok(ADMIN, &setOracleAddressCall { oracle: ADMIN }.abi_encode());
         for s in &specs {
             let funding_interval = if s.funding.is_some() { s.interval } else { 0 };
             w.ok(

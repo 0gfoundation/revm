@@ -85,6 +85,8 @@ fn make_ctx() -> TestCtx {
         JournalTr::load_account(ctx.journal_mut(), a).unwrap();
     }
     storage::save_admin(&mut ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut ctx, ADMIN).unwrap();
     for id in [M1, M2] {
         storage::save_market(&mut ctx, &market(id)).unwrap();
     }

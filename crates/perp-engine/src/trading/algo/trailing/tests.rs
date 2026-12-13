@@ -82,6 +82,8 @@ fn new_host(mark: u64) -> InMemoryHost {
     crate::margin::margin_type::test_gate::isolated_by_default();
     let mut h = InMemoryHost::new(1);
     storage::save_admin(&mut h, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut h, ADMIN).unwrap();
     storage::save_market(&mut h, &base_market(mark)).unwrap();
     let state = IndexPriceState { index_price: mark, timestamp: 0, ..Default::default() };
     storage::save_index_price_state(&mut h, MKT, &state).unwrap();

@@ -208,22 +208,24 @@ pub(crate) fn cancel_all_orders_for_market<H: PerpHost>(
     Ok(())
 }
 
-fn require_admin_or_oracle<H: PerpHost>(
+/// The price pushes' gate (`updateIndexPrice`, `updateIndexPriceFromBook`, their halted paths
+/// included): the configured oracle ONLY (v44 V2b, spec Q10 / Q11). The admin no longer pushes; it
+/// may still make itself the oracle with `setOracleAddress`, one visible `OracleAddressUpdated`.
+///
+/// The oracle-zero test comes first, so a zero caller (an `eth_call` from `0x0`) can never pass. No
+/// admin-initialised test: only the admin can set an oracle, so a set oracle implies an admin.
+fn require_oracle<H: PerpHost>(
     caller: Address,
     context: &mut H,
 ) -> Result<(), PerpError> {
-    let admin = storage::load_admin(context)?;
-    if admin == Address::ZERO {
-        return Err(perp_err("not authorised: admin not initialised"));
-    }
-    if caller == admin {
-        return Ok(());
-    }
     let oracle = storage::load_oracle(context)?;
-    if oracle != Address::ZERO && caller == oracle {
-        return Ok(());
+    if oracle == Address::ZERO {
+        return Err(perp_err("not authorised: oracle not set"));
     }
-    Err(perp_err("not authorised: caller is not admin or oracle"))
+    if caller != oracle {
+        return Err(perp_err("not authorised: caller is not oracle"));
+    }
+    Ok(())
 }
 
 fn require_admin_or_market_manager<H: PerpHost>(
@@ -247,7 +249,7 @@ fn require_admin_or_market_manager<H: PerpHost>(
 }
 
 /// The emergency switches' gate: the admin, or the guardian when one is set. Shaped like
-/// [`require_admin_or_oracle`].
+/// [`require_admin_or_market_manager`].
 fn require_admin_or_guardian<H: PerpHost>(
     caller: Address,
     context: &mut H,

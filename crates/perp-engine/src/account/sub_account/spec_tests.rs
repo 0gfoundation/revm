@@ -103,6 +103,8 @@ fn make_ctx() -> TestCtx {
 /// ALICE's $50 and MAKER's $2,000 perp wallets.
 fn setup_market(ctx: &mut TestCtx) {
     storage::save_admin(ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(ctx, ADMIN).unwrap();
     storage::save_market(
         ctx,
         &Market {

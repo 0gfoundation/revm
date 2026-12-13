@@ -216,7 +216,7 @@ fn the_guardian_holds_no_other_admin_selector() {
     let mut ctx = fixture();
     let world = role_world(&mut ctx);
     for (name, input, reason) in [
-        ("updateIndexPrice", push_index_input(), "caller is not admin or oracle"),
+        ("updateIndexPrice", push_index_input(), "caller is not oracle"),
         ("addMarket", add_market_call(2, ENTRY_PRICE), "caller is not admin or market manager"),
         ("updateMarket", update_market_input(), "caller is not admin or market manager"),
         (

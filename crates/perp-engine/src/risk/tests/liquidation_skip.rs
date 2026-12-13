@@ -163,6 +163,8 @@ fn an_isolated_candidate_that_fails_after_writing_is_skipped_and_quarantined() {
     // ALICE closes it herself, reduce-only (the fee recipient restored): the quarantine ends with
     // the position's life.
     storage::save_admin(&mut ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut ctx, ADMIN).unwrap();
     let close = placeOrderCall {
         marketId: MARKET_ID,
         side: Side::Sell as u8,
@@ -231,6 +233,8 @@ fn a_pre_checkpoint_fault_skips_without_quarantine_and_caps_its_events() {
         (1..=6u8).map(|i| (Address::from([0x60 + i; 20]), QTY)).collect();
     let mut ctx = world(&losers, 100);
     storage::save_admin(&mut ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut ctx, ADMIN).unwrap();
     ctx.perp_store(perp_core::keys::funding_state_key(MARKET_ID), vec![0xc1]);
     let before: Vec<PerpPosition> = losers.iter().map(|&(u, _)| position(&mut ctx, u)).collect();
 

@@ -216,6 +216,8 @@ fn market(tick: u64, step: u64, min_qty: u64, mark: u64) -> TestCtx {
     USERS.with(|u| *u.borrow_mut() = vec![ADMIN, Address::ZERO]);
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut ctx, ADMIN).unwrap();
     storage::save_market(&mut ctx, &the_market(tick, step, min_qty)).unwrap();
     storage::save_mark_price(&mut ctx, MARKET_ID, mark).unwrap();
     for u in [ALICE, BOB, CAROL, DAVE, ERIN] {
@@ -2330,6 +2332,8 @@ fn h_ok(h: &mut Counting, caller: Address, input: &[u8]) -> PerpOutput {
 fn h_setup(n_long: u16, n_short: u16) -> (Counting, Vec<Address>, Vec<Address>) {
     let mut h = Counting::new();
     storage::save_admin(&mut h, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut h, ADMIN).unwrap();
     storage::save_market(&mut h, &the_market(1, 1, 1)).unwrap();
     storage::save_mark_price(&mut h, MARKET_ID, MARK).unwrap();
     let seed = |h: &mut Counting, k: u16, amount: i64| {

@@ -565,8 +565,8 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // NOT raised: the in-process liquidation sweep here can emit many snapshots (one per maker fill
         // across a cap-50 sweep, plus one per distinct other address from the drain), and this selector
         // was ALREADY the largest flat-price-vs-work gap in the table for exactly that reason. It is
-        // oracle/admin-only, not user-spammable, and pricing the sweep is a separate decision from
-        // this event.
+        // oracle-only (v44 V2b), not user-spammable, and pricing the sweep is a separate decision
+        // from this event.
         //
         // STILL NOT RAISED for the out-of-band expiry sweep added alongside the liquidation sweep
         // (`risk::run_out_of_band_expiry_sweep`), and the numbers are why. Its cap is

@@ -1022,7 +1022,7 @@ sol! {
         /// `internalTransfer`), createSubAccount, asSubAccount, every `*Signed`
         /// selector (those authenticate an `account` argument, not the caller), every admin / role
         /// / market / oracle / insurance-fund selector (`updateIndexPriceFromBook` among them: it
-        /// is admin / oracle only, like `updateIndexPrice`), the permissionless protocol-work
+        /// is oracle-only, like `updateIndexPrice`), the permissionless protocol-work
         /// selectors (`liquidate`, `drainDeferredWork` — call them directly), and every view.
         ///
         /// ⚠️ NEVER send ERC-20 USDC to a sub-account address (e.g. as an exchange withdrawal
@@ -2767,7 +2767,14 @@ sol! {
         function getMarketManagerAddress() external view returns (address manager);
 
         /// Set the authorized oracle address. Admin only. Zero address revokes the role.
-        /// The oracle is the only non-admin address allowed to call updateIndexPrice.
+        /// ⚠️ v44 (V2b): the oracle is the ONLY address allowed to call `updateIndexPrice` and
+        /// `updateIndexPriceFromBook` — the admin no longer may. With no oracle set every push
+        /// reverts `not authorised: oracle not set` (prices, funding and the per-push sweeps stop
+        /// until this is called; it takes effect at once). Any address is accepted, the admin's
+        /// own included: a compromised admin can make itself the oracle, in one visible
+        /// `OracleAddressUpdated` — alert on it. `acceptAdmin` does NOT move this role: a new
+        /// admin rotates the oracle FIRST (it is the only key that moves prices), then the
+        /// guardian and the market manager.
         function setOracleAddress(address oracle) external;
         /// Query the current oracle address (zero if not set).
         function getOracleAddress() external view returns (address oracle);
@@ -2966,7 +2973,10 @@ sol! {
         /// first such push forfeits the running funding epoch, and `MarkPriceUpdated` carries the
         /// frozen mark. A reduce-only market is updated exactly as a normal one.
         ///
-        /// Callable by admin or the configured oracle address.
+        /// ⚠️ v44 (V2b): callable by the configured oracle address ONLY (`getOracleAddress`), on
+        /// a halted market too; the admin is refused like anyone else. Checked before the market
+        /// is read: `not authorised: oracle not set` when none is set, else `not authorised:
+        /// caller is not oracle` (they replace `not authorised: caller is not admin or oracle`).
         function updateIndexPrice(uint64 marketId, uint64 indexPrice, uint64 timestamp) external;
 
         /// Advance the index price from THIS MARKET'S OWN BOOK, for use while the external
@@ -2995,7 +3005,9 @@ sol! {
         /// epoch, and `MarkPriceUpdated` carries the frozen mark. A market with no index yet is a
         /// success with no write and no event, not the `market has no index price yet` refusal.
         ///
-        /// Callable by admin or the configured oracle address.
+        /// ⚠️ v44 (V2b): callable by the configured oracle address ONLY, on a halted market too,
+        /// with `updateIndexPrice`'s two refusals (`not authorised: oracle not set`, `not
+        /// authorised: caller is not oracle`), checked before the market is read.
         function updateIndexPriceFromBook(uint64 marketId) external;
 
         /// Query the latest oracle index price and its timestamp for a market. `lastTimestamp` is
@@ -4134,7 +4146,9 @@ sol! {
         //                       wall-clock instant meant to be published (`nextFundingTime`), `Ts` a
         //                       window key that must not be. Naming this `...Time` would invite
         //                       exactly the `E` mis-wiring the paragraph above forbids.
-        // * `updater`         — the admin/oracle address that made the call.
+        // * `updater`         — the oracle address that made the call (v44: the oracle is the
+        //                       only caller of both push selectors; before, it could be the
+        //                       admin).
         //
         // NOT CARRIED, deliberately: the stream's `ap` (see `price2` above), `P` (estimated settle
         // price — meaningless for a perpetual) and `E` (block time). Nothing here is a placeholder

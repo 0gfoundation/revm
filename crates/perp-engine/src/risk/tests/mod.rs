@@ -88,6 +88,8 @@ fn advance_block_to(ctx: &mut TestCtx, ts: u64) {
 
 fn setup_market(ctx: &mut TestCtx) {
     storage::save_admin(ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(ctx, ADMIN).unwrap();
     storage::save_market(
         ctx,
         &Market {
@@ -3770,6 +3772,8 @@ fn set_leverage_cap_follows_the_position_s_own_tier_not_tier_zero() {
 fn add_market_installs_the_default_single_tier_table() {
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut ctx, ADMIN).unwrap();
     call_add_market(&mut ctx, 7, 10_000);
 
     assert_eq!(get_margin_tiers(&mut ctx, 7), (vec![0u64], vec![3u32]));
@@ -3878,8 +3882,8 @@ fn set_margin_tiers_requires_admin_or_market_manager() {
 // `setMarginTiers`, `proposeInsuranceFundWithdrawal`; `updateIndexPrice` from a stranger in
 // `oracle_timestamp.rs`); these pin each gated call site from every role it does not grant, so
 // dropping one `require_*` line cannot pass silently. Roles are the ABI docs' (`interface.rs`):
-// `updateIndexPrice` — admin or the configured oracle; `addMarket` / `updateMarket` — admin or the
-// market manager; `setOracleAddress`, `setMarketManagerAddress`, `depositInsuranceFund` — admin
+// `updateIndexPrice` / `updateIndexPriceFromBook` — the configured oracle ONLY (v44 V2b, the admin
+// refused too); `addMarket` / `updateMarket` — admin or the market manager; `setOracleAddress`, `setMarketManagerAddress`, `depositInsuranceFund` — admin
 // only; a zero address revokes a role.
 
 const ORACLE: Address = address!("c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0");
@@ -3956,8 +3960,9 @@ fn role_world(ctx: &mut TestCtx) -> (Address, Address, i128, bool, u64, u64, i12
 fn every_role_gated_selector_refuses_every_other_role() {
     use crate::interface::IPerpDex::{
         depositInsuranceFundCall, setMarketManagerAddressCall, setOracleAddressCall,
+        updateIndexPriceFromBookCall,
     };
-    const NOT_ORACLE: &str = "not authorised: caller is not admin or oracle";
+    const NOT_ORACLE: &str = "not authorised: caller is not oracle";
     const NOT_MANAGER: &str = "not authorised: caller is not admin or market manager";
     const NOT_ADMIN: &str = "not authorised: caller is not admin";
     let mut ctx = roles_fixture();
@@ -3965,7 +3970,21 @@ fn every_role_gated_selector_refuses_every_other_role() {
 
     // (selector, calldata, refused callers, reason, the caller it is granted to)
     let cases: Vec<(&str, Vec<u8>, Vec<Address>, &str, Address)> = vec![
-        ("updateIndexPrice", push_index_input(), vec![ALICE, MANAGER], NOT_ORACLE, ORACLE),
+        (
+            "updateIndexPrice",
+            push_index_input(),
+            vec![ALICE, MANAGER, ADMIN],
+            NOT_ORACLE,
+            ORACLE,
+        ),
+        // After `updateIndexPrice` in the controls, so the market has an index to step from.
+        (
+            "updateIndexPriceFromBook",
+            updateIndexPriceFromBookCall { marketId: MARKET_ID }.abi_encode(),
+            vec![ALICE, MANAGER, ADMIN],
+            NOT_ORACLE,
+            ORACLE,
+        ),
         ("addMarket", add_market_call(2, ENTRY_PRICE), vec![ALICE, ORACLE], NOT_MANAGER, MANAGER),
         ("updateMarket", update_market_input(), vec![ALICE, ORACLE], NOT_MANAGER, MANAGER),
         (
@@ -4037,7 +4056,7 @@ fn a_replaced_oracle_and_a_revoked_manager_are_refused() {
     let world = role_world(&mut ctx);
 
     for (caller, input, reason) in [
-        (ORACLE, push_index_input(), "caller is not admin or oracle"),
+        (ORACLE, push_index_input(), "caller is not oracle"),
         (MANAGER, add_market_call(2, ENTRY_PRICE), "caller is not admin or market manager"),
         (MANAGER, update_market_input(), "caller is not admin or market manager"),
     ] {
@@ -5826,6 +5845,8 @@ fn call_add_market(ctx: &mut TestCtx, market_id: u64, initial_mark_price: u64) -
 fn add_market_rejects_zero_initial_mark_price() {
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut ctx, ADMIN).unwrap();
 
     let output = run_perp_dex_call(
         &add_market_call(7, 0),
@@ -5851,6 +5872,8 @@ fn add_market_rejects_zero_initial_mark_price() {
 fn add_market_stores_a_nonzero_mark_price() {
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut ctx, ADMIN).unwrap();
 
     call_add_market(&mut ctx, 7, ENTRY_PRICE);
 
@@ -5881,6 +5904,8 @@ fn add_market_stores_a_nonzero_mark_price() {
 fn add_market_emits_no_price_event() {
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut ctx, ADMIN).unwrap();
     let _ = JournalTr::take_logs(ctx.journal_mut());
 
     call_add_market(&mut ctx, 7, ENTRY_PRICE);
@@ -5942,6 +5967,8 @@ fn add_market_emits_no_price_event() {
 fn mark_price_stays_nonzero_across_index_updates() {
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut ctx, ADMIN).unwrap();
     call_add_market(&mut ctx, 7, ENTRY_PRICE);
 
     // Walk the mark down toward zero with the smallest index the market accepts (1 tick).
@@ -5982,6 +6009,8 @@ fn mark_price_stays_nonzero_across_index_updates() {
 fn update_index_price_rejects_zero_index() {
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut ctx, ADMIN).unwrap();
     call_add_market(&mut ctx, 7, ENTRY_PRICE);
 
     let output = run_perp_dex_call(
@@ -6008,6 +6037,8 @@ fn update_index_price_rejects_zero_index() {
 fn update_market_cannot_zero_the_mark_price() {
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
+    // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
+    storage::save_oracle(&mut ctx, ADMIN).unwrap();
     call_add_market(&mut ctx, 7, ENTRY_PRICE);
 
     let output = run_perp_dex_call(
@@ -6689,6 +6720,11 @@ mod cross_liquidation_spec;
 /// raw vs floored, millisecond stamps, no lower bound, write-clean refusals.
 #[cfg(test)]
 mod oracle_timestamp;
+
+/// v44 V2b: `updateIndexPrice` / `updateIndexPriceFromBook` are oracle-only — the admin refused,
+/// `oracle not set` first, the halted paths included, the admin as its own oracle (Q12).
+#[cfg(test)]
+mod oracle_only;
 
 /// SIDE-1: `priceUpdateInterval` / `fundingInterval` changed through `updateMarket` while a funding
 /// epoch runs — the premium slots on the absolute grid, the boundary's last slot.
