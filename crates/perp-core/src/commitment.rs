@@ -747,7 +747,27 @@ use primitives::{B256, U256};
 // counts from its low (a bucket gains `peak`, 26 buckets) and a pending vault change leaves
 // deposits unrecorded — which moves only the "wdlm" value of each golden (VERIFIED: the
 // three-field, 25-bucket form reproduced both previous 43 pins). Business snapshots unchanged.
-pub const BLOCK_COMMITMENT_VERSION: u8 = 43;
+// ── 44 ───────────────────────────────────────────────────────────────────────────────────
+// The v44 round (`docs/perpdex-v44-spec.md` v0.3, owner decisions 2026-12-13 V1–V5, Q6, Q41), ONE
+// bump for all of it. The bump lands FIRST, on the v43 engine, so this byte alone moves both
+// goldens to their first 44 pins (VERIFIED: nothing else changed in that commit); each item that
+// changes a write set re-pins within 44 in its own commit, which says what moved.
+//   * LAYOUT: `Market` gains a LAST field, "mn" (`u64`, the minimum order notional in quote units,
+//     `serde(default)`; `addMarket` writes 10_000_000), so every stored market blob grows; "padm"
+//     becomes `types::PendingAdmin`, fixarray(2) [bin8(20) pending, uint nominated_at], like
+//     "pvlt" (none is still written as a delete).
+//   * EXECUTION: the 30 s WINDOW basis that feeds price2 is clamped to ±`MAX_BASIS_BPS` of the
+//     index the push publishes, as the EWMA basis already was (V1); `updateIndexPrice` /
+//     `updateIndexPriceFromBook` are oracle-only (V2b); `priceBandBps` must be 0 or within
+//     [100, 5_000] (V2a); a nomination expires 604_800 s after `transferAdmin` (V2c); per tick or
+//     drain, trigger fires that place an order spend at most 30 of the 50 sweep actions and fires
+//     that place nothing have their own cap of 64 (V3); a non-reduce-only order below the
+//     market's minimum notional is refused (V4); the user and market-wide cancel-alls, and the
+//     shared cancel-all writes only what changed — no empty list, unchanged best or
+//     reservation-only position for a side that had nothing (Q38; liquidation and ADL included),
+//     and a drained halted market's basis state is reset (V5, Q47).
+// CHAIN change: a coordinated wipe on deploy.
+pub const BLOCK_COMMITMENT_VERSION: u8 = 44;
 
 /// Computes the per-BLOCK off-trie commitment over the block's NET delta (catalog #16d).
 ///

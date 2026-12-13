@@ -213,8 +213,13 @@ const fn px(dollars: u64) -> u64 {
 /// `CrossSnapshot` UNCHANGED. Prior value
 /// 0xfaa07af898a5c8791e129cc5a283d2fe0b4fe280b7fa1cbe49c45221aa660d78 (43, net outflow, 25
 /// buckets).
+///
+/// RE-PIN for `BLOCK_COMMITMENT_VERSION` 43→44 (the v44 round, `docs/perpdex-v44-spec.md` v0.3),
+/// landed FIRST, on the v43 engine with the scenario unchanged: only the version byte moves it.
+/// `CrossSnapshot` UNCHANGED. The round's items re-pin within 44 in their own commits. Prior
+/// value 0x0e9b8cee8207f3e5e345664d33735cbfbf6b01494d0f7e6f1d240ec1d2c60c6a (43, net outflow).
 pub(crate) const CROSS_GOLDEN_COMMITMENT: B256 =
-    b256!("0x0e9b8cee8207f3e5e345664d33735cbfbf6b01494d0f7e6f1d240ec1d2c60c6a");
+    b256!("0x64526d5d7d5e706b7a890641f9324d444b48e11fb463d35de7af2dd0a6d63eee");
 
 /// The business end state, read back through the views (and the liquidation flag, which no view
 /// reports, from the account record). Pins cross margin's semantics independently of the hash.

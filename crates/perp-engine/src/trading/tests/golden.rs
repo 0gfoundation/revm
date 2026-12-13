@@ -610,8 +610,13 @@ const TESTNET_WITHDRAWAL_LIMIT: u128 = 1_000_000_000_000_000;
 /// rule, the tree reproduces the previous pin exactly. `BusinessSnapshot` UNCHANGED. Prior value
 /// 0x9fc144f2cf593dd257538da85b1afe17cb2044f928faca541a9abbde8c6d4423 (43, net outflow, 25
 /// buckets).
+///
+/// RE-PIN for `BLOCK_COMMITMENT_VERSION` 43→44 (the v44 round, `docs/perpdex-v44-spec.md` v0.3),
+/// landed FIRST, on the v43 engine with the scenario unchanged: only the version byte moves it.
+/// `BusinessSnapshot` UNCHANGED. The round's items re-pin within 44 in their own commits. Prior
+/// value 0x8d2d441c3e7f222004f5ccca03df4eec9efbb3bfdd9113bb25774423ac79dc70 (43, net outflow).
 pub(crate) const GOLDEN_COMMITMENT: B256 =
-    b256!("0x8d2d441c3e7f222004f5ccca03df4eec9efbb3bfdd9113bb25774423ac79dc70");
+    b256!("0x3faf9d719be2a323c58171fb8d0cb12b99b08b8fd4235065fa7906234b5924fc");
 
 /// Business end-state read back through view calls after the scenario.
 /// Pins semantics independently of the commitment hash construction.
