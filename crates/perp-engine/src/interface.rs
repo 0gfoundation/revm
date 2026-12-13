@@ -3,6 +3,56 @@ use alloy_sol_types::sol;
 
 sol! {
     interface IPerpDex {
+        // ⚠️ ABI CHANGE (v44 round, `docs/perpdex-v44-spec.md`; ONE `BLOCK_COMMITMENT_VERSION` 44
+        // wipe). All additions:
+        //   * Selectors. `getPriceBand(marketId)` returns `(stored, effective)` bps.
+        //     `getPendingAdminTransfer()` returns `(pendingAdmin, nominatedAt, expiresAt)`.
+        //     `setMarketMinNotional` / `getMarketMinNotional` (quote units; admin or market
+        //     manager; a new market starts at 10 USDC = 10_000_000). `cancelAllOrders(marketId)`
+        //     and `cancelAllOrdersSigned(...)` (prefix `perpdex_v1_mass_cancel`) return the
+        //     cancelled book and algo counts; `cancelAllOrders` is allowed through
+        //     `asSubAccount`. `cancelMarketOrders(marketId)` (admin or guardian, HALTED markets
+        //     only, ≤ 256 per call) returns `(orders, algoOrders, done)`.
+        //   * Events. `MarketMinNotionalUpdated`, `MarketOrdersCancelled`.
+        //   * Enum values. `CancelReason` 13 (`MarketCancel`). Batch reason 37
+        //     (`NotionalBelowMinimum`).
+        // Business changes:
+        //   * `updateIndexPrice(FromBook)` is ORACLE-ONLY.
+        //   * The WINDOW basis of price2 is clamped to ±300 bps of the index. On every market that
+        //     is not HALTED, each push publishes a mark within ±3% of that push's index (less up
+        //     to one tick of flooring). On a halted market the mark stays frozen while the index
+        //     updates, and from the resume until the first push the stored mark can differ from
+        //     the stored index by more; before a market's first push its mark is
+        //     `initialMarkPrice`.
+        //   * Per tick or drain, trigger fires that place an order use at most 30 of the 50 sweep
+        //     actions; liquidations always get the rest. Fires that place nothing (position gone
+        //     or fully committed: `AlgoOrderCancelled` 6 or 11 right after `AlgoOrderTriggered`)
+        //     have their own cap of 64.
+        //   * `priceBandBps` must be 0 or within [100, 5000], so a band is at most ±50% (0 still
+        //     means the default ±10%). A value above 5000 — including the 1_000_000 earlier
+        //     scripts used to "disable" the band — is refused by `addMarket` and `updateMarket`; a
+        //     script that re-sends a market's band reads it with `getPriceBand(m).storedBps`.
+        //   * An admin nomination expires 604_800 s after `transferAdmin` (`expiresAt = block
+        //     time of AdminTransferStarted + 604_800`). `getPendingAdmin` still returns an expired
+        //     nominee; compare `expiresAt` from `getPendingAdminTransfer`.
+        //   * Non-reduce-only orders below the market's minimum notional are refused.
+        //   * `cancelMarketOrders`: read `done` from `MarketOrdersCancelled.done`; a successful
+        //     call that emits none left the market done (a call that ends with `done = false`
+        //     always cancelled 256 and emitted). The call that ends `done` resets the market's
+        //     basis, so price2 restarts at the index.
+        //   * Revert texts. On both push selectors `not authorised: oracle not set` /
+        //     `not authorised: caller is not oracle` replace `not authorised: caller is not admin
+        //     or oracle`, and `not authorised: admin not initialised` is no longer returned there.
+        //     New: `placeOrder: notional below minimum` (batch reason 37); `addMarket: priceBandBps
+        //     must be 0 or within [100, 5000]` and its `updateMarket:` twin; `acceptAdmin: the
+        //     admin nomination has expired`; `cancelAllOrders: unknown market` /
+        //     `cancelAllOrdersSigned: unknown market`; `cancelMarketOrders: unknown market`,
+        //     `cancelMarketOrders: market is not halted` (role: `not authorised: caller is not
+        //     admin or guardian`); `setMarketMinNotional: minNotional exceeds 100000 USDC`,
+        //     `setMarketMinNotional: unknown market` (role: `not authorised: caller is not admin
+        //     or market manager`); `getMarketMinNotional: unknown market`; `getPriceBand: unknown
+        //     market`; and `<selector>: invalid calldata` for each new selector.
+        //
         // ⚠️ ABI CHANGE (freeze round, `docs/perpdex-freeze-round-spec.md` §3; the whole round
         // ships as ONE `BLOCK_COMMITMENT_VERSION` 43 wipe, v43): MARKET DEFAULT FEE RATES and a
         // separate FEE RECIPIENT. NEW: `setMarketFeeRates` / `getMarketFeeRates` (each
