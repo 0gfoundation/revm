@@ -338,24 +338,50 @@ fn only_the_callers_orders_of_every_kind_are_cancelled_and_the_book_stays_exact(
 
 // ── §7.2 V5a item 2: a one-sided book ────────────────────────────────────────────────────────
 
-/// **A one-sided book writes nothing for the other side.** On the standalone host, whose block
-/// delta shows every key a call wrote: ALICE rests two bids and no ask (block ended), then cancels
-/// all. Her buy list is written (empty), her sell list is NOT — it never existed and still does not.
-/// And the mirror: asks only, the buy list untouched.
-#[test]
-fn a_one_sided_book_writes_no_empty_list_for_the_other_side() {
-    for side in [BUY, SELL] {
-        let mut h = InMemoryHost::new(1);
-        storage::save_admin(&mut h, ADMIN).unwrap();
-        storage::save_oracle(&mut h, ADMIN).unwrap();
-        storage::save_market(&mut h, &risk_market()).unwrap();
+/// The standalone host with the risk fixture's market (ADMIN its admin and oracle) and `funded`'s
+/// perp wallets — every call there a transaction of its own ([`send`]).
+fn standalone(funded: &[Address]) -> InMemoryHost {
+    let mut h = InMemoryHost::new(1);
+    storage::save_admin(&mut h, ADMIN).unwrap();
+    storage::save_oracle(&mut h, ADMIN).unwrap();
+    storage::save_market(&mut h, &risk_market()).unwrap();
+    for u in funded {
         storage::save_account(
             &mut h,
-            ALICE,
+            *u,
             UserAccount { perp_wallet_balance: i128::from(BIG), ..UserAccount::default() },
             AccountUpdateReason::Adjustment,
         )
         .unwrap();
+    }
+    h
+}
+
+/// One successful call by `caller` on the standalone host, as its own transaction: its output and
+/// the perp writes it made.
+fn send(h: &mut InMemoryHost, caller: Address, input: &[u8]) -> (crate::PerpOutput, u64) {
+    let w = crate::host::PerpHost::perp_write_count(h);
+    let out = run_perp_dex_call(input, GAS, caller, U256::ZERO, false, h).unwrap();
+    assert!(!out.reverted, "{}", reason(&out));
+    let writes = crate::host::PerpHost::perp_write_count(h) - w;
+    h.commit_tx();
+    (out, writes)
+}
+
+/// **A one-sided book writes nothing for the other side.** On the standalone host, whose block
+/// delta shows every key a call wrote: ALICE rests two bids and no ask (block ended), then cancels
+/// all. Her buy list is written (empty), her sell list is NOT — it never existed and still does not.
+/// And the mirror: asks only, the buy list untouched.
+///
+/// Both cached bests live in the one market-hot blob, so the untouched side's best (Q38 item 3:
+/// refreshed only if that side had entries) shows in the write COUNT, not in the key set: exactly
+/// 9 — the 2 records deleted, the level's live count lowered twice, its price removed, the emptied
+/// list, the touched side's best, the zeroed aggregates and her market index (she holds nothing
+/// there any more). A refresh of the other side would make it 10.
+#[test]
+fn a_one_sided_book_writes_no_empty_list_for_the_other_side() {
+    for side in [BUY, SELL] {
+        let mut h = standalone(&[ALICE]);
         let price = if side == BUY { 9_900 } else { 10_100 };
         for _ in 0..2 {
             let input = placeOrderCall {
@@ -369,17 +395,15 @@ fn a_one_sided_book_writes_no_empty_list_for_the_other_side() {
                 flags: 0,
             }
             .abi_encode();
-            let out = run_perp_dex_call(&input, GAS, ALICE, U256::ZERO, false, &mut h).unwrap();
-            assert!(!out.reverted, "{}", reason(&out));
-            h.commit_tx();
+            send(&mut h, ALICE, &input);
         }
         h.end_block();
 
         let input = cancelAllOrdersCall { marketId: MARKET_ID }.abi_encode();
-        let out = run_perp_dex_call(&input, GAS, ALICE, U256::ZERO, false, &mut h).unwrap();
-        assert!(!out.reverted, "{}", reason(&out));
+        let (out, writes) = send(&mut h, ALICE, &input);
         let r = cancelAllOrdersCall::abi_decode_returns(&out.bytes).unwrap();
         assert_eq!((r.cancelledOrders, r.cancelledAlgoOrders), (2, 0));
+        assert_eq!(writes, 9, "side {side}: a write past the touched side's");
         let delta = h.clone().end_block();
         let (touched, other) = if side == BUY {
             (user_buy_orders_key(ALICE, MARKET_ID), user_sell_orders_key(ALICE, MARKET_ID))
@@ -389,6 +413,76 @@ fn a_one_sided_book_writes_no_empty_list_for_the_other_side() {
         assert!(delta.contains_key(&touched), "side {side}: the cancelled side's list is written");
         assert!(!delta.contains_key(&other), "side {side}: the other side's list was written");
         assert!(storage::load_blob(&mut h, other).unwrap().is_empty(), "side {side}: no key");
+    }
+}
+
+/// **An algo-only cancel-all writes no book key and no position** (Q38 items 2–4): with no book
+/// order cancelled, neither side's entry list nor best is touched, and the reservation-only
+/// position is not written (an algo order holds no aggregates). On the standalone host: ALICE long
+/// 1 (she lifted MAKER's ask) arms one reduce-only stop (block ended), then cancels all: `(0, 1)`.
+/// The block delta holds her stop's record, her conditional list and the trigger index — and none
+/// of her position, her two entry lists, the market's bests, the book's price lists or her market
+/// index.
+#[test]
+fn an_algo_only_cancel_all_writes_no_book_key_and_no_position() {
+    use crate::storage::keys::{
+        algo_down_prices_key, ask_prices_key, bid_prices_key, market_hot_key, order_key,
+        position_key, user_algo_orders_key, user_markets_key,
+    };
+    let mut h = standalone(&[ALICE, MAKER]);
+    let order = |side: u8, tif: u8| placeOrderCall {
+        marketId: MARKET_ID,
+        side,
+        price: 10_000,
+        quantity: 1,
+        orderType: 0,
+        tif,
+        clientOrderId: FixedBytes::default(),
+        flags: 0,
+    };
+    send(&mut h, MAKER, &order(SELL, 0).abi_encode());
+    send(&mut h, ALICE, &order(BUY, 1).abi_encode());
+    let stop = placeAlgoOrderCall {
+        algoType: 0,
+        marketId: MARKET_ID,
+        side: SELL,
+        orderType: AlgoOrderType::StopMarket as u8,
+        triggerPrice: 9_000,
+        price: 0,
+        quantity: 1,
+        tif: 0,
+        workingType: 0,
+        clientAlgoId: FixedBytes::default(),
+        flags: RO,
+    };
+    let (out, _) = send(&mut h, ALICE, &stop.abi_encode());
+    let stop_id: [u8; 32] = out.bytes[..32].try_into().unwrap();
+    h.end_block();
+    assert_eq!(storage::load_position(&mut h, ALICE, MARKET_ID).unwrap().amount, 1, "long 1");
+    assert!(storage::load_buy_orders(&mut h, ALICE, MARKET_ID).unwrap().is_empty());
+
+    let input = cancelAllOrdersCall { marketId: MARKET_ID }.abi_encode();
+    let (out, _) = send(&mut h, ALICE, &input);
+    let r = cancelAllOrdersCall::abi_decode_returns(&out.bytes).unwrap();
+    assert_eq!((r.cancelledOrders, r.cancelledAlgoOrders), (0, 1));
+    let delta = h.clone().end_block();
+    for (what, key) in [
+        ("the stop's record", order_key(&stop_id)),
+        ("her conditional list", user_algo_orders_key(ALICE, MARKET_ID)),
+        ("the trigger list", algo_down_prices_key(MARKET_ID)),
+    ] {
+        assert!(delta.contains_key(&key), "{what} not written");
+    }
+    for (what, key) in [
+        ("her position", position_key(ALICE, MARKET_ID)),
+        ("her buy list", user_buy_orders_key(ALICE, MARKET_ID)),
+        ("her sell list", user_sell_orders_key(ALICE, MARKET_ID)),
+        ("the bests", market_hot_key(MARKET_ID)),
+        ("the bid prices", bid_prices_key(MARKET_ID)),
+        ("the ask prices", ask_prices_key(MARKET_ID)),
+        ("her market index", user_markets_key(ALICE)),
+    ] {
+        assert!(!delta.contains_key(&key), "{what} written by an algo-only cancel-all");
     }
 }
 
