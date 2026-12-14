@@ -76,9 +76,10 @@
 //!   wallet headroom (the v45 review's cap, `split_fee`) — ZERO headroom (the silo pays the
 //!   whole fee) and PARTIAL headroom (the wallet pays what it has, the silo the rest), both
 //!   leaving the wallet at 0; then the same two variants as ISOLATED TAKER flips (one rule,
-//!   `split_fee`), which the uncapped split refused; and the three zero-headroom fallbacks (v44's
-//!   split exactly) — a maker with a cross position, a maker with another order in the market, a
-//!   crossing GTC flip whose remainder rests.
+//!   `split_fee`), which the uncapped split refused; a maker flip bounded by a resting order on
+//!   ANOTHER market (whose later fill is funded in full), maker flips next to a cross position
+//!   and next to a second order (slack), the m8 flip by a market maker with a far second bid
+//!   (fills), and a crossing GTC flip whose remainder rests (zero headroom, v44's split).
 //!
 //! Every checkpoint also reads `getAccountMargin` over no market (the STORED wallet, which
 //! `AccountBalanceChanged` carries) and over each market an actor holds a position in (that leg's
@@ -4571,11 +4572,11 @@ pub(super) const V45_KEY_CALLS: u64 = v45_scenes::flip_fee::KEY_CALLS;
 pub(super) fn fixture_export_flip_fee() {
     let r = v45_scenes::flip_fee::scenario();
     for (key, want) in [
-        ("Trade", 20),
+        ("Trade", 26),
         ("OrderCancelled", 0),
         ("Liquidation", 0),
-        ("PositionChanged.marginType=1", 19),
-        ("PositionChanged.marginType=0", 20),
+        ("PositionChanged.marginType=1", 25),
+        ("PositionChanged.marginType=0", 26),
     ] {
         assert_eq!(count(&r, key), want, "flip_fee: {key}");
     }
@@ -4603,12 +4604,16 @@ pub(super) fn fixture_export_flip_fee() {
          and 199_438 and sell 7_444 IOC into G's bid. H, ZERO headroom (the close proceeds bring \
          the wallet to exactly the 149_438_300 silo): the silo pays the whole fee, wallet 0, silo \
          149_139_424 (v44's result). K, PARTIAL headroom 50_000: the wallet pays it, the silo the \
-         other 248_876, wallet 0, silo 149_189_424. The uncapped split refused both. Last, the \
-         zero-headroom fallbacks (v44's split exactly): Q, a maker whose account holds a CROSSED \
-         long of 200 on M81, and R, a maker with a second SELL of 200 (both fill in one walk), flip \
-         with ample wallet headroom and the silo pays the whole fee; P, a taker whose crossing GTC \
-         SELL of 7_445 leaves 1 to rest, keeps its 100_000 of headroom for the rest (lien 40_250) \
-         and the silo pays the whole fee.",
+         other 248_876, wallet 0, silo 149_189_424. The uncapped split refused both. T (long 3_722 \
+         on M82, short 1_000 on M83 with a SELL of 1 resting there, wallet 298_876 before) is \
+         filled by S: the bound keeps the M83 lien (40_250) back and the wallet pays 109_188 of \
+         the closing share; S then buys the 1 on M83, whose 40_150 silo is funded in full and 40 \
+         fee paid from it (wallet 100). Q (a CROSSED long of 200 on M81) and R (a second SELL \
+         of 200, both filled in one walk) have ample wallets: the pro-rata split. P's crossing \
+         GTC SELL of 7_445 leaves 1 to rest: zero headroom, v44's split, its 100_000 left for \
+         the rest (lien 40_250). U, on M83 (no minimum notional), rests a far BID of 1 at 0.0700 \
+         next to the m8 SELL of 3_726 and S buys it: the flip fills with the new short's silo at \
+         160_440.",
         None,
     );
 }
