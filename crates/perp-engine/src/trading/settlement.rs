@@ -357,12 +357,12 @@ impl TakerSettlement {
 
         // ── The post-fill state the gates decide on, and its ONE account fold ────────────────────
         //
-        // Taken BEFORE the fee split (v45 review): the split's `cash_at_hand` is bounded by what the
-        // gates below leave spendable (`taker_cash_at_hand`), so it needs this fold's `A`, `E` and
-        // `Σ_C MM`. None of them depends on the split: the fold prices this ISOLATED leg by its
-        // `ooIM` (`amount`, `Bid`/`Ask`, mark, leverage), never by `pos.margin`, and the wallet it
-        // is given is the post-close wallet before any debit. `after_fills.margin` is brought up to
-        // date once the split has run (below).
+        // Taken BEFORE the fee split (v45 review): the split's `cash_at_hand` reads this fold's
+        // `has_cross` (any cross position → no headroom) and checks `W − R ≤ A` against its `A`
+        // (`taker_cash_at_hand`). Neither depends on the split: the fold prices this ISOLATED leg
+        // by its `ooIM` (`amount`, `Bid`/`Ask`, mark, leverage), never by `pos.margin`, and the
+        // wallet it is given is the post-close wallet before any debit. `after_fills.margin` is
+        // brought up to date once the split has run (below).
         //
         // `Bid`/`Ask` come off the WORKING order lists, which are the authoritative record of what
         // the walk has consumed — each surviving entry still at its own frozen assuming price —
@@ -406,36 +406,31 @@ impl TakerSettlement {
             None
         };
 
-        // The reserve the taker's own RESTING orders keep (v45 third review): the wallet pays a
-        // flip's closing share only out of cash none of them can draw as a later maker fill. Only a
-        // fill set that flips an isolated position needs it (any other split ignores the headroom).
-        // This market's lists as the flush leaves them; the others from storage.
-        let reserve = if legs.flips() {
-            let (buys, sells) = match evicted_lists.as_ref() {
-                Some((b, s)) => (b, s),
-                None => (&w.buy_entries, &w.sell_entries),
-            };
-            let entries = buys
-                .iter()
-                .chain(sells.iter())
-                .map(|e| (e.price, e.amount, e.maker_fee_ppm));
-            let this = resting_reserve(entries, w.pos.leverage, market);
-            let other = reserve_other_markets(context, self.user, self.market_id)?;
-            this.zip(other).and_then(|(a, b)| a.checked_add(b))
-        } else {
-            Some(0)
+        // The split's headroom (v45). Only a fill set that FLIPS an isolated position reads it:
+        // every other split — a pure open, a pure close, a crossed fill, a zero fee — is v44's at
+        // any headroom, so it gets none (`i128::MIN`). A flip opens, so it has the fold. Its
+        // reserve — what the taker's own RESTING orders can still draw as maker fills — is O(1)
+        // per market (`taker_reserve`): this market's position as the flush leaves it, the
+        // others' from storage, cached by the fold just taken; `None` for a resting order on a
+        // cross market.
+        let flips = legs.flips();
+        let cash_at_hand = match fold.as_ref().filter(|_| flips) {
+            Some(f) => {
+                let reserve = taker_reserve(context, self.user, (self.market_id, &after_fills))?;
+                taker_cash_at_hand(wallet, f, remainder_may_rest, reserve)
+            }
+            None => i128::MIN,
         };
-        let cash_at_hand = taker_cash_at_hand(wallet, fold.as_ref(), remainder_may_rest, reserve);
 
-        // The fee split (bounded by the gates' slack), K9 and the tier guard.
+        // The fee split (bounded by the reserve), K9 and the tier guard.
         let w = &mut reg.users[i].1;
         let core = finalize_core_fee(&mut w.pos, legs, cash_at_hand, mark, market)?;
-        // Debug-only: when the available balance was the binding bound and the wallet paid part of
-        // the closing share, the post-flush cover check sits at equality — `finalize_apply` asserts
-        // that storage then reproduces this fold's `A` exactly.
+        // Debug-only: a flip whose wallet paid part of its closing share has its debit inside the
+        // fold's `A` (`W − R ≤ A`); `finalize_apply` asserts that storage, after the flush,
+        // reproduces that `A` exactly — the post-flush cover check is decided on it.
         let a_bound = fold
             .as_ref()
-            .filter(|f| cash_at_hand == f.a && core.total_required > core.opening_margin)
+            .filter(|_| flips && core.total_required > core.opening_margin)
             .map(|f| f.a);
         debug_assert_eq!(
             fold.is_some(),
@@ -491,9 +486,9 @@ impl TakerSettlement {
         // ── Derived-ooIM gate for the FILLS, and the basis the REST will be decided against ──
         // `core.total_required` (real cash — the opening margin plus the part of the fee the
         // opening leg's margin does not pay, [`split_fee`]) must come out of the available
-        // balance. Nothing is escrowed. The split kept that part within `A − opening_margin`
-        // (`taker_cash_at_hand`), so this verdict — fast path and cover loop alike — is exactly
-        // v44's, `A ≥ opening_margin + max(0, fee − opening_margin)`.
+        // balance. Nothing is escrowed. The split kept that part within `W − R − opening_margin
+        // ≤ A − opening_margin` (`taker_cash_at_hand`), so this verdict — fast path and cover loop
+        // alike — is exactly v44's, `A ≥ opening_margin + max(0, fee − opening_margin)`.
         //
         // Everything is measured on the POST-FILL state the flush is about to write:
         // `after_fills` is `w.pos` with `Bid`/`Ask` taken from the working lists the walk has
@@ -643,9 +638,8 @@ impl TakerSettlement {
         //   isolated-only outcome — refusal strings included — is exactly what it was. (It could
         //   not fire there anyway once the gate has passed: `A = W − Σ ooIM ≤ W`, `Σ_C MM = 0`.)
         // * never on an oracle path: a fired conditional is reduce-only.
-        // * v45: a flip's wallet part of the fee is within `E − Σ_C MM − opening_margin`
-        //   (`taker_cash_at_hand`), so this verdict is exactly v44's,
-        //   `E − opening_margin − max(0, fee − opening_margin) ≥ Σ_C MM`.
+        // * v45: an account that reaches it holds cross exposure, so its flip took no headroom
+        //   (`taker_cash_at_hand`): `total_required` is v44's and so is this verdict.
         // Pre-write, like every other reject in this function.
         if let Some(f) = fold.filter(|_| core.opens) {
             if f.has_cross && !f.covers_cross_maintenance_after(core.total_required as i128) {
@@ -661,10 +655,10 @@ impl TakerSettlement {
         // wallet negative (backed by that PnL), and so may the fee of a pure reduce on a cross
         // wallet, which is not gated at all (`FillsGate::CrossWalletReduce` — the account is
         // judged on `E`, which the fee lowers by exactly itself). NOT a v45 flip's closing-leg
-        // share: [`split_fee`] pays it only out of `taker_cash_at_hand`'s headroom, which is
-        // bounded by the wallet itself, so on an isolated flip the wallet goes below zero only
-        // where v44 took it there. The wallet is `i128`, so the subtraction is exact and cannot
-        // fail.
+        // share: [`split_fee`] pays it only out of `taker_cash_at_hand`'s headroom, which exists
+        // only for an isolated-only account and is bounded by the wallet less its reserve, so on a
+        // flip the wallet goes below zero only where v44 took it there. The wallet is `i128`, so
+        // the subtraction is exact and cannot fail.
         //
         // ⚠️ The `total_required ≤ i64::MAX` check STAYS, here and pre-write: `finalize_apply`
         // debits exactly this amount AFTER the flush (`debit_perp`, whose one refusal is an amount
@@ -886,9 +880,9 @@ pub(super) struct TakerPlan {
     /// The fills gate the compute phase decided on — the apply-phase cover loop asks
     /// [`fills_are_covered`] the same question.
     gate: FillsGate,
-    /// The compute phase's fold `A`, when it was the binding bound of a flip's fee split that the
-    /// wallet paid part of (v45): the post-flush cover check sits at equality there, and
-    /// `finalize_apply` asserts (debug builds) that storage reproduces it exactly.
+    /// The compute phase's fold `A`, for a FLIP whose wallet paid part of its closing share (v45;
+    /// not when the taker is its own fee recipient): the post-flush cover check is decided on that
+    /// `A`, and `finalize_apply` asserts (debug builds) that storage reproduces it exactly.
     a_bound: Option<i128>,
 }
 
@@ -969,10 +963,10 @@ pub(super) fn finalize_apply<H: PerpHost>(
     Ok(())
 }
 
-/// Outcome of attempting to settle one maker fill. A maker's trading fee is split by
-/// [`split_fee`], the taker's rule — the opening leg's pro-rata share from the margin that leg
-/// funds (capped at it), the remainder from the wallet as far as its headroom beyond the new silo
-/// allows and from the margin beyond that. There is no fee escrow.
+/// Outcome of attempting to settle one maker fill. A maker's trading fee is charged from the
+/// margin the fill funds (`min(fee, opening_margin)`), the remainder from the wallet — v44's rule,
+/// unchanged by v45 (the taker's flip split, [`split_fee`], does not apply to a maker). There is no
+/// fee escrow.
 pub(super) enum MakerFillOutcome {
     /// The fill was applied; carries the maker's trading fee plus the `PositionChanged` payload for
     /// this fill.
@@ -2087,23 +2081,6 @@ pub(super) fn settle_maker_fill_registry<H: PerpHost>(
             reason: crate::types::CancelReason::MakerInsolvent,
         });
     }
-    // v45 (third review): a fill that can FLIP an ISOLATED position splits its fee within the
-    // account's headroom, bounded like the taker's (`maker_cash_at_hand`): what the maker's OTHER
-    // markets contribute to `A` / `E − Σ_C MM`, and the reserve their resting orders hold, read
-    // here — only for such a fill, so the common path pays nothing. This match cannot move them:
-    // it settles one market.
-    let flips = match maker_side {
-        Side::Sell => w.pos.amount > 0 && fill_qty > w.pos.amount.unsigned_abs(),
-        Side::Buy => w.pos.amount < 0 && fill_qty > w.pos.amount.unsigned_abs(),
-    };
-    let basis = if flips
-        && crate::margin::margin_type::effective_margin_type(&w.pos)
-            != crate::types::MarginType::Crossed
-    {
-        maker_flip_basis(context, maker, market_id, &w.pos)?
-    } else {
-        None
-    };
     let core = settle_maker_fill_core(
         &mut w.pos,
         &mut w.account,
@@ -2116,7 +2093,6 @@ pub(super) fn settle_maker_fill_registry<H: PerpHost>(
         fill_qty,
         taker_fee_share,
         market,
-        basis,
     )?;
 
     let (maker_fee, maker_fee_signed, bad_debt, realized_pnl, closed_quantity) = match core {
@@ -2289,15 +2265,13 @@ fn opening_fee_share(fee: u64, closing_value: u64, opening_value: u64) -> u64 {
 /// 2x, taker fee 500 ppm — the 4-unit short's $0.16 margin fell to $0.01 under its $0.05
 /// maintenance, with $2.7M in the wallet).
 ///
-/// # Why within the headroom (v45 review)
+/// # Why within the headroom (v45 reviews)
 ///
 /// The wallet pays the closing leg's share only out of the cash it has BEYOND the silo the opening
-/// leg takes (`cash_at_hand` is the wallet after this fill's close proceeds, before the fee and
-/// the opening-margin debit; the taker's is further bounded by what its gates leave spendable — see
-/// `taker_cash_at_hand`). Without it a maker whose close proceeds only just fund the new silo (M1,
-/// [`OpeningMarginFunding::CappedAtCashAtHand`]) would be taken NEGATIVE, a route v44 did not have
-/// (it took the whole commission out of the silo — §3a, "let the silo carry it"), and a taker in
-/// the same spot would be REFUSED where v44 filled. With the cap v45 is never stricter than v44:
+/// leg takes and the reserve the account's resting orders keep (`cash_at_hand`, see below).
+/// Without it a taker whose wallet holds only the new silo would be REFUSED where v44 filled, and a
+/// later fill of its resting orders could find the cash gone. With the cap v45 is never stricter
+/// than v44:
 ///
 /// * no headroom → v44's split exactly (`from_margin = min(fee, opening_margin)`);
 /// * headroom for the whole closing share → the plain pro-rata split (the m8 case);
@@ -2308,30 +2282,31 @@ fn opening_fee_share(fee: u64, closing_value: u64, opening_value: u64) -> u64 {
 /// wallet the split leaves is never more negative than v44 left it; a wallet can still go below
 /// zero, but only by that residue, exactly where v44 took it there.
 ///
-/// # The cash at hand each caller passes (v45 second and third reviews)
+/// # Who passes headroom (v45, after the fourth review)
 ///
-/// The same bound on both paths — the wallet after this fill's close proceeds, less every reserve
-/// the split cannot see:
+/// Only an ISOLATED-only TAKER (`taker_cash_at_hand`):
 ///
 /// ```text
-/// cash_at_hand = min(W − R, A, E − Σ_C MM (cross exposure only), i64::MAX)
+/// cash_at_hand = min(W − R, i64::MAX)
 /// ```
 ///
-/// `R` is the [`resting_reserve`] of every order the account still has resting after this fill (in
-/// every market: what those orders can still draw as maker fills), `A` its available balance after
-/// the fill and `E − Σ_C MM` its cross maintenance slack (taker: `taker_cash_at_hand`, off the
-/// gates' fold; maker: `maker_cash_at_hand`, off `maker_flip_basis`). And `i128::MIN` — zero
-/// headroom, v44's split exactly — where it cannot be bounded: a taker order that may REST a
-/// remainder (the rest is decided later, on the wallet the fills leave, and charged its own lien
-/// and open loss), a maker fill that cannot flip an isolated position (its split ignores the
-/// headroom anyway), and any fault computing the bound.
+/// `W` is the wallet after this order's close proceeds, before its fee and opening margin; `R` is
+/// the reserve of every order the account still has resting ([`taker_reserve`]: what those orders
+/// can still draw as maker fills). Everyone else passes `i128::MIN` — zero headroom, v44's split
+/// exactly:
 ///
-/// With it, for any fill: the closing share never takes the wallet below zero (it is paid only out
-/// of cash beyond the new silo AND the reserve), never leaves `A` negative or the account under
-/// cross maintenance, never turns a v44 fill or rest into a refusal, and never takes cash that a
-/// later maker fill of the account's resting orders — in the same walk, the same call or later —
+/// * a MAKER, always (`settle_maker_fill_core` does not even call this: it keeps v44's
+///   `min(fee, opening_margin)`);
+/// * a taker with ANY cross exposure (a cross close's loss and cross funding settle into the
+///   wallet, so no cheap bound holds);
+/// * a taker order that may REST a remainder (the rest is decided later, on the wallet the fills
+///   leave);
+/// * any fault computing the reserve.
+///
+/// With it: the closing share never takes the wallet below zero, never makes a gate refuse a flip
+/// or rest v44 admitted, and never takes cash a later maker fill of the taker's resting orders
 /// would have had under v44. A wallet goes below zero only by the residue, exactly where v44's
-/// went. See `docs/perpdex-v45-flip-fee.md` §2 for the proof.
+/// went. See `docs/perpdex-v45-flip-fee.md` §2 for the proof and its scope.
 ///
 /// Unchanged from v44 at ANY headroom: a pure open (`share = fee`; any excess over the opening
 /// margin is the wallet's either way), a pure close and every CROSSED fill (`opening_margin == 0`:
@@ -2357,251 +2332,111 @@ pub(super) fn split_fee(
     }
 }
 
-/// The TAKER's `cash_at_hand` for [`split_fee`]: the wallet after this order's close proceeds
-/// (`wallet`, before its fee and its opening-margin debit), bounded by what the taker's gates leave
-/// SPENDABLE — so the split can never make a gate refuse a flip v44 admitted, nor admit one it then
-/// over-draws — and by the reserve its own resting orders keep:
+/// The TAKER's `cash_at_hand` for [`split_fee`] on a fill set that FLIPS an isolated position
+/// (v45, as narrowed after the fourth review; every other taker split passes `i128::MIN`):
 ///
 /// ```text
-/// cash_at_hand = min(W − R, A, E − Σ_C MM (only with cross exposure), i64::MAX)
-///              = i128::MIN (zero headroom, exactly v44) when the order may REST a remainder,
-///                or when `R` could not be computed
+/// cash_at_hand = min(W − R, i64::MAX)      for an ISOLATED-only account whose order rests nothing
+///              = i128::MIN                 otherwise (zero headroom, exactly v44's split)
 /// ```
 ///
-/// * `R` ([`resting_reserve`] of the taker's resting orders in every market, after the fills; the
-///   caller computes it only for a fill set that flips an isolated position): what those orders can
-///   still draw as maker fills — so no later fill of them is funded worse than under v44. `A`
-///   alone does not bound it: `ooIM` is hedged and marked to market, and undercounts an order that
-///   closes a position at a loss or with a short silo (third review).
-///
-/// * `A` (the fold's available balance): the fills gate requires `A ≥ total_required`. Bounding
-///   the headroom by `A − opening_margin` makes that verdict EXACTLY v44's,
-///   `A ≥ opening_margin + max(0, fee − opening_margin)`, at every `A` the cover loops reach (they
-///   only raise `A`), so a resting order's lien or a cross leg's IM never turns into a refusal.
-///   (Bounded by `W` alone, a taker with resting orders would be refused where v44 filled.)
-/// * `W`: on an account with cross exposure `A` may EXCEED the wallet — it counts cross unrealized
-///   profit. The closing leg's share is then still paid only out of wallet CASH, like the maker's,
-///   and the silo carries the rest as in v44: paying a fee out of unrealized profit would take `W`
-///   below zero, a receivable v44 never created on an isolated flip. (For an account with no cross
-///   exposure `A = W − Σ ooIM ≤ W`, so the term is moot.)
-/// * `E − Σ_C MM`: J1 requires `E − total_required ≥ Σ_C MM`; the same bound keeps its verdict v44's.
-///   It binds only where `A > E − Σ_C MM`, i.e. a cross leg whose maintenance exceeds its initial
-///   margin (a tier move) — pinned by
-///   `flip_fee_spec::a_taker_flip_next_to_a_cross_leg_above_its_initial_margin_keeps_j1_v44s`.
+/// * `W` (`wallet`): the wallet after this order's close proceeds, before its fee and its
+///   opening-margin debit.
+/// * `R` ([`taker_reserve`]): what the account's resting orders can still draw as maker fills, so
+///   no later fill of them is funded worse than under v44.
+/// * The fills gate needs no term of its own: with no cross exposure `A = W − Σ ooIM` and
+///   `R ≥ Σ ooIM`, so `W − R ≤ A` (debug-asserted) and the gate's verdict on this split is v44's,
+///   `A ≥ opening_margin + max(0, fee − opening_margin)`, at every `A` the cover loops reach.
 /// * `i64::MAX`: the pre-write `total_required ≤ i64::MAX` check. Reachable only with a wallet past
 ///   `i64::MAX` and an opening margin within the closing share of `i64::MAX` — pinned by
 ///   `flip_fee_spec::a_taker_flip_at_the_i64_edge_keeps_the_debit_representable`.
+/// * ANY CROSS EXPOSURE — a position CROSSED in force (the fold's `has_cross`) or a cross market
+///   holding a resting order (`taker_reserve` returns `None`) — zero headroom. A cross close's
+///   realized loss and cross funding settle into the wallet, so a later fill of a resting order can
+///   draw more than `R` prices (fourth review); v44's split avoids the question.
 /// * A REMAINDER THAT MAY REST (`remainder_may_rest`: a GTC limit with quantity left after the
 ///   walk) — zero headroom. The rest is decided after these gates, by `rest_in_book`, on
-///   `RestBasis.wallet = W − total_required`, and it charges the remainder's own open-order margin
-///   and open loss, which this fold (taken on the fills alone) does not hold. Any wallet part of
-///   the closing share would come out of exactly the balance the rest needs, so a crossing GTC flip
-///   v44 filled-and-rested could be refused. No cheap bound on the rest's requirement is taken: the
-///   split is v44's, and IOC / FOK / market orders (nothing rests) keep the headroom.
-///
-/// With no fold (a pure reduce, which funds no silo) the split does not read it: `wallet`.
+///   `RestBasis.wallet = W − total_required`, and charges the remainder's own open-order margin and
+///   open loss; a wallet part of the closing share would come out of exactly that balance.
 fn taker_cash_at_hand(
     wallet: i128,
-    fold: Option<&crate::margin::view::CrossFold>,
+    fold: &crate::margin::view::CrossFold,
     remainder_may_rest: bool,
     reserve: Option<i128>,
 ) -> i128 {
-    if remainder_may_rest {
+    if remainder_may_rest || fold.has_cross {
         return i128::MIN;
     }
-    let Some(f) = fold else {
-        return wallet;
-    };
-    // `None`: the reserve could not be bounded (an arithmetic fault, a corrupt index) — no
-    // headroom, v44's split.
+    // A resting order on a cross market, or an arithmetic fault: no headroom, v44's split.
     let Some(reserve) = reserve else {
         return i128::MIN;
     };
-    let mut cash = wallet.saturating_sub(reserve).min(f.a);
-    if f.has_cross {
-        cash = cash.min(f.e - f.cross_mm);
-    }
+    let cash = wallet.saturating_sub(reserve);
+    // With no cross exposure `A = W − Σ ooIM` and `R ≥ Σ ooIM` (each market's
+    // `⌈(Bid + Ask) / L⌉ ≥ ooIM`), so the available balance never binds below the reserve: the
+    // fills gate, which reads `A`, reaches v44's verdict on this split (doc §2).
+    debug_assert!(cash <= fold.a, "W − R = {cash} above A = {} on an isolated-only flip", fold.a);
     cash.min(i128::from(i64::MAX))
 }
 
-/// An upper bound on the wallet cash an account's RESTING book orders can still draw as MAKER
-/// fills (v45 third review): for each entry `(limit price, remaining amount, snapshotted maker
-/// rate)`, `⌈value / L⌉ + fee(value, max(rate, 0))`, `value = calc_value(price, amount)` — every
-/// remaining unit valued as an OPENING fill at its own limit price, plus its whole remaining
-/// commission.
+/// An upper bound on the wallet cash an ISOLATED-only account's RESTING book orders can still
+/// draw as maker fills (v45), from each market's position blob alone — O(1) per market:
 ///
-/// Why it bounds every later maker fill of these orders, whatever their order and whatever the
-/// position does in between: a maker fill draws from the wallet at most its opening margin
-/// (`≤ opening_value / L ≤ value_filled / L`, M1 caps it lower) plus the part of its fee the wallet
-/// pays (`≤` the fill's charge, the whole-order difference, which over the order's remaining fills
-/// sums to `fee(value)` exactly); a closing leg only ever ADDS to the wallet (an isolated
-/// insolvent close adds nothing and takes nothing). Rebates draw nothing. Not hedged and not
-/// marked to market on purpose: unlike `ooIM`, it cannot be undercut by an unrealized loss on the
-/// position the order closes, a silo already short, or a limit price on the far side of the mark.
+/// ```text
+/// R = Σ_markets  ⌈(Bid + Ask) / L⌉ + ⌊(Bid + Ask) × MAX_FEE_PPM / 10^6⌋
+/// ```
 ///
-/// `None` on any arithmetic fault: the caller then takes no headroom (v44's split).
-fn resting_reserve(
-    entries: impl Iterator<Item = (u64, u64, i64)>,
-    leverage: u64,
-    market: &crate::types::Market,
-) -> Option<i128> {
-    let lev = u128::from(leverage.max(1));
-    let mut total: i128 = 0;
-    for (price, amount, rate) in entries {
-        if amount == 0 {
-            continue;
-        }
-        let value = calc_value(price, amount, market.base_decimals, market.price_decimals).ok()?;
-        let im = u128::from(value).div_ceil(lev);
-        let fee = if rate > 0 {
-            calc_trading_fee(value, rate.unsigned_abs()).ok()?
-        } else {
-            0
-        };
-        total = total
-            .checked_add(i128::try_from(im).ok()?)?
-            .checked_add(i128::from(fee))?;
-    }
-    Some(total)
-}
-
-/// [`resting_reserve`] over every market of `user`'s index EXCEPT `market_id` (whose orders the
-/// caller holds in its working copy), read from storage: one market, one position (its leverage)
-/// and the two order lists per market, all cached reads. `Ok(None)` on an arithmetic fault or a
-/// corrupt index (no headroom, v44's split); a storage fault is an `Err`, like every read here.
-fn reserve_other_markets<H: PerpHost>(
+/// `Bid` / `Ask` are the position's side aggregates (`total_buy_notional` /
+/// `total_sell_notional`): each resting entry's value at its frozen ASSUMING price, which is its
+/// limit for a buy and at least its limit for a sell, so they bound the entries' values at the
+/// limit prices the maker fills execute at. Every later maker fill of these entries draws from the
+/// wallet at most its opening margin (`≤ ⌊opening_value / L⌋`) plus the part of its fee the wallet
+/// pays (`≤` its charge, which over an entry's fills sums to `fee(value, rate) ≤ value ×
+/// MAX_FEE_PPM / 10^6` — a snapshotted maker rate never exceeds the setter's ceiling); an isolated
+/// close only ever ADDS to the wallet and isolated funding settles into the silo. So `R` bounds
+/// their total draw, and when a fill consumes part of an entry `R` falls by at least what that fill
+/// drew (`⌈a⌉ − ⌈a − d⌉ ≥ ⌊d⌋`, and the aggregate falls by at least the filled value) —
+/// `docs/perpdex-v45-flip-fee.md` §2. Looser than an entry walk (the fee at the ceiling rate, the
+/// IM at the assuming price): a looser `R` only means less headroom.
+///
+/// `Ok(None)` — no headroom (v44's split) — when a market CROSSED in force holds a resting order
+/// (its fill could close a cross position, whose loss settles into the wallet, so the bound would
+/// not hold), or on an arithmetic fault. A cross POSITION is the caller's other fallback, the
+/// fold's `has_cross` ([`taker_cash_at_hand`]); the two together are "any cross exposure", and
+/// each is pinned by its own test in `flip_fee_spec` (`a_taker_flip_with_only_a_cross_order_…` and
+/// `a_taker_flip_next_to_a_cross_leg_above_its_initial_margin_…`). `this_market` is the taker's own
+/// position as the flush will leave it (ISOLATED: it is flipping one); the others are read from
+/// storage (cached by the gates' fold).
+fn taker_reserve<H: PerpHost>(
     context: &mut H,
     user: Address,
-    market_id: u64,
+    this_market: (u64, &crate::types::PerpPosition),
 ) -> Result<Option<i128>, PerpError> {
+    fn reserve_of(pos: &crate::types::PerpPosition) -> Option<i128> {
+        let gross = u128::from(pos.total_buy_notional) + u128::from(pos.total_sell_notional);
+        let im = gross.div_ceil(u128::from(pos.leverage.max(1)));
+        let fee = gross.checked_mul(u128::from(crate::math::MAX_FEE_PPM))?
+            / u128::from(crate::math::FEE_PPM_DENOMINATOR);
+        i128::try_from(im.checked_add(fee)?).ok()
+    }
+    let (market_id, this_pos) = this_market;
+    let Some(mut total) = reserve_of(this_pos) else {
+        return Ok(None);
+    };
     let markets = storage::load_user_markets_ref(context, user)?;
-    let mut total: i128 = 0;
     for m in markets.iter().copied().filter(|&m| m != market_id) {
-        let Some(market) = storage::load_market_ref(context, m)? else {
-            return Ok(None);
-        };
         let pos = storage::load_position_ref(context, user, m)?;
-        let buys = storage::load_buy_orders_ref(context, user, m)?;
-        let sells = storage::load_sell_orders_ref(context, user, m)?;
-        let entries = buys
-            .iter()
-            .chain(sells.iter())
-            .map(|e| (e.price, e.amount, e.maker_fee_ppm));
-        let Some(reserve) = resting_reserve(entries, pos.leverage, &market) else {
+        let cross = crate::margin::margin_type::effective_margin_type(&pos)
+            == crate::types::MarginType::Crossed;
+        if cross && (pos.total_buy_qty != 0 || pos.total_sell_qty != 0) {
             return Ok(None);
-        };
-        let Some(sum) = total.checked_add(reserve) else {
+        }
+        let Some(sum) = reserve_of(&pos).and_then(|r| total.checked_add(r)) else {
             return Ok(None);
         };
         total = sum;
     }
     Ok(Some(total))
-}
-
-/// What a MAKER flip's fee split needs of the account beyond its own market (v45 third review):
-/// the fold's terms over the OTHER markets, at a wallet of 0, and their resting-order reserve. Read
-/// by `settle_maker_fill_registry` only when the fill can flip an ISOLATED position.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct MakerFlipBasis {
-    /// `A` at `W = 0` without this market's leg: `Σ_C PF + Σ_C (uPnL − PIM) − Σ_{other} ooIM`.
-    other_a: i128,
-    /// `E − Σ_C MM` at `W = 0`, when the account holds cross exposure (this market is isolated).
-    other_e_minus_mm: Option<i128>,
-    /// [`resting_reserve`] of every other market.
-    reserve_other: i128,
-}
-
-/// [`MakerFlipBasis`] for `maker`, whose position in `market_id` is the working copy `this_pos`
-/// (ISOLATED; its leg is left out). `Ok(None)` when it cannot be bounded — a leg the TOTAL fold had
-/// to leave out, an arithmetic fault in the reserve — and the maker then takes no headroom.
-fn maker_flip_basis<H: PerpHost>(
-    context: &mut H,
-    maker: Address,
-    market_id: u64,
-    this_pos: &crate::types::PerpPosition,
-) -> Result<Option<MakerFlipBasis>, PerpError> {
-    let mut legs = Vec::new();
-    let f = crate::margin::view::cross_fold(
-        context,
-        maker,
-        Some(0),
-        Some((market_id, this_pos)),
-        Some(&mut legs),
-    )?;
-    if f.faulted_legs > 0 {
-        return Ok(None);
-    }
-    let this_oo = legs.iter().find(|l| l.market_id == market_id).map_or(0, |l| l.oo_im);
-    let Some(reserve_other) = reserve_other_markets(context, maker, market_id)? else {
-        return Ok(None);
-    };
-    Ok(Some(MakerFlipBasis {
-        other_a: f.a + this_oo,
-        other_e_minus_mm: f.has_cross.then(|| f.e - f.cross_mm),
-        reserve_other,
-    }))
-}
-
-/// The MAKER's `cash_at_hand` for [`split_fee`] — the taker's bound, on the account as THIS fill
-/// leaves it:
-///
-/// ```text
-/// cash_at_hand = min(W_c − R, A_post, E_post − Σ_C MM (cross exposure only), i64::MAX)
-/// ```
-///
-/// `W_c` is the trial wallet after this fill's close proceeds, before its fee and opening margin;
-/// `R` the [`resting_reserve`] of every order still resting after this fill (other markets from
-/// `basis`; this market from the working lists, the filled entry at its remaining amount);
-/// `A_post = W_c + other_a − ooIM_this` with `ooIM_this` priced on the post-fill position and the
-/// post-fill lists; `E_post − Σ_C MM = W_c + other_e_minus_mm` (this market is isolated, so it adds
-/// neither). `None` when anything cannot be computed — the caller then takes no headroom.
-#[allow(clippy::too_many_arguments)]
-fn maker_cash_at_hand(
-    basis: MakerFlipBasis,
-    cash_at_hand: i128,
-    trial_pos: &crate::types::PerpPosition,
-    buy_entries: &std::collections::VecDeque<crate::types::OrderEntry>,
-    sell_entries: &std::collections::VecDeque<crate::types::OrderEntry>,
-    maker_side: Side,
-    entry_idx: usize,
-    entry_new_amount: u64,
-    fill_qty: u64,
-    market: &crate::types::Market,
-) -> Option<i128> {
-    let (bd, pd) = (market.base_decimals, market.price_decimals);
-    let filled = match maker_side {
-        Side::Buy => buy_entries.get(entry_idx)?,
-        Side::Sell => sell_entries.get(entry_idx)?,
-    };
-    // This market as the fill leaves it: the filled entry reduced (the accept block does the same,
-    // on the adopted copy).
-    let delta = calc_value(filled.assuming_price, filled.amount, bd, pd)
-        .ok()?
-        .checked_sub(calc_value(filled.assuming_price, entry_new_amount, bd, pd).ok()?)?;
-    let mut after = trial_pos.clone();
-    super::remove_entry_from_side_aggregates(&mut after, maker_side, fill_qty, delta).ok()?;
-    let oo_this = crate::margin::view::cross_leg(market, &after).ok()?.oo_im;
-    let remaining = buy_entries
-        .iter()
-        .map(|e| (Side::Buy, e))
-        .chain(sell_entries.iter().map(|e| (Side::Sell, e)))
-        .map(|(side, e)| {
-            let amount = if side == maker_side && e.order_id == filled.order_id {
-                entry_new_amount
-            } else {
-                e.amount
-            };
-            (e.price, amount, e.maker_fee_ppm)
-        });
-    let reserve_this = resting_reserve(remaining, after.leverage, market)?;
-    let reserve = basis.reserve_other.checked_add(reserve_this)?;
-    let mut cash = cash_at_hand
-        .checked_sub(reserve)?
-        .min(cash_at_hand.checked_add(basis.other_a)?.checked_sub(oo_this)?);
-    if let Some(e_mm) = basis.other_e_minus_mm {
-        cash = cash.min(cash_at_hand.checked_add(e_mm)?);
-    }
-    Some(cash.min(i128::from(i64::MAX)))
 }
 
 /// Effect summary of [`finalize_core`] (the pure taker-settlement decision).
@@ -2670,9 +2505,9 @@ impl TakerLegs {
 /// fill aggregation (conservation-exact close/open split), the position fill, the fee, and the
 /// position-size bound — over in-memory copies only, NO storage access. Any `Err` fires before the
 /// caller has written anything. The fee SPLIT, K9 and the tier guard are the second half,
-/// [`finalize_core_fee`], which needs the account fold (v45: the taker's split is bounded by what
-/// its gates leave spendable, `taker_cash_at_hand`). Neither half reads `pos.margin` for anything
-/// the fold depends on: the fold prices an ISOLATED leg by its `ooIM` only.
+/// [`finalize_core_fee`], which needs the account fold (v45: the taker's split takes headroom only
+/// on an account with no cross exposure, `taker_cash_at_hand`). Neither half reads `pos.margin`
+/// for anything the fold depends on: the fold prices an ISOLATED leg by its `ooIM` only.
 ///
 /// It no longer needs the taker's order lists: they were inputs to the flip-aware reservation
 /// recompute, which went with the escrow. The fills do not touch the taker's own resting orders
@@ -2814,8 +2649,8 @@ fn finalize_core(
         };
     }
 
-    // The opening MARGIN is NOT capped, unlike the maker path's (M1; the FEE split is capped on
-    // both paths, `split_fee`): the taker's draw is gated at fill time — the caller
+    // The opening MARGIN is NOT capped, unlike the maker path's (M1; only the taker's FEE split
+    // reads a headroom, `split_fee`): the taker's draw is gated at fill time — the caller
     // (`finalize_compute`) refuses, or covers-then-refuses, unless `available` covers
     // `total_required`, and for an ISOLATED open the silo's cash is also refused unless the
     // wallet itself holds it (J6), so the cash IS there. A cap here would silently short-fund a
@@ -2912,11 +2747,12 @@ fn finalize_core_fee(
     // ── Trading fee: the opening leg's share from the margin it just funded (Binance parity) ──
     // Taken HERE, before K9, because the fee must have LEFT the position margin by the time
     // maintenance is checked — otherwise a fill could be admitted that is instantly liquidatable.
-    // [`split_fee`], the one rule both paths use: the margin pays at least
-    // `min(⌊fee × opening_value / (closing_value + opening_value)⌋, opening_margin)` and never more
-    // than `min(fee, opening_margin)` — bounded by what `apply_position_fill` just added to
-    // `pos.margin`, so the fee never takes more than this fill funded; the wallet pays the closing
-    // leg's share (and the floor's remainder) only out of its headroom beyond the new silo. On a
+    // [`split_fee`] (v45; the maker keeps v44's `min(fee, opening_margin)`): the margin pays at
+    // least `min(⌊fee × opening_value / (closing_value + opening_value)⌋, opening_margin)` and
+    // never more than `min(fee, opening_margin)` — bounded by what `apply_position_fill` just added
+    // to `pos.margin`, so the fee never takes more than this fill funded; the wallet pays the
+    // closing leg's share (and the floor's remainder) only out of its headroom beyond the new silo
+    // and the reserve. On a
     // position carrying a funding debt the new leg's margin simply nets against it and the result
     // may stay negative — K9 below is what refuses an open that leaves it under maintenance. A pure
     // open pays the whole fee from the margin (capped); a pure close has `opening_margin == 0` → the
@@ -2924,12 +2760,12 @@ fn finalize_core_fee(
     // flip with a tiny opening leg spent its new margin on the closing leg's fee and failed K9
     // (devnet market 8).
     //
-    // The taker's `cash_at_hand` is bounded by its gates (`taker_cash_at_hand`), so whatever the
-    // split puts on the wallet, every gate in `finalize_compute` — the fills gate and both cover
-    // loops, J1, the `i64` check — reaches exactly the verdict it reached under v44, and J6 is
-    // untouched (it reads `opening_margin`, not the fee). A flip that v44 admitted is admitted;
-    // the wallet part is at most what the gate lets the account spend; and with no headroom the
-    // split is v44's, the fee out of the silo.
+    // The taker's `cash_at_hand` (`taker_cash_at_hand`) is `W − R` on an isolated-only account and
+    // `i128::MIN` otherwise, so whatever the split puts on the wallet, every gate in
+    // `finalize_compute` — the fills gate and both cover loops (`W − R ≤ A`), J1 (reached only with
+    // cross exposure, i.e. v44's split), the `i64` check — reaches exactly the verdict it reached
+    // under v44, and J6 is untouched (it reads `opening_margin`, not the fee). A flip that v44
+    // admitted is admitted; with no headroom the split is v44's, the fee out of the silo.
     let FeeSplit {
         from_margin: fee_from_margin,
         from_wallet: fee_from_wallet,
@@ -3057,9 +2893,6 @@ pub(super) fn settle_maker_fill_core(
     fill_qty: u64,
     taker_fee_share: u64,
     market: &crate::types::Market,
-    // The account beyond this market, for a fill that can flip an ISOLATED position (read by the
-    // caller only then): the fee split's headroom bound. `None` = no headroom (v44's split).
-    basis: Option<MakerFlipBasis>,
 ) -> Result<MakerFillCore, PerpError> {
     // ── The trial is TOTAL: an arithmetic fault refuses the fill, it never fails the match ──────
     //
@@ -3166,59 +2999,26 @@ pub(super) fn settle_maker_fill_core(
     // and what a CROSSED one needs to be positive (the cash-at-hand floor below).
     let cash_at_hand = trial_wallet;
 
-    // ── Maker trading fee: the opening leg's share charged from the margin it just funded ──
+    // ── Maker trading fee: charged from the margin this fill just funded (Binance parity) ──
     // This is a NEW wallet-side charge, not a deletion: the maker fee used to be pre-escrowed in
     // `pos.fee_reserved` at placement and merely released here, so nothing debited the maker's
-    // wallet. Now the fee is split by [`split_fee`], the taker's rule, within the wallet's
-    // headroom: the opening leg's pro-rata share `⌊charge × opening_value / (closing_value +
-    // opening_value)⌋` comes out of `opening_margin` (capped at it); the rest — all of it on a pure
-    // close (`opening_margin == 0`), the closing leg's share and the floor's remainder on a flip
-    // (v45) — falls to the wallet, but on a flip only as far as the cash at hand exceeds the silo
-    // the opening leg takes from it AND the reserve of the maker's resting orders, within the
-    // account's `A` and cross maintenance slack (the margin carries the part beyond, as v44 did). A
-    // pure open charges the whole fee to the margin, as before v45. Applied to the TRIAL copy so
-    // it is already out of `trial_pos.margin` when K9 runs below.
+    // wallet. Now the fee comes out of `opening_margin` first, with only the uncovered part
+    // (the pure-close case, `opening_margin == 0`) falling to the wallet. Applied to the TRIAL
+    // copy so it is already out of `trial_pos.margin` when K9 runs below.
+    //
+    // v45 leaves this split EXACTLY as v44 had it (owner decision after the fourth review): the
+    // taker's flip split ([`split_fee`]) does not apply to a maker. A maker's flip spends its new
+    // leg's margin on the whole fee, so a flip whose new leg is small next to the closed one can
+    // still fail K9 below and be cancelled `MakerInsolvent` (reason 2), as in v44. Paying part of
+    // it from the wallet would need the maker's whole account (other markets' cross losses and
+    // resting orders) to prove it free — a fold and a reserve walk on every flipping maker fill,
+    // which the maker path does not pay for.
     //
     // A REBATE charges nothing here (`charge() == 0`, so `fee_from_margin == 0`): it is CREDITED,
     // and only once the fill is accepted — see the accept block below.
-    //
-    // ── …within the headroom the ACCOUNT leaves (v45 third review) ───────────────────────────────
-    //
-    // The wallet pays the closing share only out of `maker_cash_at_hand`: the cash at hand less the
-    // reserve every still-resting order of this maker (this market and every other) can draw as a
-    // maker fill, and no more than the post-fill available balance `A` and — with cross exposure —
-    // `E − Σ_C MM` allow. So the closing share never takes the wallet below zero, never leaves `A`
-    // negative or the account under cross maintenance, and never takes cash a later maker fill of
-    // these orders — in this walk, this call or a later one — would have had under v44 (see
-    // [`resting_reserve`]). A fill that cannot flip an isolated position, or whose bound cannot be
-    // computed, takes no headroom: v44's split.
-    let fee_cash_at_hand = basis
-        .and_then(|b| {
-            maker_cash_at_hand(
-                b,
-                cash_at_hand,
-                &trial_pos,
-                buy_entries,
-                sell_entries,
-                maker_side,
-                entry_idx,
-                entry_new_amount,
-                fill_qty,
-                market,
-            )
-        })
-        .unwrap_or(i128::MIN);
     let charge = maker_fee.charge();
-    let FeeSplit {
-        from_margin: fee_from_margin,
-        from_wallet: fee_from_wallet,
-    } = split_fee(
-        charge,
-        fill.closing_value,
-        fill.opening_value,
-        fill_outcome.opening_margin,
-        fee_cash_at_hand,
-    );
+    let fee_from_margin = charge.min(fill_outcome.opening_margin);
+    let fee_from_wallet = charge - fee_from_margin;
     let from_margin_i64 = trial!(checked_u64_to_i64(fee_from_margin, "settlement: fee from margin"));
     trial_pos.margin = trial!(trial_pos
         .margin
@@ -3287,18 +3087,14 @@ pub(super) fn settle_maker_fill_core(
     //
     // # What can take the wallet negative here
     //
-    // ISOLATED: the COMMISSION, and only the part of it the silo cannot carry. `fee_from_wallet`
-    // above ([`split_fee`]) is a flip's closing-leg share only as far as the wallet has
-    // HEADROOM beyond the silo it funds — so that part never takes the wallet below zero — plus the
-    // residue the capped opening margin cannot absorb, which may: by at most the maker fee. This is
+    // ISOLATED: the COMMISSION, and only it. `fee_from_wallet` above is
+    // `maker_fee − min(maker_fee, opening_margin)`, so when the capped opening margin cannot absorb
+    // the commission the wallet pays the rest and may go under — by at most the maker fee. This is
     // deliberate and is §3a's recommendation for the commission gap ("让 `pos.margin` 再短那一截",
     // i.e. let the silo carry it, and do NOT open a second insurance-fund path for it); the residue
     // that reaches the wallet is the case with no silo to carry it at all — chiefly a PURE CLOSE
     // (`opening_qty == 0` ⇒ `opening_margin == 0`) whose own proceeds were eaten by an insolvent
-    // close. v45 adds no route here: the closing share is paid only out of `maker_cash_at_hand`'s
-    // headroom — cash beyond the new silo AND the reserve of every order the maker still has
-    // resting — so it never takes this wallet below zero and never starves a later fill of those
-    // orders (with no headroom the split is v44's, byte for byte).
+    // close. (Unchanged by v45: a maker's split is v44's.)
     //
     // CROSSED (cross margin P2): anything the position realizes. There is no silo, so the realized
     // PnL (`apply_position_fill` under `Cross`) and the whole fee land on this wallet, and a loss
@@ -3678,7 +3474,7 @@ fn ensure_taker_wallet_can_cover_margin<H: PerpHost>(
     required_margin: u64,
     gate: FillsGate,
     market: &crate::types::Market,
-    // `TakerPlan::a_bound`: the compute phase's `A` when a flip's split was bound by it.
+    // `TakerPlan::a_bound`: the compute phase's `A` when a flip's wallet paid part of its share.
     expected_available: Option<i128>,
 ) -> Result<(), PerpError> {
     // The shortcuts, both the compute phase's own: a pure reduce on a cross wallet is not gated,
@@ -3691,9 +3487,10 @@ fn ensure_taker_wallet_can_cover_margin<H: PerpHost>(
     }
 
     // The first check, with its one read made here so a debug build can hold it to the compute
-    // phase's fold when that fold's `A` bound a flip's fee split (v45): the split put the debit at
-    // exactly `A`, so a drift of one unit between the two evaluations would refuse — post-flush —
-    // a flip the compute phase admitted. Same read, same place in the read sequence as before.
+    // phase's fold when a flip's wallet paid part of its closing share (v45): the split put the
+    // debit within that fold's `A` (`W − R ≤ A`, up to exactly `A`), so a drift between the two
+    // evaluations could refuse — post-flush — a flip the compute phase admitted. Same read, same
+    // place in the read sequence as before.
     let available = crate::margin::view::derived_available_balance(context, user)?;
     if let Some(expected) = expected_available {
         debug_assert_eq!(
@@ -4000,10 +3797,10 @@ pub(crate) enum OpeningMarginFunding {
     /// nothing is escrowed at placement and admission was checked once, when the order rested.
     CappedAtCashAtHand,
     /// The position is CROSSED in force (cross margin P2): NO silo. The opening leg moves no cash
-    /// (`opening_margin == 0`, so `pos.margin` stays 0 and the fee falls wholly on the wallet:
-    /// [`split_fee`] caps the margin's part at `opening_margin = 0`), and a closing leg credits its
-    /// realized PnL to the wallet, POSITIVE OR NEGATIVE, with no per-fill bad debt. See
-    /// [`apply_position_fill`].
+    /// (`opening_margin == 0`, so `pos.margin` stays 0 and the fee falls wholly on the wallet: a
+    /// maker's `min(fee, 0) = 0`, and [`split_fee`] caps a taker's margin part at the same 0), and
+    /// a closing leg credits its realized PnL to the wallet, POSITIVE OR NEGATIVE, with no
+    /// per-fill bad debt. See [`apply_position_fill`].
     Cross,
 }
 
@@ -4198,14 +3995,13 @@ pub(crate) fn apply_position_fill(
         //   legitimately fund its opening leg — a flip is one trade, and R11's measured silo is
         //   literally `W0 + realized` (the old silo, released, plus the loss taken on it);
         // * it is pre-fee, which is what makes the fee land where §3a wants it: with
-        //   [`split_fee`] the opening leg's share of the commission comes out of this capped
-        //   opening margin, so the silo is short by that commission too, and NO insurance-fund
-        //   path is opened for it. (The wallet pays a flip's closing-leg share only out of the
-        //   headroom this cap leaves it — the silo carries the rest, as before v45 — plus whatever
-        //   the opening margin could not absorb, which is the one narrow way an ISOLATED fill can
-        //   still take it negative — bounded by the fee. Binance's wallet does exactly that,
-        //   transiently, before `INSURANCE_CLEAR`. A CROSSED fill never reaches this cap: it funds
-        //   nothing.)
+        //   `fee_from_margin = min(fee, opening_margin)` (the maker's split, v44's and unchanged by
+        //   v45) the commission comes out of this capped opening margin, so the silo is short by
+        //   the commission too, and NO insurance-fund path is opened for it. (The wallet only pays
+        //   a commission the opening margin could not absorb, which is the one narrow way an
+        //   ISOLATED fill can still take it negative — bounded by the fee. Binance's wallet does
+        //   exactly that, transiently, before `INSURANCE_CLEAR`. A CROSSED fill never reaches this
+        //   cap: it funds nothing.)
         // * it is NOT `available = wallet − Σ ooIM`: ooIM is a LIEN, never a debit, and the lien
         //   being consumed here is this very order's. Netting other resting orders' liens out of
         //   the cap would starve the silo of money that has not left.
@@ -4939,7 +4735,6 @@ mod maker_fault_tests {
             qty,
             0,
             market,
-            None,
         )
     }
 

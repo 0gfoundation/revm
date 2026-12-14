@@ -810,6 +810,16 @@ use primitives::{B256, U256};
 //     position. A taker order that may rest a remainder still takes zero headroom. So no later
 //     maker fill of a resting order — in the same walk, call or later — is funded worse than at 44,
 //     and the closing share never takes a wallet below zero.
+//   * EXECUTION (fourth review, owner decision: v45's scope narrowed): the MAKER split is 44's
+//     again, exactly (`min(fee, opening_margin)`, no account read): a maker flip whose new leg is
+//     too small to carry the whole fee can still be cancelled `MakerInsolvent`, as at 44. The
+//     TAKER takes zero headroom (44's split) whenever its account has ANY cross exposure — a
+//     position CROSSED in force, or a resting order on a market CROSSED in force — since a cross
+//     close's loss and cross funding settle into the wallet; otherwise its bound is
+//     `min(W − R, i64::MAX)` less the new silo (`A` and `E − Σ_C MM` are implied: with no cross
+//     exposure `W − R ≤ A` and `E = W`). `R` is now O(1) per market, from the position's side
+//     aggregates: `Σ ⌈(Bid + Ask) / L⌉ + ⌊(Bid + Ask) × MAX_FEE_PPM / 10^6⌋` — no order-list walk.
+//     A taker order that may rest a remainder still takes zero headroom.
 //   Neither golden holds a flip with a fee: both stay at their first 45 pins.
 // CHAIN change: a coordinated wipe on deploy.
 pub const BLOCK_COMMITMENT_VERSION: u8 = 45;
