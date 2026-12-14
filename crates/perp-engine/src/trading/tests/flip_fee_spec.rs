@@ -12,9 +12,10 @@
 //!
 //! — with the wallet paying its part only out of its HEADROOM beyond the new silo and the reserve
 //! of the account's resting orders (`settlement::split_fee`, `taker_cash_at_hand`). After the
-//! fourth review the headroom is narrowed to an ISOLATED-only taker whose order rests nothing; a
-//! MAKER, a taker with any cross exposure and a taker order that may rest a remainder keep v44's
-//! split, `min(fee, opening_margin)`, exactly.
+//! fourth and fifth reviews the headroom is narrowed to an ISOLATED-only taker with no armed
+//! conditional order whose order rests nothing; a MAKER, a taker with any cross exposure or any
+//! armed conditional, and a taker order that may rest a remainder keep v44's split,
+//! `min(fee, opening_margin)`, exactly.
 //!
 //! The rule before v45 was `from_margin = min(fee, opening_margin)`. The devnet case that exposed
 //! it (market 8, base decimals 0, price decimals 4): an ISOLATED long of 3_722 at 2x, taker fee
@@ -27,8 +28,9 @@
 //!   (the known limitation), and every maker flip settles at v44's split, sampled;
 //! * (c) a pure open and a pure close settle exactly as under the old rule;
 //! * (d) a CROSSED flip is unchanged (no silo: the whole fee from the wallet);
-//! * the taker's headroom: every bound term and fallback pinned (the reserve, `i64::MAX`, cross
-//!   exposure by a position or by a resting order, a resting remainder).
+//! * the taker's headroom: every bound term and fallback pinned (the reserve and its two-sided
+//!   sum, `i64::MAX`, cross exposure by a position or by a resting order, an armed conditional on
+//!   another market or on the flipped one, a resting remainder).
 //!
 //! Every number below is derived here from the market's integers, not read back from the engine.
 
@@ -39,7 +41,8 @@ use primitives::{address, hardfork::SpecId, Address, FixedBytes, U256};
 
 use crate::call::PerpOutput;
 use crate::interface::IPerpDex::{
-    placeOrderCall, setLeverageCall, setMarginTypeCall, OrderCancelled, Trade,
+    placeAlgoOrderCall, placeOrderCall, setLeverageCall, setMarginTypeCall, updateIndexPriceCall,
+    AlgoOrderCancelled, AlgoOrderTriggered, OrderCancelled, Trade,
 };
 use crate::trading::settlement::{split_fee, FeeSplit};
 use crate::types::{MarginTier, MarginTiers, Market, PerpPosition, UserFeeRates};
@@ -680,6 +683,128 @@ fn a_taker_flip_next_to_a_cross_leg_above_its_initial_margin_takes_v44s_split() 
     assert_eq!(position(&mut ctx, ALICE).margin, V44_SILO, "v44's split");
     let f = crate::margin::view::cross_fold_checked(&mut ctx, ALICE, None, None, None).unwrap();
     assert_eq!(f.e - f.cross_mm, 50_000);
+}
+
+/// An ARMED CONDITIONAL order anywhere keeps the taker on v44's split (fifth review, MAJOR): a stop
+/// that fires later is gated on the available balance, which must still cover its fee, and `R`
+/// does not price it. The reviewer's repro: ALICE is ISOLATED at 2x on market 8 (long 3_722) and
+/// on market 9 (a 1% maintenance tier; long 1_000 @ 0.0803, margin 40_150_000, both opened
+/// fee-free), with a reduce-only STOP_MARKET SELL of 1_000 on market 9 at 0.0450, no book order, a
+/// 5_000 ppm taker rate and 1_494_383 in her wallet. She flips market 8 with an IOC SELL of 7_444
+/// (fee 2_988_766): v44's split, silo 146_449_534, the wallet untouched — at 8e551797 the wallet
+/// paid its 1_494_383 share (silo 147_943_917, wallet 0). Then market 9's mark falls to 0.0420,
+/// BOB bids 1_000 @ 0.0402 and the oracle tick fires the stop: its close returns 50_000 and its
+/// fee is 201_000. It FILLS (wallet 1_343_383, flat); at 8e551797 `A = 50_000 < 201_000`
+/// cancelled it `TriggerRejected` (10) and deleted it.
+#[test]
+fn a_taker_flip_with_an_armed_stop_takes_v44s_split_and_the_stop_still_fires() {
+    const M9: u64 = 9;
+    const ORACLE: Address = address!("0000000000000000000000000000000000000c1e");
+    const TAKER: u64 = 5_000;
+    let mut ctx = fresh(false);
+    let tiers = MarginTiers::from_tiers(&[MarginTier {
+        lower_bound_notional: 0,
+        max_leverage: 3,
+        maint_margin_rate_ppm: 10_000,
+    }])
+    .unwrap();
+    storage::save_market(&mut ctx, &Market { market_id: M9, tiers, ..m8() }).unwrap();
+    storage::save_oracle(&mut ctx, ORACLE).unwrap();
+    ok(&mut ctx, ALICE, &setLeverageCall { marketId: M9, leverage: LEVERAGE }.abi_encode());
+    trade(&mut ctx, ALICE, LP, BUY, CLOSE); // market 8, fee-free
+    ok(&mut ctx, LP, &order_on(M9, SELL, 1_000, GTC));
+    assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &order_on(M9, BUY, 1_000, IOC))).len(), 1);
+    assert_eq!(storage::load_position(&mut ctx, ALICE, M9).unwrap().margin, 40_150_000);
+    rates(&mut ctx, ALICE, 0, TAKER);
+    let stop = placeAlgoOrderCall {
+        algoType: 0,
+        marketId: M9,
+        side: SELL,
+        orderType: crate::types::AlgoOrderType::StopMarket as u8,
+        triggerPrice: 450,
+        price: 0,
+        quantity: 1_000,
+        tif: 0,
+        workingType: 0,
+        clientAlgoId: FixedBytes::default(),
+        flags: 1, // reduce-only
+    };
+    ok(&mut ctx, ALICE, &stop.abi_encode());
+    set_wallet(&mut ctx, ALICE, 1_494_383);
+
+    let logs = trade(&mut ctx, ALICE, BOB, SELL, REVIEW_QTY);
+    assert_eq!(evs::<Trade>(&logs)[0].takerFee, 2_988_766);
+    let p = position(&mut ctx, ALICE);
+    assert_eq!((p.amount, p.margin), (-(CLOSE as i64), 146_449_534), "v44's split");
+    assert_eq!(wallet(&mut ctx, ALICE), 1_494_383, "the wallet paid no closing share");
+
+    storage::save_mark_price(&mut ctx, M9, 420).unwrap();
+    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order_at(M9, BUY, 402, 1_000, GTC))).is_empty());
+    let tick = updateIndexPriceCall { marketId: M9, indexPrice: 420, timestamp: 30 };
+    let logs = ok(&mut ctx, ORACLE, &tick.abi_encode());
+    assert_eq!(evs::<AlgoOrderTriggered>(&logs).len(), 1, "the stop fires");
+    assert!(evs::<AlgoOrderCancelled>(&logs).is_empty(), "and is not cancelled (reason 10)");
+    let t = evs::<Trade>(&logs);
+    assert_eq!((t.len(), t[0].taker, t[0].price, t[0].takerFee), (1, ALICE, 402, 201_000));
+    assert_eq!(storage::load_position(&mut ctx, ALICE, M9).unwrap().amount, 0, "flat");
+    assert_eq!(wallet(&mut ctx, ALICE), 1_494_383 + 50_000 - 201_000);
+}
+
+/// The same fallback for a conditional on the FLIPPED market itself: ALICE, long 3_722, has a
+/// reduce-only STOP_MARKET BUY of 3_722 at 0.0900 armed on market 8 — after the flip it protects
+/// the new short, and when it fires it is gated on the available balance like any stop. The flip
+/// takes v44's split (silo 149_139_424, the wallet untouched) although its wallet has the whole
+/// 149_438 share of headroom.
+#[test]
+fn a_taker_flip_with_an_armed_stop_on_its_own_market_takes_v44s_split() {
+    let mut ctx = fresh(false);
+    trade(&mut ctx, ALICE, LP, BUY, CLOSE); // fee-free
+    rates(&mut ctx, ALICE, 0, RATE);
+    let stop = placeAlgoOrderCall {
+        algoType: 0,
+        marketId: M8,
+        side: BUY,
+        orderType: crate::types::AlgoOrderType::StopMarket as u8,
+        triggerPrice: 900,
+        price: 0,
+        quantity: CLOSE,
+        tif: 0,
+        workingType: 0,
+        clientAlgoId: FixedBytes::default(),
+        flags: 1, // reduce-only
+    };
+    ok(&mut ctx, ALICE, &stop.abi_encode());
+    set_wallet(&mut ctx, ALICE, i128::from(REVIEW_SHARE));
+
+    trade(&mut ctx, ALICE, BOB, SELL, REVIEW_QTY);
+    let p = position(&mut ctx, ALICE);
+    assert_eq!((p.amount, p.margin), (-(CLOSE as i64), V44_SILO), "v44's split");
+    assert_eq!(wallet(&mut ctx, ALICE), i128::from(REVIEW_SHARE));
+}
+
+/// `R`'s margin term is over the SUM of both sides, `⌈(Bid + Ask) / L⌉`, not the larger side (fifth
+/// review, nit): the sum is what falls on every fill, either side, which the reserve's proof
+/// needs. ALICE rests a BID of 1 @ 0.0780 and an ASK of 1 @ 0.0830 on another market (flat
+/// there): `Bid + Ask = 78_000 + 83_000`, so `R = ⌈161_000 / 2⌉ + ⌊161_000 × 10%⌋ = 80_500 +
+/// 16_100 = 96_600` (with the larger side, 41_500 + 16_100 = 57_600). With 149_438 of headroom
+/// the wallet pays `149_438 − 96_600 = 52_838` of the closing share and keeps 96_600.
+#[test]
+fn a_taker_flip_reserves_both_sides_of_a_two_sided_book() {
+    const M10: u64 = 10;
+    let mut ctx = fresh(false);
+    add_m8_like(&mut ctx, M10);
+    ok(&mut ctx, ALICE, &setLeverageCall { marketId: M10, leverage: LEVERAGE }.abi_encode());
+    trade(&mut ctx, ALICE, LP, BUY, CLOSE); // market 8, fee-free
+    rates(&mut ctx, ALICE, 0, RATE);
+    assert!(evs::<Trade>(&ok(&mut ctx, ALICE, &order_at(M10, BUY, 780, 1, GTC))).is_empty());
+    assert!(evs::<Trade>(&ok(&mut ctx, ALICE, &order_at(M10, SELL, 830, 1, GTC))).is_empty());
+    let p10 = storage::load_position(&mut ctx, ALICE, M10).unwrap();
+    assert_eq!((p10.total_buy_notional, p10.total_sell_notional), (78_000, 83_000));
+    set_wallet(&mut ctx, ALICE, i128::from(REVIEW_SHARE));
+
+    trade(&mut ctx, ALICE, BOB, SELL, REVIEW_QTY);
+    assert_eq!(wallet(&mut ctx, ALICE), 96_600, "both sides' reserve kept back");
+    assert_eq!(position(&mut ctx, ALICE).margin, (REVIEW_SILO - (REVIEW_FEE - 52_838)) as i64);
 }
 
 /// A CROSSING GTC flip whose remainder RESTS takes no wallet headroom (F1, second review): the rest
