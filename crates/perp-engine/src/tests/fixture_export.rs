@@ -2824,6 +2824,10 @@ fn assert_common_coverage(r: &Recorder, scenario: &str) {
             panic!("{scenario}: no {key}\n  events {by_name:?}\n  detail {detail:?}");
         }
     }
+    // At least two K9 maker rejects (a maker fill refused as opening into insolvency, the order
+    // dropped with reason 2): perpdex-perf predicts each one and floors them at two per trace.
+    let k9 = count(r, "OrderCancelled.reason=2");
+    assert!(k9 >= 2, "{scenario}: {k9} K9 maker rejects (OrderCancelled reason 2), fewer than 2");
 }
 
 fn random_fixture(mode: random_trace::Mode, ks: &[usize], seed: u64, target: usize) -> Recorder {
@@ -2857,9 +2861,11 @@ const ROUTES: &str = "Random blocks of market / IOC / FOK / limit / PostOnly / r
 pub(super) fn fixture_export_mixed_random() {
     // Re-seeded for v44 V1 (was `0x0c20_55ed_2026_1026`): with the window basis bounded to ±3% of
     // the index the mark no longer follows a far book, every later random decision moves, and the
-    // old seed placed no trailing stop (no `AlgoOrderActivated`). This is the first seed from
-    // `…_2026_1213` up that reaches every key below.
-    const SEED: u64 = 0x0c20_55ed_2026_1214;
+    // old seed placed no trailing stop (no `AlgoOrderActivated`). `…_2026_1214` reached every key
+    // below but refused no maker (K9, `OrderCancelled` reason 2), so perpdex-perf's K9 floor went
+    // blind on this trace; it is now a common floor (`assert_common_coverage`), and this is the
+    // first seed from `…_2026_1215` up that reaches all of them (three K9 rejects).
+    const SEED: u64 = 0x0c20_55ed_2026_1215;
     let r = random_fixture(random_trace::Mode::Mixed, &[0, 1, 2], SEED, 650);
     assert_common_coverage(&r, "mixed_random");
     for key in [
