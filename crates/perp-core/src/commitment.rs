@@ -800,6 +800,16 @@ use primitives::{B256, U256};
 //     opening fill set the post-fill snapshot (`post_flush_snapshot`: a side-total overflow, the
 //     reduce-only replay) and the account fold now run before K9 and the tier guard, and the
 //     fee-from-margin `i64` conversion and margin subtraction after the position-size bound.
+//   * EXECUTION (third review): the maker's two fallbacks (a cross position, another order in the
+//     market) are REPLACED by the taker's bound, and both paths now also keep a RESERVE: the
+//     closing share is paid only out of `min(W − R, A, E − Σ_C MM (cross exposure), i64::MAX)`
+//     less the new silo, `R` = what every order the account still has resting, in every market,
+//     can draw as a maker fill (`⌈value / L⌉ + its fee`, at its limit price). For the maker, `A`
+//     and `E − Σ_C MM` are the account after the fill (the other markets off a fold at `W = 0`,
+//     this market from the post-fill working copy), read only when the fill can flip an isolated
+//     position. A taker order that may rest a remainder still takes zero headroom. So no later
+//     maker fill of a resting order — in the same walk, call or later — is funded worse than at 44,
+//     and the closing share never takes a wallet below zero.
 //   Neither golden holds a flip with a fee: both stay at their first 45 pins.
 // CHAIN change: a coordinated wipe on deploy.
 pub const BLOCK_COMMITMENT_VERSION: u8 = 45;
