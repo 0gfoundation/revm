@@ -784,9 +784,14 @@ use primitives::{B256, U256};
 //     HEADROOM, `max(0, cash at hand − opening_margin)`, the cash the M1-capped silo leaves it;
 //     the margin pays the rest up to `opening_margin`, and anything still uncovered falls to the
 //     wallet as at 44 — so with no headroom the maker's split is 44's exactly and the flip opens
-//     no new negative-wallet route. A taker needs no cap: its wallet part is in `total_required`,
-//     which the fills gate refuses unless the available balance covers it. Neither golden holds a
-//     flip with a fee: both stay at their first 45 pins.
+//     no new negative-wallet route.
+//   * EXECUTION (review, owner decision): the SAME cap on the TAKER path, one rule for both, so
+//     v45 is never stricter than 44 on any flip. The taker's cash at hand is its wallet after the
+//     close proceeds, bounded by what its gates leave spendable — `min(W, A, E − Σ_C MM (with
+//     cross exposure), i64::MAX)` off the post-fill account fold — which makes the fills gate, its
+//     cover loops and J1 reach exactly 44's verdicts. The fold is now taken before the split, K9
+//     and the tier guard (the position-size bound still precedes it).
+//   Neither golden holds a flip with a fee: both stay at their first 45 pins.
 // CHAIN change: a coordinated wipe on deploy.
 pub const BLOCK_COMMITMENT_VERSION: u8 = 45;
 

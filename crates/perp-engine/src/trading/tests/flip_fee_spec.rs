@@ -10,6 +10,10 @@
 //! from_wallet = fee − from_margin
 //! ```
 //!
+//! — with the wallet paying its part only out of its HEADROOM beyond the new silo, the margin
+//! the rest (v45 review: one rule, `settlement::split_fee`, for the taker and the maker; the
+//! taker's headroom is further bounded by what its gates leave spendable).
+//!
 //! The rule before v45 was `from_margin = min(fee, opening_margin)`. The devnet case that exposed
 //! it (market 8, base decimals 0, price decimals 4): an ISOLATED long of 3_722 at 2x, taker fee
 //! 500 ppm, an IOC SELL of 3_726 @ 0.0803. Closing ≈ $298.88, opening ≈ $0.32, fee ≈ $0.1496: the
@@ -20,7 +24,7 @@
 //! * (b) the same flip as a MAKER (its own charge) — it used to be cancelled `MakerInsolvent`;
 //! * (c) a pure open and a pure close settle exactly as under the old rule;
 //! * (d) a CROSSED flip is unchanged (no silo: the whole fee from the wallet), next to the isolated
-//!   one for contrast.
+//!   one for contrast;
 //!
 //! Every number below is derived here from the market's integers, not read back from the engine.
 
@@ -33,7 +37,7 @@ use crate::call::PerpOutput;
 use crate::interface::IPerpDex::{
     placeOrderCall, setLeverageCall, setMarginTypeCall, OrderCancelled, Trade,
 };
-use crate::trading::settlement::{split_fee, split_maker_fee, FeeSplit};
+use crate::trading::settlement::{split_fee, FeeSplit};
 use crate::types::{MarginTiers, Market, PerpPosition, UserFeeRates};
 use crate::{run_perp_dex_call, storage, PERP_DEX_ADDRESS};
 
@@ -134,6 +138,12 @@ fn split_v44(fee: u64, opening_margin: u64) -> FeeSplit {
     FeeSplit { from_margin, from_wallet: fee - from_margin }
 }
 
+/// [`split_fee`] with unlimited headroom: the plain pro-rata split, `from_margin =
+/// min(⌊fee × ov / (cv + ov)⌋, om)` — what every fill with enough wallet cash settles at.
+fn pro_rata(fee: u64, cv: u64, ov: u64, om: u64) -> FeeSplit {
+    split_fee(fee, cv, ov, om, i128::MAX)
+}
+
 /// splitmix64: a fixed, dependency-free stream for the sampled checks.
 fn next(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -161,26 +171,26 @@ fn sample(state: &mut u64) -> u64 {
 #[test]
 fn split_fee_is_the_pro_rata_formula_floored_and_capped() {
     assert_eq!(
-        split_fee(FLIP_FEE, CLOSING_VALUE, OPENING_VALUE, OPENING_MARGIN),
+        pro_rata(FLIP_FEE, CLOSING_VALUE, OPENING_VALUE, OPENING_MARGIN),
         FeeSplit { from_margin: 160, from_wallet: 149_438 },
         "m8: the opening leg's ⌊160.599…⌋ from the margin, the rest from the wallet"
     );
     // The share is capped at the margin the leg funded (an M1-short maker silo, say).
     assert_eq!(
-        split_fee(FLIP_FEE, CLOSING_VALUE, OPENING_VALUE, 100),
+        pro_rata(FLIP_FEE, CLOSING_VALUE, OPENING_VALUE, 100),
         FeeSplit { from_margin: 100, from_wallet: FLIP_FEE - 100 }
     );
     // Half and half, odd fee: the margin's half is floored, the wallet takes the remainder.
-    assert_eq!(split_fee(7, 50, 50, 1_000), FeeSplit { from_margin: 3, from_wallet: 4 });
+    assert_eq!(pro_rata(7, 50, 50, 1_000), FeeSplit { from_margin: 3, from_wallet: 4 });
     // A crossed fill funds nothing: the whole fee from the wallet, as before v45.
-    assert_eq!(split_fee(FLIP_FEE, CLOSING_VALUE, OPENING_VALUE, 0), split_v44(FLIP_FEE, 0));
+    assert_eq!(pro_rata(FLIP_FEE, CLOSING_VALUE, OPENING_VALUE, 0), split_v44(FLIP_FEE, 0));
 
     // The formula, sampled, against an independent statement of it: `from_margin` is the largest
     // `m ≤ opening_margin` with `m × notional ≤ fee × opening_value`, and the parts sum to the fee.
     let mut s = 0x5eed_0045;
     for _ in 0..200_000 {
         let (fee, cv, ov, om) = (sample(&mut s), sample(&mut s), sample(&mut s), sample(&mut s));
-        let got = split_fee(fee, cv, ov, om);
+        let got = pro_rata(fee, cv, ov, om);
         assert_eq!(u128::from(got.from_margin) + u128::from(got.from_wallet), u128::from(fee));
         assert!(got.from_margin <= om && got.from_margin <= fee);
         if cv == 0 {
@@ -209,20 +219,28 @@ fn split_fee_is_the_old_rule_on_a_pure_open_and_a_pure_close() {
     let mut s = 0x0b5e_0045;
     for _ in 0..200_000 {
         let (fee, v, om) = (sample(&mut s), sample(&mut s), sample(&mut s));
-        assert_eq!(split_fee(fee, 0, v, om), split_v44(fee, om), "pure open: {fee} {v} {om}");
-        assert_eq!(split_fee(fee, v, 0, 0), split_v44(fee, 0), "pure close: {fee} {v}");
+        // At ANY cash at hand: the headroom cap cannot move a pure open or a pure close.
+        for cash in [i128::MAX, i128::from(sample(&mut s)) - i128::from(sample(&mut s))] {
+            let open = split_fee(fee, 0, v, om, cash);
+            assert_eq!(open, split_v44(fee, om), "pure open: {fee} {v} {om} {cash}");
+            let close = split_fee(fee, v, 0, 0, cash);
+            assert_eq!(close, split_v44(fee, 0), "pure close: {fee} {v} {cash}");
+        }
     }
     for fee in [0, 1, u64::MAX] {
         for om in [0, 1, u64::MAX] {
-            assert_eq!(split_fee(fee, 0, 0, om), split_v44(fee, om));
-            assert_eq!(split_fee(fee, 0, u64::MAX, om), split_v44(fee, om));
+            for cash in [i128::MIN, 0, i128::MAX] {
+                assert_eq!(split_fee(fee, 0, 0, om, cash), split_v44(fee, om));
+                assert_eq!(split_fee(fee, 0, u64::MAX, om, cash), split_v44(fee, om));
+            }
         }
     }
 }
 
-/// The MAKER's split ([`split_maker_fee`], v45 review option (b)) at the unit level: the wallet
-/// pays the v45 part only out of its HEADROOM `max(0, cash_at_hand − opening_margin)`, the margin
-/// the rest up to the opening margin, and any residue falls to the wallet as before v45.
+/// The headroom cap of [`split_fee`] (v45 review; the ONE rule of the taker and the maker) at the
+/// unit level: the wallet pays the v45 part only out of its HEADROOM
+/// `max(0, cash_at_hand − opening_margin)`, the margin the rest up to the opening margin, and any
+/// residue falls to the wallet as before v45.
 ///
 /// * no headroom ⇒ v44's split exactly; headroom for the whole v45 wallet part ⇒ [`split_fee`]'s
 ///   exactly;
@@ -231,24 +249,24 @@ fn split_fee_is_the_old_rule_on_a_pure_open_and_a_pure_close() {
 /// * a CROSSED fill or a pure close (`opening_margin == 0`) pays the whole fee from the wallet, and
 ///   a pure open is v44's whatever the headroom.
 #[test]
-fn split_maker_fee_pays_from_the_wallet_only_out_of_its_headroom() {
+fn split_fee_pays_from_the_wallet_only_out_of_its_headroom() {
     // The reviewer's case: a flip of 7_444 closing 3_722 into an equal opening leg at 2x, cash at
     // hand exactly the new silo (the close proceeds, with an empty wallet before).
     let (cv, ov) = (value_m8(3_722), value_m8(3_722));
     let fee = (cv + ov) * RATE / 1_000_000; // 298_876
     let om = ov / LEVERAGE; // 149_438_300
     assert_eq!((fee, om), (298_876, 149_438_300));
-    let at = |headroom: i128| split_maker_fee(fee, cv, ov, om, i128::from(om) + headroom);
+    let at = |headroom: i128| split_fee(fee, cv, ov, om, i128::from(om) + headroom);
     assert_eq!(at(0), split_v44(fee, om), "no headroom: v44, the silo carries the whole fee");
     assert_eq!(at(0), FeeSplit { from_margin: 298_876, from_wallet: 0 });
     assert_eq!(at(100_000), FeeSplit { from_margin: 198_876, from_wallet: 100_000 });
-    assert_eq!(at(149_438), split_fee(fee, cv, ov, om), "headroom for the whole share: v45");
+    assert_eq!(at(149_438), pro_rata(fee, cv, ov, om), "headroom for the whole share: v45");
     assert_eq!(at(149_438), FeeSplit { from_margin: 149_438, from_wallet: 149_438 });
-    assert_eq!(at(1_000_000), split_fee(fee, cv, ov, om));
+    assert_eq!(at(1_000_000), pro_rata(fee, cv, ov, om));
     // The m8 case has headroom for its whole share, so the cap leaves it alone.
     assert_eq!(
-        split_maker_fee(FLIP_FEE, CLOSING_VALUE, OPENING_VALUE, OPENING_MARGIN, 1 << 40),
-        split_fee(FLIP_FEE, CLOSING_VALUE, OPENING_VALUE, OPENING_MARGIN)
+        split_fee(FLIP_FEE, CLOSING_VALUE, OPENING_VALUE, OPENING_MARGIN, 1 << 40),
+        pro_rata(FLIP_FEE, CLOSING_VALUE, OPENING_VALUE, OPENING_MARGIN)
     );
 
     let mut s = 0x0cab_0045;
@@ -263,8 +281,8 @@ fn split_maker_fee_pays_from_the_wallet_only_out_of_its_headroom() {
             4 => i128::MAX,
             _ => i128::MIN,
         };
-        let got = split_maker_fee(fee, cv, ov, om, cash);
-        let (old, plain) = (split_v44(fee, om), split_fee(fee, cv, ov, om));
+        let got = split_fee(fee, cv, ov, om, cash);
+        let (old, plain) = (split_v44(fee, om), pro_rata(fee, cv, ov, om));
         let headroom = cash.saturating_sub(i128::from(om)).max(0);
         assert_eq!(u128::from(got.from_margin) + u128::from(got.from_wallet), u128::from(fee));
         assert!(got.from_margin <= om);
@@ -583,40 +601,6 @@ fn a_maker_flip_pays_the_closing_share_only_out_of_the_wallets_headroom() {
             "headroom {headroom}: down exactly the fee"
         );
         assert_eq!(wallet(&mut ctx, ADMIN) - admin0, i128::from(REVIEW_FEE));
-    }
-}
-
-/// The TAKER needs no cap: its wallet part is in `total_required`, and the fills gate refuses
-/// unless the available balance covers it — for an account with no cross exposure `A ≤ W`, so the
-/// wallet cannot go below zero. ALICE (isolated only) reverses the same 3_722 by selling 7_444 at
-/// 500 ppm with `headroom` beyond her silo: one unit short of the closing leg's 149_438 she is
-/// REFUSED (write-free), with exactly 149_438 she fills and her wallet ends at 0. (v44, which took
-/// the whole fee out of the new silo, filled even at headroom 0.)
-#[test]
-fn a_taker_flip_without_headroom_for_the_closing_share_is_refused_not_capped() {
-    for (headroom, fills) in [(0, false), (REVIEW_SHARE - 1, false), (REVIEW_SHARE, true)] {
-        let mut ctx = fresh(false);
-        trade(&mut ctx, ALICE, LP, BUY, CLOSE); // ALICE long 3_722, fee-free
-        rates(&mut ctx, ALICE, 0, RATE);
-        set_wallet(&mut ctx, ALICE, i128::from(headroom));
-        assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(BUY, REVIEW_QTY, GTC))).is_empty());
-        let before = (position(&mut ctx, ALICE), wallet(&mut ctx, ALICE));
-
-        let out = call(&mut ctx, ALICE, &order(SELL, REVIEW_QTY, IOC));
-        if !fills {
-            assert!(out.reverted, "headroom {headroom}: refused");
-            assert_eq!(
-                crate::tests::test_vault::reason(&out),
-                crate::trading::resting::INSUFFICIENT_MARGIN_REJECT
-            );
-            assert_eq!((position(&mut ctx, ALICE), wallet(&mut ctx, ALICE)), before);
-            continue;
-        }
-        assert!(!out.reverted, "{}", crate::tests::test_vault::reason(&out));
-        let p = position(&mut ctx, ALICE);
-        assert_eq!(p.amount, -(CLOSE as i64));
-        assert_eq!(p.margin, (REVIEW_SILO - REVIEW_SHARE) as i64, "the opening leg's half-share");
-        assert_eq!(wallet(&mut ctx, ALICE), 0, "the wallet paid the closing half, and is empty");
     }
 }
 

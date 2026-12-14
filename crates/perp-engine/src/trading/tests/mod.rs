@@ -2610,11 +2610,12 @@ fn a_short_silo_lowers_the_maintenance_buffer_it_is_measured_against() {
 /// After the M1 switch every other decrease is bounded below by zero — every money-out gate
 /// (`transferFromPerp`, `addPositionMargin`, `depositInsuranceFund`) refuses unless
 /// `derived_can_afford(available, amount)` with `amount > 0`, and `available = wallet − Σ ooIM ≤
-/// wallet`; the taker fill is gated the same way on `total_required` (which since v45 includes a
-/// flip's closing-leg share of the fee); funding settles into `pos.margin` and never touches the
+/// wallet`; the taker fill is gated the same way on `total_required` (which since v45 includes the
+/// part of a flip's closing-leg fee share that the gates' slack lets the wallet pay, the same
+/// `split_fee` cap); funding settles into `pos.margin` and never touches the
 /// wallet; the liquidation clearance fee is explicitly `.min(perp_wallet_balance.max(0))`; a
 /// liquidation residual and both ADL legs only ever CREDIT. What is left is the RESIDUE of
-/// `settlement::split_maker_fee` in `settle_maker_fill_core`: the wallet pays a flip's closing-leg
+/// `settlement::split_fee` in `settle_maker_fill_core`: the wallet pays a flip's closing-leg
 /// share (v45) only out of its headroom beyond the new silo — so that part never takes it below
 /// zero, pinned by
 /// `flip_fee_spec::a_maker_flip_pays_the_closing_share_only_out_of_the_wallets_headroom` — and the
@@ -3204,7 +3205,9 @@ fn flip_fill_splits_the_fee_between_margin_and_wallet_without_underflow() {
     {
         use crate::trading::settlement::{split_fee, FeeSplit};
         assert_eq!(
-            split_fee(flip_fee, FILL_VALUE * 10, FILL_VALUE, opening_margin),
+            // Headroom for the whole closing share (the wallet holds ~100 USDC), so the plain
+            // pro-rata split.
+            split_fee(flip_fee, FILL_VALUE * 10, FILL_VALUE, opening_margin, i128::MAX),
             FeeSplit {
                 from_margin: fee_from_margin,
                 from_wallet: fee_from_wallet,
