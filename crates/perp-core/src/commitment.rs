@@ -780,6 +780,13 @@ use primitives::{B256, U256};
 //     the closing leg's fee and K9 refused it (devnet market 8, "open would breach maintenance
 //     margin"). A pure open, a pure close and every CROSSED fill (no silo, `opening_margin == 0`)
 //     settle exactly as at 44. Layout unchanged.
+//   * EXECUTION (review, option (b)): a MAKER's wallet pays that remainder only out of its
+//     HEADROOM, `max(0, cash at hand − opening_margin)`, the cash the M1-capped silo leaves it;
+//     the margin pays the rest up to `opening_margin`, and anything still uncovered falls to the
+//     wallet as at 44 — so with no headroom the maker's split is 44's exactly and the flip opens
+//     no new negative-wallet route. A taker needs no cap: its wallet part is in `total_required`,
+//     which the fills gate refuses unless the available balance covers it. Neither golden holds a
+//     flip with a fee: both stay at their first 45 pins.
 // CHAIN change: a coordinated wipe on deploy.
 pub const BLOCK_COMMITMENT_VERSION: u8 = 45;
 
