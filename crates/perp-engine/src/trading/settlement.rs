@@ -412,7 +412,7 @@ impl TakerSettlement {
         // reserve — what the taker's own RESTING orders can still draw as maker fills — is O(1)
         // per market (`taker_reserve`): this market's position as the flush leaves it, the
         // others' from storage, cached by the fold just taken; `None` for a resting order on a
-        // cross market.
+        // cross market or an armed conditional order anywhere.
         let flips = legs.flips();
         let cash_at_hand = match fold.as_ref().filter(|_| flips) {
             Some(f) => {
@@ -2242,10 +2242,12 @@ fn opening_fee_share(fee: u64, closing_value: u64, opening_value: u64) -> u64 {
     (u128::from(fee) * u128::from(opening_value) / notional) as u64
 }
 
-/// THE fee split of v45 (`docs/perpdex-v45-flip-fee.md`; owner decisions 2026-12-14) — ONE rule
-/// for the taker ([`finalize_core_fee`]) and the maker ([`settle_maker_fill_core`]): a fill's
-/// trading `fee` (the taker's whole-order fee, or a maker's per-fill charge) is split between the
-/// margin its OPENING leg funds and the wallet, and the wallet pays only out of its HEADROOM:
+/// The fee split of v45 (`docs/perpdex-v45-flip-fee.md`; owner decisions 2026-12-14), called by
+/// the TAKER only ([`finalize_core_fee`]): the taker's whole-order `fee` is split between the
+/// margin its OPENING leg funds and the wallet, and the wallet pays only out of its HEADROOM. Only
+/// an ISOLATED-only taker's flip is given headroom (see "Who passes headroom"); with none the
+/// split is v44's exactly, and the MAKER ([`settle_maker_fill_core`]) keeps v44's
+/// `min(fee, opening_margin)` without calling this:
 ///
 /// ```text
 /// share       = ⌊fee × opening_value / (closing_value + opening_value)⌋   (= fee on a pure open)
@@ -2282,9 +2284,9 @@ fn opening_fee_share(fee: u64, closing_value: u64, opening_value: u64) -> u64 {
 /// wallet the split leaves is never more negative than v44 left it; a wallet can still go below
 /// zero, but only by that residue, exactly where v44 took it there.
 ///
-/// # Who passes headroom (v45, after the fourth review)
+/// # Who passes headroom (v45, after the fourth and fifth reviews)
 ///
-/// Only an ISOLATED-only TAKER (`taker_cash_at_hand`):
+/// Only an ISOLATED-only TAKER whose fills flip an isolated position (`taker_cash_at_hand`):
 ///
 /// ```text
 /// cash_at_hand = min(W − R, i64::MAX)
@@ -2299,14 +2301,18 @@ fn opening_fee_share(fee: u64, closing_value: u64, opening_value: u64) -> u64 {
 ///   `min(fee, opening_margin)`);
 /// * a taker with ANY cross exposure (a cross close's loss and cross funding settle into the
 ///   wallet, so no cheap bound holds);
+/// * a taker with ANY armed conditional order, in any market (fifth review: a fired stop is gated
+///   on the available balance and is not in `R`);
 /// * a taker order that may REST a remainder (the rest is decided later, on the wallet the fills
 ///   leave);
+/// * every fill set that does not flip an isolated position (any headroom gives v44's split there);
 /// * any fault computing the reserve.
 ///
 /// With it: the closing share never takes the wallet below zero, never makes a gate refuse a flip
-/// or rest v44 admitted, and never takes cash a later maker fill of the taker's resting orders
-/// would have had under v44. A wallet goes below zero only by the residue, exactly where v44's
-/// went. See `docs/perpdex-v45-flip-fee.md` §2 for the proof and its scope.
+/// or rest v44 admitted, and — while the account takes no action of its own — never takes cash a
+/// later maker fill of the taker's resting orders would have had under v44. A wallet goes below
+/// zero only by the residue, exactly where v44's went. See `docs/perpdex-v45-flip-fee.md` §3 for
+/// the proof and its scope.
 ///
 /// Unchanged from v44 at ANY headroom: a pure open (`share = fee`; any excess over the opening
 /// margin is the wallet's either way), a pure close and every CROSSED fill (`opening_margin == 0`:
@@ -2343,7 +2349,8 @@ pub(super) fn split_fee(
 /// * `W` (`wallet`): the wallet after this order's close proceeds, before its fee and its
 ///   opening-margin debit.
 /// * `R` ([`taker_reserve`]): what the account's resting orders can still draw as maker fills, so
-///   no later fill of them is funded worse than under v44.
+///   — while the account takes no action of its own — no later fill of them is funded worse than
+///   under v44.
 /// * The fills gate needs no term of its own: with no cross exposure `A = W − Σ ooIM` and
 ///   `R ≥ Σ ooIM`, so `W − R ≤ A` (debug-asserted) and the gate's verdict on this split is v44's,
 ///   `A ≥ opening_margin + max(0, fee − opening_margin)`, at every `A` the cover loops reach.
@@ -2354,6 +2361,10 @@ pub(super) fn split_fee(
 ///   holding a resting order (`taker_reserve` returns `None`) — zero headroom. A cross close's
 ///   realized loss and cross funding settle into the wallet, so a later fill of a resting order can
 ///   draw more than `R` prices (fourth review); v44's split avoids the question.
+/// * ANY ARMED CONDITIONAL ORDER, in any market (`taker_reserve` returns `None`; fifth review) —
+///   zero headroom. A stop that fires later is gated on the available balance, which must still
+///   cover its fee, and a fired stop-limit child that rests can fill as a maker; `R` prices
+///   neither, so the closing share could void a stop v44 executed.
 /// * A REMAINDER THAT MAY REST (`remainder_may_rest`: a GTC limit with quantity left after the
 ///   walk) — zero headroom. The rest is decided after these gates, by `rest_in_book`, on
 ///   `RestBasis.wallet = W − total_required`, and charges the remainder's own open-order margin and
@@ -2367,7 +2378,8 @@ fn taker_cash_at_hand(
     if remainder_may_rest || fold.has_cross {
         return i128::MIN;
     }
-    // A resting order on a cross market, or an arithmetic fault: no headroom, v44's split.
+    // A resting order on a cross market, an armed conditional order, or an arithmetic fault: no
+    // headroom, v44's split.
     let Some(reserve) = reserve else {
         return i128::MIN;
     };
@@ -2396,17 +2408,35 @@ fn taker_cash_at_hand(
 /// close only ever ADDS to the wallet and isolated funding settles into the silo. So `R` bounds
 /// their total draw, and when a fill consumes part of an entry `R` falls by at least what that fill
 /// drew (`⌈a⌉ − ⌈a − d⌉ ≥ ⌊d⌋`, and the aggregate falls by at least the filled value) —
-/// `docs/perpdex-v45-flip-fee.md` §2. Looser than an entry walk (the fee at the ceiling rate, the
-/// IM at the assuming price): a looser `R` only means less headroom.
+/// `docs/perpdex-v45-flip-fee.md` §3. The margin term is over the SUM `Bid + Ask`, not the larger
+/// side: that is what makes it fall on EVERY fill, either side (a `max` would not move when the
+/// smaller side fills) — pinned by
+/// `flip_fee_spec::a_taker_flip_reserves_both_sides_of_a_two_sided_book`. Looser than an entry
+/// walk (the fee at the ceiling rate, the IM at the assuming price): a looser `R` only means less
+/// headroom.
 ///
-/// `Ok(None)` — no headroom (v44's split) — when a market CROSSED in force holds a resting order
-/// (its fill could close a cross position, whose loss settles into the wallet, so the bound would
-/// not hold), or on an arithmetic fault. A cross POSITION is the caller's other fallback, the
-/// fold's `has_cross` ([`taker_cash_at_hand`]); the two together are "any cross exposure", and
-/// each is pinned by its own test in `flip_fee_spec` (`a_taker_flip_with_only_a_cross_order_…` and
-/// `a_taker_flip_next_to_a_cross_leg_above_its_initial_margin_…`). `this_market` is the taker's own
-/// position as the flush will leave it (ISOLATED: it is flipping one); the others are read from
-/// storage (cached by the gates' fold).
+/// `Ok(None)` — no headroom (v44's split) — when:
+/// * a market CROSSED in force holds a resting order (its fill could close a cross position, whose
+///   loss settles into the wallet, so the bound would not hold);
+/// * ANY market holds an armed CONDITIONAL order of the account — a fixed or `closePosition`
+///   stop / take-profit, a pending or activated trailing stop (fifth review): when it fires, its
+///   reduce-only order is gated on the available balance, which must still cover its fee (a
+///   refusal cancels it `TriggerRejected`), and a fired stop-limit child that rests and fills as
+///   a maker draws from the wallet — neither is in `R`;
+/// * an arithmetic fault.
+///
+/// A cross POSITION is the caller's other fallback, the fold's `has_cross`
+/// ([`taker_cash_at_hand`]); together with the first bullet it is "any cross exposure". Each
+/// fallback is pinned by its own test in `flip_fee_spec`: `a_taker_flip_with_only_a_cross_order_…`,
+/// `a_taker_flip_with_an_armed_stop_…` and
+/// `a_taker_flip_next_to_a_cross_leg_above_its_initial_margin_…`.
+///
+/// `this_market` is the taker's own position as the flush will leave it (ISOLATED: it is flipping
+/// one); the others' positions are read from storage, resident after the gates' fold. The
+/// conditional lists are the one new read: `user_algo_orders` per market, this one and every
+/// market in the user's index (the index's activity predicate includes the conditional list, so a
+/// market with an armed conditional is always in it) — at most `MAX_USER_MARKETS` = 16, on a flip
+/// only, stopping at the first non-empty one.
 fn taker_reserve<H: PerpHost>(
     context: &mut H,
     user: Address,
@@ -2420,6 +2450,9 @@ fn taker_reserve<H: PerpHost>(
         i128::try_from(im.checked_add(fee)?).ok()
     }
     let (market_id, this_pos) = this_market;
+    if !storage::load_user_algo_orders(context, user, market_id)?.is_empty() {
+        return Ok(None);
+    }
     let Some(mut total) = reserve_of(this_pos) else {
         return Ok(None);
     };
@@ -2429,6 +2462,9 @@ fn taker_reserve<H: PerpHost>(
         let cross = crate::margin::margin_type::effective_margin_type(&pos)
             == crate::types::MarginType::Crossed;
         if cross && (pos.total_buy_qty != 0 || pos.total_sell_qty != 0) {
+            return Ok(None);
+        }
+        if !storage::load_user_algo_orders(context, user, m)?.is_empty() {
             return Ok(None);
         }
         let Some(sum) = reserve_of(&pos).and_then(|r| total.checked_add(r)) else {

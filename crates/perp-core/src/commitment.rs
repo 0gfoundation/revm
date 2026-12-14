@@ -808,8 +808,9 @@ use primitives::{B256, U256};
 //     and `E − Σ_C MM` are the account after the fill (the other markets off a fold at `W = 0`,
 //     this market from the post-fill working copy), read only when the fill can flip an isolated
 //     position. A taker order that may rest a remainder still takes zero headroom. So no later
-//     maker fill of a resting order — in the same walk, call or later — is funded worse than at 44,
-//     and the closing share never takes a wallet below zero.
+//     maker fill of a resting order — in the same walk, call or later, while the account takes no
+//     action of its own — is funded worse than at 44, and the closing share never takes a wallet
+//     below zero.
 //   * EXECUTION (fourth review, owner decision: v45's scope narrowed): the MAKER split is 44's
 //     again, exactly (`min(fee, opening_margin)`, no account read): a maker flip whose new leg is
 //     too small to carry the whole fee can still be cancelled `MakerInsolvent`, as at 44. The
@@ -820,6 +821,12 @@ use primitives::{B256, U256};
 //     exposure `W − R ≤ A` and `E = W`). `R` is now O(1) per market, from the position's side
 //     aggregates: `Σ ⌈(Bid + Ask) / L⌉ + ⌊(Bid + Ask) × MAX_FEE_PPM / 10^6⌋` — no order-list walk.
 //     A taker order that may rest a remainder still takes zero headroom.
+//   * EXECUTION (fifth review): the TAKER also takes zero headroom (44's split) whenever the
+//     account has ANY armed conditional order — a fixed or `closePosition` stop / take-profit, a
+//     pending or activated trailing stop — in any market at the flip (a fired stop is gated on
+//     the available balance, which must still cover its fee, and is not in `R`). Read on a flip
+//     only: the per-(user, market) conditional list of this market and of every market in the
+//     user's index, stopping at the first non-empty one.
 //   Neither golden holds a flip with a fee: both stay at their first 45 pins.
 // CHAIN change: a coordinated wipe on deploy.
 pub const BLOCK_COMMITMENT_VERSION: u8 = 45;
