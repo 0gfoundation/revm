@@ -2604,17 +2604,24 @@ fn a_short_silo_lowers_the_maintenance_buffer_it_is_measured_against() {
     assert_eq!(pos(&mut ctx, BOB).amount, 0);
 }
 
-/// **The ONE remaining route to a negative `perp_wallet_balance`: an unabsorbable maker COMMISSION.**
+/// **The ONE remaining route to a negative `perp_wallet_balance` on an ISOLATED-only account: an
+/// unabsorbable maker COMMISSION.**
 ///
 /// After the M1 switch every other decrease is bounded below by zero — every money-out gate
 /// (`transferFromPerp`, `addPositionMargin`, `depositInsuranceFund`) refuses unless
 /// `derived_can_afford(available, amount)` with `amount > 0`, and `available = wallet − Σ ooIM ≤
-/// wallet`; the taker fill is gated the same way on `total_required`; funding settles into
-/// `pos.margin` and never touches the wallet; the liquidation clearance fee is explicitly
-/// `.min(perp_wallet_balance.max(0))`; a liquidation residual and both ADL legs only ever CREDIT.
-/// What is left is `fee_from_wallet = maker_fee − min(maker_fee, opening_margin)` in
-/// `settle_maker_fill_core`: when the capped opening margin cannot absorb the commission, the wallet
-/// pays the rest — and a PURE CLOSE has no opening margin at all.
+/// wallet`; the taker fill is gated the same way on `total_required` (which since v45 includes a
+/// flip's closing-leg share of the fee); funding settles into `pos.margin` and never touches the
+/// wallet; the liquidation clearance fee is explicitly `.min(perp_wallet_balance.max(0))`; a
+/// liquidation residual and both ADL legs only ever CREDIT. What is left is the RESIDUE of
+/// `settlement::split_maker_fee` in `settle_maker_fill_core`: the wallet pays a flip's closing-leg
+/// share (v45) only out of its headroom beyond the new silo — so that part never takes it below
+/// zero, pinned by
+/// `flip_fee_spec::a_maker_flip_pays_the_closing_share_only_out_of_the_wallets_headroom` — and the
+/// margin absorbs the rest up to the capped opening margin; whatever is still uncovered,
+/// `max(0, maker_fee − from_headroom − opening_margin)`, falls to the wallet. With no headroom that
+/// is v44's `maker_fee − min(maker_fee, opening_margin)` exactly — and a PURE CLOSE has no opening
+/// margin at all.
 ///
 /// This is deliberate, it is §3a's recommendation for the commission gap (let the position carry it
 /// where there is a position to carry it, and do NOT open a second insurance-fund path), and it is

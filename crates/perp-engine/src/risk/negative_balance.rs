@@ -2,8 +2,11 @@
 //! `INSURANCE_CLEAR`.
 //!
 //! A cross wallet may go below zero (a cross loss settles into it whatever its sign — see
-//! `types::UserAccount::perp_wallet_balance`), and so may an isolated-only one, by a maker
-//! commission its close had nothing left to pay. While the account holds ANY position that deficit
+//! `types::UserAccount::perp_wallet_balance`), and so may an isolated-only one, by the part of a
+//! maker commission that neither the wallet's headroom nor the fill's opening margin can pay —
+//! chiefly a pure close whose proceeds an insolvent close ate (the residue of
+//! `trading::settlement::split_maker_fee`; a v45 flip's closing-leg share is paid only out of
+//! headroom and never adds to it). While the account holds ANY position that deficit
 //! is a receivable: the account's other positions may still close in profit, an isolated silo will
 //! hand its close credit back to this very wallet, and `A < 0` / `X = 0` keep every taker open,
 //! every new rest and every outflow shut in the meantime — and an order resting from before cannot
