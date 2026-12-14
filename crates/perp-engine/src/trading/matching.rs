@@ -814,12 +814,18 @@ pub(super) fn match_order<H: PerpHost>(
     // A liquidation close reduces by construction (and never meets a quarantined position: the
     // check refuses one before any close).
     let taker_reduces_only = taker_order.reduce_only || liquidation_close;
+    // A GTC limit with quantity left may REST it after these fills (`rest_in_book`, above the
+    // write barrier): its fee split then takes no wallet headroom (v45, `taker_cash_at_hand`).
+    // Conservative on purpose — an STP-expired or touch-capped GTC remainder that will not rest is
+    // treated the same, which only means v44's split.
+    let remainder_may_rest = kind.rests_remainder() && remaining > 0;
     let taker_plan = taker_settlement.finalize_compute(
         context,
         &mut registry,
         side,
         market,
         taker_reduces_only,
+        remainder_may_rest,
     )?;
 
     // ── THE MATCH IS DECIDED, AND NOTHING IS WRITTEN ──
