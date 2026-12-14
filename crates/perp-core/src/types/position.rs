@@ -33,9 +33,10 @@ pub struct PerpPosition {
     /// market open computed `PIM = 6.34041` while the silo received `6.30870795`, short by one
     /// commission, and 「照常存活」). Ours is below by the
     /// same mechanism: the opening fill funds the trading fee out of the margin it creates
-    /// (`isolatedWallet = Ne/L − f·Ne`, see the `fee_reserved` note below; a flip, only its
-    /// opening leg's pro-rata share of the fee). Funding charges, close legs and ADL drain it
-    /// further with no IM floor.
+    /// (`isolatedWallet = Ne/L − f·Ne`, see the `fee_reserved` note below; since v45 an
+    /// ISOLATED-only taker's flip with wallet headroom pays only its opening leg's pro-rata share
+    /// of the fee from it — makers and every other fill keep v44's `min(fee, margin)`). Funding
+    /// charges, close legs and ADL drain it further with no IM floor.
     ///
     /// A SECOND, larger mechanism was added with model M1: a maker fill whose wallet cannot cover the
     /// opening margin funds this field with `min(requirement, cash at hand)` and leaves it short by
@@ -85,11 +86,12 @@ pub struct PerpPosition {
     // order's prospective maker fee from the wallet on top of the margin reservation and release
     // it at fill/cancel. Binance has no such bucket: the trading fee is charged out of the margin
     // the fill itself funds (`isolatedWallet = Ne/L − f·Ne`), so `availableBalance` is not reduced
-    // by a fee that may never be paid. Every fill site now applies
-    // `perp_engine::trading::settlement::split_fee` (v45): `fee_from_margin =
-    // min(⌊fee × opening_value / (closing_value + opening_value)⌋, opening_margin)` — the whole fee
-    // on a pure open, the opening leg's pro-rata share on a flip — and `fee_from_wallet = fee −
-    // fee_from_margin`.
+    // by a fee that may never be paid. Every fill takes `fee_from_margin = min(fee,
+    // opening_margin)` and `fee_from_wallet = fee − fee_from_margin` (v44's split), except, since
+    // v45, an ISOLATED-only TAKER's flip with wallet headroom
+    // (`perp_engine::trading::settlement::split_fee`): its margin pays at least the opening leg's
+    // pro-rata share `min(⌊fee × opening_value / (closing_value + opening_value)⌋, opening_margin)`
+    // and the wallet the rest out of its headroom. Makers keep v44's split.
     /// Current leverage setting. Bounded by the market's tier-0 `max_leverage`
     /// (see [`MarginTiers`]) at `setLeverage` time; 1 when unset.
     #[serde(rename = "lv")]

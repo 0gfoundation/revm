@@ -110,8 +110,9 @@ pub struct UserAccount {
     /// isolated-only account). v45's flip split adds nothing to it: it changes only an
     /// isolated-only TAKER's flip, whose closing-leg share is paid only out of the wallet's
     /// headroom beyond the new silo and the reserve of the account's resting orders
-    /// (`perp_engine::trading::settlement::split_fee`), so never below zero and never at a later
-    /// fill's expense (pinned by
+    /// (`perp_engine::trading::settlement::split_fee`; none with any cross exposure or armed
+    /// conditional order), so never below zero and — while the account takes no action of its own
+    /// — never at a later fill's expense (pinned by
     /// `trading::tests::flip_fee_spec::a_taker_flip_keeps_the_reserve_of_a_bid_on_another_market`).
     /// An ISOLATED loss never reaches the wallet: it is contained in the silo, and what exceeds the
     /// silo is bad debt for the insurance fund. (Binance's R11

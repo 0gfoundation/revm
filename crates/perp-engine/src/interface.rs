@@ -16,10 +16,12 @@ sol! {
         // and beyond what the account's resting orders (any market) can still draw if filled
         // (`Σ ⌈(bid + ask value) / leverage⌉ + 10%` of that value per market); the new margin pays
         // the rest, as before. The taker pays nothing extra (v44's split exactly) when its account
-        // has ANY cross exposure — a CROSSED position, or a resting order on a CROSSED market — or
-        // when the order may rest a remainder (GTC with quantity left). So no flip v44 accepted is
-        // refused, no later fill of a resting order is funded worse than under v44, and the
-        // closing share never takes a wallet below zero.
+        // has ANY cross exposure (a CROSSED position, or a resting order on a CROSSED market) or
+        // ANY armed conditional order (stop / take-profit, closePosition, trailing) in any market,
+        // or when the order may rest a remainder (GTC with quantity left). So no flip v44 accepted
+        // is refused, the closing share never takes a wallet below zero, and — while the account
+        // takes no action of its own — no later fill of its resting orders is funded worse than
+        // under v44.
         // MAKER fills are unchanged (v44's split): a resting order whose fill would flip an
         // isolated position into a new leg too small to carry the whole maker fee can still be
         // cancelled `MakerInsolvent` (reason 2), as in v44 — the known limitation.

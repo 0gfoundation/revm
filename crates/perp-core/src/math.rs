@@ -53,13 +53,18 @@ pub const FEE_PPM_DENOMINATOR: u64 = 1_000_000;
 /// Hard ceiling accepted by `setUserFeeRates` for either fee rate: 100_000 ppm = 10% of notional.
 ///
 /// Defence in depth, NOT the binding rule. The trading fee is charged out of the margin the fill
-/// funds (a pure open's whole fee, capped at its margin; a flip's opening-leg pro-rata share since
-/// v45 — `perp_engine::trading::settlement::split_fee`), so for a max-leverage open to survive the
-/// K9 maintenance check the rate must satisfy `f ≤ 1/(2·L_max)` — the tier's maintenance rate,
-/// `1/6 ≈ 166_666 ppm` at the default `L_max = 3`. K9 enforces exactly that at FILL time, per
-/// market and per position size (the tier table can lower `L_max`, raising the real bound). This
-/// static cap only removes the absurd end of the range: the bound before it was the denominator
-/// itself, i.e. a 100%-of-notional fee.
+/// funds (the whole fee, capped at its margin — v44's split, kept by makers and every fill but
+/// one; since v45 an ISOLATED-only taker's flip with wallet headroom pays only its opening leg's
+/// pro-rata share from it, `perp_engine::trading::settlement::split_fee`), so for a max-leverage
+/// open to survive the K9 maintenance check the rate must satisfy `f ≤ 1/(2·L_max)` — the tier's
+/// maintenance rate, `1/6 ≈ 166_666 ppm` at the default `L_max = 3`. K9 enforces exactly that at
+/// FILL time, per market and per position size (the tier table can lower `L_max`, raising the
+/// real bound). This static cap only removes the absurd end of the range: the bound before it was
+/// the denominator itself, i.e. a 100%-of-notional fee.
+///
+/// Since v45 it is also the rate the taker's flip reserve prices every resting order's remaining
+/// fee at (`perp_engine::trading::settlement::taker_reserve`): no snapshotted maker rate exceeds
+/// it, so the reserve bounds what those fees can draw.
 pub const MAX_FEE_PPM: u64 = 100_000;
 
 /// Hard ceiling accepted by `setMarketFeeRates` for either of a MARKET's default rates: 5_000 ppm

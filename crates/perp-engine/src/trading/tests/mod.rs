@@ -2899,9 +2899,11 @@ fn a_market_fee_total_past_u64_is_exact_and_the_match_settles() {
 }
 
 // ── Fee funding: charged from the margin the fill funds, never escrowed at placement ────────
-// One test per path of `settlement::split_fee` (v45): the opening leg's pro-rata share of the fee
-// from the margin it funds, capped at it; the rest from the wallet. (The devnet flip that moved the
-// rule from `min(fee, opening_margin)` is pinned in `flip_fee_spec`.)
+// One test per fee-split path. Every fill takes v44's split, `min(fee, opening_margin)` from the
+// margin it funds and the rest from the wallet — makers always — except an ISOLATED-only TAKER's
+// flip with wallet headroom (`settlement::split_fee`, v45), whose margin pays only the opening
+// leg's pro-rata share and the wallet the rest out of its headroom. (The devnet flip that moved
+// that rule, and every fallback to v44's, is pinned in `flip_fee_spec`.)
 
 /// PURE OPEN, taker. Binance parity (`isolatedWallet = Ne/L − f·Ne`): the wallet funds the
 /// opening margin and NOTHING else — the fee is taken out of that margin, not added on top.
