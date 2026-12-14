@@ -104,7 +104,7 @@ pub struct UserAccount {
     ///
     /// The ISOLATED producer from before cross margin is still here, unchanged and still bounded by
     /// the fee: the part of a maker fee that neither the fill's wallet headroom nor its (M1-capped)
-    /// opening margin can pay — the residue of `perp_engine::trading::settlement::split_maker_fee`
+    /// opening margin can pay — the residue of `perp_engine::trading::settlement::split_fee`
     /// in `settle_maker_fill_core`, chiefly on a pure close whose own proceeds an insolvent close
     /// ate (pinned by
     /// `trading::tests::a_maker_close_fee_is_the_only_remaining_way_to_a_negative_wallet` for an

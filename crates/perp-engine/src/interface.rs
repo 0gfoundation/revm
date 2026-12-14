@@ -11,14 +11,12 @@ sol! {
         // margin, so a flip whose new leg was small next to the closed one could be refused with
         // `placeOrder: open would breach maintenance margin` (or, resting, cancelled reason 2)
         // whatever the wallet held. So a flip's `PositionChanged.margin` is higher and its
-        // `AccountBalanceChanged` wallet lower, by up to the closing leg's share of the fee.
-        // A TAKER's wallet must hold that share on top of the new margin, or the order is refused
-        // `placeOrder: insufficient perp wallet for margin` (which v44, taking the whole fee from
-        // the new margin, did not refuse when every unit of cash sat in the old margin). A resting
-        // MAKER's wallet pays it only out of what the wallet holds beyond the new margin, and the
-        // new margin pays the rest as before — the flip never takes the wallet below zero.
-        // `Trade.takerFee` / `makerFee` and every pure open, pure close and CROSSED fill are
-        // unchanged.
+        // `AccountBalanceChanged` wallet lower, by up to the closing leg's share of the fee. The
+        // wallet pays that share only out of what it holds beyond the new margin — for a TAKER,
+        // also beyond what its open orders and cross positions need — and the new margin pays the
+        // rest, as before. So no flip that v44 accepted is refused (taker) or cancelled (maker),
+        // and a flip never takes the wallet below zero. `Trade.takerFee` / `makerFee` and every
+        // pure open, pure close and CROSSED fill are unchanged.
         //
         // ⚠️ ABI CHANGE (v44 round, `docs/perpdex-v44-spec.md`; ONE `BLOCK_COMMITMENT_VERSION` 44
         // wipe). All additions:
