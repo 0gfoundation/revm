@@ -1060,7 +1060,7 @@ mod fixtures {
         assert_eq!(s.key_calls, fx::V44_KEY_CALLS.2, "{s:?}");
         assert!(s.absorbed.liquidation_skip > 0 && s.absorbed.fire_skip > 0, "{s:?}");
     }
-    /// The v45 scene: the stride plus its KEY calls, the two flips.
+    /// The v45 scene: the stride plus its KEY calls, every flip it settles or cancels.
     #[test]
     fn flip_fee() {
         let s = fixture("flip_fee", fx::fixture_export_flip_fee, fixture_stride());

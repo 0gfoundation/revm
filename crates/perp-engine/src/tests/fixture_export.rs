@@ -68,18 +68,18 @@
 //! * `trigger_budget` — v44 V3: a crash tick with 35 placing stops and 22 underwater longs (30
 //!   fires, 20 liquidations, the rest to the drain), and one with 65 no-op stops ahead of 5 real
 //!   ones (64 no-ops on their own cap, the liquidation on the full 50, the rest to the drain).
-//! * `flip_fee` — v45 (`fixture_export/v45_scenes.rs`), the devnet's market-8 flip on two markets of
-//!   its shape (0 / 4 decimals, $0.0803, 500 ppm, 2x): one fill that flips an ISOLATED taker and
-//!   an ISOLATED maker at once (closing 3_722, opening 4), each new leg's margin paying only its
-//!   pro-rata share of the fee (160 of 149_598) and the wallet the rest; the same flip CROSSED for
-//!   contrast (no silo, the whole fee from the wallet); and two ISOLATED MAKER flips short of
-//!   wallet headroom (the v45 review's cap, `split_fee`) — ZERO headroom (the silo pays the
-//!   whole fee) and PARTIAL headroom (the wallet pays what it has, the silo the rest), both
-//!   leaving the wallet at 0; then the same two variants as ISOLATED TAKER flips (one rule,
-//!   `split_fee`), which the uncapped split refused; a maker flip bounded by a resting order on
-//!   ANOTHER market (whose later fill is funded in full), maker flips next to a cross position
-//!   and next to a second order (slack), the m8 flip by a market maker with a far second bid
-//!   (fills), and a crossing GTC flip whose remainder rests (zero headroom, v44's split).
+//! * `flip_fee` — v45 (`fixture_export/v45_scenes.rs`), the devnet's market-8 flip on markets of
+//!   its shape (0 / 4 decimals, $0.0803, 500 ppm, 2x). v45, as narrowed after its fourth review,
+//!   splits only an ISOLATED-only TAKER's flip fee pro rata — the new leg's margin pays its share
+//!   (160 of 149_598), the wallet the rest out of its headroom beyond the new silo and the reserve
+//!   of its resting orders — and leaves every MAKER on v44's split. The scenes: the m8 flip as a
+//!   taker (fills) and as a maker (cancelled `MakerInsolvent`, as in v44) in one call; the same
+//!   flip CROSSED for contrast (no silo, the whole fee from the wallet); ISOLATED maker flips at
+//!   v44's split (an empty wallet, a small one, next to an order on another market — whose later
+//!   fill is funded — next to a cross position, next to a second order, and the m8 flip by a
+//!   market maker with a far bid, cancelled); taker flips with zero and partial headroom, one
+//!   bounded by the reserve of its bid on another market (whose later fill is funded), one with
+//!   cross exposure (v44's split), and a crossing GTC flip whose remainder rests (v44's split).
 //!
 //! Every checkpoint also reads `getAccountMargin` over no market (the STORED wallet, which
 //! `AccountBalanceChanged` carries) and over each market an actor holds a position in (that leg's
@@ -4561,8 +4561,8 @@ pub(super) fn fixture_export_trigger_budget() {
 
 mod v45_scenes;
 
-/// The calls the v45 scene marks as KEY calls (the two flips), which `tests::fault_sweep` sweeps
-/// whatever the stride.
+/// The calls the v45 scene marks as KEY calls (every flip, and the later fills its reserves fund),
+/// which `tests::fault_sweep` sweeps whatever the stride.
 #[cfg(feature = "fault-inject")]
 pub(super) const V45_KEY_CALLS: u64 = v45_scenes::flip_fee::KEY_CALLS;
 
@@ -4572,48 +4572,47 @@ pub(super) const V45_KEY_CALLS: u64 = v45_scenes::flip_fee::KEY_CALLS;
 pub(super) fn fixture_export_flip_fee() {
     let r = v45_scenes::flip_fee::scenario();
     for (key, want) in [
-        ("Trade", 26),
-        ("OrderCancelled", 0),
+        ("Trade", 29),
+        ("OrderCancelled", 2),
         ("Liquidation", 0),
-        ("PositionChanged.marginType=1", 25),
-        ("PositionChanged.marginType=0", 26),
+        ("PositionChanged.marginType=1", 27),
+        ("PositionChanged.marginType=0", 30),
     ] {
         assert_eq!(count(&r, key), want, "flip_fee: {key}");
     }
     emit(
         &r,
         "flip_fee",
-        "v45, the isolated-flip fee split, on two markets shaped like the devnet's market 8 (ids \
-         80 / 81, 0 / 4 decimals, mark $0.0803, 500 ppm maker and taker, every account at 2x). \
-         M80 ISOLATED: A buys 3_722 from B's ask (pure opens), then B rests a BID of 3_726 and A \
-         sells 3_726 IOC into it - one fill that flips both, each closing 3_722 and opening 4. \
-         Each pays 149_598 (500 ppm of the full 299_197_800); the new leg's 160_600 margin pays \
-         only its pro-rata floor(149_598 x 321_200 / 299_197_800) = 160 and the wallet the other \
-         149_438, leaving 160_440 (before v45 it paid all of it, the leg fell under maintenance, \
-         A was refused and B cancelled MakerInsolvent). M81 CROSSED, C and D, the same trades for \
-         contrast: no silo, each wallet pays the whole fee. Then both markets tick at $0.0803 \
-         and nothing is liquidated. M82 ISOLATED (widest band), the maker headroom cap: E and F \
-         open long 3_722 from G (silo 149_288_862 after the opening fee) and rest a flip SELL of \
-         7_444 @ 0.0803 (lien 744_400 each); at a ~0.09 mark the lien is 0 and E transfers its \
-         whole wallet out, F all but 200_000; back at 0.0803 G fills each flip (fee 298_876, \
-         closing share 149_438). E, ZERO headroom (cash at hand 149_288_862 under the 149_438_300 \
-         requirement, silo M1-capped at it): the silo pays the whole fee, wallet 0, silo \
-         148_989_986. F, PARTIAL headroom 50_562: the wallet pays it, the silo the other 248_314, \
-         wallet 0, silo 149_189_986. Uncapped, the wallets would have gone to -149_438 and \
-         -98_876. Then the same cap on the TAKER path: H and K (long 3_722 on M82) keep 149_438 \
-         and 199_438 and sell 7_444 IOC into G's bid. H, ZERO headroom (the close proceeds bring \
-         the wallet to exactly the 149_438_300 silo): the silo pays the whole fee, wallet 0, silo \
-         149_139_424 (v44's result). K, PARTIAL headroom 50_000: the wallet pays it, the silo the \
-         other 248_876, wallet 0, silo 149_189_424. The uncapped split refused both. T (long 3_722 \
-         on M82, short 1_000 on M83 with a SELL of 1 resting there, wallet 298_876 before) is \
-         filled by S: the bound keeps the M83 lien (40_250) back and the wallet pays 109_188 of \
-         the closing share; S then buys the 1 on M83, whose 40_150 silo is funded in full and 40 \
-         fee paid from it (wallet 100). Q (a CROSSED long of 200 on M81) and R (a second SELL \
-         of 200, both filled in one walk) have ample wallets: the pro-rata split. P's crossing \
-         GTC SELL of 7_445 leaves 1 to rest: zero headroom, v44's split, its 100_000 left for \
-         the rest (lien 40_250). U, on M83 (no minimum notional), rests a far BID of 1 at 0.0700 \
-         next to the m8 SELL of 3_726 and S buys it: the flip fills with the new short's silo at \
-         160_440.",
+        "v45, the isolated-flip fee split (as narrowed after its fourth review: an ISOLATED-only \
+         TAKER's flip pays its closing leg's share of the fee from the wallet's headroom, every \
+         MAKER keeps v44's split), on markets shaped like the devnet's market 8 (ids 80-83, 0 / 4 \
+         decimals, mark $0.0803, 500 ppm maker and taker, every account at 2x). M80 ISOLATED: A \
+         buys 3_722 from B's ask (pure opens); then B rests a flip BID of 3_726, S (CROSSED) a \
+         BID of 3_726 behind it, and A sells 3_726 IOC. B's maker fill would leave its new 4-unit \
+         long 11_002 of margin (v44's split, the whole 149_598 fee), under maintenance: it is \
+         cancelled MakerInsolvent (reason 2), as in v44. A's taker flip fills against S: 149_598 \
+         (500 ppm of the full 299_197_800), of which the new short's 160_600 margin pays only its \
+         pro-rata floor(149_598 x 321_200 / 299_197_800) = 160 and the wallet the other 149_438, \
+         leaving 160_440 (before v45 A was refused). M81 CROSSED, C and D, a two-sided flip for \
+         contrast: no silo, each wallet pays the whole fee. Both markets tick at $0.0803, nothing \
+         is liquidated. M82 ISOLATED (widest band), maker flips at v44's split: E and F open long \
+         3_722 from G (silo 149_288_862 after the opening fee) and rest a flip SELL of 7_444; at \
+         a ~0.09 mark E transfers its whole wallet out, F all but 200_000; back at 0.0803 G fills \
+         each flip (fee 298_876): the silo pays the whole fee - E wallet 0, silo 148_989_986 \
+         (M1-capped at its cash); F wallet 50_562, silo 149_139_424. T (with a SELL of 1 resting \
+         on M83, wallet 298_876 before) likewise: wallet 149_438, silo 149_139_424; S then buys \
+         the 1 on M83, funded in full (wallet 109_288). Taker flips: H and K (long 3_722, no \
+         order) keep 149_438 and 199_438 and sell 7_444 IOC into G's bid - H ZERO headroom (silo \
+         149_139_424, v44's result, wallet 0), K PARTIAL (the wallet pays 50_000, silo \
+         149_189_424, wallet 0). Q (a CROSSED long of 200 on M81) and R (a second SELL of 200, \
+         both filled in one walk): maker flips at v44's split. W (long 3_722, a BID of 1 resting \
+         on M83, wallet 298_876) sells 7_444 IOC: the reserve of its bid, 40_150 + 8_030 (the fee \
+         at the 10% ceiling), is kept back and the wallet pays 101_258 of the closing share (silo \
+         149_240_682, wallet 48_180); Q flips back as a taker, cross-exposed: v44's split; S then \
+         sells 1 into W's bid, funded in full (wallet 8_030). P's crossing GTC SELL of 7_445 \
+         leaves 1 to rest: zero headroom, v44's split, its 100_000 left for the rest (lien \
+         40_250). U, on M83 (no minimum notional), rests a far BID of 1 at 0.0700 next to the m8 \
+         SELL of 3_726 and S buys it: the maker flip is cancelled MakerInsolvent, as in v44.",
         None,
     );
 }
