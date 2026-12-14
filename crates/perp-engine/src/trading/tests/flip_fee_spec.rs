@@ -1,18 +1,20 @@
-//! **v45 — the isolated-flip fee split** (`docs/perpdex-v45-flip-fee.md`, owner decision
+//! **v45 — the isolated-flip fee split** (`docs/perpdex-v45-flip-fee.md`, owner decisions
 //! 2026-12-14), through the full call shell.
 //!
-//! On a fill that CLOSES a position and OPENS the opposite side, the fee is charged on the full
-//! notional `closing_value + opening_value`, and the margin the opening leg funds pays only that
-//! leg's pro-rata share of it:
+//! On a TAKER fill that CLOSES an isolated position and OPENS the opposite side, the fee is charged
+//! on the full notional `closing_value + opening_value`, and the margin the opening leg funds pays
+//! only that leg's pro-rata share of it:
 //!
 //! ```text
 //! from_margin = min(⌊fee × opening_value / (closing_value + opening_value)⌋, opening_margin)
 //! from_wallet = fee − from_margin
 //! ```
 //!
-//! — with the wallet paying its part only out of its HEADROOM beyond the new silo, the margin
-//! the rest (v45 review: one rule, `settlement::split_fee`, for the taker and the maker; the
-//! taker's headroom is further bounded by what its gates leave spendable).
+//! — with the wallet paying its part only out of its HEADROOM beyond the new silo and the reserve
+//! of the account's resting orders (`settlement::split_fee`, `taker_cash_at_hand`). After the
+//! fourth review the headroom is narrowed to an ISOLATED-only taker whose order rests nothing; a
+//! MAKER, a taker with any cross exposure and a taker order that may rest a remainder keep v44's
+//! split, `min(fee, opening_margin)`, exactly.
 //!
 //! The rule before v45 was `from_margin = min(fee, opening_margin)`. The devnet case that exposed
 //! it (market 8, base decimals 0, price decimals 4): an ISOLATED long of 3_722 at 2x, taker fee
@@ -21,14 +23,12 @@
 //! the order ("placeOrder: open would breach maintenance margin") with $2.7M in the wallet.
 //!
 //! * (a) that taker flip now fills, and the split is the formula, floor included;
-//! * (b) the same flip as a MAKER (its own charge) — it used to be cancelled `MakerInsolvent`;
+//! * (b) the same flip as a MAKER keeps v44's behaviour — it is still cancelled `MakerInsolvent`
+//!   (the known limitation), and every maker flip settles at v44's split, sampled;
 //! * (c) a pure open and a pure close settle exactly as under the old rule;
-//! * (d) a CROSSED flip is unchanged (no silo: the whole fee from the wallet), next to the isolated
-//!   one for contrast;
-//! * the headroom cap: the reviewer's 7_444 reversal at headroom 0 / partial / full, as a maker and
-//!   as a taker (both FILL at every headroom — never stricter than v44), a taker whose resting
-//!   orders' lien leaves less slack than its wallet, and a taker whose available balance counts
-//!   cross profit (its headroom is wallet cash only).
+//! * (d) a CROSSED flip is unchanged (no silo: the whole fee from the wallet);
+//! * the taker's headroom: every bound term and fallback pinned (the reserve, `i64::MAX`, cross
+//!   exposure by a position or by a resting order, a resting remainder).
 //!
 //! Every number below is derived here from the market's integers, not read back from the engine.
 
@@ -241,8 +241,8 @@ fn split_fee_is_the_old_rule_on_a_pure_open_and_a_pure_close() {
     }
 }
 
-/// The headroom cap of [`split_fee`] (v45 review; the ONE rule of the taker and the maker) at the
-/// unit level: the wallet pays the v45 part only out of its HEADROOM
+/// The headroom cap of [`split_fee`] (v45 review; the taker's — the maker does not call it and
+/// keeps v44's split) at the unit level: the wallet pays the v45 part only out of its HEADROOM
 /// `max(0, cash_at_hand − opening_margin)`, the margin the rest up to the opening margin, and any
 /// residue falls to the wallet as before v45.
 ///
@@ -399,10 +399,14 @@ fn order(side: u8, qty: u64, tif: u8) -> Vec<u8> {
 }
 
 fn order_on(market: u64, side: u8, qty: u64, tif: u8) -> Vec<u8> {
+    order_at(market, side, PX, qty, tif)
+}
+
+fn order_at(market: u64, side: u8, price: u64, qty: u64, tif: u8) -> Vec<u8> {
     placeOrderCall {
         marketId: market,
         side,
-        price: PX,
+        price,
         quantity: qty,
         orderType: LIMIT,
         tif,
@@ -443,6 +447,34 @@ fn money(ctx: &mut TestCtx, user: Address) -> (i128, i128) {
     (wallet(ctx, user), i128::from(position(ctx, user).margin))
 }
 
+/// Sets `user`'s stored wallet.
+fn set_wallet(ctx: &mut TestCtx, user: Address, w: i128) {
+    storage::mutate_account(ctx, user, |a| a.perp_wallet_balance = w).unwrap();
+}
+
+/// Another market of market 8's shape, `id`.
+fn add_m8_like(ctx: &mut TestCtx, id: u64) {
+    storage::save_market(ctx, &Market { market_id: id, ..m8() }).unwrap();
+}
+
+/// `user` CROSSED at 3x on `m`, long `qty` from LP's ask at the mark.
+fn cross_long(ctx: &mut TestCtx, user: Address, m: u64, qty: u64) {
+    ok(ctx, user, &setMarginTypeCall { marketId: m, marginType: CROSSED }.abi_encode());
+    ok(ctx, user, &setLeverageCall { marketId: m, leverage: 3 }.abi_encode());
+    ok(ctx, LP, &order_on(m, SELL, qty, GTC));
+    assert_eq!(evs::<Trade>(&ok(ctx, user, &order_on(m, BUY, qty, IOC))).len(), 1);
+}
+
+/// The reviewer's flip: an ISOLATED long of 3_722 at 2x whose silo is exactly its requirement
+/// (opened fee-free: 149_438_300), reversed by 7_444 at 500 ppm into an equal short. The fee is
+/// 298_876 on 597_753_200, the opening leg's half-share 149_438.
+const REVIEW_QTY: u64 = 2 * CLOSE;
+const REVIEW_FEE: u64 = 298_876;
+const REVIEW_SILO: u64 = 149_438_300;
+const REVIEW_SHARE: u64 = 149_438;
+/// v44's silo after that flip: the whole fee out of the new silo.
+const V44_SILO: i64 = (REVIEW_SILO - REVIEW_FEE) as i64; // 149_139_424
+
 // ── (a) the taker flip ────────────────────────────────────────────────────────────────────────
 
 /// (a) THE DEVNET CASE. ALICE, ISOLATED long 3_722 at 2x with a 500 ppm taker rate, sells 3_726 IOC
@@ -468,163 +500,28 @@ fn an_isolated_taker_flip_with_a_tiny_opening_leg_pays_only_its_share_from_the_n
         (OPENING_MARGIN - OPENING_SHARE) as i64,
         "the new margin pays ⌊fee × ov / (cv + ov)⌋ = 160 of the fee, not min(fee, om) = 149_598"
     );
-    // The close is at its entry price: no PnL, the whole old margin comes back, then the wallet
-    // funds the new leg and the rest of the fee.
     let from_wallet = FLIP_FEE - OPENING_SHARE;
     assert_eq!(from_wallet, 149_438);
     assert_eq!(
         wallet(&mut ctx, ALICE),
         w0 + m0 - i128::from(OPENING_MARGIN) - i128::from(from_wallet)
     );
-    // Conservation: the user is down exactly the fee, and the recipient holds it.
     let (w1, m1) = money(&mut ctx, ALICE);
     assert_eq!((w1 + m1) - (w0 + m0), -i128::from(FLIP_FEE));
     assert_eq!(wallet(&mut ctx, ADMIN) - admin0, i128::from(FLIP_FEE), "BOB pays no maker fee");
 }
 
-// ── (b) the maker flip ────────────────────────────────────────────────────────────────────────
-
-/// (b) The same flip by a MAKER: BOB, ISOLATED long 3_722 at 2x with a 500 ppm maker rate, rests
-/// a SELL of 3_726 and ALICE takes it. The maker's K9 used to refuse the fill — the order was
-/// cancelled `MakerInsolvent` and ALICE's IOC expired with nothing filled. It fills now, and the
-/// maker's charge splits by the same formula.
-#[test]
-fn an_isolated_maker_flip_with_a_tiny_opening_leg_pays_only_its_share_from_the_new_margin() {
-    let mut ctx = fresh(false);
-    rates(&mut ctx, BOB, RATE as i64, 0);
-    trade(&mut ctx, BOB, LP, BUY, CLOSE); // BOB long 3_722 (as a taker, at rate 0)
-    let (w0, m0) = money(&mut ctx, BOB);
-    let admin0 = wallet(&mut ctx, ADMIN);
-
-    let logs = trade(&mut ctx, ALICE, BOB, BUY, FLIP);
-    assert!(evs::<OrderCancelled>(&logs).is_empty(), "the maker is no longer cancelled insolvent");
-    assert_eq!(evs::<Trade>(&logs)[0].makerFee, FLIP_FEE as i64, "the maker's whole-order charge");
-
-    let p = position(&mut ctx, BOB);
-    assert_eq!((p.amount, p.v_quote_balance), (-(OPEN as i64), OPENING_VALUE as i64));
-    assert_eq!(p.margin, (OPENING_MARGIN - OPENING_SHARE) as i64);
-    assert_eq!(
-        wallet(&mut ctx, BOB),
-        w0 + m0 - i128::from(OPENING_MARGIN) - i128::from(FLIP_FEE - OPENING_SHARE)
-    );
-    let (w1, m1) = money(&mut ctx, BOB);
-    assert_eq!((w1 + m1) - (w0 + m0), -i128::from(FLIP_FEE));
-    assert_eq!(wallet(&mut ctx, ADMIN) - admin0, i128::from(FLIP_FEE), "ALICE pays no taker fee");
-}
-
-/// (a) + (b) in ONE fill: both sides flip at once (ALICE long → short as the taker, BOB short →
-/// long as the maker), each paying its own fee by the same split.
-#[test]
-fn a_fill_that_flips_both_sides_splits_each_fee_by_its_own_legs() {
-    let mut ctx = fresh(false);
-    rates(&mut ctx, ALICE, 0, RATE);
-    rates(&mut ctx, BOB, RATE as i64, 0);
-    trade(&mut ctx, ALICE, BOB, BUY, CLOSE); // ALICE long 3_722, BOB short 3_722
-    let (a0, b0) = (money(&mut ctx, ALICE), money(&mut ctx, BOB));
-    let admin0 = wallet(&mut ctx, ADMIN);
-
-    let logs = trade(&mut ctx, ALICE, BOB, SELL, FLIP);
-    let t = &evs::<Trade>(&logs)[0];
-    assert_eq!((t.takerFee, t.makerFee), (FLIP_FEE, FLIP_FEE as i64));
-
-    for (u, before, amount) in [(ALICE, a0, -(OPEN as i64)), (BOB, b0, OPEN as i64)] {
-        let p = position(&mut ctx, u);
-        assert_eq!(p.amount, amount, "{u}");
-        assert_eq!(p.margin, (OPENING_MARGIN - OPENING_SHARE) as i64, "{u}");
-        let (w1, m1) = money(&mut ctx, u);
-        assert_eq!(
-            w1,
-            before.0 + before.1 - i128::from(OPENING_MARGIN) - i128::from(FLIP_FEE - OPENING_SHARE),
-            "{u}"
-        );
-        assert_eq!((w1 + m1) - (before.0 + before.1), -i128::from(FLIP_FEE), "{u}");
-    }
-    assert_eq!(wallet(&mut ctx, ADMIN) - admin0, 2 * i128::from(FLIP_FEE));
-}
-
-// ── the wallet's headroom: the capped maker flip, and the taker's gate ──────────────────────
-
-/// Sets `user`'s stored wallet.
-fn set_wallet(ctx: &mut TestCtx, user: Address, w: i128) {
-    storage::mutate_account(ctx, user, |a| a.perp_wallet_balance = w).unwrap();
-}
-
-/// The reviewer's flip: an ISOLATED long of 3_722 at 2x whose silo is exactly its requirement
-/// (opened fee-free: 149_438_300), reversed by 7_444 at 500 ppm into an equal short. The fee is
-/// 298_876 on 597_753_200, the opening leg's half-share 149_438.
-const REVIEW_QTY: u64 = 2 * CLOSE;
-const REVIEW_FEE: u64 = 298_876;
-const REVIEW_SILO: u64 = 149_438_300;
-const REVIEW_SHARE: u64 = 149_438;
-
-/// The capped MAKER flip (v45 review, option (b)): BOB's silo holds all his cash, his wallet holds
-/// `headroom` more, and his resting SELL of 7_444 is filled. The close proceeds (149_438_300) fund
-/// the new silo in full, so the wallet pays the closing leg's share only out of `headroom`; the
-/// margin carries the rest.
+/// The taker's headroom at every wallet size (no resting order, no cross exposure: `R = 0`):
+/// ALICE reverses a fee-free 3_722 (silo 149_438_300) by selling 7_444 at 500 ppm with `headroom`
+/// in her wallet beyond the new silo. Every row FILLS — v44 did too, at silo 149_139_424 with the
+/// wallet untouched; 101dbf8b (uncapped) refused the first two.
 ///
-/// | headroom | v44 (wallet / silo) | 65f96a8d, uncapped | v45 capped |
-/// |---|---|---|---|
-/// | 0 | 0 / 149_139_424 | −149_438 / 149_288_862 | 0 / 149_139_424 |
-/// | 100_000 | 100_000 / 149_139_424 | −49_438 / 149_288_862 | 0 / 149_239_424 |
-/// | 149_438 | 149_438 / 149_139_424 | 0 / 149_288_862 | 0 / 149_288_862 |
-/// | 1_000_000 | 1_000_000 / 149_139_424 | 850_562 / 149_288_862 | 850_562 / 149_288_862 |
-///
-/// The wallet never goes below zero (v44 left none of these negative either), and the user is down
-/// exactly the fee in every row.
-#[test]
-fn a_maker_flip_pays_the_closing_share_only_out_of_the_wallets_headroom() {
-    for (headroom, wallet_after, silo_after) in [
-        (0, 0, 149_139_424),
-        (100_000, 0, 149_239_424),
-        (REVIEW_SHARE, 0, 149_288_862),
-        (1_000_000, 850_562, 149_288_862),
-    ] {
-        let mut ctx = fresh(false);
-        trade(&mut ctx, BOB, LP, BUY, CLOSE); // BOB long 3_722, fee-free
-        assert_eq!(position(&mut ctx, BOB).margin, REVIEW_SILO as i64);
-        rates(&mut ctx, BOB, RATE as i64, 0);
-        // Rested while funded (its lien is covered at placement), then the wallet is left with
-        // `headroom` only — the under-covered lien a maker fill has to settle anyway.
-        assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, REVIEW_QTY, GTC))).is_empty());
-        set_wallet(&mut ctx, BOB, i128::from(headroom));
-        let admin0 = wallet(&mut ctx, ADMIN);
-
-        let logs = ok(&mut ctx, ALICE, &order(BUY, REVIEW_QTY, IOC));
-        let t = evs::<Trade>(&logs);
-        assert_eq!(t.len(), 1, "headroom {headroom}: the maker fills");
-        let fill = (t[0].maker, t[0].quantity, t[0].makerFee);
-        assert_eq!(fill, (BOB, REVIEW_QTY, REVIEW_FEE as i64));
-
-        let p = position(&mut ctx, BOB);
-        assert_eq!(p.amount, -(CLOSE as i64), "headroom {headroom}: flipped to an equal short");
-        assert_eq!(
-            (wallet(&mut ctx, BOB), p.margin),
-            (wallet_after, silo_after),
-            "headroom {headroom}: (wallet, silo)"
-        );
-        assert!(wallet_after >= 0, "v45 opens no negative-wallet route");
-        assert_eq!(
-            (wallet_after + i128::from(silo_after)) - (i128::from(headroom) + REVIEW_SILO as i128),
-            -i128::from(REVIEW_FEE),
-            "headroom {headroom}: down exactly the fee"
-        );
-        assert_eq!(wallet(&mut ctx, ADMIN) - admin0, i128::from(REVIEW_FEE));
-    }
-}
-
-/// The capped TAKER flip (v45 review, the same `split_fee` cap as the maker's): ALICE, ISOLATED
-/// only, with no other order, reverses her fee-free 3_722 long (silo 149_438_300) by selling 7_444
-/// at 500 ppm into BOB's bid, with `headroom` in her wallet beyond the new silo. Her
-/// `cash_at_hand` is the wallet after the close proceeds (`taker_cash_at_hand`; with no lien and
-/// no cross exposure, the gates' bound is the wallet itself). The same table as the maker's, and
-/// every row FILLS — the taker is never stricter than v44:
-///
-/// | headroom | v44 (wallet / silo) | 101dbf8b, uncapped | v45 capped |
-/// |---|---|---|---|
-/// | 0 | 0 / 149_139_424 | REFUSED | 0 / 149_139_424 |
-/// | 100_000 | 100_000 / 149_139_424 | REFUSED | 0 / 149_239_424 |
-/// | 149_438 | 149_438 / 149_139_424 | 0 / 149_288_862 | 0 / 149_288_862 |
-/// | 1_000_000 | 1_000_000 / 149_139_424 | 850_562 / 149_288_862 | 850_562 / 149_288_862 |
+/// | headroom | v45 wallet / silo |
+/// |---|---|
+/// | 0 | 0 / 149_139_424 (v44's split) |
+/// | 100_000 | 0 / 149_239_424 |
+/// | 149_438 | 0 / 149_288_862 |
+/// | 1_000_000 | 850_562 / 149_288_862 |
 #[test]
 fn a_taker_flip_pays_the_closing_share_only_out_of_the_wallets_headroom() {
     for (headroom, wallet_after, silo_after) in [
@@ -635,143 +532,165 @@ fn a_taker_flip_pays_the_closing_share_only_out_of_the_wallets_headroom() {
     ] {
         let mut ctx = fresh(false);
         trade(&mut ctx, ALICE, LP, BUY, CLOSE); // ALICE long 3_722, fee-free
-        assert_eq!(position(&mut ctx, ALICE).margin, REVIEW_SILO as i64);
         rates(&mut ctx, ALICE, 0, RATE);
         set_wallet(&mut ctx, ALICE, i128::from(headroom));
-        let admin0 = wallet(&mut ctx, ADMIN);
-
         let logs = trade(&mut ctx, ALICE, BOB, SELL, REVIEW_QTY);
         assert_eq!(evs::<Trade>(&logs)[0].takerFee, REVIEW_FEE);
         let p = position(&mut ctx, ALICE);
-        assert_eq!(p.amount, -(CLOSE as i64), "headroom {headroom}: flipped to an equal short");
-        assert_eq!(
-            (wallet(&mut ctx, ALICE), p.margin),
-            (wallet_after, silo_after),
-            "headroom {headroom}: (wallet, silo)"
-        );
-        assert_eq!(
-            (wallet_after + i128::from(silo_after)) - (i128::from(headroom) + REVIEW_SILO as i128),
-            -i128::from(REVIEW_FEE),
-            "headroom {headroom}: down exactly the fee"
-        );
-        assert_eq!(wallet(&mut ctx, ADMIN) - admin0, i128::from(REVIEW_FEE));
+        assert_eq!(p.amount, -(CLOSE as i64), "headroom {headroom}");
+        assert_eq!((wallet(&mut ctx, ALICE), p.margin), (wallet_after, silo_after), "{headroom}");
     }
 }
 
-/// The taker's headroom keeps the RESERVE of its own resting orders (v45 third review): every
-/// unit of them may still fill as a maker, at its limit, drawing its opening margin and fee from
-/// the wallet. ALICE (isolated only) also rests a BUY of 11_166 @ 0.0730 — reserve
-/// `⌈815_118_000 / 2⌉ = 407_559_000` at a maker rate of 0 — and holds its lien (108_682_400, the
-/// hedged `ooIM` after the flip) plus 50_000. The available balance would leave 50_000 of
-/// headroom, but the reserve exceeds the whole wallet: no headroom, v44's split — silo
-/// 149_139_424, the wallet untouched, `A` still 50_000. (cf7c65a3, bounded by `A` alone, paid
-/// 50_000 of the closing share from cash the resting bid may yet need.)
+/// The reserve's aggregate bound, exactly (`taker_reserve`): ALICE also rests a BUY of 1 on
+/// another market (value 80_300 at 2x): `R = ⌈80_300 / 2⌉ + ⌊80_300 × 10%⌋ = 40_150 + 8_030 =
+/// 48_180` (the fee at the setter's ceiling rate). With 149_438 of headroom the wallet pays
+/// `149_438 − 48_180 = 101_258` of the closing share and keeps 48_180; then LP sells into the bid,
+/// whose 40_150 silo is funded in full. Without the reserve the wallet would have paid all 149_438.
+#[test]
+fn a_taker_flip_keeps_the_reserve_of_a_bid_on_another_market() {
+    const M10: u64 = 10;
+    let mut ctx = fresh(false);
+    add_m8_like(&mut ctx, M10);
+    ok(&mut ctx, ALICE, &setLeverageCall { marketId: M10, leverage: LEVERAGE }.abi_encode());
+    trade(&mut ctx, ALICE, LP, BUY, CLOSE); // market 8, fee-free
+    rates(&mut ctx, ALICE, 0, RATE);
+    assert!(evs::<Trade>(&ok(&mut ctx, ALICE, &order_on(M10, BUY, 1, GTC))).is_empty());
+    set_wallet(&mut ctx, ALICE, i128::from(REVIEW_SHARE));
+
+    trade(&mut ctx, ALICE, BOB, SELL, REVIEW_QTY);
+    assert_eq!(wallet(&mut ctx, ALICE), 48_180, "the reserve kept back");
+    assert_eq!(position(&mut ctx, ALICE).margin, (REVIEW_SILO - (REVIEW_FEE - 101_258)) as i64);
+    assert_eq!(evs::<Trade>(&ok(&mut ctx, LP, &order_on(M10, SELL, 1, IOC))).len(), 1);
+    let p10 = storage::load_position(&mut ctx, ALICE, M10).unwrap();
+    assert_eq!((p10.amount, p10.margin), (1, 40_150), "funded in full");
+    assert_eq!(wallet(&mut ctx, ALICE), 48_180 - 40_150);
+}
+
+/// The reserve binding in full: ALICE rests a BUY of 11_166 @ 0.0730 on market 8 itself — reserve
+/// `⌈815_118_000 / 2⌉ + ⌊815_118_000 × 10%⌋` — and holds its lien (108_682_400) plus 50_000. The
+/// reserve exceeds the whole wallet: no headroom, v44's split — silo 149_139_424, the wallet
+/// untouched, `A` still 50_000. (Bounded by `A` alone the wallet would have paid 50_000 of it from
+/// cash the resting bid may yet need.)
 #[test]
 fn a_taker_flip_keeps_the_reserve_of_its_own_resting_orders() {
     const LIEN: i128 = 108_682_400;
     const SLACK: i128 = 50_000;
     let mut ctx = fresh(false);
-    trade(&mut ctx, ALICE, LP, BUY, CLOSE); // ALICE long 3_722, fee-free
+    trade(&mut ctx, ALICE, LP, BUY, CLOSE);
     rates(&mut ctx, ALICE, 0, RATE);
-    let bid = placeOrderCall {
-        marketId: M8,
-        side: BUY,
-        price: 730,
-        quantity: 3 * CLOSE,
-        orderType: LIMIT,
-        tif: GTC,
-        clientOrderId: FixedBytes::default(),
-        flags: 0,
-    };
-    assert!(evs::<Trade>(&ok(&mut ctx, ALICE, &bid.abi_encode())).is_empty());
+    assert!(evs::<Trade>(&ok(&mut ctx, ALICE, &order_at(M8, BUY, 730, 3 * CLOSE, GTC))).is_empty());
     set_wallet(&mut ctx, ALICE, LIEN + SLACK);
 
     trade(&mut ctx, ALICE, BOB, SELL, REVIEW_QTY);
     let p = position(&mut ctx, ALICE);
-    assert_eq!(p.amount, -(CLOSE as i64));
-    assert_eq!(p.margin, 149_139_424, "v44's split: the silo pays the whole fee");
+    assert_eq!((p.amount, p.margin), (-(CLOSE as i64), V44_SILO), "v44's split");
     assert_eq!(wallet(&mut ctx, ALICE), LIEN + SLACK, "the wallet paid nothing");
     let fold = crate::margin::view::cross_fold_checked(&mut ctx, ALICE, None, None, None).unwrap();
-    assert_eq!((fold.oo_im_all, fold.a), (LIEN, SLACK), "the lien, and the slack left alone");
+    assert_eq!((fold.oo_im_all, fold.a), (LIEN, SLACK));
 }
 
-/// The taker's `A` bound, on its own (v45 third review): with no resting order (reserve 0) and a
-/// CROSSED long of 100 at 3x on a second market (PIM 2_676_667, no profit), ALICE's available
-/// balance is her wallet less that PIM. Her wallet holds PIM + 50_000, so after the close proceeds
-/// `A − opening_margin = 50_000` while the wallet and `E − Σ_C MM` would allow far more. The wallet
-/// pays 50_000, the silo the other 248_876 (149_189_424), and `A` ends at 0. Without the `A` term
-/// the split would draw the whole 149_438 and the fills gate would REFUSE the flip, which v44
-/// filled.
+/// ANY cross exposure — a CROSSED position — keeps the taker on v44's split (fourth review): a
+/// cross close's realized loss and cross funding settle into the wallet, so no cheap bound holds.
+/// The fourth review's repro 1 as a taker: ALICE (market 8 ISOLATED long 3_722) also holds a
+/// CROSSED long of 100 on market 9 marked to double (+8_030_000), a CROSSED long of 100 on market
+/// 11 marked down to 0.0592 (−2_110_000) with a resting CROSSED SELL of 100 at 0.0592, and an
+/// ISOLATED BUY of 3 on market 10; her wallet is 2_500_000. Her flip takes v44's split (silo
+/// 149_139_424, the wallet untouched); BOB then lifts her market-11 sell (the cross loss settles
+/// into the wallet), and LP sells into her market-10 bid, which fills with its silo funded in full.
 #[test]
-fn a_taker_flip_next_to_a_cross_leg_pays_only_the_available_slack() {
+fn a_taker_flip_with_cross_exposure_takes_v44s_split() {
     const M9: u64 = 9;
+    const M10: u64 = 10;
+    const M11: u64 = 11;
     let mut ctx = fresh(false);
-    storage::save_market(&mut ctx, &Market { market_id: M9, ..m8() }).unwrap();
-    ok(&mut ctx, ALICE, &setMarginTypeCall { marketId: M9, marginType: CROSSED }.abi_encode());
-    ok(&mut ctx, ALICE, &setLeverageCall { marketId: M9, leverage: 3 }.abi_encode());
-    ok(&mut ctx, LP, &order_on(M9, SELL, 100, GTC));
-    assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &order_on(M9, BUY, 100, IOC))).len(), 1);
-    trade(&mut ctx, ALICE, LP, BUY, CLOSE); // the ISOLATED long on market 8, fee-free
+    for m in [M9, M10, M11] {
+        add_m8_like(&mut ctx, m);
+    }
+    cross_long(&mut ctx, ALICE, M9, 100);
+    cross_long(&mut ctx, ALICE, M11, 100);
+    storage::save_mark_price(&mut ctx, M9, 2 * PX).unwrap();
+    storage::save_mark_price(&mut ctx, M11, 592).unwrap();
+    ok(&mut ctx, ALICE, &setLeverageCall { marketId: M10, leverage: LEVERAGE }.abi_encode());
+    assert!(evs::<Trade>(&ok(&mut ctx, ALICE, &order_at(M11, SELL, 592, 100, GTC))).is_empty());
+    assert!(evs::<Trade>(&ok(&mut ctx, ALICE, &order_on(M10, BUY, 3, GTC))).is_empty());
+    trade(&mut ctx, ALICE, LP, BUY, CLOSE); // market 8, fee-free
     rates(&mut ctx, ALICE, 0, RATE);
-    let pim = crate::margin::view::cross_fold_checked(&mut ctx, ALICE, None, None, None)
-        .unwrap()
-        .cross_pim;
-    assert_eq!(pim, 2_676_667);
-    set_wallet(&mut ctx, ALICE, pim + 50_000);
+    set_wallet(&mut ctx, ALICE, 2_500_000);
 
     trade(&mut ctx, ALICE, BOB, SELL, REVIEW_QTY);
-    let p = position(&mut ctx, ALICE);
-    assert_eq!(p.margin, REVIEW_SILO as i64 - (REVIEW_FEE as i64 - 50_000), "149_189_424");
-    assert_eq!(wallet(&mut ctx, ALICE), pim, "the wallet paid exactly the available slack");
+    assert_eq!(position(&mut ctx, ALICE).margin, V44_SILO, "v44's split");
+    assert_eq!(wallet(&mut ctx, ALICE), 2_500_000, "the wallet paid no closing share");
+    assert_eq!(evs::<Trade>(&ok(&mut ctx, BOB, &order_at(M11, BUY, 592, 100, IOC))).len(), 1);
+    assert_eq!(wallet(&mut ctx, ALICE), 2_500_000 - 2_110_000, "the cross loss, into the wallet");
+    let logs = ok(&mut ctx, LP, &order_on(M10, SELL, 3, IOC));
+    assert!(evs::<OrderCancelled>(&logs).is_empty(), "the bid is not cancelled");
+    let p10 = storage::load_position(&mut ctx, ALICE, M10).unwrap();
+    assert_eq!((p10.amount, p10.margin), (3, 120_450), "funded in full, as under v44");
+    assert_eq!(wallet(&mut ctx, ALICE), 390_000 - 120_450);
+}
+
+/// Cross exposure through a RESTING order alone (no cross position, so the fold's `has_cross` is
+/// false): ALICE rests a BUY on a CROSSED market. `taker_reserve` sees it and the flip takes v44's
+/// split — the cross order's fill could later realize cross losses into the wallet.
+#[test]
+fn a_taker_flip_with_only_a_cross_order_takes_v44s_split() {
+    const M9: u64 = 9;
+    let mut ctx = fresh(false);
+    add_m8_like(&mut ctx, M9);
+    ok(&mut ctx, ALICE, &setMarginTypeCall { marketId: M9, marginType: CROSSED }.abi_encode());
+    assert!(evs::<Trade>(&ok(&mut ctx, ALICE, &order_on(M9, BUY, 1, GTC))).is_empty());
+    trade(&mut ctx, ALICE, LP, BUY, CLOSE);
+    rates(&mut ctx, ALICE, 0, RATE);
+    set_wallet(&mut ctx, ALICE, 10_000_000);
     let f = crate::margin::view::cross_fold_checked(&mut ctx, ALICE, None, None, None).unwrap();
-    assert_eq!(f.a, 0);
-}
-
-/// With cross exposure, the taker's headroom is WALLET CASH, like the maker's — not the available
-/// balance, which also counts cross unrealized profit. ALICE holds a CROSSED long of 100 on a
-/// second market (entry 0.0803, leverage 3, now marked at 0.1300: uPnL 4_970_000 > PIM 4_333_334,
-/// so `A` exceeds the wallet by 636_666) and reverses her ISOLATED 3_722 with a wallet that holds
-/// exactly the new silo after the close (headroom 0). The silo pays the whole fee and the wallet
-/// ends at 0, v44's result; without the wallet bound the closing share would have been paid out of
-/// the cross profit, taking the wallet to −149_438 (as 101dbf8b did).
-#[test]
-fn a_taker_flip_backed_by_cross_profit_pays_the_closing_share_from_wallet_cash_only() {
-    const M9: u64 = 9;
-    let mut ctx = fresh(false);
-    storage::save_market(&mut ctx, &Market { market_id: M9, ..m8() }).unwrap();
-    ok(&mut ctx, ALICE, &setMarginTypeCall { marketId: M9, marginType: CROSSED }.abi_encode());
-    ok(&mut ctx, ALICE, &setLeverageCall { marketId: M9, leverage: 3 }.abi_encode());
-    ok(&mut ctx, LP, &order_on(M9, SELL, 100, GTC));
-    assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &order_on(M9, BUY, 100, IOC))).len(), 1);
-    storage::save_mark_price(&mut ctx, M9, 1_300).unwrap();
-
-    trade(&mut ctx, ALICE, LP, BUY, CLOSE); // the ISOLATED long on market 8, fee-free
-    rates(&mut ctx, ALICE, 0, RATE);
-    set_wallet(&mut ctx, ALICE, 0);
-    let fold = crate::margin::view::cross_fold_checked(&mut ctx, ALICE, None, None, None).unwrap();
-    assert!(fold.has_cross && fold.a > fold.w, "cross profit lifts A over the wallet: {fold:?}");
+    assert!(!f.has_cross, "no cross POSITION");
 
     trade(&mut ctx, ALICE, BOB, SELL, REVIEW_QTY);
-    let p = position(&mut ctx, ALICE);
-    assert_eq!(p.amount, -(CLOSE as i64));
-    assert_eq!(p.margin, 149_139_424, "v44's split: the silo carries the whole fee");
-    assert_eq!(wallet(&mut ctx, ALICE), 0, "never below zero for the closing share");
+    assert_eq!(position(&mut ctx, ALICE).margin, V44_SILO, "v44's split");
+    assert_eq!(wallet(&mut ctx, ALICE), 10_000_000);
 }
 
-// ── the fallbacks to zero headroom (exactly v44), second review ─────────────────────────────
+/// With a CROSSED position whose maintenance exceeds its initial margin (a tier move) the taker
+/// also keeps v44's split, and J1 is v44's: the wallet holds `Σ_C MM + 50_000`, so the flip's
+/// `E − total_required` is 50_000 above maintenance.
+#[test]
+fn a_taker_flip_next_to_a_cross_leg_above_its_initial_margin_takes_v44s_split() {
+    const M9: u64 = 9;
+    let mut ctx = fresh(false);
+    add_m8_like(&mut ctx, M9);
+    cross_long(&mut ctx, ALICE, M9, 100);
+    let tiers = MarginTiers::from_tiers(&[
+        MarginTier { lower_bound_notional: 0, max_leverage: 3, maint_margin_rate_ppm: 0 },
+        MarginTier {
+            lower_bound_notional: 1_000_000,
+            max_leverage: 1,
+            maint_margin_rate_ppm: 499_999,
+        },
+    ])
+    .unwrap();
+    storage::save_market(&mut ctx, &Market { market_id: M9, tiers, ..m8() }).unwrap();
+    trade(&mut ctx, ALICE, LP, BUY, CLOSE);
+    rates(&mut ctx, ALICE, 0, RATE);
+    let f = crate::margin::view::cross_fold_checked(&mut ctx, ALICE, None, None, None).unwrap();
+    assert!(f.cross_mm > f.cross_pim + 1_000_000, "MM above IM: {f:?}");
+    set_wallet(&mut ctx, ALICE, f.cross_mm + 50_000);
 
-/// A CROSSING GTC flip whose remainder RESTS takes no wallet headroom (review 2, MAJOR): the rest
+    trade(&mut ctx, ALICE, BOB, SELL, REVIEW_QTY);
+    assert_eq!(position(&mut ctx, ALICE).margin, V44_SILO, "v44's split");
+    let f = crate::margin::view::cross_fold_checked(&mut ctx, ALICE, None, None, None).unwrap();
+    assert_eq!(f.e - f.cross_mm, 50_000);
+}
+
+/// A CROSSING GTC flip whose remainder RESTS takes no wallet headroom (F1, second review): the rest
 /// is decided after the fills gate, on `wallet − total_required`, and needs the remainder's own
-/// lien (and open loss), which the fill-time `A` does not hold. ALICE (isolated long 3_722, silo
-/// 149_438_300, taker 500 ppm) sells 7_444 + `rest` GTC into BOB's bid of 7_444 with `wallet` in
-/// her wallet: the split is v44's — silo 149_139_424, wallet unchanged — and the remainder rests.
-/// cf7c65a3 spent `min(149_438, wallet)` of the wallet on the closing share and then refused the
-/// rest ("insufficient perp wallet for margin"), reverting the whole order.
+/// lien (and open loss). ALICE sells 7_444 + `rest` GTC with `wallet` in her wallet: the split is
+/// v44's — silo 149_139_424, wallet unchanged — and the remainder rests. cf7c65a3 refused it.
 #[test]
 fn a_crossing_gtc_flip_whose_remainder_rests_takes_v44s_split() {
     for (wallet_before, rest) in [(149_438, 1), (149_438, 3), (100_000, 1)] {
         let mut ctx = fresh(false);
-        trade(&mut ctx, ALICE, LP, BUY, CLOSE); // fee-free: silo 149_438_300
+        trade(&mut ctx, ALICE, LP, BUY, CLOSE);
         rates(&mut ctx, ALICE, 0, RATE);
         set_wallet(&mut ctx, ALICE, wallet_before);
         assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(BUY, REVIEW_QTY, GTC))).is_empty());
@@ -781,312 +700,19 @@ fn a_crossing_gtc_flip_whose_remainder_rests_takes_v44s_split() {
         assert_eq!((t.len(), t[0].quantity, t[0].takerFee), (1, REVIEW_QTY, REVIEW_FEE));
         let p = position(&mut ctx, ALICE);
         let case = format!("{wallet_before}/{rest}");
-        assert_eq!((p.amount, p.margin), (-(CLOSE as i64), 149_139_424), "{case}");
+        assert_eq!((p.amount, p.margin), (-(CLOSE as i64), V44_SILO), "{case}");
         assert_eq!(wallet(&mut ctx, ALICE), wallet_before, "{case}: the wallet paid nothing");
         assert_eq!(p.total_sell_qty, rest, "{case}: the remainder rests");
     }
 }
 
-/// The second review's F2 repro under the third review's bound: a MAKER flip on an account that
-/// holds a CROSSED position (a maker fill runs no account-level check, so a closing share paid from
-/// the wallet could push the account under cross maintenance). BOB holds a CROSSED long of 100 on a
-/// second market at 3x (PIM 2_676_667, MM 1_338_333) and flips his ISOLATED 3_722 as a maker at
-/// 500 ppm with `E − Σ_C MM = 100_000`. His available balance is then below the new silo
-/// (`A − opening_margin < 0`): no headroom, v44's split — silo 149_139_424, the wallet untouched,
-/// the account still 100_000 above maintenance. cf7c65a3 paid 149_438 from the wallet and left
-/// `E = 1_288_895 < Σ_C MM = 1_338_333`.
-#[test]
-fn a_maker_flip_on_an_account_with_a_cross_position_takes_v44s_split() {
-    const M9: u64 = 9;
-    let mut ctx = fresh(false);
-    storage::save_market(&mut ctx, &Market { market_id: M9, ..m8() }).unwrap();
-    ok(&mut ctx, BOB, &setMarginTypeCall { marketId: M9, marginType: CROSSED }.abi_encode());
-    ok(&mut ctx, BOB, &setLeverageCall { marketId: M9, leverage: 3 }.abi_encode());
-    ok(&mut ctx, LP, &order_on(M9, SELL, 100, GTC));
-    assert_eq!(evs::<Trade>(&ok(&mut ctx, BOB, &order_on(M9, BUY, 100, IOC))).len(), 1);
-    trade(&mut ctx, BOB, LP, BUY, CLOSE); // the ISOLATED long on market 8, fee-free
-    rates(&mut ctx, BOB, RATE as i64, 0);
-    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, REVIEW_QTY, GTC))).is_empty());
-    let mm = crate::margin::view::cross_fold_checked(&mut ctx, BOB, None, None, None)
-        .unwrap()
-        .cross_mm;
-    assert_eq!(mm, 1_338_333);
-    set_wallet(&mut ctx, BOB, mm + 100_000);
-
-    let logs = ok(&mut ctx, ALICE, &order(BUY, REVIEW_QTY, IOC));
-    assert_eq!(evs::<Trade>(&logs).len(), 1, "the maker fills");
-    assert_eq!(position(&mut ctx, BOB).margin, 149_139_424, "v44's split");
-    assert_eq!(wallet(&mut ctx, BOB), mm + 100_000, "the wallet paid nothing");
-    let f = crate::margin::view::cross_fold_checked(&mut ctx, BOB, None, None, None).unwrap();
-    assert_eq!(f.e - f.cross_mm, 100_000, "still exactly 100_000 above cross maintenance");
-}
-
-/// The second review's F3 repro under the third review's bound: BOB (long 3_722, silo 149_438_300)
-/// rests a SELL of 7_444 and a SELL of 1 at the same price, maker 500 ppm, wallet 149_438; ALICE
-/// buys 7_445 IOC and both fill in one walk. The flip keeps back what the SELL of 1 can still
-/// draw — its lien after the flip is 40_250 (`⌈(298_876_600 + 80_500) / 2⌉ − 149_438_300`, at
-/// its 0.0805 assuming price; its reserve is 40_190) — so the wallet pays
-/// `149_438 − 40_250 = 109_188` of the
-/// closing share and keeps 40_250. The second fill then funds its 40_150 silo in full and its 40
-/// fee out of it: wallet 100, silo 149_288_722. cf7c65a3 (before F3) spent the whole 149_438,
-/// funded the second silo with nothing and took its fee to a wallet of −40; v44 kept the wallet at
-/// 109_288 (silo 149_179_534). The user's total is the same as v44's.
-#[test]
-fn a_maker_flip_with_another_order_in_the_market_keeps_its_reserve() {
-    let mut ctx = fresh(false);
-    trade(&mut ctx, BOB, LP, BUY, CLOSE); // fee-free: silo 149_438_300
-    rates(&mut ctx, BOB, RATE as i64, 0);
-    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, REVIEW_QTY, GTC))).is_empty());
-    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, 1, GTC))).is_empty());
-    set_wallet(&mut ctx, BOB, 149_438);
-
-    let logs = ok(&mut ctx, ALICE, &order(BUY, REVIEW_QTY + 1, IOC));
-    let t = evs::<Trade>(&logs);
-    assert_eq!(t.len(), 2, "both of BOB's orders fill in one walk");
-    assert_eq!((t[0].makerFee, t[1].makerFee), (REVIEW_FEE as i64, 40));
-    let p = position(&mut ctx, BOB);
-    assert_eq!(p.amount, -(CLOSE as i64) - 1);
-    let wallet_part = 149_438 - 40_250;
-    assert_eq!(p.margin, (REVIEW_SILO - (REVIEW_FEE - wallet_part)) as i64 + 40_150 - 40);
-    assert_eq!(wallet(&mut ctx, BOB), 100, "never below zero");
-    assert_eq!(wallet(&mut ctx, BOB) + i128::from(p.margin), 109_288 + 149_179_534, "v44's total");
-}
-
-/// The third review's minor 3: the order being filled keeps a REMAINDER. BOB rests one SELL of
-/// 7_445 (wallet 149_438); ALICE buys 7_444, then 1, in two calls. The first fill keeps back what
-/// the remaining unit can draw (its lien, 40_250): the wallet pays 109_188 and keeps 40_250; the
-/// second fill funds its 40_150 silo in full and pays its 40 fee from it. Wallet 149_438 → 40_250 →
-/// 100, never −40; v44 left 109_288.
-#[test]
-fn a_maker_flip_whose_own_order_keeps_a_remainder_keeps_its_reserve() {
-    let mut ctx = fresh(false);
-    trade(&mut ctx, BOB, LP, BUY, CLOSE); // fee-free: silo 149_438_300
-    rates(&mut ctx, BOB, RATE as i64, 0);
-    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, REVIEW_QTY + 1, GTC))).is_empty());
-    set_wallet(&mut ctx, BOB, 149_438);
-
-    let t = evs::<Trade>(&ok(&mut ctx, ALICE, &order(BUY, REVIEW_QTY, IOC)));
-    assert_eq!((t.len(), t[0].makerFee), (1, REVIEW_FEE as i64));
-    assert_eq!(wallet(&mut ctx, BOB), 40_250, "the remainder's lien kept back");
-    assert_eq!(position(&mut ctx, BOB).margin, (REVIEW_SILO - (REVIEW_FEE - 109_188)) as i64);
-    let t = evs::<Trade>(&ok(&mut ctx, ALICE, &order(BUY, 1, IOC)));
-    assert_eq!((t.len(), t[0].makerFee), (1, 40));
-    assert_eq!(wallet(&mut ctx, BOB), 100, "the second silo funded in full, never negative");
-}
-
-/// A maker's orders on ANOTHER market (third review, MAJOR 1, scenario A): BOB holds an ISOLATED
-/// short of 1_000 on market 9 (2x) with a SELL of 1 resting there (lien 40_250, reserve 40_190),
-/// and flips his 3_722 on market 8 as a maker (wallet 149_438). The flip keeps the 40_250 back
-/// (the available-balance bound): the wallet pays 109_188, keeps 40_250. ALICE then buys the 1 on
-/// market 9: its 40_150 silo is funded in full and its 40 fee comes out of it — wallet 100. At
-/// 54a28839 the flip spent all 149_438 and that fill's fee took the wallet to −40; v44 left
-/// 109_288.
-#[test]
-fn a_maker_flip_keeps_the_reserve_of_its_orders_on_another_market() {
-    const M9: u64 = 9;
-    let mut ctx = fresh(false);
-    storage::save_market(&mut ctx, &Market { market_id: M9, ..m8() }).unwrap();
-    ok(&mut ctx, BOB, &setLeverageCall { marketId: M9, leverage: LEVERAGE }.abi_encode());
-    ok(&mut ctx, LP, &order_on(M9, BUY, 1_000, GTC));
-    assert_eq!(evs::<Trade>(&ok(&mut ctx, BOB, &order_on(M9, SELL, 1_000, IOC))).len(), 1);
-    trade(&mut ctx, BOB, LP, BUY, CLOSE); // market 8, fee-free
-    rates(&mut ctx, BOB, RATE as i64, 0);
-    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order_on(M9, SELL, 1, GTC))).is_empty());
-    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, REVIEW_QTY, GTC))).is_empty());
-    set_wallet(&mut ctx, BOB, 149_438);
-    let silo9 = storage::load_position(&mut ctx, BOB, M9).unwrap().margin;
-
-    assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &order(BUY, REVIEW_QTY, IOC))).len(), 1);
-    assert_eq!(wallet(&mut ctx, BOB), 40_250, "the other market's lien kept back");
-    assert_eq!(position(&mut ctx, BOB).margin, (REVIEW_SILO - (REVIEW_FEE - 109_188)) as i64);
-    assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &order_on(M9, BUY, 1, IOC))).len(), 1);
-    let p9 = storage::load_position(&mut ctx, BOB, M9).unwrap();
-    assert_eq!((p9.amount, p9.margin), (-1_001, silo9 + 40_150 - 40), "funded as under v44");
-    assert_eq!(wallet(&mut ctx, BOB), 100, "never below zero");
-}
-
-/// Scenario B (third review, MAJOR 1): BOB has no position on market 9 but rests a BUY of 3 there
-/// (lien 120_450, reserve `120_450 + 120` of fee). The flip on market 8 keeps the reserve back: the
-/// wallet pays `149_438 − 120_570 = 28_868` and keeps 120_570. LP then sells 3 into the bid: BOB's
-/// silo there is funded in full (120_450, less its 120 fee: 120_330) and the wallet ends at 120.
-/// At 54a28839 that bid met an empty wallet and was cancelled `MakerInsolvent` (reason 2); v44
-/// filled it (wallet 28_988, silo 120_330).
-#[test]
-fn a_maker_flip_keeps_the_reserve_of_a_bid_on_another_market() {
-    const M9: u64 = 9;
-    let mut ctx = fresh(false);
-    storage::save_market(&mut ctx, &Market { market_id: M9, ..m8() }).unwrap();
-    ok(&mut ctx, BOB, &setLeverageCall { marketId: M9, leverage: LEVERAGE }.abi_encode());
-    trade(&mut ctx, BOB, LP, BUY, CLOSE); // market 8, fee-free
-    rates(&mut ctx, BOB, RATE as i64, 0);
-    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order_on(M9, BUY, 3, GTC))).is_empty());
-    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, REVIEW_QTY, GTC))).is_empty());
-    set_wallet(&mut ctx, BOB, 149_438);
-
-    assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &order(BUY, REVIEW_QTY, IOC))).len(), 1);
-    assert_eq!(wallet(&mut ctx, BOB), 120_570, "the bid's reserve kept back");
-    let logs = ok(&mut ctx, LP, &order_on(M9, SELL, 3, IOC));
-    assert!(evs::<OrderCancelled>(&logs).is_empty(), "the bid is not cancelled insolvent");
-    assert_eq!(evs::<Trade>(&logs).len(), 1);
-    let p9 = storage::load_position(&mut ctx, BOB, M9).unwrap();
-    assert_eq!((p9.amount, p9.margin), (3, 120_330), "funded as under v44");
-    assert_eq!(wallet(&mut ctx, BOB), 120);
-}
-
-/// The original m8 flip by a MARKET MAKER with a second order (third review, MAJOR 2): BOB (long
-/// 3_722, ~$2.7M wallet) rests the SELL of 3_726 and a far 1-unit bid at 0.0700. The bid's reserve
-/// (35_035) is nothing next to the wallet, so the flip takes the pro-rata split: it FILLS, with the
-/// new short's silo at 160_440 and 149_438 of the fee from the wallet. 54a28839 (F3) gave it v44's
-/// split and K9 cancelled it (reason 2).
-#[test]
-fn a_market_maker_with_a_second_order_still_gets_the_m8_fix() {
-    let mut ctx = fresh(false);
-    rates(&mut ctx, BOB, RATE as i64, 0);
-    trade(&mut ctx, BOB, LP, BUY, CLOSE);
-    let far_bid = placeOrderCall {
-        marketId: M8,
-        side: BUY,
-        price: 700,
-        quantity: 1,
-        orderType: LIMIT,
-        tif: GTC,
-        clientOrderId: FixedBytes::default(),
-        flags: 0,
-    };
-    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &far_bid.abi_encode())).is_empty());
-    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, FLIP, GTC))).is_empty());
-    let (w0, m0) = money(&mut ctx, BOB);
-
-    let logs = ok(&mut ctx, ALICE, &order(BUY, FLIP, IOC));
-    assert!(evs::<OrderCancelled>(&logs).is_empty(), "the flip is not cancelled insolvent");
-    assert_eq!(evs::<Trade>(&logs)[0].makerFee, FLIP_FEE as i64);
-    let p = position(&mut ctx, BOB);
-    assert_eq!((p.amount, p.margin), (-(OPEN as i64), (OPENING_MARGIN - OPENING_SHARE) as i64));
-    assert_eq!(
-        wallet(&mut ctx, BOB),
-        w0 + m0 - i128::from(OPENING_MARGIN) - i128::from(FLIP_FEE - OPENING_SHARE)
-    );
-}
-
-/// The maker's `A` bound, on its own (third review): BOB holds a CROSSED long of 100 at 3x on a
-/// second market (PIM 2_676_667, MM 1_338_333, no profit) and no other order; his wallet is
-/// PIM + 50_000. After the close proceeds `A − opening_margin = 50_000`, while the wallet less its
-/// (empty) reserve and `E − Σ_C MM` would allow more: the wallet pays 50_000 of the closing share
-/// and `A` ends at 0. Without the term it would pay the whole 149_438 and leave `A` at −99_438.
-#[test]
-fn a_maker_flip_next_to_a_cross_leg_pays_only_the_available_slack() {
-    const M9: u64 = 9;
-    let mut ctx = fresh(false);
-    storage::save_market(&mut ctx, &Market { market_id: M9, ..m8() }).unwrap();
-    ok(&mut ctx, BOB, &setMarginTypeCall { marketId: M9, marginType: CROSSED }.abi_encode());
-    ok(&mut ctx, BOB, &setLeverageCall { marketId: M9, leverage: 3 }.abi_encode());
-    ok(&mut ctx, LP, &order_on(M9, SELL, 100, GTC));
-    assert_eq!(evs::<Trade>(&ok(&mut ctx, BOB, &order_on(M9, BUY, 100, IOC))).len(), 1);
-    trade(&mut ctx, BOB, LP, BUY, CLOSE); // the ISOLATED long on market 8, fee-free
-    rates(&mut ctx, BOB, RATE as i64, 0);
-    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, REVIEW_QTY, GTC))).is_empty());
-    let pim = crate::margin::view::cross_fold_checked(&mut ctx, BOB, None, None, None)
-        .unwrap()
-        .cross_pim;
-    set_wallet(&mut ctx, BOB, pim + 50_000);
-
-    assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &order(BUY, REVIEW_QTY, IOC))).len(), 1);
-    assert_eq!(position(&mut ctx, BOB).margin, REVIEW_SILO as i64 - (REVIEW_FEE as i64 - 50_000));
-    assert_eq!(wallet(&mut ctx, BOB), pim, "the wallet paid exactly the available slack");
-    let f = crate::margin::view::cross_fold_checked(&mut ctx, BOB, None, None, None).unwrap();
-    assert_eq!(f.a, 0);
-}
-
-/// The maker's `E − Σ_C MM` bound, on its own (third review): BOB's CROSSED long of 100 on a
-/// second market sits in a band whose maintenance exceeds its initial margin (the tier table is
-/// replaced after the open, as in the taker's J1 test), and his wallet is `Σ_C MM + 50_000`. The
-/// wallet pays 50_000 of the closing share and the account lands exactly on cross maintenance.
-/// Without the term the maker fill — which runs no account check — would pay the whole 149_438 and
-/// leave the account under maintenance, which v44 (the silo pays) never did.
-#[test]
-fn a_maker_flip_next_to_a_cross_leg_above_its_initial_margin_stays_healthy() {
-    const M9: u64 = 9;
-    let mut ctx = fresh(false);
-    storage::save_market(&mut ctx, &Market { market_id: M9, ..m8() }).unwrap();
-    ok(&mut ctx, BOB, &setMarginTypeCall { marketId: M9, marginType: CROSSED }.abi_encode());
-    ok(&mut ctx, BOB, &setLeverageCall { marketId: M9, leverage: 3 }.abi_encode());
-    ok(&mut ctx, LP, &order_on(M9, SELL, 100, GTC));
-    assert_eq!(evs::<Trade>(&ok(&mut ctx, BOB, &order_on(M9, BUY, 100, IOC))).len(), 1);
-    let tiers = MarginTiers::from_tiers(&[
-        MarginTier { lower_bound_notional: 0, max_leverage: 3, maint_margin_rate_ppm: 0 },
-        MarginTier {
-            lower_bound_notional: 1_000_000,
-            max_leverage: 1,
-            maint_margin_rate_ppm: 499_999,
-        },
-    ])
-    .unwrap();
-    storage::save_market(&mut ctx, &Market { market_id: M9, tiers, ..m8() }).unwrap();
-    trade(&mut ctx, BOB, LP, BUY, CLOSE); // the ISOLATED long on market 8, fee-free
-    rates(&mut ctx, BOB, RATE as i64, 0);
-    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, REVIEW_QTY, GTC))).is_empty());
-    let f = crate::margin::view::cross_fold_checked(&mut ctx, BOB, None, None, None).unwrap();
-    assert!(f.cross_mm > f.cross_pim + 1_000_000, "MM above IM: {f:?}");
-    set_wallet(&mut ctx, BOB, f.cross_mm + 50_000);
-
-    assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &order(BUY, REVIEW_QTY, IOC))).len(), 1);
-    assert_eq!(position(&mut ctx, BOB).margin, REVIEW_SILO as i64 - (REVIEW_FEE as i64 - 50_000));
-    let f = crate::margin::view::cross_fold_checked(&mut ctx, BOB, None, None, None).unwrap();
-    assert_eq!(f.e, f.cross_mm, "exactly on cross maintenance (healthy)");
-}
-
-/// The taker's `E − Σ_C MM` bound (review 2, test gap): it binds only where a cross leg's
-/// maintenance exceeds its initial margin — here a CROSSED long of 100 at 3x on a second market
-/// whose tier table is changed after the open so that everything above 1 USDC of notional is in a
-/// 1x band at a 49.9999% maintenance rate (`MM > PIM = N / 3`). ALICE's wallet before the flip is
-/// `Σ_C MM + 50_000`, so after the close proceeds `E − Σ_C MM − opening_margin = 50_000` while
-/// `A − opening_margin` is over a million. The wallet pays 50_000 and the account lands exactly on
-/// maintenance. Without the bound the split drew the whole 149_438 and J1 refused the flip
-/// (`-2019 … below the cross maintenance margin`), which v44 (silo 149_139_424) filled.
-#[test]
-fn a_taker_flip_next_to_a_cross_leg_above_its_initial_margin_keeps_j1_v44s() {
-    const M9: u64 = 9;
-    let mut ctx = fresh(false);
-    storage::save_market(&mut ctx, &Market { market_id: M9, ..m8() }).unwrap();
-    ok(&mut ctx, ALICE, &setMarginTypeCall { marketId: M9, marginType: CROSSED }.abi_encode());
-    ok(&mut ctx, ALICE, &setLeverageCall { marketId: M9, leverage: 3 }.abi_encode());
-    ok(&mut ctx, LP, &order_on(M9, SELL, 100, GTC));
-    assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &order_on(M9, BUY, 100, IOC))).len(), 1);
-    let tiers = MarginTiers::from_tiers(&[
-        MarginTier { lower_bound_notional: 0, max_leverage: 3, maint_margin_rate_ppm: 0 },
-        MarginTier {
-            lower_bound_notional: 1_000_000,
-            max_leverage: 1,
-            maint_margin_rate_ppm: 499_999,
-        },
-    ])
-    .unwrap();
-    storage::save_market(&mut ctx, &Market { market_id: M9, tiers, ..m8() }).unwrap();
-
-    trade(&mut ctx, ALICE, LP, BUY, CLOSE); // the ISOLATED long on market 8, fee-free
-    rates(&mut ctx, ALICE, 0, RATE);
-    let f = crate::margin::view::cross_fold_checked(&mut ctx, ALICE, None, None, None).unwrap();
-    assert!(f.has_cross && f.cross_mm > f.cross_pim + 1_000_000, "MM above IM: {f:?}");
-    let wallet_before = f.cross_mm + 50_000;
-    set_wallet(&mut ctx, ALICE, wallet_before);
-
-    trade(&mut ctx, ALICE, BOB, SELL, REVIEW_QTY);
-    let p = position(&mut ctx, ALICE);
-    assert_eq!(p.amount, -(CLOSE as i64));
-    assert_eq!(p.margin, REVIEW_SILO as i64 - (REVIEW_FEE as i64 - 50_000), "149_189_424");
-    assert_eq!(wallet(&mut ctx, ALICE), wallet_before - 50_000, "the wallet paid the J1 slack");
-    let f = crate::margin::view::cross_fold_checked(&mut ctx, ALICE, None, None, None).unwrap();
-    assert_eq!(f.e, f.cross_mm, "exactly on cross maintenance (healthy)");
-}
-
-/// The taker's `i64::MAX` bound (review 2, test gap): `finalize_apply` debits `total_required`
-/// through `debit_perp`, which refuses past `i64::MAX`, so the pre-write check does too. On a
-/// market priced at 4_611_686_018_427 (0 / 0 decimals) ALICE, at leverage 1 with a wallet of
-/// 10^20, reverses a long of 1 by selling 3 at 1_000 ppm: the new short's silo is
-/// 9_223_372_036_854_000_000, 775_807 short of `i64::MAX`, and the closing share is
-/// 4_611_686_018_427_000. The wallet pays only the 775_807 that keeps `total_required` at exactly
-/// `i64::MAX`; the silo pays the rest. Without the bound the draw would pass `i64::MAX` and the
-/// order would be refused, which v44 (the whole fee from the silo) filled.
+/// The taker's `i64::MAX` bound: `finalize_apply` debits `total_required` through `debit_perp`,
+/// which refuses past `i64::MAX`, so the pre-write check does too. On a market priced at
+/// 4_611_686_018_427 (0 / 0 decimals) ALICE, at leverage 1 with a wallet of 10^20, reverses a long
+/// of 1 by selling 3 at 1_000 ppm: the new short's silo is 9_223_372_036_854_000_000, 775_807 short
+/// of `i64::MAX`. The wallet pays only the 775_807 that keeps `total_required` at exactly
+/// `i64::MAX`; the silo pays the rest. Without the bound the order would be refused, which v44
+/// (the whole fee from the silo) filled.
 #[test]
 fn a_taker_flip_at_the_i64_edge_keeps_the_debit_representable() {
     const M7: u64 = 7;
@@ -1119,7 +745,7 @@ fn a_taker_flip_at_the_i64_edge_keeps_the_debit_representable() {
         .abi_encode()
     };
     ok(&mut ctx, LP, &at(SELL, 1, GTC));
-    assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &at(BUY, 1, IOC))).len(), 1); // long 1, fee-free
+    assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &at(BUY, 1, IOC))).len(), 1);
     rates(&mut ctx, ALICE, 0, 1_000);
     ok(&mut ctx, BOB, &at(BUY, 1, GTC));
     ok(&mut ctx, LP, &at(BUY, 2, GTC));
@@ -1140,6 +766,285 @@ fn a_taker_flip_at_the_i64_edge_keeps_the_debit_representable() {
         wallet_before + i128::from(silo_before) - i128::from(i64::MAX),
         "total_required = i64::MAX exactly"
     );
+}
+
+// ── (b) the maker flip: v44's split, exactly ──────────────────────────────────────────────────
+
+/// (b) THE DEVNET CASE AS A MAKER — the known limitation (fourth review: a maker keeps v44's).
+/// BOB, ISOLATED long 3_722 at 2x with a 500 ppm maker rate, rests a SELL of 3_726 and ALICE takes
+/// it: the new 4-unit short's margin would pay the whole 149_598 fee (11_002 left, under its
+/// maintenance), so K9 refuses the fill — the order is cancelled `MakerInsolvent` (reason 2) and
+/// ALICE's IOC fills nothing, exactly as under v44.
+#[test]
+fn an_isolated_maker_flip_with_a_tiny_opening_leg_is_still_cancelled_as_in_v44() {
+    let mut ctx = fresh(false);
+    rates(&mut ctx, BOB, RATE as i64, 0);
+    trade(&mut ctx, BOB, LP, BUY, CLOSE);
+    let before = (position(&mut ctx, BOB), wallet(&mut ctx, BOB));
+    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, FLIP, GTC))).is_empty());
+
+    let logs = ok(&mut ctx, ALICE, &order(BUY, FLIP, IOC));
+    assert!(evs::<Trade>(&logs).is_empty(), "nothing fills");
+    let c = evs::<OrderCancelled>(&logs);
+    assert_eq!((c.len(), c[0].user, c[0].reason), (1, BOB, 2), "cancelled MakerInsolvent");
+    assert_eq!((position(&mut ctx, BOB), wallet(&mut ctx, BOB)), before);
+}
+
+/// A taker flip against a maker flip, each by its own rule: ALICE (taker, long 3_722) sells 7_444
+/// into BOB's (maker, short 3_722) bid — a big new leg on both sides, so neither is starved. ALICE
+/// pays only the opening half-share from her new silo (149_288_862); BOB keeps v44's split, the
+/// whole fee from his (149_139_424).
+#[test]
+fn a_fill_that_flips_both_sides_splits_the_takers_fee_and_keeps_the_makers_v44() {
+    let mut ctx = fresh(false);
+    trade(&mut ctx, ALICE, BOB, BUY, CLOSE); // ALICE long 3_722, BOB short 3_722, fee-free
+    rates(&mut ctx, ALICE, 0, RATE);
+    rates(&mut ctx, BOB, RATE as i64, 0);
+    let (a0, b0) = (money(&mut ctx, ALICE), money(&mut ctx, BOB));
+
+    let logs = trade(&mut ctx, ALICE, BOB, SELL, REVIEW_QTY);
+    let t = &evs::<Trade>(&logs)[0];
+    assert_eq!((t.takerFee, t.makerFee), (REVIEW_FEE, REVIEW_FEE as i64));
+    let (pa, pb) = (position(&mut ctx, ALICE), position(&mut ctx, BOB));
+    assert_eq!((pa.amount, pb.amount), (-(CLOSE as i64), CLOSE as i64));
+    assert_eq!(pa.margin, (REVIEW_SILO - REVIEW_SHARE) as i64, "taker: the pro-rata split");
+    assert_eq!(pb.margin, V44_SILO, "maker: v44's split");
+    for (u, before) in [(ALICE, a0), (BOB, b0)] {
+        let (w1, m1) = money(&mut ctx, u);
+        assert_eq!((w1 + m1) - (before.0 + before.1), -i128::from(REVIEW_FEE), "{u}");
+    }
+}
+
+/// Every maker flip settles at v44's split, sampled through the shell: BOB, ISOLATED long `c` at 2x
+/// (fee-free, silo `c × 40_150`), rests a SELL of `c + o` at maker rate `r` with `h` in his wallet;
+/// ALICE (rate 0) takes it. Expected, from v44's formulas alone: cash at hand `h + silo`, M1
+/// `om = min(o × 40_150, cash)`, fee `⌊(c + o) × 80_300 × r / 10^6⌋`, `from_margin = min(fee, om)`;
+/// the fill if K9 passes on `om − from_margin`, else the order cancelled (reason 2), nothing moved.
+#[test]
+fn every_maker_flip_settles_at_v44s_split() {
+    let mut s = 0x0044_0045;
+    let (mut filled, mut cancelled) = (0, 0);
+    for _ in 0..60 {
+        let c = 1 + next(&mut s) % 5_000;
+        let o = 1 + next(&mut s) % 5_000;
+        let h: i128 = match next(&mut s) % 3 {
+            0 => 0,
+            1 => i128::from(next(&mut s) % 300_000),
+            _ => 1_000_000_000,
+        };
+        let r = [0u64, 100, 500, 2_000, 5_000][(next(&mut s) % 5) as usize];
+        let mut ctx = fresh(false);
+        trade(&mut ctx, BOB, LP, BUY, c);
+        rates(&mut ctx, BOB, r as i64, 0);
+        let silo = c * 40_150;
+        assert_eq!(position(&mut ctx, BOB).margin, silo as i64);
+        assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, c + o, GTC))).is_empty());
+        set_wallet(&mut ctx, BOB, h);
+
+        let cash = h + i128::from(silo);
+        let om = u64::try_from(i128::from(o * 40_150).min(cash)).unwrap();
+        let fee = (c + o) * 80_300 * r / 1_000_000;
+        let from_margin = fee.min(om);
+        let silo_after = om - from_margin;
+        let k9 = crate::math::is_above_maintenance_margin(
+            &MarginTiers::default(),
+            PX,
+            -(o as i64),
+            (o * 80_300) as i64,
+            silo_after as i64,
+            BASE_DECIMALS,
+            PRICE_DECIMALS,
+        )
+        .unwrap();
+        let case = format!("c {c} o {o} h {h} r {r}");
+        let logs = ok(&mut ctx, ALICE, &order(BUY, c + o, IOC));
+        if k9 {
+            filled += 1;
+            assert_eq!(evs::<Trade>(&logs).len(), 1, "{case}");
+            let p = position(&mut ctx, BOB);
+            assert_eq!((p.amount, p.margin), (-(o as i64), silo_after as i64), "{case}");
+            let w = cash - i128::from(om) - i128::from(fee - from_margin);
+            assert_eq!(wallet(&mut ctx, BOB), w, "{case}");
+        } else {
+            cancelled += 1;
+            assert!(evs::<Trade>(&logs).is_empty(), "{case}");
+            assert_eq!(evs::<OrderCancelled>(&logs)[0].reason, 2, "{case}");
+            assert_eq!(position(&mut ctx, BOB).margin, silo as i64, "{case}");
+        }
+    }
+    assert!(filled > 0 && cancelled > 0, "both outcomes sampled: {filled} / {cancelled}");
+}
+
+/// The reviewers' maker repros, each at v44's outcome. BOB is ISOLATED long 3_722 (fee-free, silo
+/// 149_438_300) at 500 ppm, and his flip SELL of 7_444 is taken by ALICE:
+///
+/// * headroom 0 / 100_000 / 149_438 / 1_000_000: silo 149_139_424, the wallet untouched;
+/// * a second SELL of 1 at the same price, wallet 149_438, ALICE buys 7_445: wallet 109_288, silo
+///   149_179_534 (never −40);
+/// * one SELL of 7_445, filled 7_444 then 1: wallet 149_438, then 109_288.
+#[test]
+fn the_reviewers_maker_repros_settle_as_in_v44() {
+    for headroom in [0, 100_000, REVIEW_SHARE as i128, 1_000_000] {
+        let mut ctx = fresh(false);
+        trade(&mut ctx, BOB, LP, BUY, CLOSE);
+        rates(&mut ctx, BOB, RATE as i64, 0);
+        assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, REVIEW_QTY, GTC))).is_empty());
+        set_wallet(&mut ctx, BOB, headroom);
+        assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &order(BUY, REVIEW_QTY, IOC))).len(), 1);
+        let p = position(&mut ctx, BOB);
+        assert_eq!((p.amount, p.margin), (-(CLOSE as i64), V44_SILO), "{headroom}");
+        assert_eq!(wallet(&mut ctx, BOB), headroom, "{headroom}");
+    }
+
+    let mut ctx = fresh(false);
+    trade(&mut ctx, BOB, LP, BUY, CLOSE);
+    rates(&mut ctx, BOB, RATE as i64, 0);
+    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, REVIEW_QTY, GTC))).is_empty());
+    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, 1, GTC))).is_empty());
+    set_wallet(&mut ctx, BOB, 149_438);
+    assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &order(BUY, REVIEW_QTY + 1, IOC))).len(), 2);
+    assert_eq!(position(&mut ctx, BOB).margin, V44_SILO + 40_150 - 40);
+    assert_eq!(wallet(&mut ctx, BOB), 109_288);
+
+    let mut ctx = fresh(false);
+    trade(&mut ctx, BOB, LP, BUY, CLOSE);
+    rates(&mut ctx, BOB, RATE as i64, 0);
+    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, REVIEW_QTY + 1, GTC))).is_empty());
+    set_wallet(&mut ctx, BOB, 149_438);
+    assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &order(BUY, REVIEW_QTY, IOC))).len(), 1);
+    assert_eq!(wallet(&mut ctx, BOB), 149_438);
+    assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &order(BUY, 1, IOC))).len(), 1);
+    assert_eq!(wallet(&mut ctx, BOB), 109_288);
+}
+
+/// The third review's maker repros with orders on ANOTHER market, at v44's outcome: (A) an
+/// ISOLATED short of 1_000 with a SELL of 1 on market 9 — the flip leaves the wallet at 149_438,
+/// the market-9 fill at 109_288; (B) a BUY of 3 on market 9 and no position there — the flip leaves
+/// 149_438 and the bid fills (silo 120_330, wallet 28_988). And the market maker's m8 flip with a
+/// far second bid: still cancelled reason 2 (the known limitation).
+#[test]
+fn maker_flips_next_to_other_orders_settle_as_in_v44() {
+    const M9: u64 = 9;
+    // (A)
+    let mut ctx = fresh(false);
+    add_m8_like(&mut ctx, M9);
+    ok(&mut ctx, BOB, &setLeverageCall { marketId: M9, leverage: LEVERAGE }.abi_encode());
+    ok(&mut ctx, LP, &order_on(M9, BUY, 1_000, GTC));
+    assert_eq!(evs::<Trade>(&ok(&mut ctx, BOB, &order_on(M9, SELL, 1_000, IOC))).len(), 1);
+    trade(&mut ctx, BOB, LP, BUY, CLOSE);
+    rates(&mut ctx, BOB, RATE as i64, 0);
+    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order_on(M9, SELL, 1, GTC))).is_empty());
+    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, REVIEW_QTY, GTC))).is_empty());
+    set_wallet(&mut ctx, BOB, 149_438);
+    assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &order(BUY, REVIEW_QTY, IOC))).len(), 1);
+    assert_eq!((wallet(&mut ctx, BOB), position(&mut ctx, BOB).margin), (149_438, V44_SILO));
+    assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &order_on(M9, BUY, 1, IOC))).len(), 1);
+    assert_eq!(wallet(&mut ctx, BOB), 109_288);
+    // (B)
+    let mut ctx = fresh(false);
+    add_m8_like(&mut ctx, M9);
+    ok(&mut ctx, BOB, &setLeverageCall { marketId: M9, leverage: LEVERAGE }.abi_encode());
+    trade(&mut ctx, BOB, LP, BUY, CLOSE);
+    rates(&mut ctx, BOB, RATE as i64, 0);
+    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order_on(M9, BUY, 3, GTC))).is_empty());
+    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, REVIEW_QTY, GTC))).is_empty());
+    set_wallet(&mut ctx, BOB, 149_438);
+    assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &order(BUY, REVIEW_QTY, IOC))).len(), 1);
+    assert_eq!(wallet(&mut ctx, BOB), 149_438);
+    assert_eq!(evs::<Trade>(&ok(&mut ctx, LP, &order_on(M9, SELL, 3, IOC))).len(), 1);
+    let p9 = storage::load_position(&mut ctx, BOB, M9).unwrap();
+    assert_eq!((p9.amount, p9.margin, wallet(&mut ctx, BOB)), (3, 120_330, 28_988));
+    // The market maker's m8 flip with a far 1-unit bid.
+    let mut ctx = fresh(false);
+    rates(&mut ctx, BOB, RATE as i64, 0);
+    trade(&mut ctx, BOB, LP, BUY, CLOSE);
+    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order_at(M8, BUY, 700, 1, GTC))).is_empty());
+    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, FLIP, GTC))).is_empty());
+    let logs = ok(&mut ctx, ALICE, &order(BUY, FLIP, IOC));
+    assert!(evs::<Trade>(&logs).is_empty());
+    assert_eq!(evs::<OrderCancelled>(&logs)[0].reason, 2, "cancelled MakerInsolvent, as in v44");
+}
+
+/// The second and third reviews' maker repros on accounts with CROSS exposure, at v44's outcome:
+/// a CROSSED long of 100 at 3x with `E − Σ_C MM = 100_000` (the account stays 100_000 above
+/// maintenance), and one in a band whose maintenance exceeds its initial margin with the wallet at
+/// `Σ_C MM + 50_000` (it stays 50_000 above). The silo pays the whole fee both times.
+#[test]
+fn maker_flips_with_cross_exposure_settle_as_in_v44() {
+    const M9: u64 = 9;
+    for tier_move in [false, true] {
+        let mut ctx = fresh(false);
+        add_m8_like(&mut ctx, M9);
+        cross_long(&mut ctx, BOB, M9, 100);
+        if tier_move {
+            let tiers = MarginTiers::from_tiers(&[
+                MarginTier { lower_bound_notional: 0, max_leverage: 3, maint_margin_rate_ppm: 0 },
+                MarginTier {
+                    lower_bound_notional: 1_000_000,
+                    max_leverage: 1,
+                    maint_margin_rate_ppm: 499_999,
+                },
+            ])
+            .unwrap();
+            storage::save_market(&mut ctx, &Market { market_id: M9, tiers, ..m8() }).unwrap();
+        }
+        trade(&mut ctx, BOB, LP, BUY, CLOSE);
+        rates(&mut ctx, BOB, RATE as i64, 0);
+        assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, REVIEW_QTY, GTC))).is_empty());
+        let mm = crate::margin::view::cross_fold_checked(&mut ctx, BOB, None, None, None)
+            .unwrap()
+            .cross_mm;
+        let slack = if tier_move { 50_000 } else { 100_000 };
+        set_wallet(&mut ctx, BOB, mm + slack);
+
+        assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &order(BUY, REVIEW_QTY, IOC))).len(), 1);
+        assert_eq!(position(&mut ctx, BOB).margin, V44_SILO, "{tier_move}: v44's split");
+        assert_eq!(wallet(&mut ctx, BOB), mm + slack);
+        let f = crate::margin::view::cross_fold_checked(&mut ctx, BOB, None, None, None).unwrap();
+        assert_eq!(f.e - f.cross_mm, slack, "{tier_move}");
+    }
+}
+
+/// The fourth review's repro 1, as the maker it was written for, at v44's outcome: BOB (maker
+/// 500 ppm) is ISOLATED long 3_722 on market 8 with a resting flip SELL of 7_444; CROSSED long 100
+/// on market 9 marked to double (+8_030_000) and long 100 on market 11 marked down to 0.0592
+/// (−2_110_000) with a resting CROSSED SELL of 100 at 0.0592; and an ISOLATED BUY of 3 on market
+/// 10. His wallet is 2_246_302 (the third review's reserve, 2_096_864, plus the 149_438 share).
+/// ALICE takes the flip: v44's split, the wallet untouched. She lifts the market-11 sell: the cross
+/// loss and its 2_960 fee leave 133_342 (at 75c811a5 the flip had paid the share out of the wallet
+/// and this left −16_096). LP sells 3 into the market-10 bid: it fills, silo 120_330, wallet
+/// 12_892 (at 75c811a5 it was cancelled reason 2).
+#[test]
+fn the_fourth_reviews_maker_repro_settles_as_in_v44() {
+    const M9: u64 = 9;
+    const M10: u64 = 10;
+    const M11: u64 = 11;
+    let mut ctx = fresh(false);
+    for m in [M9, M10, M11] {
+        add_m8_like(&mut ctx, m);
+    }
+    cross_long(&mut ctx, BOB, M9, 100);
+    cross_long(&mut ctx, BOB, M11, 100);
+    storage::save_mark_price(&mut ctx, M9, 2 * PX).unwrap();
+    storage::save_mark_price(&mut ctx, M11, 592).unwrap();
+    ok(&mut ctx, BOB, &setLeverageCall { marketId: M10, leverage: LEVERAGE }.abi_encode());
+    trade(&mut ctx, BOB, LP, BUY, CLOSE); // market 8, fee-free
+    rates(&mut ctx, BOB, RATE as i64, 0);
+    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order_at(M11, SELL, 592, 100, GTC))).is_empty());
+    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order_on(M10, BUY, 3, GTC))).is_empty());
+    assert!(evs::<Trade>(&ok(&mut ctx, BOB, &order(SELL, REVIEW_QTY, GTC))).is_empty());
+    set_wallet(&mut ctx, BOB, 2_246_302);
+
+    assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &order(BUY, REVIEW_QTY, IOC))).len(), 1);
+    assert_eq!(position(&mut ctx, BOB).margin, V44_SILO, "v44's split");
+    assert_eq!(wallet(&mut ctx, BOB), 2_246_302);
+    let t = evs::<Trade>(&ok(&mut ctx, ALICE, &order_at(M11, BUY, 592, 100, IOC)));
+    assert_eq!((t.len(), t[0].makerFee), (1, 2_960));
+    assert_eq!(wallet(&mut ctx, BOB), 133_342);
+    let logs = ok(&mut ctx, LP, &order_on(M10, SELL, 3, IOC));
+    assert!(evs::<OrderCancelled>(&logs).is_empty(), "the bid is not cancelled");
+    let p10 = storage::load_position(&mut ctx, BOB, M10).unwrap();
+    assert_eq!((p10.amount, p10.margin, wallet(&mut ctx, BOB)), (3, 120_330, 12_892));
 }
 
 // ── (c) a pure open and a pure close: the old rule's numbers ─────────────────────────────────
@@ -1180,41 +1085,33 @@ fn a_pure_open_and_a_pure_close_settle_exactly_as_before() {
 
 // ── (d) a crossed flip: unchanged, and the isolated one next to it ───────────────────────────
 
-/// (d) The same two-sided flip with both positions CROSSED: there is no silo, so `opening_margin`
-/// is 0 and the WHOLE fee comes out of the wallet — exactly as under the old rule (`min(fee, 0)`).
-/// Next to it, the isolated flip of (a) + (b): the same fee, but the wallet also funds the new
-/// silo and the silo pays its 160 of the fee.
+/// (d) The two-sided 7_444 reversal with both positions CROSSED: there is no silo, so
+/// `opening_margin` is 0 and each WHOLE fee comes out of its wallet — exactly as under v44
+/// (`min(fee, 0)`). Next to it the same reversal ISOLATED: the taker pays its opening half-share
+/// from the new silo and the closing half from the wallet; the maker keeps v44's split.
 #[test]
 fn a_crossed_flip_is_unchanged_and_differs_from_the_isolated_one() {
     let flip = |crossed: bool| {
         let mut ctx = fresh(crossed);
+        trade(&mut ctx, ALICE, BOB, BUY, CLOSE);
         rates(&mut ctx, ALICE, 0, RATE);
         rates(&mut ctx, BOB, RATE as i64, 0);
-        trade(&mut ctx, ALICE, BOB, BUY, CLOSE);
         let (a0, b0) = (money(&mut ctx, ALICE), money(&mut ctx, BOB));
-        trade(&mut ctx, ALICE, BOB, SELL, FLIP);
+        trade(&mut ctx, ALICE, BOB, SELL, REVIEW_QTY);
         let (a1, b1) = (money(&mut ctx, ALICE), money(&mut ctx, BOB));
         let (pa, pb) = (position(&mut ctx, ALICE), position(&mut ctx, BOB));
-        assert_eq!((pa.amount, pb.amount), (-(OPEN as i64), OPEN as i64));
+        assert_eq!((pa.amount, pb.amount), (-(CLOSE as i64), CLOSE as i64));
         (a0, a1, b0, b1)
     };
 
     let (a0, a1, b0, b1) = flip(true);
     for (u, (w0, m0), (w1, m1)) in [(ALICE, a0, a1), (BOB, b0, b1)] {
         assert_eq!((m0, m1), (0, 0), "{u}: a crossed position holds no margin");
-        let old = split_v44(FLIP_FEE, 0);
-        assert_eq!(w1 - w0, -i128::from(old.from_wallet), "{u}: the whole fee from the wallet");
-        assert_eq!(old.from_wallet, FLIP_FEE);
+        assert_eq!(w1 - w0, -i128::from(REVIEW_FEE), "{u}: the whole fee from the wallet");
     }
 
-    let (a0, a1, b0, b1) = flip(false);
-    for (u, (w0, m0), (w1, m1)) in [(ALICE, a0, a1), (BOB, b0, b1)] {
-        assert_eq!(m1, i128::from(OPENING_MARGIN - OPENING_SHARE), "{u}");
-        assert_eq!(
-            w1 - w0,
-            m0 - i128::from(OPENING_MARGIN) - i128::from(FLIP_FEE - OPENING_SHARE),
-            "{u}"
-        );
-        assert_eq!((w1 + m1) - (w0 + m0), -i128::from(FLIP_FEE), "{u}");
-    }
+    let (a0, a1, _, b1) = flip(false);
+    assert_eq!(a1.1, i128::from(REVIEW_SILO - REVIEW_SHARE), "the isolated taker's split");
+    assert_eq!(a1.0 - a0.0, a0.1 - i128::from(REVIEW_SILO) - i128::from(REVIEW_FEE - REVIEW_SHARE));
+    assert_eq!(b1.1, i128::from(V44_SILO), "the isolated maker: v44's split");
 }
