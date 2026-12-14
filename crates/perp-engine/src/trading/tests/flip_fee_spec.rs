@@ -25,6 +25,10 @@
 //! * (c) a pure open and a pure close settle exactly as under the old rule;
 //! * (d) a CROSSED flip is unchanged (no silo: the whole fee from the wallet), next to the isolated
 //!   one for contrast;
+//! * the headroom cap: the reviewer's 7_444 reversal at headroom 0 / partial / full, as a maker and
+//!   as a taker (both FILL at every headroom — never stricter than v44), a taker whose resting
+//!   orders' lien leaves less slack than its wallet, and a taker whose available balance counts
+//!   cross profit (its headroom is wallet cash only).
 //!
 //! Every number below is derived here from the market's integers, not read back from the engine.
 
@@ -391,8 +395,12 @@ fn evs<E: SolEvent>(logs: &[primitives::Log]) -> Vec<E> {
 }
 
 fn order(side: u8, qty: u64, tif: u8) -> Vec<u8> {
+    order_on(M8, side, qty, tif)
+}
+
+fn order_on(market: u64, side: u8, qty: u64, tif: u8) -> Vec<u8> {
     placeOrderCall {
-        marketId: M8,
+        marketId: market,
         side,
         price: PX,
         quantity: qty,
@@ -602,6 +610,121 @@ fn a_maker_flip_pays_the_closing_share_only_out_of_the_wallets_headroom() {
         );
         assert_eq!(wallet(&mut ctx, ADMIN) - admin0, i128::from(REVIEW_FEE));
     }
+}
+
+/// The capped TAKER flip (v45 review, the same `split_fee` cap as the maker's): ALICE, ISOLATED
+/// only, with no other order, reverses her fee-free 3_722 long (silo 149_438_300) by selling 7_444
+/// at 500 ppm into BOB's bid, with `headroom` in her wallet beyond the new silo. Her
+/// `cash_at_hand` is the wallet after the close proceeds (`taker_cash_at_hand`; with no lien and
+/// no cross exposure, the gates' bound is the wallet itself). The same table as the maker's, and
+/// every row FILLS — the taker is never stricter than v44:
+///
+/// | headroom | v44 (wallet / silo) | 101dbf8b, uncapped | v45 capped |
+/// |---|---|---|---|
+/// | 0 | 0 / 149_139_424 | REFUSED | 0 / 149_139_424 |
+/// | 100_000 | 100_000 / 149_139_424 | REFUSED | 0 / 149_239_424 |
+/// | 149_438 | 149_438 / 149_139_424 | 0 / 149_288_862 | 0 / 149_288_862 |
+/// | 1_000_000 | 1_000_000 / 149_139_424 | 850_562 / 149_288_862 | 850_562 / 149_288_862 |
+#[test]
+fn a_taker_flip_pays_the_closing_share_only_out_of_the_wallets_headroom() {
+    for (headroom, wallet_after, silo_after) in [
+        (0, 0, 149_139_424),
+        (100_000, 0, 149_239_424),
+        (REVIEW_SHARE, 0, 149_288_862),
+        (1_000_000, 850_562, 149_288_862),
+    ] {
+        let mut ctx = fresh(false);
+        trade(&mut ctx, ALICE, LP, BUY, CLOSE); // ALICE long 3_722, fee-free
+        assert_eq!(position(&mut ctx, ALICE).margin, REVIEW_SILO as i64);
+        rates(&mut ctx, ALICE, 0, RATE);
+        set_wallet(&mut ctx, ALICE, i128::from(headroom));
+        let admin0 = wallet(&mut ctx, ADMIN);
+
+        let logs = trade(&mut ctx, ALICE, BOB, SELL, REVIEW_QTY);
+        assert_eq!(evs::<Trade>(&logs)[0].takerFee, REVIEW_FEE);
+        let p = position(&mut ctx, ALICE);
+        assert_eq!(p.amount, -(CLOSE as i64), "headroom {headroom}: flipped to an equal short");
+        assert_eq!(
+            (wallet(&mut ctx, ALICE), p.margin),
+            (wallet_after, silo_after),
+            "headroom {headroom}: (wallet, silo)"
+        );
+        assert_eq!(
+            (wallet_after + i128::from(silo_after)) - (i128::from(headroom) + REVIEW_SILO as i128),
+            -i128::from(REVIEW_FEE),
+            "headroom {headroom}: down exactly the fee"
+        );
+        assert_eq!(wallet(&mut ctx, ADMIN) - admin0, i128::from(REVIEW_FEE));
+    }
+}
+
+/// The taker's headroom is bounded by its GATES' slack, not just by its wallet: ALICE (isolated
+/// only) also rests a BUY of 11_166 @ 0.0730, whose lien after the flip is 108_682_400
+/// (`⌈|−298_876_600 + 815_118_000| / 2⌉ − ⌈298_876_600 / 2⌉`). Her wallet holds that lien plus
+/// 50_000, so after the close proceeds `W − opening_margin = 108_732_400` but the available
+/// balance leaves only `A − opening_margin = 50_000`. The wallet pays 50_000 of the closing share,
+/// the silo the other 248_876, and the account ends with `A = 0` exactly — the flip v44 admitted
+/// is admitted. Bounded by the wallet alone the split would have drawn the whole 149_438 and the
+/// fills gate would have refused it (as 101dbf8b did); v44 settled it with silo 149_139_424.
+#[test]
+fn a_taker_flip_with_resting_liens_pays_only_the_slack_the_gate_leaves() {
+    const LIEN: i128 = 108_682_400;
+    const SLACK: i128 = 50_000;
+    let mut ctx = fresh(false);
+    trade(&mut ctx, ALICE, LP, BUY, CLOSE); // ALICE long 3_722, fee-free
+    rates(&mut ctx, ALICE, 0, RATE);
+    let bid = placeOrderCall {
+        marketId: M8,
+        side: BUY,
+        price: 730,
+        quantity: 3 * CLOSE,
+        orderType: LIMIT,
+        tif: GTC,
+        clientOrderId: FixedBytes::default(),
+        flags: 0,
+    };
+    assert!(evs::<Trade>(&ok(&mut ctx, ALICE, &bid.abi_encode())).is_empty());
+    set_wallet(&mut ctx, ALICE, LIEN + SLACK);
+
+    trade(&mut ctx, ALICE, BOB, SELL, REVIEW_QTY);
+    let p = position(&mut ctx, ALICE);
+    assert_eq!(p.amount, -(CLOSE as i64));
+    assert_eq!(p.margin, REVIEW_SILO as i64 - (REVIEW_FEE as i64 - SLACK as i64), "149_189_424");
+    assert_eq!(wallet(&mut ctx, ALICE), LIEN, "the wallet paid exactly the slack");
+    let fold = crate::margin::view::cross_fold_checked(&mut ctx, ALICE, None, None, None).unwrap();
+    assert_eq!(fold.oo_im_all, LIEN, "the lien the test is built on");
+    assert_eq!(fold.a, 0, "the flip spent the gate's slack and not a unit more");
+}
+
+/// With cross exposure, the taker's headroom is WALLET CASH, like the maker's — not the available
+/// balance, which also counts cross unrealized profit. ALICE holds a CROSSED long of 100 on a
+/// second market (entry 0.0803, leverage 3, now marked at 0.1300: uPnL 4_970_000 > PIM 4_333_334,
+/// so `A` exceeds the wallet by 636_666) and reverses her ISOLATED 3_722 with a wallet that holds
+/// exactly the new silo after the close (headroom 0). The silo pays the whole fee and the wallet
+/// ends at 0, v44's result; without the wallet bound the closing share would have been paid out of
+/// the cross profit, taking the wallet to −149_438 (as 101dbf8b did).
+#[test]
+fn a_taker_flip_backed_by_cross_profit_pays_the_closing_share_from_wallet_cash_only() {
+    const M9: u64 = 9;
+    let mut ctx = fresh(false);
+    storage::save_market(&mut ctx, &Market { market_id: M9, ..m8() }).unwrap();
+    ok(&mut ctx, ALICE, &setMarginTypeCall { marketId: M9, marginType: CROSSED }.abi_encode());
+    ok(&mut ctx, ALICE, &setLeverageCall { marketId: M9, leverage: 3 }.abi_encode());
+    ok(&mut ctx, LP, &order_on(M9, SELL, 100, GTC));
+    assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &order_on(M9, BUY, 100, IOC))).len(), 1);
+    storage::save_mark_price(&mut ctx, M9, 1_300).unwrap();
+
+    trade(&mut ctx, ALICE, LP, BUY, CLOSE); // the ISOLATED long on market 8, fee-free
+    rates(&mut ctx, ALICE, 0, RATE);
+    set_wallet(&mut ctx, ALICE, 0);
+    let fold = crate::margin::view::cross_fold_checked(&mut ctx, ALICE, None, None, None).unwrap();
+    assert!(fold.has_cross && fold.a > fold.w, "cross profit lifts A over the wallet: {fold:?}");
+
+    trade(&mut ctx, ALICE, BOB, SELL, REVIEW_QTY);
+    let p = position(&mut ctx, ALICE);
+    assert_eq!(p.amount, -(CLOSE as i64));
+    assert_eq!(p.margin, 149_139_424, "v44's split: the silo carries the whole fee");
+    assert_eq!(wallet(&mut ctx, ALICE), 0, "never below zero for the closing share");
 }
 
 // ── (c) a pure open and a pure close: the old rule's numbers ─────────────────────────────────
