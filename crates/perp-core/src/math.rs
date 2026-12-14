@@ -53,7 +53,8 @@ pub const FEE_PPM_DENOMINATOR: u64 = 1_000_000;
 /// Hard ceiling accepted by `setUserFeeRates` for either fee rate: 100_000 ppm = 10% of notional.
 ///
 /// Defence in depth, NOT the binding rule. The trading fee is charged out of the margin the fill
-/// funds (`fee_from_margin = min(fee, opening_margin)`), so for a max-leverage open to survive the
+/// funds (a pure open's whole fee, capped at its margin; a flip's opening-leg pro-rata share since
+/// v45 — `perp_engine::trading::settlement::split_fee`), so for a max-leverage open to survive the
 /// K9 maintenance check the rate must satisfy `f ≤ 1/(2·L_max)` — the tier's maintenance rate,
 /// `1/6 ≈ 166_666 ppm` at the default `L_max = 3`. K9 enforces exactly that at FILL time, per
 /// market and per position size (the tier table can lower `L_max`, raising the real bound). This

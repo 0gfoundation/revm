@@ -102,11 +102,13 @@ pub struct UserAccount {
     /// unrealized profit backs a negative `W`, and the account is liquidatable exactly when
     /// `E < Σ_C MM` (`perp_engine::margin::view::cross_fold`; acted on by cross P3).
     ///
-    /// The ISOLATED producer from before cross margin is still here, unchanged and still bounded: a
-    /// maker fee the fill's (M1-capped) opening margin could not absorb — `fee_from_wallet` in
-    /// `settle_maker_fill_core`, chiefly on a pure close whose own proceeds an insolvent close ate
-    /// (pinned by `trading::tests::a_maker_close_fee_is_the_only_remaining_way_to_a_negative_wallet`
-    /// for an isolated-only account). An ISOLATED loss never reaches the wallet: it is contained in
+    /// The ISOLATED producer from before cross margin is still here, and still bounded by the fee:
+    /// a maker fee the fill's (M1-capped) opening margin does not pay — `fee_from_wallet` in
+    /// `settle_maker_fill_core`, chiefly on a pure close whose own proceeds an insolvent close ate,
+    /// and since v45 a flip's closing-leg share of the fee where the close's proceeds do not cover
+    /// it (pinned by
+    /// `trading::tests::a_maker_close_fee_is_the_only_remaining_way_to_a_negative_wallet` for an
+    /// isolated-only account). An ISOLATED loss never reaches the wallet: it is contained in
     /// the silo, and what exceeds the silo is bad debt for the insurance fund. (Binance's R11
     /// measurement of exactly that — a negative appearing only at the commission, `−0.25717240`,
     /// cleared by the fund three seconds later — is where the isolated half of this rule comes
