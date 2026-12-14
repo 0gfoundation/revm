@@ -2611,18 +2611,14 @@ fn a_short_silo_lowers_the_maintenance_buffer_it_is_measured_against() {
 /// (`transferFromPerp`, `addPositionMargin`, `depositInsuranceFund`) refuses unless
 /// `derived_can_afford(available, amount)` with `amount > 0`, and `available = wallet − Σ ooIM ≤
 /// wallet`; the taker fill is gated the same way on `total_required` (which since v45 includes the
-/// part of a flip's closing-leg fee share that the gates' slack lets the wallet pay, the same
-/// `split_fee` cap); funding settles into `pos.margin` and never touches the
+/// part of an isolated-only taker's flip closing-leg fee share that its headroom beyond the new
+/// silo and the reserve of its resting orders lets the wallet pay — `settlement::split_fee`, never
+/// below zero); funding settles into `pos.margin` and never touches the
 /// wallet; the liquidation clearance fee is explicitly `.min(perp_wallet_balance.max(0))`; a
-/// liquidation residual and both ADL legs only ever CREDIT. What is left is the RESIDUE of
-/// `settlement::split_fee` in `settle_maker_fill_core`: the wallet pays a flip's closing-leg
-/// share (v45) only out of its headroom beyond the new silo and the reserve of every order the
-/// maker still has resting — so that part never takes it below zero, pinned by
-/// `flip_fee_spec::a_maker_flip_pays_the_closing_share_only_out_of_the_wallets_headroom` — and the
-/// margin absorbs the rest up to the capped opening margin; whatever is still uncovered,
-/// `max(0, maker_fee − from_headroom − opening_margin)`, falls to the wallet. With no headroom that
-/// is v44's `maker_fee − min(maker_fee, opening_margin)` exactly — and a PURE CLOSE has no opening
-/// margin at all.
+/// liquidation residual and both ADL legs only ever CREDIT. What is left is the maker's fee split
+/// in `settle_maker_fill_core`, v44's and unchanged by v45: the margin absorbs the commission up to
+/// the capped opening margin, and whatever it cannot, `maker_fee − min(maker_fee, opening_margin)`,
+/// falls to the wallet — and a PURE CLOSE has no opening margin at all.
 ///
 /// This is deliberate, it is §3a's recommendation for the commission gap (let the position carry it
 /// where there is a position to carry it, and do NOT open a second insurance-fund path), and it is
@@ -5991,8 +5987,9 @@ mod freeze_fee_spec;
 #[cfg(test)]
 mod min_notional_spec;
 
-/// v45: a flip's trading fee — the opening leg's pro-rata share from the margin it funds, the rest
-/// from the wallet — through the shell, on the devnet's market 8 case.
+/// v45: an isolated-only taker's flip fee — the opening leg's pro-rata share from the margin it
+/// funds, the rest from the wallet's headroom — and the maker's, still v44's, through the shell,
+/// on the devnet's market 8 case.
 #[cfg(test)]
 mod flip_fee_spec;
 

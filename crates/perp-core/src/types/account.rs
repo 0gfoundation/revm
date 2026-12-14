@@ -103,16 +103,16 @@ pub struct UserAccount {
     /// `E < Σ_C MM` (`perp_engine::margin::view::cross_fold`; acted on by cross P3).
     ///
     /// The ISOLATED producer from before cross margin is still here, unchanged and still bounded by
-    /// the fee: the part of a maker fee that neither the fill's wallet headroom nor its (M1-capped)
-    /// opening margin can pay — the residue of `perp_engine::trading::settlement::split_fee`
-    /// in `settle_maker_fill_core`, chiefly on a pure close whose own proceeds an insolvent close
-    /// ate (pinned by
+    /// the fee: the part of a maker fee that the fill's (M1-capped) opening margin cannot pay —
+    /// `settle_maker_fill_core`'s split, v44's and unchanged by v45, chiefly on a pure close whose
+    /// own proceeds an insolvent close ate (pinned by
     /// `trading::tests::a_maker_close_fee_is_the_only_remaining_way_to_a_negative_wallet` for an
-    /// isolated-only account). v45's flip split adds nothing to it: a flip's closing-leg share is
-    /// paid only out of the wallet's headroom beyond the new silo and the reserve of every order
-    /// the account still has resting (`perp_engine::trading::settlement::split_fee`), so never
-    /// below zero and never at a later fill's expense (pinned by
-    /// `trading::tests::flip_fee_spec::a_maker_flip_pays_the_closing_share_only_out_of_the_wallets_headroom`).
+    /// isolated-only account). v45's flip split adds nothing to it: it changes only an
+    /// isolated-only TAKER's flip, whose closing-leg share is paid only out of the wallet's
+    /// headroom beyond the new silo and the reserve of the account's resting orders
+    /// (`perp_engine::trading::settlement::split_fee`), so never below zero and never at a later
+    /// fill's expense (pinned by
+    /// `trading::tests::flip_fee_spec::a_taker_flip_keeps_the_reserve_of_a_bid_on_another_market`).
     /// An ISOLATED loss never reaches the wallet: it is contained in the silo, and what exceeds the
     /// silo is bad debt for the insurance fund. (Binance's R11
     /// measurement of exactly that — a negative appearing only at the commission, `−0.25717240`,

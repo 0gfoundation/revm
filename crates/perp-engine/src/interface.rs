@@ -4,24 +4,25 @@ use alloy_sol_types::sol;
 sol! {
     interface IPerpDex {
         // NO ABI CHANGE (v45 round, `docs/perpdex-v45-flip-fee.md`; ONE `BLOCK_COMMITMENT_VERSION`
-        // 45 wipe). Business change, ISOLATED positions only: on a fill that closes a position
-        // and opens the opposite side (a flip), the new position's margin pays only the opening
-        // leg's share of the fee, `⌊fee × openingValue / (closingValue + openingValue)⌋` (capped
-        // at that margin), and the wallet pays the rest. It used to pay the whole fee up to its
-        // margin, so a flip whose new leg was small next to the closed one could be refused with
-        // `placeOrder: open would breach maintenance margin` (or, resting, cancelled reason 2)
-        // whatever the wallet held. So a flip's `PositionChanged.margin` is higher and its
-        // `AccountBalanceChanged` wallet lower, by up to the closing leg's share of the fee. The
-        // wallet pays that share only out of what it holds beyond the new margin — for a TAKER,
-        // also beyond what its open orders and cross positions need — and the new margin pays the
-        // rest, as before. For a taker AND a maker the wallet pays it only out of cash beyond
-        // the new margin, beyond what every one of the account's resting orders (any market) can
-        // still draw if filled, and within its available balance and cross maintenance; for a
-        // taker order that may rest a remainder (GTC with quantity left) it pays nothing (v44's
-        // split exactly). So no flip that v44 accepted is refused (taker) or cancelled (maker), no
-        // later fill of a resting order is funded worse than under v44, and the closing share
-        // never takes a wallet below zero (a wallet still goes negative only where v44 took it
-        // there).
+        // 45 wipe). Business change, TAKER fills on ISOLATED positions only: when a taker order's
+        // fills close an isolated position and open the opposite side (a flip), the new
+        // position's margin pays only the opening leg's share of the taker fee,
+        // `⌊fee × openingValue / (closingValue + openingValue)⌋` (capped at that margin), and the
+        // wallet pays the rest. It used to pay the whole fee up to its margin, so a flip whose new
+        // leg was small next to the closed one was refused with `placeOrder: open would breach
+        // maintenance margin` whatever the wallet held. So such a flip's `PositionChanged.margin`
+        // is higher and its `AccountBalanceChanged` wallet lower, by up to the closing leg's share
+        // of the fee. The wallet pays that share only out of what it holds beyond the new margin
+        // and beyond what the account's resting orders (any market) can still draw if filled
+        // (`Σ ⌈(bid + ask value) / leverage⌉ + 10%` of that value per market); the new margin pays
+        // the rest, as before. The taker pays nothing extra (v44's split exactly) when its account
+        // has ANY cross exposure — a CROSSED position, or a resting order on a CROSSED market — or
+        // when the order may rest a remainder (GTC with quantity left). So no flip v44 accepted is
+        // refused, no later fill of a resting order is funded worse than under v44, and the
+        // closing share never takes a wallet below zero.
+        // MAKER fills are unchanged (v44's split): a resting order whose fill would flip an
+        // isolated position into a new leg too small to carry the whole maker fee can still be
+        // cancelled `MakerInsolvent` (reason 2), as in v44 — the known limitation.
         // `Trade.takerFee` / `makerFee` and every pure open, pure close and CROSSED fill are
         // unchanged.
         //
