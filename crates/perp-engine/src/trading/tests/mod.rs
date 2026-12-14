@@ -2616,9 +2616,8 @@ fn a_short_silo_lowers_the_maintenance_buffer_it_is_measured_against() {
 /// wallet; the liquidation clearance fee is explicitly `.min(perp_wallet_balance.max(0))`; a
 /// liquidation residual and both ADL legs only ever CREDIT. What is left is the RESIDUE of
 /// `settlement::split_fee` in `settle_maker_fill_core`: the wallet pays a flip's closing-leg
-/// share (v45) only out of its headroom beyond the new silo, and not at all for a maker whose
-/// account holds a CROSSED position or that has another order in the market — so that part never
-/// takes it below zero, pinned by
+/// share (v45) only out of its headroom beyond the new silo and the reserve of every order the
+/// maker still has resting — so that part never takes it below zero, pinned by
 /// `flip_fee_spec::a_maker_flip_pays_the_closing_share_only_out_of_the_wallets_headroom` — and the
 /// margin absorbs the rest up to the capped opening margin; whatever is still uncovered,
 /// `max(0, maker_fee − from_headroom − opening_margin)`, falls to the wallet. With no headroom that

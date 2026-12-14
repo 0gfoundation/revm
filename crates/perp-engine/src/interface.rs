@@ -14,11 +14,14 @@ sol! {
         // `AccountBalanceChanged` wallet lower, by up to the closing leg's share of the fee. The
         // wallet pays that share only out of what it holds beyond the new margin — for a TAKER,
         // also beyond what its open orders and cross positions need — and the new margin pays the
-        // rest, as before. The wallet pays nothing of it (v44's split exactly) for a taker order
-        // that may rest a remainder (GTC with quantity left), or for a maker whose account holds a
-        // CROSSED position or that has another order in the market. So no flip that v44 accepted
-        // is refused (taker) or cancelled (maker), and the closing share never takes a wallet
-        // below zero (a wallet still goes negative only where v44 took it there).
+        // rest, as before. For a taker AND a maker the wallet pays it only out of cash beyond
+        // the new margin, beyond what every one of the account's resting orders (any market) can
+        // still draw if filled, and within its available balance and cross maintenance; for a
+        // taker order that may rest a remainder (GTC with quantity left) it pays nothing (v44's
+        // split exactly). So no flip that v44 accepted is refused (taker) or cancelled (maker), no
+        // later fill of a resting order is funded worse than under v44, and the closing share
+        // never takes a wallet below zero (a wallet still goes negative only where v44 took it
+        // there).
         // `Trade.takerFee` / `makerFee` and every pure open, pure close and CROSSED fill are
         // unchanged.
         //
