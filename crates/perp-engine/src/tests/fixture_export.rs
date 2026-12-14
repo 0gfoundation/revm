@@ -59,7 +59,9 @@
 //!
 //! Every checkpoint also reads `getAccountMargin` over no market (the STORED wallet, which
 //! `AccountBalanceChanged` carries) and over each market an actor holds a position in (that leg's
-//! unsettled cross funding on top) — what a harness seeding mid-trace starts from.
+//! unsettled cross funding on top) — what a harness seeding mid-trace starts from. Per market it
+//! also reads v44's `getPriceBand` (the stored and effective band, which `getMarket` does not
+//! carry) and `getMarketMinNotional`.
 //!
 //! # Regenerate
 //!
@@ -670,6 +672,8 @@ fn snapshot_reads(h: &mut InMemoryHost, actors: &[Address], markets: &[u64]) -> 
     // `(limit, usedInWindow, remaining)`; per market, the default fee rates and the open interest.
     // An account's effective rates are not read: they are `getUserFeeRates` (per actor, below)
     // merged field by field with `getMarketFeeRates` (0 = the market's).
+    // v44: per market, the price band `(storedBps, effectiveBps)` (V2a; `getMarket` does not carry
+    // it) and the minimum order notional (V4) — what a mid-trace seed needs of either.
     perp(h, &mut out, getFeeRecipientCall {}, &[]);
     perp(h, &mut out, getWithdrawalLimitCall {}, &[]);
     for &m in markets {
@@ -681,6 +685,8 @@ fn snapshot_reads(h: &mut InMemoryHost, actors: &[Address], markets: &[u64]) -> 
         perp(h, &mut out, getMarketFeeTotalCall { marketId: m }, &a);
         perp(h, &mut out, getMarketFeeRatesCall { marketId: m }, &a);
         perp(h, &mut out, getOpenInterestCall { marketId: m }, &a);
+        perp(h, &mut out, I::getPriceBandCall { marketId: m }, &a);
+        perp(h, &mut out, I::getMarketMinNotionalCall { marketId: m }, &a);
         perp(h, &mut out, getMarginTiersCall { marketId: m }, &a);
         for side in [0u8, 1] {
             let sa = [num(m), side.to_string()];
