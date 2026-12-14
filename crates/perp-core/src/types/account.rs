@@ -109,7 +109,9 @@ pub struct UserAccount {
     /// ate (pinned by
     /// `trading::tests::a_maker_close_fee_is_the_only_remaining_way_to_a_negative_wallet` for an
     /// isolated-only account). v45's flip split adds nothing to it: a maker's wallet pays a flip's
-    /// closing-leg share only out of its headroom beyond the new silo, never below zero (pinned by
+    /// closing-leg share only out of its headroom beyond the new silo, and not at all when the
+    /// account holds a CROSSED position or the maker has another order in the market, so never
+    /// below zero (pinned by
     /// `trading::tests::flip_fee_spec::a_maker_flip_pays_the_closing_share_only_out_of_the_wallets_headroom`).
     /// An ISOLATED loss never reaches the wallet: it is contained in the silo, and what exceeds the
     /// silo is bad debt for the insurance fund. (Binance's R11
