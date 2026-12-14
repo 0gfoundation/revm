@@ -1413,8 +1413,9 @@ fn t16_partial_close_after_the_cap() {
 }
 
 /// T16 ②: a flip after the cap (sell 12): the closing leg realizes 6e7, the opening short is
-/// funded `⌊6.6e8/3⌋` from the wallet with the whole 1.32e6 fee out of it; total wallet moves by
-/// `realized − fee`.
+/// funded `⌊6.6e8/3⌋` from the wallet and pays its pro-rata half of the 1.32e6 fee out of it (v45,
+/// `settlement::split_fee`: `⌊1.32e6 × 6.6e8 / 1.32e9⌋ = 660_000`), the wallet the other half;
+/// total wallet moves by `realized − fee`.
 #[test]
 fn t16_flip_after_the_cap() {
     let mut ctx = withdrawn_to_cap();
@@ -1425,7 +1426,7 @@ fn t16_flip_after_the_cap() {
     let pos = position(&mut ctx, ALICE);
     assert_eq!(
         (pos.amount, pos.v_quote_balance, pos.margin),
-        (-6, 660_000_000, 220_000_000 - 1_320_000)
+        (-6, 660_000_000, 220_000_000 - 660_000)
     );
     assert_liquidation_price_is_the_predicates_flip(&mut ctx);
 }

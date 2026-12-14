@@ -2895,7 +2895,9 @@ fn a_market_fee_total_past_u64_is_exact_and_the_match_settles() {
 }
 
 // ── Fee funding: charged from the margin the fill funds, never escrowed at placement ────────
-// One test per path of `fee_from_margin = min(fee, opening_margin)`.
+// One test per path of `settlement::split_fee` (v45): the opening leg's pro-rata share of the fee
+// from the margin it funds, capped at it; the rest from the wallet. (The devnet flip that moved the
+// rule from `min(fee, opening_margin)` is pinned in `flip_fee_spec`.)
 
 /// PURE OPEN, taker. Binance parity (`isolatedWallet = Ne/L − f·Ne`): the wallet funds the
 /// opening margin and NOTHING else — the fee is taken out of that margin, not added on top.
@@ -3148,9 +3150,10 @@ fn pure_close_fill_charges_the_whole_fee_to_the_wallet() {
 
 /// FLIP: one fill that closes part of a position and opens the rest, with the fee charged on the
 /// FULL notional. This is the case a naive `margin -= fee` gets wrong — the fee here EXCEEDS the
-/// opening margin, so it must split. `min()` bounds the margin draw, the remainder goes to the
-/// wallet, and nothing underflows. (`mark_price` is 0 in this fixture, so K9 is not in play; the
-/// ordering of the fee against K9 is a separate concern from this arithmetic.)
+/// opening margin, so it must split. Since v45 the margin pays only the opening leg's pro-rata
+/// share (`⌊fee × opening_value / (closing_value + opening_value)⌋`, 1/11 of it here), the rest goes
+/// to the wallet, and nothing underflows. (`mark_price` is 0 in this fixture, so K9 is not in play;
+/// the ordering of the fee against K9 is a separate concern from this arithmetic.)
 #[test]
 fn flip_fill_splits_the_fee_between_margin_and_wallet_without_underflow() {
     let mut ctx = make_ctx();
@@ -3183,12 +3186,24 @@ fn flip_fill_splits_the_fee_between_margin_and_wallet_without_underflow() {
     let wallet_before = wallet(&mut ctx, ALICE) as i64;
     place(&mut ctx, ALICE, 1, PRICE, QTY * 11, 0, 0);
 
-    // Fee is on the FULL 11 units; only the 1-unit opening leg funds margin.
+    // Fee is on the FULL 11 units; only the 1-unit opening leg funds margin, and it pays only its
+    // 1/11 share of the fee.
     let flip_fee = FILL_VALUE * 11 * 1_000 / 10_000; // 1_100_000
     let opening_margin = FILL_VALUE; // 1 unit at leverage 1
-    let fee_from_margin = flip_fee.min(opening_margin); // 1_000_000 — bounded by min()
-    let fee_from_wallet = flip_fee - fee_from_margin; //   100_000 — the remainder
+    let fee_from_margin = flip_fee * FILL_VALUE / (FILL_VALUE * 11); // 100_000, its share
+    let fee_from_wallet = flip_fee - fee_from_margin; // 1_000_000, the closing leg's
     assert!(flip_fee > opening_margin, "this must be a genuine split");
+    assert_eq!(fee_from_margin, 100_000);
+    {
+        use crate::trading::settlement::{split_fee, FeeSplit};
+        assert_eq!(
+            split_fee(flip_fee, FILL_VALUE * 10, FILL_VALUE, opening_margin),
+            FeeSplit {
+                from_margin: fee_from_margin,
+                from_wallet: fee_from_wallet,
+            }
+        );
+    }
 
     let alice = pos(&mut ctx, ALICE);
     assert_eq!(
@@ -3199,7 +3214,7 @@ fn flip_fill_splits_the_fee_between_margin_and_wallet_without_underflow() {
     assert_eq!(
         alice.margin,
         (opening_margin - fee_from_margin) as i64,
-        "no underflow: the margin draw is capped at the opening margin"
+        "no underflow: the margin draw is the opening leg's share, within the opening margin"
     );
     let wallet_after = wallet(&mut ctx, ALICE) as i64;
     assert_eq!(

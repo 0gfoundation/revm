@@ -308,8 +308,10 @@ fn c2_a_full_close_in_profit_nets_the_funding_debt_against_the_realized_pnl() {
 ///   50_000_001 debt collected across the two closes.
 /// * the flip (fresh fixture, leverage 2, wallet 1e9): sell 20 @ $130, fee 2_600_000 on the full
 ///   2.6e9. The closing leg is the whole old long: credit `−50_000_001 + 300M = 249_999_999`. The
-///   opening short is funded `1.3e9 / 2 = 650M` with the fee out of it: margin `647_400_000`, NO
-///   debt inherited; wallet `1e9 + 249_999_999 − 650M = 599_999_999`.
+///   opening short is funded `1.3e9 / 2 = 650M` and pays only its pro-rata half of the fee (v45,
+///   `settlement::split_fee`: `⌊2_600_000 × 1.3e9 / 2.6e9⌋ = 1_300_000`): margin `648_700_000`, NO
+///   debt inherited; the wallet pays the closing leg's other 1_300_000, so it ends
+///   `1e9 + 249_999_999 − 650M − 1_300_000 = 598_699_999`.
 ///
 /// Each operation conserves `Σ(wallet + margin + vQuote) + fund + fee recipient` exactly (the
 /// debt was persisted beforehand, so no funding is settled inside them).
@@ -375,16 +377,16 @@ fn c3_a_partial_close_and_a_flip_carry_the_slices_trunc0_share_of_the_debt() {
     let alice = position(&mut ctx, ALICE);
     assert_eq!(
         (alice.amount, alice.v_quote_balance, alice.margin),
-        (-QTY, N_130, 650_000_000 - 2_600_000),
-        "the new short's silo is exactly its own IM net of the fee — the debt stayed with the \
-         closed long"
+        (-QTY, N_130, 650_000_000 - 1_300_000),
+        "the new short's silo is exactly its own IM net of its half of the fee — the debt stayed \
+         with the closed long"
     );
-    assert_eq!(signed_wallet(&mut ctx, ALICE), 599_999_999);
+    assert_eq!(signed_wallet(&mut ctx, ALICE), 598_699_999);
     assert_eq!(
         signed_wallet(&mut ctx, ALICE),
-        1_000_000_000 + (300_000_000 - 50_000_001) - 650_000_000
+        1_000_000_000 + (300_000_000 - 50_000_001) - 650_000_000 - 1_300_000
     );
-    assert_eq!(assert_sigma_margin_consistent(&mut ctx, ALICE), 647_400_000);
+    assert_eq!(assert_sigma_margin_consistent(&mut ctx, ALICE), 648_700_000);
     assert_eq!(conservation_sum(&mut ctx, &users), value_before, "the flip conserves");
 }
 

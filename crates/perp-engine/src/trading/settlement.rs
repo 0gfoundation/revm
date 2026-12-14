@@ -220,15 +220,16 @@ impl TakerSettlement {
     ///
     /// 1. **Apply position fill** — mutates `pos` and credits realised PnL from
     ///    the closing leg to the wallet.
-    /// 2. **Compute fee** — based solely on traded notional, charged out of the margin the fill
-    ///    funds (`fee_from_margin = min(fee, opening_margin)`), remainder from the wallet.
+    /// 2. **Compute fee** — based solely on traded notional; the opening leg's pro-rata share is
+    ///    charged out of the margin that leg funds, capped at it, and the remainder (a flip's
+    ///    closing-leg share, a pure close's whole fee) from the wallet ([`split_fee`], v45).
     /// 3. **Save** — persists all position and PnL changes in one write so that
     ///    the next step reads the correct wallet balance from storage.
     /// 4. **Ensure the AVAILABLE balance covers opening margin + fee** — if short, same-side open
     ///    orders are auto-cancelled (LIFO). Cancelling frees no cash (nothing is escrowed); it
     ///    lowers `Bid`/`Ask` and so lowers `Σ ooIM`, which raises the available.
-    /// 5. **Deduct opening margin and fee from wallet** — both deducted cleanly
-    ///    from the wallet; position margin is never touched for fee payment.
+    /// 5. **Deduct the opening margin and the wallet's part of the fee from the wallet** — the
+    ///    margin's part already left `pos.margin` in step 2.
     /// 6. **Emit log** — single `PositionChanged` event for the full order.
     ///
     /// The old step 2, "recompute `margin_reserved`", is gone with the escrow: the fill's effect
@@ -389,8 +390,9 @@ impl TakerSettlement {
         let w = &mut reg.users[i].1;
 
         // ── Derived-ooIM gate for the FILLS, and the basis the REST will be decided against ──
-        // `core.total_required` (real cash — the opening margin plus the part of the fee margin
-        // could not absorb) must come out of the available balance. Nothing is escrowed.
+        // `core.total_required` (real cash — the opening margin plus the part of the fee the
+        // opening leg's margin does not pay, [`split_fee`]) must come out of the available
+        // balance. Nothing is escrowed.
         //
         // Everything is measured on the POST-FILL state the flush is about to write:
         // `after_fills` is `w.pos` with `Bid`/`Ask` taken from the working lists the walk has
@@ -893,9 +895,9 @@ pub(super) fn finalize_apply<H: PerpHost>(
     Ok(())
 }
 
-/// Outcome of attempting to settle one maker fill. A maker's trading fee is charged from the
-/// margin the fill funds (`min(fee, opening_margin)`), the remainder from the wallet — the same
-/// rule the taker path uses. There is no fee escrow.
+/// Outcome of attempting to settle one maker fill. A maker's trading fee is split by
+/// [`split_fee`] — the opening leg's pro-rata share from the margin that leg funds (capped at it),
+/// the remainder from the wallet — the same rule the taker path uses. There is no fee escrow.
 pub(super) enum MakerFillOutcome {
     /// The fill was applied; carries the maker's trading fee plus the `PositionChanged` payload for
     /// this fill.
@@ -2150,6 +2152,64 @@ pub(super) fn cancel_maker_in_match<H: PerpHost>(
     Ok(())
 }
 
+/// One fill's trading fee, split between the margin its OPENING leg funds and the wallet — see
+/// [`split_fee`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FeeSplit {
+    /// Taken out of the position margin the opening leg just funded. `≤ opening_margin`.
+    pub(super) from_margin: u64,
+    /// Debited from the wallet: `fee − from_margin`.
+    pub(super) from_wallet: u64,
+}
+
+/// Splits one fill's trading `fee` (the taker's whole-order fee, or a maker's per-fill charge)
+/// between the margin the fill's OPENING leg funds and the wallet (v45,
+/// `docs/perpdex-v45-flip-fee.md`; owner decision 2026-12-14):
+///
+/// ```text
+/// opening_share = ⌊fee × opening_value / (closing_value + opening_value)⌋   (closing_value > 0)
+///               = fee                                                       (closing_value = 0)
+/// from_margin   = min(opening_share, opening_margin)
+/// from_wallet   = fee − from_margin
+/// ```
+///
+/// The fee is charged on the FULL notional, but only the opening leg funds margin, so the margin
+/// pays only the opening leg's pro-rata share of it; the closing leg's share, and the floor's
+/// remainder, come out of the wallet — which this fill's close proceeds have already reached.
+/// The rule before v45 was `from_margin = min(fee, opening_margin)`: on a flip with a tiny opening
+/// leg it spent the new leg's margin on the CLOSING leg's fee and left it under maintenance, so K9
+/// refused a flip the wallet could pay many times over (devnet market 8: a SELL of 3_726 closing a
+/// 3_722 long at 2x, taker fee 500 ppm — the 4-unit short's $0.16 margin dropped to $0.01 under its
+/// $0.05 maintenance, with $2.7M in the wallet).
+///
+/// Unchanged from v44, exactly: a PURE OPEN (`closing_value == 0`: the whole fee, capped at the
+/// opening margin — the explicit branch also covers a fill whose value floors to 0); a PURE CLOSE
+/// (`opening_margin == 0`, so the whole fee from the wallet); and every CROSSED fill, whose
+/// `opening_margin` is always 0 (`OpeningMarginFunding::Cross`: no silo).
+///
+/// Exact in `u128` and infallible: `opening_value ≤ closing_value + opening_value`, so the share is
+/// `≤ fee` and narrows back to `u64` losslessly.
+pub(super) fn split_fee(
+    fee: u64,
+    closing_value: u64,
+    opening_value: u64,
+    opening_margin: u64,
+) -> FeeSplit {
+    let opening_share = if closing_value == 0 {
+        fee
+    } else {
+        let notional = u128::from(closing_value) + u128::from(opening_value);
+        // `≤ fee` (the ratio is ≤ 1), so the narrowing cannot truncate.
+        (u128::from(fee) * u128::from(opening_value) / notional) as u64
+    };
+    let from_margin = opening_share.min(opening_margin);
+    debug_assert!(from_margin <= fee, "split_fee: the margin part exceeds the fee");
+    FeeSplit {
+        from_margin,
+        from_wallet: fee - from_margin,
+    }
+}
+
 /// Effect summary of [`finalize_core`] (the pure taker-settlement decision).
 pub(super) struct TakerFillCore {
     pub(super) bad_debt: u64,
@@ -2354,16 +2414,20 @@ fn finalize_core(
         "per-fill realized PnL must telescope EXACTLY to the aggregate that mutated state"
     );
 
-    // ── Trading fee: charged from the margin this fill just funded (Binance parity) ──
+    // ── Trading fee: the opening leg's share from the margin it just funded (Binance parity) ──
     // Computed HERE, before K9, because the fee must have LEFT the position margin by the time
     // maintenance is checked — otherwise a fill could be admitted that is instantly liquidatable.
-    // `fee_from_margin = min(fee, opening_margin)` is bounded by what `apply_position_fill` just
-    // added to `pos.margin`, so the fee never takes more than this fill funded. On a position
-    // carrying a funding debt the new leg's margin simply nets against it and the result may stay
-    // negative — K9 below is what refuses an open that leaves it under maintenance. A pure close
-    // has `opening_margin == 0` → the whole fee falls to the wallet, exactly as before this
-    // change. A flip splits proportionally: the fee is charged on the FULL notional
-    // while only the opening leg funds margin, so a naive `margin -= fee` would over-draw.
+    // [`split_fee`]: the margin pays `min(⌊fee × opening_value / (closing_value + opening_value)⌋,
+    // opening_margin)`, which is bounded by what `apply_position_fill` just added to `pos.margin`,
+    // so the fee never takes more than this fill funded. On a position carrying a funding debt the
+    // new leg's margin simply nets against it and the result may stay negative — K9 below is what
+    // refuses an open that leaves it under maintenance. A pure open pays the whole fee from the
+    // margin (capped); a pure close has `opening_margin == 0` → the whole fee falls to the wallet.
+    // A FLIP splits pro rata (v45): the fee is charged on the FULL notional while only the
+    // opening leg funds margin, so the closing leg's share (and the floor's remainder) comes out of
+    // the wallet, which this fill's close proceeds already reached. Before v45 the margin paid
+    // `min(fee, opening_margin)`, and a flip with a tiny opening leg spent its new margin on the
+    // closing leg's fee and failed K9 (devnet market 8).
     let fee_notional = closing_value
         .checked_add(opening_value)
         .ok_or_else(|| perp_overflow("placeOrder: taker fee notional"))?;
@@ -2376,8 +2440,10 @@ fn finalize_core(
         fee as u128,
         "per-fill taker fee shares must sum EXACTLY to the taker fee charged"
     );
-    let fee_from_margin = fee.min(fill_outcome.opening_margin);
-    let fee_from_wallet = fee - fee_from_margin;
+    let FeeSplit {
+        from_margin: fee_from_margin,
+        from_wallet: fee_from_wallet,
+    } = split_fee(fee, closing_value, opening_value, fill_outcome.opening_margin);
     let from_margin_i64 = checked_u64_to_i64(fee_from_margin, "settlement: fee from margin")?;
     pos.margin = pos
         .margin
@@ -2612,18 +2678,28 @@ pub(super) fn settle_maker_fill_core(
     // and what a CROSSED one needs to be positive (the cash-at-hand floor below).
     let cash_at_hand = trial_wallet;
 
-    // ── Maker trading fee: charged from the margin this fill just funded (Binance parity) ──
+    // ── Maker trading fee: the opening leg's share charged from the margin it just funded ──
     // This is a NEW wallet-side charge, not a deletion: the maker fee used to be pre-escrowed in
     // `pos.fee_reserved` at placement and merely released here, so nothing debited the maker's
-    // wallet. Now the fee comes out of `opening_margin` first, with only the uncovered part
-    // (the pure-close case, `opening_margin == 0`) falling to the wallet. Applied to the TRIAL
-    // copy so it is already out of `trial_pos.margin` when K9 runs below.
+    // wallet. Now the fee is split by [`split_fee`], the taker's rule: the opening leg's pro-rata
+    // share `⌊charge × opening_value / (closing_value + opening_value)⌋` comes out of
+    // `opening_margin` (capped at it), and the rest — all of it on a pure close
+    // (`opening_margin == 0`), the closing leg's share and the floor's remainder on a flip (v45) —
+    // falls to the wallet. A pure open charges the whole fee to the margin, as before v45. Applied
+    // to the TRIAL copy so it is already out of `trial_pos.margin` when K9 runs below.
     //
     // A REBATE charges nothing here (`charge() == 0`, so `fee_from_margin == 0`): it is CREDITED,
     // and only once the fill is accepted — see the accept block below.
     let charge = maker_fee.charge();
-    let fee_from_margin = charge.min(fill_outcome.opening_margin);
-    let fee_from_wallet = charge - fee_from_margin;
+    let FeeSplit {
+        from_margin: fee_from_margin,
+        from_wallet: fee_from_wallet,
+    } = split_fee(
+        charge,
+        fill.closing_value,
+        fill.opening_value,
+        fill_outcome.opening_margin,
+    );
     let from_margin_i64 = trial!(checked_u64_to_i64(fee_from_margin, "settlement: fee from margin"));
     trial_pos.margin = trial!(trial_pos
         .margin
@@ -2693,13 +2769,14 @@ pub(super) fn settle_maker_fill_core(
     // # What can take the wallet negative here
     //
     // ISOLATED: the COMMISSION, and only it. `fee_from_wallet` above is
-    // `maker_fee − min(maker_fee, opening_margin)`, so when the capped opening margin cannot absorb
-    // the commission the wallet pays the rest and may go under — by at most the maker fee. This is
-    // deliberate and is §3a's recommendation for the commission gap ("让 `pos.margin` 再短那一截",
-    // i.e. let the silo carry it, and do NOT open a second insurance-fund path for it); the residue
-    // that reaches the wallet is the case with no silo to carry it at all — chiefly a PURE CLOSE
-    // (`opening_qty == 0` ⇒ `opening_margin == 0`) whose own proceeds were eaten by an insolvent
-    // close.
+    // `maker_fee − min(opening_share, opening_margin)` ([`split_fee`]), so when the capped opening
+    // margin cannot absorb the opening leg's share the wallet pays the rest and may go under — by
+    // at most the maker fee. This is deliberate and is §3a's recommendation for the commission gap
+    // ("让 `pos.margin` 再短那一截", i.e. let the silo carry it, and do NOT open a second
+    // insurance-fund path for it); the residue that reaches the wallet is the case with no silo to
+    // carry it at all — chiefly a PURE CLOSE (`opening_qty == 0` ⇒ `opening_margin == 0`) whose own
+    // proceeds were eaten by an insolvent close — and, since v45, a FLIP's closing-leg share, which
+    // the close's own proceeds (credited to `trial_wallet` above) normally cover.
     //
     // CROSSED (cross margin P2): anything the position realizes. There is no silo, so the realized
     // PnL (`apply_position_fill` under `Cross`) and the whole fee land on this wallet, and a loss
@@ -3029,8 +3106,8 @@ fn split_position_fill(
 }
 
 /// Verifies the taker's AVAILABLE balance can cover this fill's cash requirement (opening margin
-/// plus the part of the fee margin could not absorb), auto-cancelling same-side open orders (LIFO)
-/// to free it if not.
+/// plus the part of the fee the opening margin does not pay), auto-cancelling same-side open
+/// orders (LIFO) to free it if not.
 ///
 /// Runs POST-FLUSH, so storage is authoritative: the registry has already written the fills'
 /// positions/accounts and the consumed order entries, hence `Σ ooIM` here is already the POST-fill
@@ -3387,9 +3464,10 @@ pub(crate) enum OpeningMarginFunding {
     /// nothing is escrowed at placement and admission was checked once, when the order rested.
     CappedAtCashAtHand,
     /// The position is CROSSED in force (cross margin P2): NO silo. The opening leg moves no cash
-    /// (`opening_margin == 0`, so `pos.margin` stays 0 and the fee falls wholly on the wallet via
-    /// `fee_from_margin = min(fee, 0) = 0`), and a closing leg credits its realized PnL to the
-    /// wallet, POSITIVE OR NEGATIVE, with no per-fill bad debt. See [`apply_position_fill`].
+    /// (`opening_margin == 0`, so `pos.margin` stays 0 and the fee falls wholly on the wallet:
+    /// [`split_fee`] caps the margin's part at `opening_margin = 0`), and a closing leg credits its
+    /// realized PnL to the wallet, POSITIVE OR NEGATIVE, with no per-fill bad debt. See
+    /// [`apply_position_fill`].
     Cross,
 }
 
@@ -3584,12 +3662,13 @@ pub(crate) fn apply_position_fill(
         //   legitimately fund its opening leg — a flip is one trade, and R11's measured silo is
         //   literally `W0 + realized` (the old silo, released, plus the loss taken on it);
         // * it is pre-fee, which is what makes the fee land where §3a wants it: with
-        //   `fee_from_margin = min(fee, opening_margin)` the commission comes out of this capped
-        //   opening margin, so the silo is short by the commission too, and NO insurance-fund path
-        //   is opened for it. (The wallet only pays a commission the opening margin could not
-        //   absorb, which is the one narrow way an ISOLATED fill can still take it negative —
-        //   bounded by the fee. Binance's wallet does exactly that, transiently, before
-        //   `INSURANCE_CLEAR`. A CROSSED fill never reaches this cap: it funds nothing.)
+        //   [`split_fee`] the opening leg's share of the commission comes out of this capped
+        //   opening margin, so the silo is short by that commission too, and NO insurance-fund
+        //   path is opened for it. (The wallet pays the rest — a flip's closing-leg share, out of
+        //   the close proceeds just credited, and whatever the opening margin could not absorb,
+        //   which is the one narrow way an ISOLATED fill can still take it negative — bounded by
+        //   the fee. Binance's wallet does exactly that, transiently, before `INSURANCE_CLEAR`. A
+        //   CROSSED fill never reaches this cap: it funds nothing.)
         // * it is NOT `available = wallet − Σ ooIM`: ooIM is a LIEN, never a debit, and the lien
         //   being consumed here is this very order's. Netting other resting orders' liens out of
         //   the cap would starve the silo of money that has not left.
