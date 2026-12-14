@@ -767,7 +767,21 @@ use primitives::{B256, U256};
 //     reservation-only position for a side that had nothing (Q38; liquidation and ADL included),
 //     and a drained halted market's basis state is reset (V5, Q47).
 // CHAIN change: a coordinated wipe on deploy.
-pub const BLOCK_COMMITMENT_VERSION: u8 = 44;
+// ── 45 ───────────────────────────────────────────────────────────────────────────────────
+// The v45 round (`docs/perpdex-v45-flip-fee.md`, owner decision 2026-12-14): the isolated-flip fee
+// split. The bump lands FIRST, on the v44 engine, so this byte alone moves both goldens to their
+// first 45 pins; the fix re-pins within 45 in its own commit if a golden holds a flip with a fee.
+//   * EXECUTION: on a fill that closes a position and opens the opposite side, the margin the
+//     OPENING leg funds pays only that leg's pro-rata share of the fee,
+//     `min(⌊fee × opening_value / (closing_value + opening_value)⌋, opening_margin)`, and the
+//     wallet pays the rest (the closing leg's share and the floor's remainder) — taker and maker
+//     (the maker's charge; a rebate charges 0 and is unchanged). It used to take
+//     `min(fee, opening_margin)`, so a flip with a tiny opening leg spent the new leg's margin on
+//     the closing leg's fee and K9 refused it (devnet market 8, "open would breach maintenance
+//     margin"). A pure open, a pure close and every CROSSED fill (no silo, `opening_margin == 0`)
+//     settle exactly as at 44. Layout unchanged.
+// CHAIN change: a coordinated wipe on deploy.
+pub const BLOCK_COMMITMENT_VERSION: u8 = 45;
 
 /// Computes the per-BLOCK off-trie commitment over the block's NET delta (catalog #16d).
 ///

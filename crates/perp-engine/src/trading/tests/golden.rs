@@ -639,8 +639,13 @@ const TESTNET_WITHDRAWAL_LIMIT: u128 = 1_000_000_000_000_000;
 /// test-input change: every order of the scenario is still accepted, so execution is unchanged.
 /// `BusinessSnapshot` UNCHANGED (VERIFIED). Prior value
 /// 0xbf8b9c5716541f26ca69dae302cd8b2d2f1cb84f13a446cc1c6fe58899f5d801 (44, V4's layout).
+///
+/// RE-PIN for `BLOCK_COMMITMENT_VERSION` 44→45 (the v45 flip-fee round,
+/// `docs/perpdex-v45-flip-fee.md`), landed FIRST, on the v44 engine with the scenario unchanged:
+/// only the version byte moves it. `BusinessSnapshot` UNCHANGED. Prior value
+/// 0x8a908233237c1ccadf60200ce08a98bafd3bf0987170cd05cf3e550ecb21979c (44, V4).
 pub(crate) const GOLDEN_COMMITMENT: B256 =
-    b256!("0x8a908233237c1ccadf60200ce08a98bafd3bf0987170cd05cf3e550ecb21979c");
+    b256!("0x2bd612ccba77eacd07f55ebb5171aba18e78fb004936b9875567311520e31fae");
 
 /// Business end-state read back through view calls after the scenario.
 /// Pins semantics independently of the commitment hash construction.

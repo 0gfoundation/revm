@@ -251,8 +251,13 @@ const fn px(dollars: u64) -> u64 {
 /// no order at the fill), now writes nothing at all. The business is untouched:
 /// `CrossSnapshot` UNCHANGED (VERIFIED), events unchanged. Prior value
 /// 0xd012595a2a68764ecf936ec0bc03fae524e3fd082d8a9ca711d8b4f83e2e860c (44, V4).
+///
+/// RE-PIN for `BLOCK_COMMITMENT_VERSION` 44→45 (the v45 flip-fee round,
+/// `docs/perpdex-v45-flip-fee.md`), landed FIRST, on the v44 engine with the scenario unchanged:
+/// only the version byte moves it. `CrossSnapshot` UNCHANGED. Prior value
+/// 0x91a56bffa59a1718187f236605ff230ba65e65964d669f6331852435bb4fce7f (44, V5a).
 pub(crate) const CROSS_GOLDEN_COMMITMENT: B256 =
-    b256!("0x91a56bffa59a1718187f236605ff230ba65e65964d669f6331852435bb4fce7f");
+    b256!("0x9fb511754956a6588a521156c7547911247469010c3b4819885df390bc80c117");
 
 /// The business end state, read back through the views (and the liquidation flag, which no view
 /// reports, from the account record). Pins cross margin's semantics independently of the hash.
