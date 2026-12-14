@@ -76,7 +76,9 @@
 //!   wallet headroom (the v45 review's cap, `split_fee`) — ZERO headroom (the silo pays the
 //!   whole fee) and PARTIAL headroom (the wallet pays what it has, the silo the rest), both
 //!   leaving the wallet at 0; then the same two variants as ISOLATED TAKER flips (one rule,
-//!   `split_fee`), which the uncapped split refused.
+//!   `split_fee`), which the uncapped split refused; and the three zero-headroom fallbacks (v44's
+//!   split exactly) — a maker with a cross position, a maker with another order in the market, a
+//!   crossing GTC flip whose remainder rests.
 //!
 //! Every checkpoint also reads `getAccountMargin` over no market (the STORED wallet, which
 //! `AccountBalanceChanged` carries) and over each market an actor holds a position in (that leg's
@@ -4569,11 +4571,11 @@ pub(super) const V45_KEY_CALLS: u64 = v45_scenes::flip_fee::KEY_CALLS;
 pub(super) fn fixture_export_flip_fee() {
     let r = v45_scenes::flip_fee::scenario();
     for (key, want) in [
-        ("Trade", 12),
+        ("Trade", 20),
         ("OrderCancelled", 0),
         ("Liquidation", 0),
-        ("PositionChanged.marginType=1", 12),
-        ("PositionChanged.marginType=0", 12),
+        ("PositionChanged.marginType=1", 19),
+        ("PositionChanged.marginType=0", 20),
     ] {
         assert_eq!(count(&r, key), want, "flip_fee: {key}");
     }
@@ -4601,7 +4603,12 @@ pub(super) fn fixture_export_flip_fee() {
          and 199_438 and sell 7_444 IOC into G's bid. H, ZERO headroom (the close proceeds bring \
          the wallet to exactly the 149_438_300 silo): the silo pays the whole fee, wallet 0, silo \
          149_139_424 (v44's result). K, PARTIAL headroom 50_000: the wallet pays it, the silo the \
-         other 248_876, wallet 0, silo 149_189_424. The uncapped split refused both.",
+         other 248_876, wallet 0, silo 149_189_424. The uncapped split refused both. Last, the \
+         zero-headroom fallbacks (v44's split exactly): Q, a maker whose account holds a CROSSED \
+         long of 200 on M81, and R, a maker with a second SELL of 200 (both fill in one walk), flip \
+         with ample wallet headroom and the silo pays the whole fee; P, a taker whose crossing GTC \
+         SELL of 7_445 leaves 1 to rest, keeps its 100_000 of headroom for the rest (lien 40_250) \
+         and the silo pays the whole fee.",
         None,
     );
 }

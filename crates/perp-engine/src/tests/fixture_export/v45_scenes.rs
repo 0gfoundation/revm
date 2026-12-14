@@ -28,6 +28,12 @@
 //!   the whole fee — wallet 0, silo 149_139_424, v44's result. K has PARTIAL headroom (50_000):
 //!   the wallet pays it, the silo the other 248_876 — wallet 0, silo 149_189_424. The uncapped
 //!   split refused both (the closing share did not fit their available balance).
+//!
+//!   Last, the zero-headroom FALLBACKS (exactly v44's split, second review): Q, a maker whose
+//!   account holds a CROSSED long on M81, and R, a maker with a second order in the market (both of
+//!   R's orders fill in one walk), each flip with ample wallet headroom and the silo pays the whole
+//!   fee; P, a taker whose crossing GTC SELL of 7_445 leaves one unit to rest, keeps its 100_000 of
+//!   headroom for the rest (lien 40_250) and the silo pays the whole fee.
 use super::*;
 
 const CHAIN_ID: u64 = 1;
@@ -62,6 +68,17 @@ pub(in crate::tests) mod flip_fee {
     const H: Address = address!("8f20000000000000000000000000000000000008");
     /// ISOLATED on M82: long 3_722, then a TAKER flip with PARTIAL wallet headroom.
     const K: Address = address!("8f30000000000000000000000000000000000009");
+    /// ISOLATED on M82: long 3_722, then a crossing GTC flip whose remainder RESTS (taker
+    /// fallback: zero headroom).
+    const P: Address = address!("8f4000000000000000000000000000000000000a");
+    /// ISOLATED on M82 and CROSSED long 200 on M81: a maker flip on an account with a cross
+    /// position (maker fallback: zero headroom).
+    const Q: Address = address!("8f5000000000000000000000000000000000000b");
+    /// ISOLATED on M82: a maker flip with another order in the market (maker fallback: zero
+    /// headroom), both filled in one walk.
+    const R: Address = address!("8f6000000000000000000000000000000000000c");
+    /// CROSSED on M82 (10_000 USD): the opening seller and the taker of Q's and R's flips.
+    const S: Address = address!("8f7000000000000000000000000000000000000d");
     const M80: u64 = 80;
     const M81: u64 = 81;
     const M82: u64 = 82;
@@ -72,6 +89,9 @@ pub(in crate::tests) mod flip_fee {
     /// bring it to exactly the new silo's 149_438_300 — zero headroom. K's: 50_000 more.
     const H_KEEPS: i128 = 149_438;
     const K_KEEPS: i128 = 199_438;
+    /// P's wallet before its GTC flip: 100_000 beyond the silo after the close proceeds — the
+    /// headroom it would have spent without the fallback, and what its rested remainder needs.
+    const P_KEEPS: i128 = 249_438;
     /// $0.0803 at price decimals 4: the mark and every fill's price.
     const PX: u64 = 803;
     const CLOSE: u64 = 3_722;
@@ -89,9 +109,9 @@ pub(in crate::tests) mod flip_fee {
     const OPENING_MARGIN: u64 = value(OPEN) / LEVERAGE;
     /// 160: the opening leg's pro-rata share of the fee, floored.
     const SHARE: u64 = FEE * value(OPEN) / (value(CLOSE) + value(OPEN));
-    /// KEY calls ([`key_call`]): the two flips on M80 / M81, and on M82 the two capped maker flips
-    /// and the two capped taker flips.
-    pub(in crate::tests) const KEY_CALLS: u64 = 6;
+    /// KEY calls ([`key_call`]): the two flips on M80 / M81, and on M82 the two capped maker flips,
+    /// the two capped taker flips and the three zero-headroom fallbacks (Q, R, P).
+    pub(in crate::tests) const KEY_CALLS: u64 = 9;
 
     /// Marks the next call a KEY call: a fault sweep sweeps it whatever its stride (amendment T3).
     fn key_call(marked: &mut u64) {
@@ -172,13 +192,18 @@ pub(in crate::tests) mod flip_fee {
             (G, "g_crossed_counterparty"),
             (H, "h_isolated_taker_flip_zero_headroom"),
             (K, "k_isolated_taker_flip_partial_headroom"),
+            (P, "p_isolated_gtc_flip_remainder_rests"),
+            (Q, "q_isolated_maker_flip_with_a_cross_position"),
+            (R, "r_isolated_maker_flip_with_another_order"),
+            (S, "s_crossed_counterparty"),
         ] {
             r.actor(u, label);
         }
         r.markets = vec![M80, M81, M82];
-        for u in [A, B, C, D, E, F, G, H, K] {
+        for u in [A, B, C, D, E, F, G, H, K, P, Q, R] {
             r.mint(u, 1_000 * USD);
         }
+        r.mint(S, 10_000 * USD);
         let mut keyed = 0;
 
         // ── Block 1: roles, two market-8-shaped markets at 500 / 500 ppm, money in, 2x ──
@@ -208,10 +233,12 @@ pub(in crate::tests) mod flip_fee {
             let rates = setMarketFeeRatesCall { marketId: m, makerFeePpm: RATE, takerFeePpm: RATE };
             r.ok(ADMIN, &rates.abi_encode());
         }
-        for u in [A, B, C, D, E, F, G, H, K] {
+        for u in [A, B, C, D, E, F, G, H, K, P, Q, R] {
             r.deposit(u, 1_000 * USD);
             r.ok(u, &transferToPerpCall { amount: 1_000 * USD }.abi_encode());
         }
+        r.deposit(S, 10_000 * USD);
+        r.ok(S, &transferToPerpCall { amount: 10_000 * USD }.abi_encode());
         let accounts = [
             (A, M80),
             (B, M80),
@@ -222,9 +249,13 @@ pub(in crate::tests) mod flip_fee {
             (G, M82),
             (H, M82),
             (K, M82),
+            (P, M82),
+            (Q, M82),
+            (R, M82),
+            (S, M82),
         ];
         for (u, m) in accounts {
-            if m == M80 || (m == M82 && u != G) {
+            if m == M80 || (m == M82 && u != G && u != S) {
                 r.ok(u, &setMarginTypeCall { marketId: m, marginType: ISOLATED }.abi_encode());
             }
             r.ok(u, &setLeverageCall { marketId: m, leverage: LEVERAGE }.abi_encode());
@@ -408,6 +439,68 @@ pub(in crate::tests) mod flip_fee {
             assert_eq!(position(r, u, M82), flipped, "{u}");
             assert_eq!(wallet(r, u), wallet_after, "{u}: never below zero");
         }
+        r.checkpoint("the capped taker flips: H (zero headroom) and K (partial)");
+
+        // ── Block 10: the MAKER fallbacks to zero headroom (exactly v44's split) ──
+        //
+        // Q holds a CROSSED long on M81, R a second resting order on M82: each flip's silo pays the
+        // whole fee although the wallet has ample headroom. S (CROSSED) sold P, Q and R their
+        // longs.
+        r.next_block(T0 + 51);
+        for u in [P, Q, R] {
+            trade(r, M82, u, S, BUY, CLOSE);
+        }
+        trade(r, M81, Q, D, BUY, 200); // Q's CROSSED position (over the 10 USDC minimum)
+        // (maker, its orders on M82, the second order's quantity)
+        for (u, second) in [(Q, 0), (R, 200)] {
+            assert!(trades(&r.ok(u, &order(M82, SELL, 2 * CLOSE, GTC))).is_empty());
+            if second > 0 {
+                assert!(trades(&r.ok(u, &order(M82, SELL, second, GTC))).is_empty());
+            }
+            let (w0, (_, _, silo)) = (wallet(r, u), position(r, u, M82));
+            assert_eq!(silo, 149_288_862, "{u}: after the opening fee");
+            let opening_margin = value(CLOSE) / LEVERAGE;
+            let fee = (2 * value(CLOSE)) * RATE / 1_000_000;
+            // v44's split: the flip's whole fee from the silo; then R's second (pure-open) fill.
+            let second_margin = value(second) / LEVERAGE;
+            let second_fee = value(second) * RATE / 1_000_000;
+            let silo_after = opening_margin - fee + second_margin - second_fee;
+            let wallet_after = w0 + i128::from(silo) - i128::from(opening_margin + second_margin);
+
+            key_call(&mut keyed);
+            let logs = r.ok(S, &order(M82, BUY, 2 * CLOSE + second, IOC));
+            let t = trades(&logs);
+            assert_eq!(t.len(), 1 + usize::from(second > 0), "{u}");
+            assert!(t.iter().all(|t| t.maker == u));
+            assert_eq!(t[0].makerFee, fee as i64);
+            let short = -(CLOSE as i64) - second as i64;
+            assert_eq!(position(r, u, M82).0, short, "{u}");
+            assert_eq!(position(r, u, M82).2, silo_after as i64, "{u}: v44's split");
+            assert_eq!(wallet(r, u), wallet_after, "{u}: the wallet paid no closing share");
+        }
+        r.checkpoint("the maker fallbacks: Q (cross position) and R (another order)");
+
+        // ── Block 11: the TAKER fallback — a crossing GTC flip whose remainder rests ──
+        //
+        // P keeps 249_438: 100_000 of headroom at fill time. The order may rest its last unit, so
+        // the split is v44's (the silo pays the whole fee) and the 100_000 is left for the rest's
+        // own requirement (its lien is 40_250).
+        r.next_block(T0 + 54);
+        let out = u64::try_from(wallet(r, P) - P_KEEPS).unwrap();
+        r.ok(P, &transferFromPerpCall { amount: out }.abi_encode());
+        assert!(trades(&r.ok(G, &order(M82, BUY, 2 * CLOSE, GTC))).is_empty());
+        key_call(&mut keyed);
+        let logs = r.ok(P, &order(M82, SELL, 2 * CLOSE + 1, GTC));
+        let t = trades(&logs);
+        assert_eq!((t.len(), t[0].quantity), (1, 2 * CLOSE));
+        let fee = (2 * value(CLOSE)) * RATE / 1_000_000;
+        let opening_margin = value(CLOSE) / LEVERAGE;
+        let flipped = (-(CLOSE as i64), value(CLOSE) as i64, (opening_margin - fee) as i64);
+        assert_eq!(position(r, P, M82), flipped, "v44's split");
+        assert_eq!(wallet(r, P), 100_000, "the headroom is left for the rest");
+        let resting = r.view(&getOpenOrdersCall { user: P, marketId: M82 }).orderIds.len();
+        assert_eq!(resting, 1, "the remainder rests");
+        assert_eq!(lien(r, P), 40_250);
         assert_eq!(keyed, KEY_CALLS, "the key calls the sweeps count on");
         r.checkpoint("end");
         rec
