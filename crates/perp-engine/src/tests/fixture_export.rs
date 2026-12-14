@@ -72,7 +72,10 @@
 //!   its shape (0 / 4 decimals, $0.0803, 500 ppm, 2x): one fill that flips an ISOLATED taker and
 //!   an ISOLATED maker at once (closing 3_722, opening 4), each new leg's margin paying only its
 //!   pro-rata share of the fee (160 of 149_598) and the wallet the rest; the same flip CROSSED for
-//!   contrast (no silo, the whole fee from the wallet).
+//!   contrast (no silo, the whole fee from the wallet); and two ISOLATED MAKER flips short of
+//!   wallet headroom (the v45 review's cap, `split_maker_fee`) — ZERO headroom (the silo pays the
+//!   whole fee) and PARTIAL headroom (the wallet pays what it has, the silo the rest), both
+//!   leaving the wallet at 0.
 //!
 //! Every checkpoint also reads `getAccountMargin` over no market (the STORED wallet, which
 //! `AccountBalanceChanged` carries) and over each market an actor holds a position in (that leg's
@@ -4565,11 +4568,11 @@ pub(super) const V45_KEY_CALLS: u64 = v45_scenes::flip_fee::KEY_CALLS;
 pub(super) fn fixture_export_flip_fee() {
     let r = v45_scenes::flip_fee::scenario();
     for (key, want) in [
-        ("Trade", 4),
+        ("Trade", 8),
         ("OrderCancelled", 0),
         ("Liquidation", 0),
-        ("PositionChanged.marginType=1", 4),
-        ("PositionChanged.marginType=0", 4),
+        ("PositionChanged.marginType=1", 8),
+        ("PositionChanged.marginType=0", 8),
     ] {
         assert_eq!(count(&r, key), want, "flip_fee: {key}");
     }
@@ -4585,7 +4588,15 @@ pub(super) fn fixture_export_flip_fee() {
          149_438, leaving 160_440 (before v45 it paid all of it, the leg fell under maintenance, \
          A was refused and B cancelled MakerInsolvent). M81 CROSSED, C and D, the same trades for \
          contrast: no silo, each wallet pays the whole fee. Then both markets tick at $0.0803 \
-         and nothing is liquidated.",
+         and nothing is liquidated. M82 ISOLATED (widest band), the maker headroom cap: E and F \
+         open long 3_722 from G (silo 149_288_862 after the opening fee) and rest a flip SELL of \
+         7_444 @ 0.0803 (lien 744_400 each); at a ~0.09 mark the lien is 0 and E transfers its \
+         whole wallet out, F all but 200_000; back at 0.0803 G fills each flip (fee 298_876, \
+         closing share 149_438). E, ZERO headroom (cash at hand 149_288_862 under the 149_438_300 \
+         requirement, silo M1-capped at it): the silo pays the whole fee, wallet 0, silo \
+         148_989_986. F, PARTIAL headroom 50_562: the wallet pays it, the silo the other 248_314, \
+         wallet 0, silo 149_189_986. Uncapped, the wallets would have gone to -149_438 and \
+         -98_876.",
         None,
     );
 }

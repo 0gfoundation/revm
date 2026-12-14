@@ -10,6 +10,17 @@
 //!   margin paid all 149_598, the leg fell under maintenance and A's order was refused (B's
 //!   cancelled `MakerInsolvent`). On M81, CROSSED, the same trades for contrast: no silo, the
 //!   whole fee from the wallet, as before v45.
+//!
+//!   On M82 (ISOLATED, the widest band), the MAKER headroom cap (`split_maker_fee`, v45 review):
+//!   E and F each open long 3_722 at 2x (silo 149_288_862 after the opening fee) and rest a flip
+//!   SELL of 7_444 @ 0.0803. The mark is pushed to ~0.09, where the flip asks need no lien, and E
+//!   moves its whole wallet out (`transferFromPerp`) while F keeps 200_000; the mark comes back to
+//!   0.0803, leaving both liens under-covered. A taker fills each flip (fee 298_876, closing share
+//!   149_438): E has ZERO headroom (cash at hand 149_288_862 < the 149_438_300 requirement, so the
+//!   silo is M1-capped at it), so the wallet pays nothing and the silo the whole fee — wallet 0,
+//!   silo 148_989_986; F has PARTIAL headroom (50_562), which the wallet pays, and the silo pays
+//!   the other 248_314 — wallet 0, silo 149_189_986. Without the cap both wallets would have gone
+//!   negative (−149_438 and −98_876).
 use super::*;
 
 const CHAIN_ID: u64 = 1;
@@ -34,8 +45,18 @@ pub(in crate::tests) mod flip_fee {
     const C: Address = address!("8c00000000000000000000000000000000000003");
     /// CROSSED on M81: B's twin.
     const D: Address = address!("8d00000000000000000000000000000000000004");
+    /// ISOLATED on M82: long 3_722, then a MAKER flip with ZERO wallet headroom.
+    const E: Address = address!("8e00000000000000000000000000000000000005");
+    /// ISOLATED on M82: long 3_722, then a MAKER flip with PARTIAL wallet headroom.
+    const F: Address = address!("8f00000000000000000000000000000000000006");
+    /// CROSSED on M82: E's and F's counterparty, the opening seller and the flips' taker.
+    const G: Address = address!("8f10000000000000000000000000000000000007");
     const M80: u64 = 80;
     const M81: u64 = 81;
+    const M82: u64 = 82;
+    /// F's wallet after its transfer out: 200_000 (0.2 USDC) — the cash at hand beyond the new silo
+    /// is then 200_000 + 149_288_862 − 149_438_300 = 50_562, under the 149_438 closing share.
+    const F_KEEPS: i128 = 200_000;
     /// $0.0803 at price decimals 4: the mark and every fill's price.
     const PX: u64 = 803;
     const CLOSE: u64 = 3_722;
@@ -53,8 +74,8 @@ pub(in crate::tests) mod flip_fee {
     const OPENING_MARGIN: u64 = value(OPEN) / LEVERAGE;
     /// 160: the opening leg's pro-rata share of the fee, floored.
     const SHARE: u64 = FEE * value(OPEN) / (value(CLOSE) + value(OPEN));
-    /// KEY calls ([`key_call`]): the two flips.
-    pub(in crate::tests) const KEY_CALLS: u64 = 2;
+    /// KEY calls ([`key_call`]): the two flips on M80 / M81 and the two capped maker flips on M82.
+    pub(in crate::tests) const KEY_CALLS: u64 = 4;
 
     /// Marks the next call a KEY call: a fault sweep sweeps it whatever its stride (amendment T3).
     fn key_call(marked: &mut u64) {
@@ -95,6 +116,11 @@ pub(in crate::tests) mod flip_fee {
         r.view(&getAccountMarginCall { user: u, marketIds: Vec::new() }).totalCrossWalletBalance
     }
 
+    /// `u`'s open-order lien (`Σ ooIM`) on M82.
+    fn lien(r: &mut Recorder, u: Address) -> u64 {
+        r.view(&getAccountMarginCall { user: u, marketIds: vec![M82] }).totalOpenOrderInitialMargin
+    }
+
     /// `maker` rests `qty` on `1 − side`, `taker` takes all of it IOC: exactly one fill. Returns
     /// the taker call's logs.
     fn trade(
@@ -125,11 +151,14 @@ pub(in crate::tests) mod flip_fee {
             (B, "b_isolated_maker_flip"),
             (C, "c_crossed_taker_flip"),
             (D, "d_crossed_maker_flip"),
+            (E, "e_isolated_maker_flip_zero_headroom"),
+            (F, "f_isolated_maker_flip_partial_headroom"),
+            (G, "g_crossed_counterparty"),
         ] {
             r.actor(u, label);
         }
-        r.markets = vec![M80, M81];
-        for u in [A, B, C, D] {
+        r.markets = vec![M80, M81, M82];
+        for u in [A, B, C, D, E, F, G] {
             r.mint(u, 1_000 * USD);
         }
         let mut keyed = 0;
@@ -138,7 +167,7 @@ pub(in crate::tests) mod flip_fee {
         r.ok(ADMIN, &initAdminCall { admin: ADMIN }.abi_encode());
         r.init_vault(ADMIN);
         r.ok(ADMIN, &setOracleAddressCall { oracle: ORACLE }.abi_encode());
-        for m in [M80, M81] {
+        for m in [M80, M81, M82] {
             let add = addMarketCall {
                 marketId: m,
                 baseDecimals: 0,
@@ -153,27 +182,32 @@ pub(in crate::tests) mod flip_fee {
                 interestRate: 0,
                 liquidationFeeRateBps: 0,
                 initialMarkPrice: PX,
-                priceBandBps: 0,
+                // M82's mark is pushed ~12% away from the resting flip asks and back: the widest
+                // band keeps them in it.
+                priceBandBps: if m == M82 { crate::math::MAX_PRICE_BAND_BPS } else { 0 },
             };
             r.ok(ADMIN, &add.abi_encode());
             let rates = setMarketFeeRatesCall { marketId: m, makerFeePpm: RATE, takerFeePpm: RATE };
             r.ok(ADMIN, &rates.abi_encode());
         }
-        for u in [A, B, C, D] {
+        for u in [A, B, C, D, E, F, G] {
             r.deposit(u, 1_000 * USD);
             r.ok(u, &transferToPerpCall { amount: 1_000 * USD }.abi_encode());
         }
-        for (u, m) in [(A, M80), (B, M80), (C, M81), (D, M81)] {
-            if m == M80 {
+        for (u, m) in [(A, M80), (B, M80), (C, M81), (D, M81), (E, M82), (F, M82), (G, M82)] {
+            if m == M80 || u == E || u == F {
                 r.ok(u, &setMarginTypeCall { marketId: m, marginType: ISOLATED }.abi_encode());
             }
             r.ok(u, &setLeverageCall { marketId: m, leverage: LEVERAGE }.abi_encode());
         }
-        for m in [M80, M81] {
+        for m in [M80, M81, M82] {
             let u = updateIndexPriceCall { marketId: m, indexPrice: PX, timestamp: T0 };
             r.ok(ORACLE, &u.abi_encode());
         }
-        r.checkpoint("setup: M80 (ISOLATED) and M81 (CROSSED) at $0.0803, 500 / 500 ppm, 2x");
+        r.checkpoint(
+            "setup: M80 (ISOLATED), M81 (CROSSED) and M82 (ISOLATED makers) at $0.0803, 500 / 500 \
+             ppm, 2x",
+        );
 
         // ── Block 2: the pure opens — A long 3_722 from B (M80), C long 3_722 from D (M81) ──
         r.next_block(T0 + 3);
@@ -232,6 +266,74 @@ pub(in crate::tests) mod flip_fee {
             let logs = r.ok(ORACLE, &u.abi_encode());
             let liq = logs.iter().filter(|l| l.data.topics()[0] == I::Liquidation::SIGNATURE_HASH);
             assert_eq!(liq.count(), 0, "m{m}: the flipped legs are healthy");
+        }
+        r.checkpoint("the tick after the flips");
+
+        // ── Block 6: M82 — E and F open long 3_722 from G, then rest a flip SELL of 7_444 ──
+        r.next_block(T0 + 18);
+        for u in [E, F] {
+            trade(r, M82, u, G, BUY, CLOSE);
+        }
+        for u in [E, F] {
+            assert!(trades(&r.ok(u, &order(M82, SELL, 2 * CLOSE, GTC))).is_empty());
+            assert_eq!(lien(r, u), 744_400, "{u}: the flip ask's lien at the 0.0803 mark");
+        }
+        r.checkpoint("M82: E and F long 3_722, each resting a flip SELL of 7_444");
+
+        // ── Block 7: the mark at ~0.09, the asks need no lien; E's wallet to 0, F's to 0.2 ──
+        r.next_block(T0 + 30);
+        let up = updateIndexPriceCall { marketId: M82, indexPrice: 900, timestamp: T0 + 30 };
+        r.ok(ORACLE, &up.abi_encode());
+        for u in [E, F] {
+            assert_eq!(lien(r, u), 0, "{u}: at the higher mark the flip ask covers itself");
+        }
+        for (u, keep) in [(E, 0), (F, F_KEEPS)] {
+            let out = u64::try_from(wallet(r, u) - keep).unwrap();
+            r.ok(u, &transferFromPerpCall { amount: out }.abi_encode());
+            assert_eq!(wallet(r, u), keep, "{u}");
+        }
+        r.checkpoint("M82 at ~0.09: E's wallet 0, F's 200_000");
+
+        // ── Block 8: the mark back at 0.0803 (liens under-covered); the capped maker flips ──
+        r.next_block(T0 + 45);
+        let down = updateIndexPriceCall { marketId: M82, indexPrice: PX, timestamp: T0 + 45 };
+        r.ok(ORACLE, &down.abi_encode());
+        assert_eq!(r.view(&getMarkPriceCall { marketId: M82 }), PX);
+        // (wallet, silo after the fill, headroom) per maker, derived from the state before it.
+        for (u, wallet_after, silo_after, headroom_want) in
+            [(E, 0, 148_989_986, 0), (F, 0, 149_189_986, 50_562)]
+        {
+            assert!(lien(r, u) > 0 && wallet(r, u) < i128::from(lien(r, u)), "{u}: under-covered");
+            let (w0, (amount, vq, silo)) = (wallet(r, u), position(r, u, M82));
+            assert_eq!((amount, vq, silo), (CLOSE as i64, -(value(CLOSE) as i64), 149_288_862));
+            // `cash_at_hand`: the wallet after the close leg (margin released + realized PnL, which
+            // is 0 at the entry price), before the opening margin and the fee.
+            let cash = w0 + i128::from(silo) + i128::from(vq) + i128::from(value(CLOSE));
+            let requirement = i128::from(value(CLOSE) / LEVERAGE);
+            let opening_margin = requirement.min(cash.max(0)); // M1
+            let headroom = (cash - opening_margin).max(0);
+            assert_eq!(headroom, headroom_want, "{u}");
+            let fee = (2 * value(CLOSE)) * RATE / 1_000_000; // 298_876
+            let share = fee / 2; // the equal legs: 149_438
+            assert!(headroom < i128::from(fee - share), "{u}: short of the closing share");
+            // `split_maker_fee`: the wallet's part out of the headroom, the margin's the rest.
+            let from_headroom = headroom.min(i128::from(fee - share));
+            let from_margin = (i128::from(fee) - from_headroom).min(opening_margin);
+            let from_wallet = i128::from(fee) - from_margin;
+            assert_eq!(
+                (cash - opening_margin - from_wallet, opening_margin - from_margin),
+                (wallet_after, silo_after),
+                "{u}: the formula"
+            );
+
+            key_call(&mut keyed);
+            let logs = r.ok(G, &order(M82, BUY, 2 * CLOSE, IOC));
+            let t = trades(&logs);
+            assert_eq!(t.len(), 1);
+            assert_eq!((t[0].maker, t[0].quantity, t[0].makerFee), (u, 2 * CLOSE, fee as i64));
+            let flipped = (-(CLOSE as i64), value(CLOSE) as i64, silo_after as i64);
+            assert_eq!(position(r, u, M82), flipped, "{u}");
+            assert_eq!(wallet(r, u), wallet_after, "{u}: never below zero");
         }
         assert_eq!(keyed, KEY_CALLS, "the key calls the sweeps count on");
         r.checkpoint("end");
