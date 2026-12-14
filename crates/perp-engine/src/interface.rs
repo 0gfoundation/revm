@@ -3,6 +3,18 @@ use alloy_sol_types::sol;
 
 sol! {
     interface IPerpDex {
+        // NO ABI CHANGE (v45 round, `docs/perpdex-v45-flip-fee.md`; ONE `BLOCK_COMMITMENT_VERSION`
+        // 45 wipe). Business change, ISOLATED positions only: on a fill that closes a position
+        // and opens the opposite side (a flip), the new position's margin pays only the opening
+        // leg's share of the fee, `⌊fee × openingValue / (closingValue + openingValue)⌋` (capped
+        // at that margin), and the wallet pays the rest. It used to pay the whole fee up to its
+        // margin, so a flip whose new leg was small next to the closed one could be refused with
+        // `placeOrder: open would breach maintenance margin` (or, resting, cancelled reason 2)
+        // whatever the wallet held. So a flip's `PositionChanged.margin` is higher and its
+        // `AccountBalanceChanged` wallet lower, by up to the closing leg's share of the fee;
+        // `Trade.takerFee` / `makerFee` and every pure open, pure close and CROSSED fill are
+        // unchanged.
+        //
         // ⚠️ ABI CHANGE (v44 round, `docs/perpdex-v44-spec.md`; ONE `BLOCK_COMMITMENT_VERSION` 44
         // wipe). All additions:
         //   * Selectors. `getPriceBand(marketId)` returns `(stored, effective)` bps.
