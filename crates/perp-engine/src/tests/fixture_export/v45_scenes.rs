@@ -30,7 +30,8 @@
 //!   headroom (v44's split); W, with a resting BID of 1 on M83 (reserve `40_150 + 8_030`), pays
 //!   `149_438 − 48_180 = 101_258` of the closing share and keeps 48_180, from which its bid's
 //!   later fill is funded (wallet 8_030); Q, with a CROSSED long on M81, flips back as a taker
-//!   and takes v44's split.
+//!   and takes v44's split; W, with a reduce-only stop armed on M83, flips back as a taker and
+//!   takes v44's split too (fifth review).
 use super::*;
 
 const CHAIN_ID: u64 = 1;
@@ -84,7 +85,8 @@ pub(in crate::tests) mod flip_fee {
     /// cancelled `MakerInsolvent`, as in v44.
     const U: Address = address!("8f9000000000000000000000000000000000000f");
     /// ISOLATED on M82 and M83: a TAKER flip on M82 whose headroom is bounded by the reserve of
-    /// its resting BID of 1 on M83, whose later fill is then funded in full.
+    /// its resting BID of 1 on M83, whose later fill is then funded in full; then, with a stop
+    /// armed on M83, a taker flip back (v44's split).
     const W: Address = address!("8fa0000000000000000000000000000000000010");
     const M80: u64 = 80;
     const M81: u64 = 81;
@@ -133,8 +135,9 @@ pub(in crate::tests) mod flip_fee {
     const M8_OPENING_MARGIN: u64 = OPENING_MARGIN;
     /// KEY calls ([`key_call`]): the flips on M80 (B's cancelled, A's filled) and M81; on M82 E's
     /// and F's maker flips, the two capped taker flips, Q's and R's maker flips and P's GTC flip;
-    /// T's flip and its M83 fill; U's flip on M83; W's flip and its M83 fill; Q's taker flip.
-    pub(in crate::tests) const KEY_CALLS: u64 = 15;
+    /// T's flip and its M83 fill; U's flip on M83; W's flip and its M83 fill; Q's taker flip; W's
+    /// flip back with a stop armed.
+    pub(in crate::tests) const KEY_CALLS: u64 = 16;
 
     /// Marks the next call a KEY call: a fault sweep sweeps it whatever its stride (amendment T3).
     fn key_call(marked: &mut u64) {
@@ -579,7 +582,38 @@ pub(in crate::tests) mod flip_fee {
         assert_eq!((t.len(), t[0].maker, t[0].makerFee), (1, W, 40));
         assert_eq!(position(r, W, M83), (1, -(value(1) as i64), 40_150 - 40), "funded in full");
         assert_eq!(wallet(r, W), W_RESERVE - 40_150);
-        r.checkpoint("the taker flips: W (bounded by its M83 bid's reserve), Q (cross: v44)");
+        // W then arms a reduce-only STOP_MARKET SELL of 1 on M83 (its long there), tops its wallet
+        // up by 1 USDC and flips M82 back as a taker into S's ask. With a conditional armed it
+        // takes v44's split (fifth review): the silo pays the whole fee although the wallet has
+        // headroom for the whole 149_438 closing share.
+        let stop = placeAlgoOrderCall {
+            algoType: 0,
+            marketId: M83,
+            side: SELL,
+            orderType: 1, // STOP_MARKET
+            triggerPrice: 700,
+            price: 0,
+            quantity: 1,
+            tif: 0,
+            workingType: 0,
+            clientAlgoId: FixedBytes::default(),
+            flags: 1, // reduce-only
+        };
+        r.ok(W, &stop.abi_encode());
+        r.ok(W, &transferToPerpCall { amount: USD }.abi_encode());
+        let (w0, silo) = (wallet(r, W), position(r, W, M82).2);
+        assert_eq!((w0, silo), (W_RESERVE - 40_150 + i128::from(USD), 149_240_682));
+        assert!(trades(&r.ok(S, &order(M82, SELL, 2 * CLOSE, GTC))).is_empty());
+        key_call(&mut keyed);
+        let t = trades(&r.ok(W, &order(M82, BUY, 2 * CLOSE, IOC)));
+        assert_eq!((t.len(), t[0].taker, t[0].takerFee), (1, W, fee));
+        let back = (CLOSE as i64, -(value(CLOSE) as i64), (opening_margin - fee) as i64);
+        assert_eq!(position(r, W, M82), back, "W: v44's split, its stop armed");
+        assert_eq!(wallet(r, W), w0 + i128::from(silo) - i128::from(opening_margin));
+        r.checkpoint(
+            "the taker flips: W (bounded by its M83 bid's reserve), Q (cross: v44), W back (an \
+             armed stop: v44)",
+        );
 
         // ── Block 12: the TAKER fallback — a crossing GTC flip whose remainder rests ──
         //

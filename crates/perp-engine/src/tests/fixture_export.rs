@@ -79,7 +79,8 @@
 //!   fill is funded — next to a cross position, next to a second order, and the m8 flip by a
 //!   market maker with a far bid, cancelled); taker flips with zero and partial headroom, one
 //!   bounded by the reserve of its bid on another market (whose later fill is funded), one with
-//!   cross exposure (v44's split), and a crossing GTC flip whose remainder rests (v44's split).
+//!   cross exposure (v44's split), one with a stop armed on another market (v44's split), and a
+//!   crossing GTC flip whose remainder rests (v44's split).
 //!
 //! Every checkpoint also reads `getAccountMargin` over no market (the STORED wallet, which
 //! `AccountBalanceChanged` carries) and over each market an actor holds a position in (that leg's
@@ -4572,11 +4573,11 @@ pub(super) const V45_KEY_CALLS: u64 = v45_scenes::flip_fee::KEY_CALLS;
 pub(super) fn fixture_export_flip_fee() {
     let r = v45_scenes::flip_fee::scenario();
     for (key, want) in [
-        ("Trade", 29),
+        ("Trade", 30),
         ("OrderCancelled", 2),
         ("Liquidation", 0),
-        ("PositionChanged.marginType=1", 27),
-        ("PositionChanged.marginType=0", 30),
+        ("PositionChanged.marginType=1", 28),
+        ("PositionChanged.marginType=0", 31),
     ] {
         assert_eq!(count(&r, key), want, "flip_fee: {key}");
     }
@@ -4609,10 +4610,13 @@ pub(super) fn fixture_export_flip_fee() {
          on M83, wallet 298_876) sells 7_444 IOC: the reserve of its bid, 40_150 + 8_030 (the fee \
          at the 10% ceiling), is kept back and the wallet pays 101_258 of the closing share (silo \
          149_240_682, wallet 48_180); Q flips back as a taker, cross-exposed: v44's split; S then \
-         sells 1 into W's bid, funded in full (wallet 8_030). P's crossing GTC SELL of 7_445 \
-         leaves 1 to rest: zero headroom, v44's split, its 100_000 left for the rest (lien \
-         40_250). U, on M83 (no minimum notional), rests a far BID of 1 at 0.0700 next to the m8 \
-         SELL of 3_726 and S buys it: the maker flip is cancelled MakerInsolvent, as in v44.",
+         sells 1 into W's bid, funded in full (wallet 8_030). W then arms a reduce-only \
+         STOP_MARKET SELL of 1 on M83, tops up 1 USDC and flips M82 back as a taker: with a \
+         conditional armed, v44's split (silo 149_139_424, wallet 810_412). P's crossing GTC \
+         SELL of 7_445 leaves 1 to rest: zero headroom, v44's split, its 100_000 left for the \
+         rest (lien 40_250). U, on M83 (no minimum notional), rests a far BID of 1 at 0.0700 \
+         next to the m8 SELL of 3_726 and S buys it: the maker flip is cancelled \
+         MakerInsolvent, as in v44.",
         None,
     );
 }
