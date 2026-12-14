@@ -5981,6 +5981,11 @@ mod freeze_fee_spec;
 #[cfg(test)]
 mod min_notional_spec;
 
+/// v45: a flip's trading fee — the opening leg's pro-rata share from the margin it funds, the rest
+/// from the wallet — through the shell, on the devnet's market 8 case.
+#[cfg(test)]
+mod flip_fee_spec;
+
 /// Cross margin P2b: money movement on a CROSSED position — fills, funding, liquidation and ADL
 /// next to cross positions, J6 and the negative-wallet audit — under the custody identity.
 #[cfg(test)]
