@@ -56,6 +56,18 @@
 //!   sampler's first change of a second, a funding boundary and an early rollover inside one
 //!   second, trigger fires and a trailing peak across same-second windows, two liquidations in
 //!   two blocks of one second, and an interval change between two pushes of one raw stamp.
+//! * `cancel_all` — v44 V5a (`fixture_export/v44_scenes.rs`): `cancelAllOrders` of an account's
+//!   book orders and every kind of conditional (reason 0), an empty and an unknown-market call,
+//!   the signed twin relayed by another EOA (its duplicate, a refusal after the burn, a signed
+//!   no-op), `asSubAccount(cancelAllOrders)`, and a cancel-all on a halted market.
+//! * `market_cancel` — v44 V5b: `cancelMarketOrders` refused (not halted, reduce-only, a stranger,
+//!   an unknown market), then 311 book orders and 4 conditionals of a HALTED market drained by the
+//!   admin (256, `done = false`) and the guardian (the rest, `done = true`), a third call a silent
+//!   no-op, every order reason 13; price2 at index + 3% before the halt and = index on the first
+//!   push after the resume; a market drained under the global halt.
+//! * `trigger_budget` — v44 V3: a crash tick with 35 placing stops and 22 underwater longs (30
+//!   fires, 20 liquidations, the rest to the drain), and one with 65 no-op stops ahead of 5 real
+//!   ones (64 no-ops on their own cap, the liquidation on the full 50, the rest to the drain).
 //!
 //! Every checkpoint also reads `getAccountMargin` over no market (the STORED wallet, which
 //! `AccountBalanceChanged` carries) and over each market an actor holds a position in (that leg's
@@ -4407,6 +4419,128 @@ pub(super) fn fixture_export_same_second() {
          liquidations in two blocks of second 3650, a stale re-tick between them. SIDE 65: \
          priceUpdateInterval 15 -> 10 between two pushes of one raw stamp in second 3620, every \
          later push landing its slot (SIDE-1), the epoch settled at 3660.",
+        None,
+    );
+}
+
+// ── (k) v44 scenes: the user and market-wide cancels, the trigger budget ───────────────────────
+
+mod v44_scenes;
+
+/// The calls each v44 scene marks as KEY calls, which `tests::fault_sweep` sweeps whatever the
+/// stride: `(cancel_all, market_cancel, trigger_budget)`.
+#[cfg(feature = "fault-inject")]
+pub(super) const V44_KEY_CALLS: (u64, u64, u64) = (
+    v44_scenes::cancel_all::KEY_CALLS,
+    v44_scenes::market_cancel::KEY_CALLS,
+    v44_scenes::trigger_budget::KEY_CALLS,
+);
+
+/// Successful calls of `function` in `r`.
+fn ok_calls(r: &Recorder, function: &str) -> usize {
+    r.calls
+        .iter()
+        .filter(|c| c.success && call_name(c.input[..4].try_into().unwrap()) == function)
+        .count()
+}
+
+#[test]
+#[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
+            fixture_export -- --ignored"]
+pub(super) fn fixture_export_cancel_all() {
+    let r = v44_scenes::cancel_all::scenario();
+    for (key, want) in [("OrderCancelled.reason=0", 9), ("AlgoOrderCancelled.reason=0", 7)] {
+        assert_eq!(count(&r, key), want, "cancel_all: {key}");
+    }
+    for (function, want) in
+        [("cancelAllOrders", 3), ("cancelAllOrdersSigned", 2), ("asSubAccount", 3)]
+    {
+        assert_eq!(ok_calls(&r, function), want, "cancel_all: successful {function} calls");
+    }
+    emit(
+        &r,
+        "cancel_all",
+        "v44 V5a, the user cancel-all, on two markets (ids 70 / 71, 0 / 2 decimals, $100, the \
+         widest band). A (long 10, CROSSED) holds four M70 book orders - a bid and an ask behind \
+         the provider's at the same level, another bid, a reduce-only ask - and five conditionals \
+         (a stop-market, a take-profit LIMIT holding a reduce-only slot, a closePosition \
+         take-profit, an active and a pending trailing stop), plus a bid on M71: \
+         cancelAllOrders(70) cancels the nine with reason 0 and returns (4, 5), leaving M71; \
+         again returns (0, 0) and emits nothing; an unknown market is refused; A then sells into \
+         the provider's $98 bid. B (short 10) signs cancelAllOrdersSigned with API key 0 and R, \
+         an EOA, relays it: (2, 2) - a reduce-only bid, an ask, a stop-market, an active trailing \
+         stop; the same bytes again are a duplicate; a signed unknown market is refused after \
+         the burn (its resend a duplicate); a signed call with nothing left returns (0, 0), \
+         emits nothing and is spent. MS's sub-account cancels its bid and ask through \
+         asSubAccount(cancelAllOrders) (2, 0). With M71 HALTED, A's cancelAllOrders(71) still \
+         cancels its bid (Q37); then both markets tick at $100 and nothing fires.",
+        None,
+    );
+}
+
+#[test]
+#[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
+            fixture_export -- --ignored"]
+pub(super) fn fixture_export_market_cancel() {
+    let r = v44_scenes::market_cancel::scenario();
+    for (key, want) in [
+        ("MarketOrdersCancelled", 3),
+        ("OrderCancelled.reason=13", 313),
+        ("AlgoOrderCancelled.reason=13", 4),
+    ] {
+        assert_eq!(count(&r, key), want, "market_cancel: {key}");
+    }
+    assert_eq!(ok_calls(&r, "cancelMarketOrders"), 4, "market_cancel: successful calls");
+    emit(
+        &r,
+        "market_cancel",
+        "v44 V5b, the market-wide cancel, on two markets (ids 72 / 73, 0 / 2 decimals, $100, the \
+         widest band) with a guardian. M72's book: 150 provider asks from $130.00 up (the first \
+         best-quote change of their second, so the push before the halt publishes price2 = \
+         index + 3%, V1), 150 provider bids from $99.00 down, 10 bids of the other provider \
+         behind them at the top 10 levels, a long's reduce-only ask at $140 and its four \
+         conditionals (a stop-market, a closePosition take-profit, an active and a pending \
+         trailing stop). Refused: on the NORMAL market, on it REDUCE_ONLY, from a stranger, an \
+         unknown market. Halted by the guardian, the admin's cancelMarketOrders cancels 256 \
+         (asks far to near, then bids far to near; done = false; MarketOrdersCancelled), the \
+         guardian's the other 55 and the four conditionals (done = true: the price2 basis is \
+         reset), a third returns (0, 0, true) and emits nothing; every order reason 13. After \
+         the resume the first push publishes price2 = index, and a taker fills against a new ask. \
+         M73 (a bid and an ask) is drained in one call under the GLOBAL halt, then refused once \
+         the global status is normal again.",
+        None,
+    );
+}
+
+#[test]
+#[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
+            fixture_export -- --ignored"]
+pub(super) fn fixture_export_trigger_budget() {
+    let r = v44_scenes::trigger_budget::scenario();
+    for (key, want) in [
+        ("AlgoOrderTriggered", 35 + 65 + 5),
+        ("AlgoOrderCancelled.reason=6", 65),
+        ("Liquidation.marginType=1", 23),
+    ] {
+        assert_eq!(count(&r, key), want, "trigger_budget: {key}");
+    }
+    assert_eq!(ok_calls(&r, "drainDeferredWork"), 2, "trigger_budget: the drains");
+    emit(
+        &r,
+        "trigger_budget",
+        "v44 V3, the trigger budget of one oracle tick or drain, on two markets (ids 74 / 75, 0 / \
+         2 decimals, $100, one 5x tier: 10% maintenance; an empty book, so the $85 crash mark is \
+         the index). M74: 35 reduce-only stop-markets of 1 at $90 held by 1x longs of 10 (each \
+         fire places a market child that expires unfilled: a PLACING fire) and 22 ISOLATED 5x \
+         longs of 1 (under maintenance at $85, solvent; closed by ADL against the provider). The \
+         crash tick fires 30 stops and liquidates 20 (50 - 30 placing fires), the rest deferred; \
+         the keeper's drainDeferredWork fires the other 5 and liquidates the other 2, returning \
+         false. M75: 65 reduce-only stop-markets at $90.01 held by three accounts with no \
+         position (32 / 32 / 1, the per-market cap; each fire is a NO-OP spent with reason 6) \
+         ahead of 5 real stops at $90 and one underwater long. The crash tick spends 64 no-ops on \
+         their own cap, fires no real stop (the walk stops deferred) and liquidates the long on \
+         the full 50; the drain spends the 65th no-op and fires the 5 real stops, returning \
+         false.",
         None,
     );
 }

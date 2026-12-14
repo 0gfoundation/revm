@@ -1040,6 +1040,26 @@ mod fixtures {
     fn cross_adl_window() {
         fixture("cross_adl_window", fx::fixture_export_cross_adl_window, fixture_stride());
     }
+    /// The v44 scenes: the stride plus their KEY calls — the cancel-alls, the market drains, the
+    /// crash ticks and the deferred-work drains — so the trigger budget's fires and liquidations
+    /// are faulted (and absorbed as skips) on every run.
+    #[test]
+    fn cancel_all() {
+        let s = fixture("cancel_all", fx::fixture_export_cancel_all, fixture_stride());
+        assert_eq!(s.key_calls, fx::V44_KEY_CALLS.0, "{s:?}");
+        assert!(s.kept_burn > 0, "no signed call kept its burn through a rollback: {s:?}");
+    }
+    #[test]
+    fn market_cancel() {
+        let s = fixture("market_cancel", fx::fixture_export_market_cancel, fixture_stride());
+        assert_eq!(s.key_calls, fx::V44_KEY_CALLS.1, "{s:?}");
+    }
+    #[test]
+    fn trigger_budget() {
+        let s = fixture("trigger_budget", fx::fixture_export_trigger_budget, fixture_stride());
+        assert_eq!(s.key_calls, fx::V44_KEY_CALLS.2, "{s:?}");
+        assert!(s.absorbed.liquidation_skip > 0 && s.absorbed.fire_skip > 0, "{s:?}");
+    }
     /// The stride, plus the scenario's KEY calls whatever the stride (amendment T3): the
     /// liquidation and trigger-fire ticks of same-second blocks, and the first signed call that
     /// collects the seen log's burst — so its sticky GC deletes, the liquidation skips and the fire
@@ -1099,6 +1119,21 @@ mod full {
     #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
     fn cross_adl_window() {
         full("cross_adl_window", fx::fixture_export_cross_adl_window);
+    }
+    #[test]
+    #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+    fn cancel_all() {
+        full("cancel_all", fx::fixture_export_cancel_all);
+    }
+    #[test]
+    #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+    fn market_cancel() {
+        full("market_cancel", fx::fixture_export_market_cancel);
+    }
+    #[test]
+    #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+    fn trigger_budget() {
+        full("trigger_budget", fx::fixture_export_trigger_budget);
     }
     /// Every call of the same-second scenario: the seen log's sticky GC deletes, the liquidation
     /// and trigger sweeps of same-second blocks, all absorbed.
@@ -1203,6 +1238,23 @@ mod reads {
     #[test]
     fn fixtures_cross_adl_window() {
         fixture_reads("cross_adl_window", fx::fixture_export_cross_adl_window, fixture_stride());
+    }
+    /// The stride plus the scene's key calls, as in `fixtures::cancel_all` and its siblings.
+    #[test]
+    fn fixtures_cancel_all() {
+        let s = fixture_reads("cancel_all", fx::fixture_export_cancel_all, fixture_stride());
+        assert_eq!(s.key_calls, fx::V44_KEY_CALLS.0, "{s:?}");
+    }
+    #[test]
+    fn fixtures_market_cancel() {
+        let s = fixture_reads("market_cancel", fx::fixture_export_market_cancel, fixture_stride());
+        assert_eq!(s.key_calls, fx::V44_KEY_CALLS.1, "{s:?}");
+    }
+    #[test]
+    fn fixtures_trigger_budget() {
+        let s =
+            fixture_reads("trigger_budget", fx::fixture_export_trigger_budget, fixture_stride());
+        assert_eq!(s.key_calls, fx::V44_KEY_CALLS.2, "{s:?}");
     }
     /// The stride plus the scenario's key calls, as in `fixtures::same_second`.
     #[test]
@@ -1393,6 +1445,21 @@ mod reads {
         #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
         fn cross_adl_window() {
             full("cross_adl_window", fx::fixture_export_cross_adl_window);
+        }
+        #[test]
+        #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+        fn cancel_all() {
+            full("cancel_all", fx::fixture_export_cancel_all);
+        }
+        #[test]
+        #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+        fn market_cancel() {
+            full("market_cancel", fx::fixture_export_market_cancel);
+        }
+        #[test]
+        #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+        fn trigger_budget() {
+            full("trigger_budget", fx::fixture_export_trigger_budget);
         }
         #[test]
         #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
