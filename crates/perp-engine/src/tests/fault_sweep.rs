@@ -1060,6 +1060,12 @@ mod fixtures {
         assert_eq!(s.key_calls, fx::V44_KEY_CALLS.2, "{s:?}");
         assert!(s.absorbed.liquidation_skip > 0 && s.absorbed.fire_skip > 0, "{s:?}");
     }
+    /// The v45 scene: the stride plus its KEY calls, the two flips.
+    #[test]
+    fn flip_fee() {
+        let s = fixture("flip_fee", fx::fixture_export_flip_fee, fixture_stride());
+        assert_eq!(s.key_calls, fx::V45_KEY_CALLS, "{s:?}");
+    }
     /// The stride, plus the scenario's KEY calls whatever the stride (amendment T3): the
     /// liquidation and trigger-fire ticks of same-second blocks, and the first signed call that
     /// collects the seen log's burst — so its sticky GC deletes, the liquidation skips and the fire
@@ -1134,6 +1140,11 @@ mod full {
     #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
     fn trigger_budget() {
         full("trigger_budget", fx::fixture_export_trigger_budget);
+    }
+    #[test]
+    #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+    fn flip_fee() {
+        full("flip_fee", fx::fixture_export_flip_fee);
     }
     /// Every call of the same-second scenario: the seen log's sticky GC deletes, the liquidation
     /// and trigger sweeps of same-second blocks, all absorbed.
@@ -1255,6 +1266,11 @@ mod reads {
         let s =
             fixture_reads("trigger_budget", fx::fixture_export_trigger_budget, fixture_stride());
         assert_eq!(s.key_calls, fx::V44_KEY_CALLS.2, "{s:?}");
+    }
+    #[test]
+    fn fixtures_flip_fee() {
+        let s = fixture_reads("flip_fee", fx::fixture_export_flip_fee, fixture_stride());
+        assert_eq!(s.key_calls, fx::V45_KEY_CALLS, "{s:?}");
     }
     /// The stride plus the scenario's key calls, as in `fixtures::same_second`.
     #[test]
@@ -1460,6 +1476,11 @@ mod reads {
         #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
         fn trigger_budget() {
             full("trigger_budget", fx::fixture_export_trigger_budget);
+        }
+        #[test]
+        #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+        fn flip_fee() {
+            full("flip_fee", fx::fixture_export_flip_fee);
         }
         #[test]
         #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]

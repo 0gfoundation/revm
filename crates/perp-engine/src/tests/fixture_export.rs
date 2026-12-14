@@ -68,6 +68,11 @@
 //! * `trigger_budget` — v44 V3: a crash tick with 35 placing stops and 22 underwater longs (30
 //!   fires, 20 liquidations, the rest to the drain), and one with 65 no-op stops ahead of 5 real
 //!   ones (64 no-ops on their own cap, the liquidation on the full 50, the rest to the drain).
+//! * `flip_fee` — v45 (`fixture_export/v45_scenes.rs`), the devnet's market-8 flip on two markets of
+//!   its shape (0 / 4 decimals, $0.0803, 500 ppm, 2x): one fill that flips an ISOLATED taker and
+//!   an ISOLATED maker at once (closing 3_722, opening 4), each new leg's margin paying only its
+//!   pro-rata share of the fee (160 of 149_598) and the wallet the rest; the same flip CROSSED for
+//!   contrast (no silo, the whole fee from the wallet).
 //!
 //! Every checkpoint also reads `getAccountMargin` over no market (the STORED wallet, which
 //! `AccountBalanceChanged` carries) and over each market an actor holds a position in (that leg's
@@ -4541,6 +4546,46 @@ pub(super) fn fixture_export_trigger_budget() {
          their own cap, fires no real stop (the walk stops deferred) and liquidates the long on \
          the full 50; the drain spends the 65th no-op and fires the 5 real stops, returning \
          false.",
+        None,
+    );
+}
+
+// ── (l) v45 scene: the isolated-flip fee split ─────────────────────────────────────────────────
+
+mod v45_scenes;
+
+/// The calls the v45 scene marks as KEY calls (the two flips), which `tests::fault_sweep` sweeps
+/// whatever the stride.
+#[cfg(feature = "fault-inject")]
+pub(super) const V45_KEY_CALLS: u64 = v45_scenes::flip_fee::KEY_CALLS;
+
+#[test]
+#[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
+            fixture_export -- --ignored"]
+pub(super) fn fixture_export_flip_fee() {
+    let r = v45_scenes::flip_fee::scenario();
+    for (key, want) in [
+        ("Trade", 4),
+        ("OrderCancelled", 0),
+        ("Liquidation", 0),
+        ("PositionChanged.marginType=1", 4),
+        ("PositionChanged.marginType=0", 4),
+    ] {
+        assert_eq!(count(&r, key), want, "flip_fee: {key}");
+    }
+    emit(
+        &r,
+        "flip_fee",
+        "v45, the isolated-flip fee split, on two markets shaped like the devnet's market 8 (ids \
+         80 / 81, 0 / 4 decimals, mark $0.0803, 500 ppm maker and taker, every account at 2x). \
+         M80 ISOLATED: A buys 3_722 from B's ask (pure opens), then B rests a BID of 3_726 and A \
+         sells 3_726 IOC into it - one fill that flips both, each closing 3_722 and opening 4. \
+         Each pays 149_598 (500 ppm of the full 299_197_800); the new leg's 160_600 margin pays \
+         only its pro-rata floor(149_598 x 321_200 / 299_197_800) = 160 and the wallet the other \
+         149_438, leaving 160_440 (before v45 it paid all of it, the leg fell under maintenance, \
+         A was refused and B cancelled MakerInsolvent). M81 CROSSED, C and D, the same trades for \
+         contrast: no silo, each wallet pays the whole fee. Then both markets tick at $0.0803 \
+         and nothing is liquidated.",
         None,
     );
 }
