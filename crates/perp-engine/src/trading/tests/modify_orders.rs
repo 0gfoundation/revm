@@ -495,6 +495,86 @@ fn signed_refusals_spend_the_signature_only_after_the_preamble() {
     );
 }
 
+// ── v46 D: the key's market scope over both lists (§7.2 B tests 3 and 4, spec Q58) ─────────────
+
+/// [`signed_world`] with ALICE's slot-0 key scoped to [`MARKET_ID`] (v46 D).
+fn scoped_world() -> TestCtx {
+    let mut ctx = signed_world();
+    let mut k = crate::types::ApiKey::legacy(sk().verifying_key().to_bytes(), 0);
+    k.markets = vec![MARKET_ID];
+    storage::save_api_key(&mut ctx, ALICE, 0, k).unwrap();
+    ctx
+}
+
+/// ALICE's GTC bid on [`MARKET_2`], placed by a direct modify; its id.
+fn rest_on_market_2(ctx: &mut TestCtx, price: u64) -> [u8; 32] {
+    let m = modify(ctx, ALICE, ALLOW, &[], &[item(MARKET_2, 0, price, QTY, 0, 0)]).unwrap();
+    m.places[0].order_id
+}
+
+/// **STOP_ON_FAILURE** (B test 3, Q58): a cancel target or a new order outside the key's
+/// whitelist reverts the whole call after the burn, with its list and index — nothing cancelled or
+/// placed. The scope comes after a target's `order not found` (Q57) and before a new order's
+/// static checks.
+#[test]
+fn stop_on_failure_refuses_a_list_item_outside_the_key_scope() {
+    let mut ctx = scoped_world();
+    let a = place(&mut ctx, ALICE, 0, PRICE - TICK, QTY, 0, 0);
+    let b = rest_on_market_2(&mut ctx, PRICE - TICK);
+    let pre = "modifyOrdersSigned: ";
+    for (ids, items, want) in [
+        (
+            vec![a, b],
+            vec![gtc(0, PRICE - 2 * TICK)],
+            "cancel item 1: cancelOrder: api key not permitted for this market",
+        ),
+        (
+            vec![a],
+            vec![gtc(0, PRICE - 2 * TICK), item(MARKET_2, 0, PRICE - 2 * TICK, QTY, 0, 0)],
+            "order item 1: placeOrder: api key not permitted for this market",
+        ),
+        (vec![[0x11; 32], b], vec![], "cancel item 0: cancelOrder: order not found"),
+        (
+            vec![a],
+            vec![item(MARKET_2, 0, PRICE + 1, QTY, 0, 0)],
+            "order item 0: placeOrder: api key not permitted for this market",
+        ),
+    ] {
+        let (input, sig) = signed_input(STOP, &ids, &items);
+        let (w, base) = (writes(&mut ctx), nonce(&mut ctx, ALICE));
+        assert_eq!(send(&mut ctx, CAROL, &input).unwrap_err().0, format!("{pre}{want}"));
+        assert!(seen(&mut ctx, &sig), "{want}: the refusal comes after the burn");
+        assert!(writes(&mut ctx) > w);
+        assert!(rests(&mut ctx, a) && rests(&mut ctx, b), "{want}: nothing was cancelled");
+        assert_eq!(nonce(&mut ctx, ALICE), base);
+    }
+}
+
+/// **ALLOW_FAILURE** (B test 4, Q58): such items are tag-0 records — reason 5 for a cancel, 39
+/// for a new order — and the items inside the whitelist land.
+#[test]
+fn allow_failure_records_the_items_outside_the_key_scope() {
+    let mut ctx = scoped_world();
+    let a = place(&mut ctx, ALICE, 0, PRICE - TICK, QTY, 0, 0);
+    let b = rest_on_market_2(&mut ctx, PRICE - TICK);
+    let items = [gtc(0, PRICE - 2 * TICK), item(MARKET_2, 0, PRICE - 2 * TICK, QTY, 0, 0)];
+    let (input, sig) = signed_input(ALLOW, &[b, a], &items);
+    let m = send(&mut ctx, CAROL, &input).unwrap();
+    let mut buf = [0u8; 68];
+    buf[..64].copy_from_slice(&sig);
+    let first = keccak256(buf).0;
+    assert_eq!(
+        m.cancels,
+        vec![rejected(b, PerpBatchReason::KeyMarketNotPermitted), accepted(a)]
+    );
+    assert_eq!(
+        m.places,
+        vec![accepted(first), rejected([0; 32], PerpBatchReason::PlaceKeyMarketNotPermitted)]
+    );
+    assert!(rests(&mut ctx, b) && !rests(&mut ctx, a) && rests(&mut ctx, first));
+    assert_eq!(cancel_reasons(&m.logs), vec![(a, 0)]);
+}
+
 // ── §7.2 B test 4: ALLOW_FAILURE ────────────────────────────────────────────────────────────────
 
 /// The same cases become tag-0 records — reasons 1 (unknown), 2 (another account's), 3 (a

@@ -5934,6 +5934,11 @@ mod abi_message_layout;
 #[cfg(test)]
 mod modify_orders;
 
+/// v46 D: API key permissions — registration and the scope of every signed selector
+/// (`docs/perpdex-v46-spec.md` §7.2 D).
+#[cfg(test)]
+mod key_permissions;
+
 // ── Per-market open-order cap ───────────────────────────────────────────────────────────────
 //
 // `algo::MAX_OPEN_ORDERS_PER_MARKET` (200): book buys + book sells + untriggered conditionals per

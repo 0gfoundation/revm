@@ -318,3 +318,23 @@ fn a_contract_cannot_relay_a_revoke() {
     ctx.journal_mut().inner.depth = 0;
     assert!(send(&mut ctx, RELAYER, &input).0.is_ok());
 }
+
+/// **§7.2 A2 test 5.** A RESTRICTED key (v46 D: no TRANSFER bit, a whitelist naming no market the
+/// call could touch) still revokes itself — `revokeApiKeySigned` reads no scope (spec Q56).
+#[test]
+fn a_restricted_key_still_revokes_itself() {
+    let mut ctx = world();
+    let mut k = ApiKey::legacy(key(4).verifying_key().to_bytes(), 0);
+    (k.permissions, k.markets) = (0, vec![MARKET_ID]);
+    storage::save_api_key(&mut ctx, ALICE, 4, k).unwrap();
+    // The same key is refused where its scope applies: the TRANSFER bit.
+    let transfer = to_perp(&ctx, &key(4), 4);
+    let (res, _) = send(&mut ctx, RELAYER, &transfer);
+    assert_eq!(res.unwrap_err(), "transferToPerpSigned: api key lacks the transfer permission");
+    let input = revoke(&ctx, &key(4), ALICE, 4, T);
+    let (res, logs) = send(&mut ctx, RELAYER, &input);
+    assert_eq!(res.unwrap(), Bytes::new());
+    let ev = ApiKeyRevoked::decode_raw_log(logs[0].data.topics(), &logs[0].data.data).unwrap();
+    assert_eq!((ev.user, ev.keyId), (ALICE, 4));
+    assert_eq!(key_ids(&mut ctx, ALICE), vec![1, 2]);
+}
