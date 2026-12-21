@@ -3732,6 +3732,76 @@ fn kill_t34_a_trailing_overflow_alone_raises_the_deferred_flag() {
     assert!(!deferred(&mut ctx));
 }
 
+/// `(moreRemaining, deferredLegs, uncheckedPositions, liquidationSteps, placingFires, noopFires)`
+/// of every `SweepBacklog` row (v46 F), each for this market.
+fn backlog(logs: &[Log]) -> Vec<(bool, u8, u32, u16, u16, u16)> {
+    evs::<crate::interface::IPerpDex::SweepBacklog>(logs)
+        .into_iter()
+        .map(|b| {
+            assert_eq!(b.marketId, MARKET_ID);
+            let fires = (b.liquidationSteps, b.placingFires, b.noopFires);
+            (b.moreRemaining, b.deferredLegs, b.uncheckedPositions, fires.0, fires.1, fires.2)
+        })
+        .collect()
+}
+
+/// **v46 F test 2, the trailing legs** (`docs/perpdex-v46-spec.md` §7.2 F, `SWEEP_LEG_*`): each
+/// trailing cap that stops its walk sets its OWN bit and nothing else, on the push's row, and the
+/// drain that finishes the work closes it with `moreRemaining = false`:
+/// * 60 activated trailers crossing together: the tick fires the placing cap's 30 and stops the
+///   trailing FIRE walk — bit 2 (value 4) alone, 30 placing fires; the drain fires the other 30;
+/// * 70 activated trailers whose positions closed: 64 NO-OP fires on their own cap — bit 2 again,
+///   64 no-op fires and no placing one; the drain spends the other 6;
+/// * 70 pending trailers reached together: 64 ACTIVATE (their own cap) — bit 3 (value 8) alone,
+///   no fire; the drain activates the other 6.
+///
+/// The crowd's owners are healthy 1x longs: the liquidation sweep checks every one and spends no
+/// step, so `uncheckedPositions` and `liquidationSteps` are 0 throughout.
+#[test]
+fn f2_each_trailing_cap_reports_its_own_backlog_bit() {
+    use crate::interface::{SWEEP_LEG_TRAILING_ACTIVATIONS, SWEEP_LEG_TRAILING_FIRES};
+    let fires = TRIGGER_BUDGET as u16;
+
+    let mut ctx = fresh();
+    crowd(&mut ctx, 60, 0);
+    let c = tick(&mut ctx, 9_900);
+    assert_eq!(backlog(&c.logs), vec![(true, SWEEP_LEG_TRAILING_FIRES, 0, 0, fires, 0)]);
+    assert_eq!(
+        c.logs.last().unwrap().data.topics()[0],
+        crate::interface::IPerpDex::SweepBacklog::SIGNATURE_HASH,
+        "the push's last log"
+    );
+    let (more, c) = drain(&mut ctx);
+    assert!(!more);
+    assert_eq!(backlog(&c.logs), vec![(false, 0, 0, 0, fires, 0)], "the closing row");
+
+    // The no-op cap: kill_t34's crowd, every position closed before the tick.
+    let mut ctx = fresh();
+    crowd(&mut ctx, NOOP_BUDGET + 6, 0);
+    seed_pos(&mut ctx, ERIN, -300, 1);
+    for k in 0..3u16 {
+        let u = extra(k);
+        rest(&mut ctx, u, SELL, MARK, 100);
+        take(&mut ctx, ERIN, BUY, 100);
+    }
+    let c = tick(&mut ctx, 9_900);
+    let noop = NOOP_BUDGET as u16;
+    assert_eq!(backlog(&c.logs), vec![(true, SWEEP_LEG_TRAILING_FIRES, 0, 0, 0, noop)]);
+    let (more, c) = drain(&mut ctx);
+    assert!(!more);
+    assert_eq!(backlog(&c.logs), vec![(false, 0, 0, 0, 0, 6)]);
+
+    let mut ctx = fresh();
+    crowd(&mut ctx, 70, 10_100);
+    let c = tick(&mut ctx, 10_100);
+    assert_eq!(activations(&c.logs).len(), ACTIVATION_CAP);
+    assert_eq!(backlog(&c.logs), vec![(true, SWEEP_LEG_TRAILING_ACTIVATIONS, 0, 0, 0, 0)]);
+    let (more, c) = drain(&mut ctx);
+    assert!(!more);
+    assert_eq!(activations(&c.logs).len(), 70 - ACTIVATION_CAP);
+    assert_eq!(backlog(&c.logs), vec![(false, 0, 0, 0, 0, 0)]);
+}
+
 // ═════════════════════════════════════════════════════════════════════════════════════════════
 // The reduce-only cap and conditional orders (owner decision 2026-11-17)
 // ═════════════════════════════════════════════════════════════════════════════════════════════
