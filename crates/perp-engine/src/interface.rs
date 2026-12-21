@@ -387,6 +387,9 @@ sol! {
         /// signature and the second reverts "duplicate signature". To move the same amount again
         /// within that second, wait for the next one, or change any signed field — another amount,
         /// or another `recvWindow`.
+        /// v46 (D): a key registered without the TRANSFER bit (`registerApiKeyWithPermissions`)
+        /// is refused after the burn, `transferToPerpSigned: api key lacks the transfer
+        /// permission`. Not market-scoped.
         function transferToPerpSigned(
             address account,
             uint64 amount,
@@ -429,6 +432,9 @@ sol! {
         /// signature and the second reverts "duplicate signature". To move the same amount again
         /// within that second, wait for the next one, or change any signed field — another amount,
         /// or another `recvWindow`.
+        /// v46 (D): a key registered without the TRANSFER bit (`registerApiKeyWithPermissions`)
+        /// is refused after the burn, `transferFromPerpSigned: api key lacks the transfer
+        /// permission`. Not market-scoped.
         function transferFromPerpSigned(
             address account,
             uint64 amount,
@@ -1742,6 +1748,8 @@ sol! {
         ///          || side(1) || orderType(1) || triggerPrice(8) || price(8) || quantity(8)
         ///          || tif(1) || workingType(1) || clientAlgoId(16) || flags(1)
         ///          || timestamp(8) || recvWindow(8) || keyId(1)
+        /// v46 (D): a key whose whitelist excludes `marketId` is refused first after the burn,
+        /// `placeAlgoOrderSigned: api key not permitted for this market`.
         function placeAlgoOrderSigned(
             address account,
             uint8 algoType,
@@ -1770,6 +1778,10 @@ sol! {
         /// cancel has no client id, so the same cancel signed twice within one second is the same
         /// signature, and the second reverts "duplicate signature" — never "not found". Wait for
         /// the next second, or change `recvWindow`, to sign it again.
+        /// v46 (D): scoped by the `marketId` ARGUMENT (the core refuses an order of another
+        /// market): a key whose whitelist excludes it is refused first after the burn,
+        /// `cancelAlgoOrderSigned: api key not permitted for this market`. A key narrowed
+        /// after placing a conditional cannot cancel it in a dropped market; it still fires.
         function cancelAlgoOrderSigned(
             address account,
             bytes32 algoId,
@@ -1943,6 +1955,8 @@ sol! {
         /// signature — leverage 10, then 3, then 10 again inside one second: the third reverts
         /// "duplicate signature". Wait for the next second, or change `recvWindow`, to sign it
         /// again.
+        /// v46 (D): a key whose whitelist excludes `marketId` is refused first after the burn,
+        /// `setLeverageSigned: api key not permitted for this market`.
         function setLeverageSigned(
             address account,
             uint64 marketId,
@@ -2073,6 +2087,8 @@ sol! {
         /// signature — ISOLATED, then CROSSED, then ISOLATED again inside one second: the third
         /// reverts "duplicate signature". Wait for the next second, or change `recvWindow`, to sign
         /// it again.
+        /// v46 (D): a key whose whitelist excludes `marketId` is refused first after the burn,
+        /// `setMarginTypeSigned: api key not permitted for this market`.
         function setMarginTypeSigned(
             address account,
             uint64 marketId,
@@ -2861,6 +2877,9 @@ sol! {
         /// Not refused by any trading status, like `addPositionMargin`. EOA-direct only, like
         /// every signed selector; refused through `asSubAccount` (a sub's own API key signs with
         /// `account` = the sub).
+        /// v46 (D): a key whose whitelist excludes `marketId` is refused first after the burn,
+        /// `addPositionMarginSigned: api key not permitted for this market`. No permission bit:
+        /// moving margin is trading.
         function addPositionMarginSigned(
             address account,
             uint64 marketId,
@@ -2884,6 +2903,8 @@ sol! {
         /// — `removePositionMargin: market halted` included ("Emergency stop") — comes after the
         /// burn with its own `removePositionMargin: …` text. One signature per payload per second.
         /// EOA-direct only; refused through `asSubAccount`.
+        /// v46 (D): a key whose whitelist excludes `marketId` is refused first after the burn,
+        /// `removePositionMarginSigned: api key not permitted for this market`.
         function removePositionMarginSigned(
             address account,
             uint64 marketId,
@@ -3413,7 +3434,7 @@ sol! {
         /// was just loaded). ONE SIGNATURE PER PAYLOAD PER SECOND: no client id; a resubmission is
         /// refused at the key check once the first has landed. EOA-direct only; refused through
         /// `asSubAccount` (a sub's key revokes itself with `account` = the sub). No trading status
-        /// or switch refuses it.
+        /// or switch refuses it, and no key permission (v46 D): a restricted key revokes itself.
         function revokeApiKeySigned(
             address account,
             uint64 timestamp,
@@ -3527,6 +3548,9 @@ sol! {
         ///   signing, so the guard does not dedupe a re-signed retry: both execute. It is a replay
         ///   guard, not an idempotency key — a client that wants an idempotent retry re-sends the
         ///   SAME signed bytes and never re-signs.
+        /// v46 (D): a key whose whitelist (`registerApiKeyWithPermissions`) excludes `marketId`
+        /// is refused first after the burn, `placeOrder: api key not permitted for this
+        /// market` (the batch items' reason 39). Keys from `registerApiKey` cover every market.
         function placeOrderSigned(
             address account,
             uint64 marketId,
@@ -3555,6 +3579,10 @@ sol! {
         /// cancel has no client id, so the same cancel signed twice within one second is the same
         /// signature, and the second reverts "duplicate signature" — never "order not found". Wait
         /// for the next second, or change `recvWindow`, to sign it again.
+        /// v46 (D): a key whose whitelist excludes the TARGET order's market is refused after the
+        /// burn, `cancelOrder: api key not permitted for this market` (the batch items' reason
+        /// 5) — after `order not found`, `not owner` and an untriggered conditional's refusal,
+        /// which keep their texts.
         function cancelOrderSigned(
             address account,
             bytes32 orderId,
@@ -3585,6 +3613,9 @@ sol! {
         ///
         /// Returns the same index-aligned 34-byte-per-item `statuses` blob as batchCancelOrders,
         /// under the same per-item / whole-transaction contract.
+        /// v46 (D): an item whose target's market is outside the key's whitelist is a tag-0
+        /// record, reason 5 (`cancelOrder: api key not permitted for this market`); the other
+        /// items proceed.
         function batchCancelOrdersSigned(
             address account,
             uint8 keyId,
@@ -3615,6 +3646,8 @@ sol! {
         /// therefore also cancels those: sign with a short `recvWindow`.
         /// EOA-direct only, like every signed selector; refused through `asSubAccount` (a sub's own
         /// API key signs for the sub).
+        /// v46 (D): a key whose whitelist excludes `marketId` is refused first after the burn,
+        /// `cancelAllOrdersSigned: api key not permitted for this market`.
         function cancelAllOrdersSigned(
             address account,
             uint64 marketId,
@@ -3653,6 +3686,8 @@ sol! {
         ///
         /// Returns the same index-aligned 34-byte-per-item `statuses` blob as batchPlaceOrders,
         /// under the same per-item / whole-transaction contract.
+        /// v46 (D): an item on a market outside the key's whitelist is a tag-0 record, reason 39
+        /// (`placeOrder: api key not permitted for this market`); the other items proceed.
         function batchPlaceOrdersSigned(
             address account,
             uint8 keyId,
@@ -3695,6 +3730,10 @@ sol! {
         /// and use STOP_ON_FAILURE when a re-quote must not land after a fill.
         /// EOA-direct only, like every signed selector; refused through `asSubAccount` (a sub's own
         /// API key signs with `account` = the sub).
+        /// v46 (D): the key's whitelist binds both lists — a cancel target's market and a new
+        /// order's: under STOP_ON_FAILURE the call reverts after the burn, `modifyOrdersSigned:
+        /// cancel item {k}: cancelOrder: api key not permitted for this market` / `… order item
+        /// {k}: placeOrder: …`; under ALLOW_FAILURE the item is a tag-0 record, reason 5 / 39.
         function modifyOrdersSigned(
             address account,
             uint8 keyId,
