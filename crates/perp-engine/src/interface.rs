@@ -1441,8 +1441,11 @@ sol! {
         ///   change can settle late — at the first price window after its boundary, which may be off
         ///   the new grid (up to the new P − 1 s late); every later `nextFundingTime` is a multiple
         ///   of the new P and settles exactly there. A CUT tightens at once the
-        ///   `3 × priceUpdateInterval` age past which a cross liquidation treats this market's mark
-        ///   as stale, so the feed must push at the new cadence (a raise only relaxes it).
+        ///   `3 × priceUpdateInterval` age past which a liquidation treats this market's mark as
+        ///   stale (a cross leg; since v46 C, an ISOLATED position outside a push), and with it the
+        ///   `5 × priceUpdateInterval` stale-price guard (v46 C, see `getPriceStaleness`):
+        ///   non-reduce-only orders and cross money-out can be refused until the feed pushes at the
+        ///   new cadence (a raise only relaxes both).
         /// * `fundingInterval` (F), funding on before and after: the running epoch is RESIZED at once
         ///   — `nextFundingTime` becomes the epoch's start + the new F (price1 and `getFundingState`
         ///   follow immediately; later boundaries are start + k × new F). If that is not after the
