@@ -2648,10 +2648,12 @@ sol! {
         /// as a `batchPlaceOrders` item (halted 17, reduce-only 36); under STOP_ON_FAILURE such a
         /// new order reverts the whole call.
         /// v46 (C): a stale price (see `placeOrder`) is judged per new order like a status —
-        /// reason 38 under ALLOW_FAILURE; under STOP_ON_FAILURE a flagged or resting item on a
-        /// stale market reverts the call (a non-resting close is judged on the position before the
-        /// call, and again when it runs). The account-wide rule (reason 40) is NOT pre-checked: the
-        /// call's own cancels can remove the stale exposure, and every later item is re-judged.
+        /// reason 38 under ALLOW_FAILURE; under STOP_ON_FAILURE an UNFLAGGED item on a stale
+        /// market reverts the call: a resting one (GTC / PostOnly) always, a non-resting one
+        /// (IOC / FOK / market) unless it is a close (Q76: judged on the position before the call,
+        /// and again when it runs). A reduce-only item is unaffected. The account-wide rule
+        /// (reason 40) is NOT pre-checked: the call's own cancels can remove the stale exposure,
+        /// and every later item is re-judged.
         function modifyOrders(uint8 mode, bytes32[] cancelOrderIds, PlaceItem[] newOrders)
             external returns (bytes cancelStatuses, bytes placeStatuses);
         /// Query order details.
