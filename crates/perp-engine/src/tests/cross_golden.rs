@@ -269,8 +269,13 @@ const fn px(dollars: u64) -> u64 {
 /// the same. (c) DAVE's plain IOC sell of 1 at 4_545 is a closing order (spec Q76): it passes both
 /// stale checks and still meets `-2023`, unchanged. `CrossSnapshot` UNCHANGED (VERIFIED). Prior
 /// value 0x9fb511754956a6588a521156c7547911247469010c3b4819885df390bc80c117 (45).
+///
+/// RE-PIN for `BLOCK_COMMITMENT_VERSION` 45→46 (the v46 round, `docs/perpdex-v46-spec.md` v0.7),
+/// landed LAST, on the round's finished engine with the scenario unchanged: only the version byte
+/// moves it. `CrossSnapshot` UNCHANGED. Prior value
+/// 0x2f750558131163803ae901e9c79abf85897804f9f5fd54c8c5dc48bc2d3e14e0 (45, v46 C).
 pub(crate) const CROSS_GOLDEN_COMMITMENT: B256 =
-    b256!("0x2f750558131163803ae901e9c79abf85897804f9f5fd54c8c5dc48bc2d3e14e0");
+    b256!("0xf4b3b33f5ecb16822b4be3630d30b92a7c572200ff50b46ebffba7bce1b2fa58");
 
 /// The business end state, read back through the views (and the liquidation flag, which no view
 /// reports, from the account record). Pins cross margin's semantics independently of the hash.

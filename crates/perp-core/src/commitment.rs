@@ -829,7 +829,56 @@ use primitives::{B256, U256};
 //     user's index, stopping at the first non-empty one.
 //   Neither golden holds a flip with a fee: both stay at their first 45 pins.
 // CHAIN change: a coordinated wipe on deploy.
-pub const BLOCK_COMMITMENT_VERSION: u8 = 45;
+// ── 46 ───────────────────────────────────────────────────────────────────────────────────
+// The v46 round (`docs/perpdex-v46-spec.md` v0.7, owner decisions 2026-12-15 / -20 / -21), ONE
+// bump for all of it. Unlike 44 / 45 the bump lands LAST: the round's three phases changed the
+// engine at 45 (re-pinning within 45 where a golden moved), so this byte alone moves both goldens
+// to their 46 pins.
+//   * LAYOUT: `Market` gains a LAST field, "mw" (`u64`, the window of its mark — a mirror of
+//     `IndexPriceState::mark_ts`; `serde(default)` 0 = never pushed, which `addMarket` writes), so
+//     every stored market blob grows. An accepted push on a market that is not halted writes it
+//     with the mark, in the one `mkt` write it already made (`storage::save_mark`); a halted push
+//     writes neither. No key joins any block delta.
+//   * LAYOUT: `ApiKey` gains "P" (`u8`, the GRANT mask, bit 0 = TRANSFER; decode default 0x01, the
+//     legacy set) and "M" (the market whitelist, ascending; empty = every market; at most 30).
+//     The two are written TOGETHER and only for a scoped key, fixarray(2) → fixarray(4); a key
+//     with the legacy scope `(0x01, [])` keeps its pre-v46 fixarray(2) bytes exactly (a custom
+//     `Serialize`, the `lq` precedent: one value, one encoding), so every key `registerApiKey`
+//     writes keeps its encoding. No new key.
+//   * EXECUTION, new selectors: `addPositionMarginSigned` / `removePositionMarginSigned` /
+//     `revokeApiKeySigned` (the direct calls' cores behind the shared signed preamble and sticky
+//     burn; the revoke is self-only); `modifyOrders(+Signed)` (cancels, then places, in ONE batch
+//     working set; a write-free STOP_ON_FAILURE pre-check; the mid samples deferred to one per
+//     market, from the call's final book); `getPriceStaleness`; `registerApiKeyWithPermissions` /
+//     `getApiKeyPermissions`; `rearmLiquidation(user, marketId, kind)` (admin; clears one
+//     quarantine flag, judges nothing) / `getLiquidationQuarantine`.
+//   * EXECUTION, the stale-price guard (a market is stale when never pushed, or the block is more
+//     than 5 × `priceUpdateInterval` past its mark's window): a non-reduce-only order on a stale
+//     market is refused (batch reason 38), and on ANY market for an account holding a CROSSED
+//     position or book orders on a stale market that is not halted (reason 40, after `-2023`);
+//     for those two an unflagged IOC / FOK / market order on the closing side, no larger than the
+//     position, counts as reducing. `removePositionMargin` and a leverage raise on a stale market
+//     are refused, and perp-wallet money out (`transferFromPerp(+Signed)`, `internalTransfer`
+//     from PERP) under the account-wide condition. Outside a push, an ISOLATED position whose
+//     mark is older than 3 intervals is passed over by the drain's sweep (no flag, no budget, no
+//     deferral) and refused by `liquidate()` (`liquidate: mark price is stale`; a flagged account
+//     takes the episode); a push's own sweep is exempt.
+//   * EXECUTION, API keys: `registerApiKey` refuses a past expiry and stores the legacy scope (so
+//     it widens a restricted slot); every signed selector that touches a market checks the key's
+//     whitelist right after the burn (batch reasons 5 / 39), the two signed transfers its
+//     TRANSFER bit; `revokeApiKeySigned` is never restricted.
+//   * EXECUTION, `SweepBacklog` (a log, no write): a push (its last log) or a drain whose sweeps
+//     leave work, clear the `deferredWork` they found, stop at the 4-fault cap or pass something
+//     over at a stale mark (`deferredLegs` bit 5) reports what is left.
+//   WRITE SET of existing calls: unchanged, but for "mw" on every push's `mkt` write; the new
+//   refusals write nothing (the signed ones only their burn).
+// Both goldens were re-timed for the guard and re-pinned within 45 (phase III, with "mw"): the
+// main golden's BusinessSnapshot moved through the ONE mid-sample mechanism the spec names, the
+// CrossSnapshot did not (see the notes on `GOLDEN_COMMITMENT` / `CROSS_GOLDEN_COMMITMENT`). Neither
+// scenario holds a scoped key or calls a v46 selector, so this byte alone moves them to the 46
+// pins; BusinessSnapshot and CrossSnapshot UNCHANGED by it.
+// CHAIN change: a coordinated wipe on deploy.
+pub const BLOCK_COMMITMENT_VERSION: u8 = 46;
 
 /// Computes the per-BLOCK off-trie commitment over the block's NET delta (catalog #16d).
 ///

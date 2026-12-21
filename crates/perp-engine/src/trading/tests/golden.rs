@@ -664,8 +664,14 @@ const TESTNET_WITHDRAWAL_LIMIT: u128 = 1_000_000_000_000_000;
 /// with second 3_600 occupied by the old first change (a one-sided $95 bid sample recorded right
 /// after the clock moves) reproduces the previous `BusinessSnapshot` exactly. Prior value
 /// 0x2bd612ccba77eacd07f55ebb5171aba18e78fb004936b9875567311520e31fae (45).
+///
+/// RE-PIN for `BLOCK_COMMITMENT_VERSION` 45→46 (the v46 round, `docs/perpdex-v46-spec.md` v0.7),
+/// landed LAST, on the round's finished engine with the scenario unchanged: only the version byte
+/// moves it (the scenario's one API key is a `registerApiKey` key, whose bytes v46 keeps).
+/// `BusinessSnapshot` UNCHANGED. Prior value
+/// 0x05908706f93675294c9a1bd294d739626ec9524f22dcbd032ea1b718ac29eed0 (45, v46 C).
 pub(crate) const GOLDEN_COMMITMENT: B256 =
-    b256!("0x05908706f93675294c9a1bd294d739626ec9524f22dcbd032ea1b718ac29eed0");
+    b256!("0x2c69f13a7f894c99aa27a464475c2b778e6504b509e9996daded440c5b4379e0");
 
 /// Business end-state read back through view calls after the scenario.
 /// Pins semantics independently of the commitment hash construction.
