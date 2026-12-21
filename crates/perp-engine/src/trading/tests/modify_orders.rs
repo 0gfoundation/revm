@@ -488,11 +488,14 @@ fn signed_refusals_spend_the_signature_only_after_the_preamble() {
     assert!(!seen(&mut ctx, &sig));
 
     let (input, sig) = signed_input(STOP, &[a, a], &items);
+    let (w, sticky) = (writes(&mut ctx), JournalTr::perp_sticky_write_count(ctx.journal_mut()));
     assert_eq!(
         send(&mut ctx, CAROL, &input).unwrap_err().0,
         "modifyOrdersSigned: cancel item 1: duplicate order id"
     );
     assert!(seen(&mut ctx, &sig), "a pre-check refusal comes after the burn");
+    let burned = JournalTr::perp_sticky_write_count(ctx.journal_mut()) - sticky;
+    assert_eq!(writes(&mut ctx) - w, burned, "only the burn is written");
     assert!(rests(&mut ctx, a));
     assert_eq!(
         send(&mut ctx, CAROL, &input).unwrap_err().0,
@@ -547,9 +550,12 @@ fn stop_on_failure_refuses_a_list_item_outside_the_key_scope() {
     ] {
         let (input, sig) = signed_input(STOP, &ids, &items);
         let (w, base) = (writes(&mut ctx), nonce(&mut ctx, ALICE));
+        let sticky = JournalTr::perp_sticky_write_count(ctx.journal_mut());
         assert_eq!(send(&mut ctx, CAROL, &input).unwrap_err().0, format!("{pre}{want}"));
         assert!(seen(&mut ctx, &sig), "{want}: the refusal comes after the burn");
         assert!(writes(&mut ctx) > w);
+        let burned = JournalTr::perp_sticky_write_count(ctx.journal_mut()) - sticky;
+        assert_eq!(writes(&mut ctx) - w, burned, "{want}: only the burn is written");
         assert!(rests(&mut ctx, a) && rests(&mut ctx, b), "{want}: nothing was cancelled");
         assert_eq!(nonce(&mut ctx, ALICE), base);
     }
