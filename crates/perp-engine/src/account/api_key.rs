@@ -63,14 +63,24 @@ pub fn run_revoke_api_key<H: PerpHost>(
 ) -> Result<Bytes, PerpError> {
     let args = revokeApiKeyCall::abi_decode_validate(input_bytes)
         .map_err(|_| perp_err("revokeApiKey: invalid calldata"))?;
+    revoke_api_key_core(context, caller, args.keyId)
+}
 
-    storage::delete_api_key(context, caller, args.keyId)?;
+/// The body of `revokeApiKey` for `user`'s slot `key_id` — shared by the direct call (`user` = the
+/// caller) and `revokeApiKeySigned` (`user` = the signed `account`, `key_id` = the key that
+/// signed). Same write, same event.
+pub(crate) fn revoke_api_key_core<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    key_id: u8,
+) -> Result<Bytes, PerpError> {
+    storage::delete_api_key(context, user, key_id)?;
 
     context.log(Log {
         address: PERP_DEX_ADDRESS,
         data: IPerpDex::ApiKeyRevoked {
-            user: caller,
-            keyId: args.keyId,
+            user,
+            keyId: key_id,
         }
         .to_log_data(),
     });

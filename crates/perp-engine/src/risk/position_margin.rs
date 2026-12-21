@@ -43,7 +43,7 @@ pub(crate) const REMOVE_MARGIN_CROSSED_REJECT: &str =
 /// `addPositionMargin` beyond the withdrawable balance `X` — Binance's `-4050`.
 pub(crate) const ADD_MARGIN_CAP_REJECT: &str =
     "addPositionMargin: -4050 Cross balance insufficient.";
-/// `removePositionMargin`'s four cap refusals (`run_remove_position_margin`, G1–G4): Binance's
+/// `removePositionMargin`'s four cap refusals (`remove_position_margin_core`, G1–G4): Binance's
 /// `-4051 Isolated balance insufficient.`, which Binance answers every over-request with, then the
 /// term that refused. G1: the amount exceeds the silo.
 pub(crate) const REMOVE_MARGIN_G1_REJECT: &str =
@@ -70,14 +70,26 @@ pub fn run_add_position_margin<H: PerpHost>(
 ) -> Result<Bytes, PerpError> {
     let args = addPositionMarginCall::abi_decode_validate(input_bytes)
         .map_err(|_| perp_err("addPositionMargin: invalid calldata"))?;
-    if args.amount == 0 {
+    add_position_margin_core(context, caller, args.marketId, args.amount)
+}
+
+/// The body of `addPositionMargin` for `user` — shared by the direct call (`user` = the caller) and
+/// `addPositionMarginSigned` (`user` = the signed `account`, after the signature is spent), so the
+/// two paths cannot drift: same checks in the same order, same texts, same writes and events.
+pub(crate) fn add_position_margin_core<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market_id: u64,
+    amount_u64: u64,
+) -> Result<Bytes, PerpError> {
+    if amount_u64 == 0 {
         return Err(perp_err("addPositionMargin: amount must be > 0"));
     }
-    let amount = checked_u64_to_i64(args.amount, "addPositionMargin: amount")?;
-    let market = storage::load_market_ref(context, args.marketId)?
+    let amount = checked_u64_to_i64(amount_u64, "addPositionMargin: amount")?;
+    let market = storage::load_market_ref(context, market_id)?
         .ok_or_else(|| perp_err("addPositionMargin: unknown market"))?;
 
-    let mut pos = storage::load_position(context, caller, args.marketId)?;
+    let mut pos = storage::load_position(context, user, market_id)?;
     // A CROSSED position has no silo to add to (`CROSSED ⇒ margin == 0`): its margin IS the cross
     // wallet. Binance `-4049`, ahead of the position check — no amount of position makes a cross
     // market's margin addable.
@@ -89,7 +101,7 @@ pub fn run_add_position_margin<H: PerpHost>(
     if pos.amount == 0 {
         return Err(perp_err("addPositionMargin: no open position"));
     }
-    let mut account = storage::load_account(context, caller)?;
+    let mut account = storage::load_account(context, user)?;
     // validate-then-apply (#23): compute funding IN MEMORY; its events are emitted only by
     // `apply_funding_settlement` after the checks, so a reject below leaves no write and no event.
     // The credit/charge lands on the in-memory `pos.margin` (an ISOLATED position's — a CROSSED one
@@ -106,7 +118,7 @@ pub fn run_add_position_margin<H: PerpHost>(
     // such a settle publishes.
     let (pending_funding, silo) = crate::risk::funding::compute_funding_settlement_exact(
         context,
-        caller,
+        user,
         &market,
         &mut pos,
         &mut account,
@@ -132,11 +144,11 @@ pub fn run_add_position_margin<H: PerpHost>(
     // wallet's withdrawable balance (F5). For an account with no cross position the decision is
     // the one it always was (`X ≥ amount ⇔ A ≥ amount` for a positive amount); only the string
     // gained the code.
-    let available = crate::margin::view::derived_withdrawable_balance(context, caller)?;
-    if !crate::margin::view::derived_can_afford(available, args.amount as i128) {
+    let available = crate::margin::view::derived_withdrawable_balance(context, user)?;
+    if !crate::margin::view::derived_can_afford(available, amount_u64 as i128) {
         return Err(perp_err(ADD_MARGIN_CAP_REJECT));
     }
-    account.debit_perp(args.amount)?;
+    account.debit_perp(amount_u64)?;
     pos.margin = new_margin.ok_or_else(|| perp_overflow("addPositionMargin: margin"))?;
 
     // ── APPLY (all rejects passed) ──
@@ -156,13 +168,13 @@ pub fn run_add_position_margin<H: PerpHost>(
     // `AssetTransfer`.
     storage::save_position(
         context,
-        caller,
-        args.marketId,
+        user,
+        market_id,
         &pos,
         AccountUpdateReason::MarginTransfer,
     )?;
-    storage::save_account(context, caller, account, AccountUpdateReason::MarginTransfer)?;
-    emit_position_margin_adjusted(context, caller, args.marketId, amount, &pos);
+    storage::save_account(context, user, account, AccountUpdateReason::MarginTransfer)?;
+    emit_position_margin_adjusted(context, user, market_id, amount, &pos);
     // The `ACCOUNT_UPDATE` group for this margin move: header immediately before its one position
     // row (`crate::events`). Off the SETTLED store — both writes above have landed and nothing
     // after this line touches the account — so `publish_account_snapshot_now` also clears the mark
@@ -171,10 +183,10 @@ pub fn run_add_position_margin<H: PerpHost>(
     // A funding settle earlier in this call published its OWN group (header + row) from
     // `apply_funding_settlement`. Two groups for two economic events is the intent; the
     // `PositionMarginAdjusted` row above sits between them and terminates the first.
-    storage::publish_account_snapshot_now(context, caller, AccountUpdateReason::MarginTransfer)?;
+    storage::publish_account_snapshot_now(context, user, AccountUpdateReason::MarginTransfer)?;
     // `market` is the Arc loaded at the top of this call; nothing here writes the mark, so
     // `market.mark_price` is the live mark for this transaction.
-    emit_position_changed(context, caller, &market, &pos, 0, 0)?;
+    emit_position_changed(context, user, &market, &pos, 0, 0)?;
     Ok(Bytes::new())
 }
 
@@ -186,11 +198,22 @@ pub fn run_remove_position_margin<H: PerpHost>(
 ) -> Result<Bytes, PerpError> {
     let args = removePositionMarginCall::abi_decode_validate(input_bytes)
         .map_err(|_| perp_err("removePositionMargin: invalid calldata"))?;
-    if args.amount == 0 {
+    remove_position_margin_core(context, caller, args.marketId, args.amount)
+}
+
+/// The body of `removePositionMargin` for `user` — shared by the direct call and
+/// `removePositionMarginSigned`, exactly as [`add_position_margin_core`] is.
+pub(crate) fn remove_position_margin_core<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market_id: u64,
+    amount_u64: u64,
+) -> Result<Bytes, PerpError> {
+    if amount_u64 == 0 {
         return Err(perp_err("removePositionMargin: amount must be > 0"));
     }
-    let amount = checked_u64_to_i64(args.amount, "removePositionMargin: amount")?;
-    let market = storage::load_market_ref(context, args.marketId)?
+    let amount = checked_u64_to_i64(amount_u64, "removePositionMargin: amount")?;
+    let market = storage::load_market_ref(context, market_id)?
         .ok_or_else(|| perp_err("removePositionMargin: unknown market"))?;
     // The emergency stop (spec §4): a HALTED market's positions cannot be liquidated, so none of
     // them may have margin drawn out from under it. Reduce-only allows it. (`addPositionMargin`
@@ -198,12 +221,12 @@ pub fn run_remove_position_margin<H: PerpHost>(
     if storage::effective_trading_status(context, &market)?.is_halted() {
         return Err(perp_err("removePositionMargin: market halted"));
     }
-    let mark_price = storage::load_mark_price(context, args.marketId)?;
+    let mark_price = storage::load_mark_price(context, market_id)?;
     if mark_price == 0 {
         return Err(perp_err("removePositionMargin: mark price unavailable"));
     }
 
-    let mut pos = storage::load_position(context, caller, args.marketId)?;
+    let mut pos = storage::load_position(context, user, market_id)?;
     // A CROSSED position has no silo to remove from — see `addPositionMargin` (`-4049`).
     if crate::margin::margin_type::effective_margin_type(&pos)
         == crate::types::MarginType::Crossed
@@ -213,7 +236,7 @@ pub fn run_remove_position_margin<H: PerpHost>(
     if pos.amount == 0 {
         return Err(perp_err("removePositionMargin: no open position"));
     }
-    let mut account = storage::load_account(context, caller)?;
+    let mut account = storage::load_account(context, user)?;
     // validate-then-apply (#23): compute funding IN MEMORY first so the checks below see the
     // post-funding margin `silo` (possibly a debt — then G1 refuses), and a reject leaves no write
     // and no funding event.
@@ -227,7 +250,7 @@ pub fn run_remove_position_margin<H: PerpHost>(
     // it). See `funding::compute_funding_settlement_exact` for how such a settle publishes.
     let (pending_funding, silo) = crate::risk::funding::compute_funding_settlement_exact(
         context,
-        caller,
+        user,
         &market,
         &mut pos,
         &mut account,
@@ -348,29 +371,29 @@ pub fn run_remove_position_margin<H: PerpHost>(
         return Err(perp_err(REMOVE_MARGIN_G4_REJECT));
     }
 
-    account.credit_perp(args.amount)?;
+    account.credit_perp(amount_u64)?;
     pos.margin = new_margin;
 
     // ── APPLY (all rejects passed) ──
     if let Some(p) = pending_funding {
         apply_funding_settlement(context, p, 0)?;
     }
-    // Position BEFORE account — see `run_add_position_margin` for why.
-    // `MarginTransfer` — see `run_add_position_margin`; this is the same operation, other direction.
+    // Position BEFORE account — see `add_position_margin_core` for why.
+    // `MarginTransfer` — see `add_position_margin_core`; this is the same operation, other direction.
     storage::save_position(
         context,
-        caller,
-        args.marketId,
+        user,
+        market_id,
         &pos,
         AccountUpdateReason::MarginTransfer,
     )?;
-    storage::save_account(context, caller, account, AccountUpdateReason::MarginTransfer)?;
-    emit_position_margin_adjusted(context, caller, args.marketId, -amount, &pos);
-    // Group header — see `run_add_position_margin` for why it sits exactly here.
-    storage::publish_account_snapshot_now(context, caller, AccountUpdateReason::MarginTransfer)?;
+    storage::save_account(context, user, account, AccountUpdateReason::MarginTransfer)?;
+    emit_position_margin_adjusted(context, user, market_id, -amount, &pos);
+    // Group header — see `add_position_margin_core` for why it sits exactly here.
+    storage::publish_account_snapshot_now(context, user, AccountUpdateReason::MarginTransfer)?;
     // `market.mark_price` IS the `mark_price` this call's maintenance gate used — both come from
     // the same `load_market_ref` Arc (`load_mark_price` is `load_market_ref(..).mark_price`).
-    emit_position_changed(context, caller, &market, &pos, 0, 0)?;
+    emit_position_changed(context, user, &market, &pos, 0, 0)?;
     Ok(Bytes::new())
 }
 
