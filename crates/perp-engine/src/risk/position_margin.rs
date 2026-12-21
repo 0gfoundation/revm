@@ -397,6 +397,129 @@ pub(crate) fn remove_position_margin_core<H: PerpHost>(
     Ok(Bytes::new())
 }
 
+// ── Signed twins (v46 A1) ─────────────────────────────────────────────────────
+
+/// The canonical message of the two signed margin twins (`docs/perpdex-v46-spec.md` Q2), fixed
+/// length, integers big-endian:
+///
+/// ```text
+/// prefix || chainId(8) || account(20) || marketId(8) || amount(8) || timestamp(8)
+///   || recvWindow(8) || keyId(1)
+/// ```
+///
+/// with `prefix` = `"perpdex_v1_margin_add"` (21, so 82 bytes) or `"perpdex_v1_margin_remove"`
+/// (24, so 85 bytes).
+///
+/// # The two directions MUST NOT share a domain prefix
+///
+/// The rest of the two messages is byte-identical in layout, so the prefix is the only thing that
+/// keeps a signature over "add 100" from being run as "remove 100" — the `transferToPerpSigned` /
+/// `transferFromPerpSigned` argument (`account::deposit_withdraw::transfer_signed_message`).
+/// Neither prefix is a proper prefix of the other or of any other signed selector's, and the two
+/// lengths differ too.
+#[allow(clippy::too_many_arguments)]
+fn position_margin_signed_message<const N: usize>(
+    prefix: &[u8],
+    chain_id: u64,
+    account: Address,
+    market_id: u64,
+    amount: u64,
+    timestamp: u64,
+    recv_window: u64,
+    key_id: u8,
+) -> [u8; N] {
+    use crate::account::signing::{put, write_signed_header};
+    let mut msg = [0u8; N];
+    let mut c = write_signed_header(&mut msg, prefix, chain_id);
+    c = put(&mut msg, c, account.as_slice());
+    c = put(&mut msg, c, &market_id.to_be_bytes());
+    c = put(&mut msg, c, &amount.to_be_bytes());
+    c = put(&mut msg, c, &timestamp.to_be_bytes());
+    c = put(&mut msg, c, &recv_window.to_be_bytes());
+    c = put(&mut msg, c, &[key_id]);
+    debug_assert_eq!(c, N, "position-margin signed message layout and length must agree");
+    msg
+}
+
+/// `addPositionMarginSigned(address account, uint64 marketId, uint64 amount, uint64 timestamp,
+/// uint64 recvWindow, uint8 keyId, bytes signature)` — `addPositionMargin` for `account`, by an API
+/// key (v46 A1).
+///
+/// The shared signed preamble ([`crate::account::signing::authenticate_and_burn`]: key → recv
+/// window → expiry → verify → duplicate probe, then the sticky burn), then
+/// [`add_position_margin_core`] verbatim — so every core refusal (amount 0, unknown market,
+/// `-4049`, no position, `-4050`, overflow) comes AFTER the burn, with the core's own
+/// `addPositionMargin: …` text (the `transferFromPerpSigned` precedent).
+pub fn run_add_position_margin_signed<H: PerpHost>(
+    input_bytes: &[u8],
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    let args = addPositionMarginSignedCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("addPositionMarginSigned: invalid calldata"))?;
+    let msg = position_margin_signed_message::<82>(
+        b"perpdex_v1_margin_add",
+        context.chain_id(),
+        args.account,
+        args.marketId,
+        args.amount,
+        args.timestamp,
+        args.recvWindow,
+        args.keyId,
+    );
+    let _api_key = crate::account::signing::authenticate_and_burn(
+        context,
+        "addPositionMarginSigned",
+        args.account,
+        args.keyId,
+        args.timestamp,
+        args.recvWindow,
+        &msg,
+        &args.signature,
+    )?;
+    // ── the signature is spent: every refusal from here on comes after the burn ──
+    // (v46 D, spec §5.7: the key's market scope is checked here, before the core.)
+    add_position_margin_core(context, args.account, args.marketId, args.amount)
+}
+
+/// `removePositionMarginSigned(address account, uint64 marketId, uint64 amount, uint64 timestamp,
+/// uint64 recvWindow, uint8 keyId, bytes signature)` — `removePositionMargin` for `account`, by an
+/// API key (v46 A1). Shaped exactly like [`run_add_position_margin_signed`], over
+/// [`remove_position_margin_core`]: its halted refusal and the G1–G4 caps come after the burn.
+///
+/// Safe to give an API key (spec Q4): it moves cash from one position's silo to the SAME
+/// account's perp wallet, under the direct call's caps; money leaves the exchange only through
+/// `vaultWithdraw`, which the wallet calls, never a key.
+pub fn run_remove_position_margin_signed<H: PerpHost>(
+    input_bytes: &[u8],
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    let args = removePositionMarginSignedCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("removePositionMarginSigned: invalid calldata"))?;
+    let msg = position_margin_signed_message::<85>(
+        b"perpdex_v1_margin_remove",
+        context.chain_id(),
+        args.account,
+        args.marketId,
+        args.amount,
+        args.timestamp,
+        args.recvWindow,
+        args.keyId,
+    );
+    let _api_key = crate::account::signing::authenticate_and_burn(
+        context,
+        "removePositionMarginSigned",
+        args.account,
+        args.keyId,
+        args.timestamp,
+        args.recvWindow,
+        &msg,
+        &args.signature,
+    )?;
+    // ── the signature is spent: every refusal from here on comes after the burn ──
+    // (v46 D, spec §5.7: the key's market scope is checked here, before the core.)
+    remove_position_margin_core(context, args.account, args.marketId, args.amount)
+}
+
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
 // `emit_position_changed` lives in `crate::events` — one derivation for all seven emit sites.

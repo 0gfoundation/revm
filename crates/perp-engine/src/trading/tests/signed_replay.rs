@@ -700,6 +700,9 @@ fn signed_domain_prefixes_are_pairwise_distinct_and_non_nesting() {
         (b"perpdex_v1_algocancel", Some(106)),
         // v44 V5a: `perpdex_v1_cancel_all` would have nested with `perpdex_v1_cancel`.
         (b"perpdex_v1_mass_cancel", Some(75)),
+        // v46 A1: two directions, two prefixes (neither nests with `perpdex_v1_margintype`).
+        (b"perpdex_v1_margin_add", Some(82)),
+        (b"perpdex_v1_margin_remove", Some(85)),
     ];
     assert_eq!(prefixes.len(), crate::call::SIGNED_SELECTORS.len(), "one prefix per signed selector");
     for (i, (a, a_len)) in prefixes.iter().enumerate() {

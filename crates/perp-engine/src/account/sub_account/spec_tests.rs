@@ -36,7 +36,8 @@ use crate::call::{selectors_map, PerpOutput};
 use crate::events::stream_test_support::{account_update_reasons, assert_account_update_groups};
 use crate::host::PerpHost;
 use crate::interface::IPerpDex::{
-    addMarketCall, addPositionMarginCall, asSubAccountCall, batchCancelOrdersCall,
+    addMarketCall, addPositionMarginCall, addPositionMarginSignedCall, asSubAccountCall,
+    batchCancelOrdersCall,
     batchCancelOrdersSignedCall, batchPlaceOrdersCall, batchPlaceOrdersSignedCall,
     cancelAlgoOrderCall, cancelAlgoOrderSignedCall, cancelOrderCall, cancelOrderSignedCall,
     createSubAccountCall, depositInsuranceFundCall, drainDeferredWorkCall,
@@ -51,6 +52,7 @@ use crate::interface::IPerpDex::{
     initAdminCall, setMaxMakerRebateCall,
     internalTransferCall, liquidateCall, placeAlgoOrderCall, placeAlgoOrderSignedCall,
     placeOrderCall, placeOrderSignedCall, registerApiKeyCall, removePositionMarginCall,
+    removePositionMarginSignedCall,
     revokeApiKeyCall, setBasisModeCall, setLeverageCall, setLeverageSignedCall, setMarginTypeCall,
     setMarginTypeSignedCall,
     setGlobalStatusCall, setGuardianAddressCall, setMarginTiersCall, setMarketManagerAddressCall,
@@ -1068,6 +1070,9 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         ("setMarginTypeSigned", setMarginTypeSignedCall::SELECTOR, Deny),
         ("transferToPerpSigned", transferToPerpSignedCall::SELECTOR, Deny),
         ("transferFromPerpSigned", transferFromPerpSignedCall::SELECTOR, Deny),
+        // v46 A1 (spec Q6).
+        ("addPositionMarginSigned", addPositionMarginSignedCall::SELECTOR, Deny),
+        ("removePositionMarginSigned", removePositionMarginSignedCall::SELECTOR, Deny),
         // ── DENY: admin / role / oracle / market-manager / market-config / insurance fund ──
         ("initAdmin", initAdminCall::SELECTOR, Deny),
         ("transferAdmin", transferAdminCall::SELECTOR, Deny),
@@ -1184,8 +1189,9 @@ fn the_as_sub_account_whitelist_matches_the_spec_for_every_selector_in_the_table
     // S2: +setWithdrawalLimit +getWithdrawalLimit +getOpenInterest, all DENY; then v44 V2a:
     // +getPriceBand, DENY; then v44 V2c: +getPendingAdminTransfer, DENY; then v44 V4:
     // +setMarketMinNotional +getMarketMinNotional, DENY; then v44 V5a: +cancelAllOrders, ALLOW,
-    // +cancelAllOrdersSigned, DENY; then v44 V5b: +cancelMarketOrders, DENY.
-    assert_eq!(table.len(), 106);
+    // +cancelAllOrdersSigned, DENY; then v44 V5b: +cancelMarketOrders, DENY; then v46 A1:
+    // +addPositionMarginSigned +removePositionMarginSigned, DENY.
+    assert_eq!(table.len(), 108);
     assert_eq!(table.iter().filter(|r| matches!(r.2, Wrap::Allow { .. })).count(), 16);
     // `internalTransfer` is not key-signable (spec §5): no signed twin exists.
     assert!(!names.iter().any(|n| n.starts_with("internalTransfer") && n.ends_with("Signed")));

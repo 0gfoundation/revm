@@ -23,7 +23,8 @@ use crate::{
     },
     batch,
     interface::IPerpDex::{
-        addMarketCall, addPositionMarginCall, asSubAccountCall, batchCancelOrdersCall,
+        addMarketCall, addPositionMarginCall, addPositionMarginSignedCall, asSubAccountCall,
+        batchCancelOrdersCall,
         batchCancelOrdersSignedCall, batchPlaceOrdersCall, batchPlaceOrdersSignedCall,
         cancelAllOrdersCall, cancelAllOrdersSignedCall, cancelMarketOrdersCall,
         cancelOrderCall, cancelOrderSignedCall, createSubAccountCall,
@@ -44,7 +45,8 @@ use crate::{
         setMarketMinNotionalCall,
         getOpenInterestCall, getWithdrawalLimitCall, setWithdrawalLimitCall,
         initAdminCall, liquidateCall, placeOrderCall, placeOrderSignedCall, registerApiKeyCall,
-        removePositionMarginCall, revokeApiKeyCall, setLeverageCall, setLeverageSignedCall,
+        removePositionMarginCall, removePositionMarginSignedCall, revokeApiKeyCall,
+        setLeverageCall, setLeverageSignedCall,
         setBasisModeCall, setMarginTiersCall, setMarginTypeCall, setMarginTypeSignedCall,
         setGlobalStatusCall, setGuardianAddressCall, setMarketManagerAddressCall,
         setMarketStatusCall, setOracleAddressCall, setWithdrawalsPausedCall,
@@ -62,7 +64,8 @@ use crate::{
     margin::margin_type::{run_set_margin_type, run_set_margin_type_signed},
     margin::view::{run_get_account_margin, run_get_position_risk},
     risk::{
-        run_add_market, run_add_position_margin, run_deposit_insurance_fund,
+        run_add_market, run_add_position_margin, run_add_position_margin_signed,
+        run_deposit_insurance_fund,
         run_drain_deferred_work, run_get_admin,
         run_get_average_premium_index, run_get_funding_state, run_get_guardian_address,
         run_get_index_mode, run_get_index_price,
@@ -73,7 +76,7 @@ use crate::{
         run_accept_admin, run_cancel_vault_change, run_execute_vault_change,
         run_get_pending_admin, run_get_pending_admin_transfer, run_get_pending_vault_change,
         run_propose_vault_change,
-        run_liquidate, run_remove_position_margin,
+        run_liquidate, run_remove_position_margin, run_remove_position_margin_signed,
         run_set_global_status, run_set_guardian_address, run_set_leverage,
         run_set_leverage_signed, run_set_margin_tiers, run_set_market_manager,
         run_set_market_status, run_set_withdrawals_paused,
@@ -120,10 +123,10 @@ impl PerpOutput {
 
 // ── Signed selectors ──────────────────────────────────────────────────────────
 
-/// The eleven signed selectors: each authenticates an explicit `account` by an ed25519 signature
+/// The thirteen signed selectors: each authenticates an explicit `account` by an ed25519 signature
 /// and burns that signature with a STICKY write (the replay guard). [`run_perp_dex_call`] admits
 /// them only as a transaction's own call (EOA-direct) — see its caller gate.
-pub const SIGNED_SELECTORS: [[u8; 4]; 11] = [
+pub const SIGNED_SELECTORS: [[u8; 4]; 13] = [
     placeOrderSignedCall::SELECTOR,
     cancelOrderSignedCall::SELECTOR,
     batchPlaceOrdersSignedCall::SELECTOR,
@@ -136,6 +139,9 @@ pub const SIGNED_SELECTORS: [[u8; 4]; 11] = [
     cancelAlgoOrderSignedCall::SELECTOR,
     // v44 V5a.
     cancelAllOrdersSignedCall::SELECTOR,
+    // v46 A1.
+    addPositionMarginSignedCall::SELECTOR,
+    removePositionMarginSignedCall::SELECTOR,
 ];
 
 /// Whether `selector` is one of the [`SIGNED_SELECTORS`].
@@ -240,7 +246,7 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // strictly more work — one ed25519 `verify_strict` plus the burn (two or three seen-log
         // writes) and the seen log's bounded GC (at most 11 more) — so
         // parity is a standing under-charge across the whole signed surface, not something these two
-        // introduce. Worth revisiting as one decision for all eleven signed selectors rather than
+        // introduce. Worth revisiting as one decision for all thirteen signed selectors rather than
         // diverging here; the note at `transferToPerp` about `(1)`-sized calls being freely
         // spammable applies to these too.
         m.insert(transferToPerpSignedCall::SELECTOR, (30_000, false));
@@ -557,6 +563,10 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // +10_000 each for the single `AccountBalanceChanged` snapshot they emit (see "Account").
         m.insert(addPositionMarginCall::SELECTOR, (40_000, false));
         m.insert(removePositionMarginCall::SELECTOR, (40_000, false));
+        // v46 A1 (spec §2.8 — a placeholder in an existing tier; the chain team decides): at parity
+        // with the direct pair, the signed-parity convention (see `transferToPerpSigned`).
+        m.insert(addPositionMarginSignedCall::SELECTOR, (40_000, false));
+        m.insert(removePositionMarginSignedCall::SELECTOR, (40_000, false));
         // Liquidation
         //
         // NOT raised: a liquidation emits one snapshot per maker FILL in the close sweep (those makers
@@ -1155,6 +1165,12 @@ pub(crate) fn dispatch<H: PerpHost>(
         }
         s if s == removePositionMarginCall::SELECTOR => {
             run_remove_position_margin(input_bytes, caller, context)
+        }
+        s if s == addPositionMarginSignedCall::SELECTOR => {
+            run_add_position_margin_signed(input_bytes, context)
+        }
+        s if s == removePositionMarginSignedCall::SELECTOR => {
+            run_remove_position_margin_signed(input_bytes, context)
         }
         // Liquidation
         s if s == liquidateCall::SELECTOR => run_liquidate(input_bytes, caller, context),

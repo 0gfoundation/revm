@@ -2,8 +2,9 @@
 //! that follows the replay-marker burn, the recv-window and API-key expiry checks, the
 //! signed-message domain header, and ed25519 verification.
 
-use crate::{host::PerpHost, storage, types::ApiKey, PerpError};
+use crate::{errors::perp_err, host::PerpHost, storage, types::ApiKey, PerpError};
 use ed25519_dalek::{Signature, VerifyingKey};
+use primitives::{keccak256, Address};
 
 /// Best-effort seen-signature GC, on the block clock (`storage::gc_seen_buckets` reads it from
 /// the host — the one clock the seen log opens pages on).
@@ -107,6 +108,67 @@ pub(crate) fn write_signed_header(buf: &mut [u8], prefix: &[u8], chain_id: u64) 
 pub(crate) fn put(buf: &mut [u8], cursor: usize, bytes: &[u8]) -> usize {
     buf[cursor..cursor + bytes.len()].copy_from_slice(bytes);
     cursor + bytes.len()
+}
+
+// ── The v46 signed preamble ───────────────────────────────────────────────────
+
+/// **The signed preamble of the v46 signed selectors** — `addPositionMarginSigned`,
+/// `removePositionMarginSigned`, `revokeApiKeySigned`, `modifyOrdersSigned`
+/// (`docs/perpdex-v46-spec.md` Q3). It is exactly the sequence every older signed entry point
+/// spells out inline (`trading::run_cancel_order_signed`), in the same order:
+///
+/// 1. the key in `(account, key_id)` — `<sel>: no api key registered for account`;
+/// 2. [`check_recv_window`] — `<sel>: timestamp is in the future` / `… expired (outside
+///    recvWindow)`;
+/// 3. [`check_api_key_expiry`] — `<sel>: api key has expired`;
+/// 4. [`verify_ed25519`] over `msg` — `<sel>: signature verification failed` (and the key / length
+///    texts);
+/// 5. the duplicate probe on `keccak256(signature)` — `<sel>: duplicate signature (already
+///    submitted)`;
+///
+/// all pure reads, so a refusal up to here spends nothing; then
+///
+/// 6. the sticky burn ([`storage::mark_signature_seen`], the call's first write) and the
+///    best-effort GC ([`gc_seen_buckets_best_effort`]).
+///
+/// `msg` is the selector's canonical message, built by the caller (pure: it does not depend on the
+/// key, so building it before step 1 changes nothing observable). Returns the verified key: every
+/// check the caller runs after this returns — its core's refusals, and (v46 D, spec §5.7) the key's
+/// permission scope, which goes right here, first — comes AFTER the burn, so a refusal that can
+/// lift later still spends the signature (TS-3b).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn authenticate_and_burn<H: PerpHost>(
+    context: &mut H,
+    sel: &str,
+    account: Address,
+    key_id: u8,
+    timestamp: u64,
+    recv_window: u64,
+    msg: &[u8],
+    signature: &[u8],
+) -> Result<ApiKey, PerpError> {
+    let api_key = storage::load_api_key(context, account, key_id)?
+        .ok_or_else(|| perp_err(format!("{sel}: no api key registered for account")))?;
+
+    check_recv_window(context, timestamp, recv_window)
+        .map_err(|e| perp_err(format!("{sel}: {e}")))?;
+
+    check_api_key_expiry(context, &api_key).map_err(|e| perp_err(format!("{sel}: {e}")))?;
+
+    verify_ed25519(&api_key.pubkey, msg, signature).map_err(|e| perp_err(format!("{sel}: {e}")))?;
+
+    let sig_hash: [u8; 32] = keccak256(signature).0;
+    if storage::is_signature_seen(context, &sig_hash)? {
+        return Err(perp_err(format!(
+            "{sel}: duplicate signature (already submitted)"
+        )));
+    }
+
+    // ── last pre-write fault has passed; the first write happens here ──
+    // Spent by SUBMISSION, not by success: see `trading::run_place_order_signed`'s burn site.
+    storage::mark_signature_seen(context, &sig_hash, timestamp)?;
+    gc_seen_buckets_best_effort(context)?;
+    Ok(api_key)
 }
 
 // ── ed25519 helpers ───────────────────────────────────────────────────────────

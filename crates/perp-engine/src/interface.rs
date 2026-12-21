@@ -2764,6 +2764,66 @@ sol! {
         /// read (`removePositionMargin: market halted`, "Emergency stop"): a halted market's
         /// positions cannot be liquidated, so no margin may leave them. Allowed under reduce-only.
         function removePositionMargin(uint64 marketId, uint64 amount) external;
+        /// ⚠️ ABI CHANGE (v46, A1): NEW. `addPositionMargin` for `account`, authenticated by
+        /// ed25519 signature — so an API key (a bot, a one-click-trading frontend, a relayer for a
+        /// wallet with no native gas) can top up an isolated position to save it. It runs the
+        /// direct call's own body for `account`: the same checks in the same order, the same
+        /// writes and the same events (`PositionMarginAdjusted`, the
+        /// `AccountBalanceChanged(MarginTransfer)` group, `PositionChanged`).
+        /// Message: "perpdex_v1_margin_add"(21) || chainId(8) || account(20) || marketId(8)
+        ///          || amount(8) || timestamp(8) || recvWindow(8) || keyId(1)
+        /// timestamp: Unix seconds. recvWindow: max age in seconds (capped at 60).
+        /// keyId: which API key slot to verify against.
+        ///
+        /// ⚠️ The two margin directions carry DIFFERENT domain prefixes on purpose (as the two
+        /// transfers do): the rest of the two messages is byte-identical, so a shared prefix would
+        /// let a relayer run a signature over "add 100" as "remove 100".
+        ///
+        /// A signature is single-use and is spent by SUBMISSION, not by success: once this call has
+        /// passed the key, recvWindow, expiry, signature and duplicate checks, resubmitting the
+        /// same signature reverts with "duplicate signature" EVEN IF this call was then refused.
+        /// Every refusal of the direct call comes AFTER that point, with the direct call's own
+        /// text — `addPositionMargin: amount must be > 0`, `addPositionMargin: unknown market`,
+        /// `addPositionMargin: no open position`, `-4049`, `-4050`, the overflow texts — and no
+        /// `addPositionMarginSigned:` prefix. Sign again to retry.
+        /// ONE SIGNATURE PER PAYLOAD PER SECOND (the replay rule, stated on `placeOrderSigned`): no
+        /// client id, so the same add signed twice within one second is the same signature; change
+        /// `recvWindow` (or wait a second) to sign another.
+        /// Not refused by any trading status, like `addPositionMargin`. EOA-direct only, like
+        /// every signed selector; refused through `asSubAccount` (a sub's own API key signs with
+        /// `account` = the sub).
+        function addPositionMarginSigned(
+            address account,
+            uint64 marketId,
+            uint64 amount,
+            uint64 timestamp,
+            uint64 recvWindow,
+            uint8 keyId,
+            bytes calldata signature
+        ) external;
+        /// ⚠️ ABI CHANGE (v46, A1): NEW. `removePositionMargin` for `account`, authenticated by
+        /// ed25519 signature: the direct call's own body for `account` — its caps (`-4051` G1–G4,
+        /// judged at execution against the live mark, so a delayed remove can never leave the
+        /// position liquidatable), its writes and its events.
+        /// Message: "perpdex_v1_margin_remove"(24) || chainId(8) || account(20) || marketId(8)
+        ///          || amount(8) || timestamp(8) || recvWindow(8) || keyId(1)
+        /// ⚠️ SCOPE: an API key holding this can move margin between `account`'s perp wallet and
+        /// one of its position silos, never out of the account — money leaves the exchange only
+        /// through `vaultWithdraw`, which the wallet calls, never a key (the perp → spot move is
+        /// already `transferFromPerpSigned`'s).
+        /// Spent by submission, as on `addPositionMarginSigned`; every refusal of the direct call
+        /// — `removePositionMargin: market halted` included ("Emergency stop") — comes after the
+        /// burn with its own `removePositionMargin: …` text. One signature per payload per second.
+        /// EOA-direct only; refused through `asSubAccount`.
+        function removePositionMarginSigned(
+            address account,
+            uint64 marketId,
+            uint64 amount,
+            uint64 timestamp,
+            uint64 recvWindow,
+            uint8 keyId,
+            bytes calldata signature
+        ) external;
 
         // ── Liquidation ───────────────────────────────────────────────────
         /// Liquidate an under-margined position (anyone can call).
@@ -2971,10 +3031,10 @@ sol! {
         //     for any untriggered conditional (NOT latched);
         //   * cancels of every form (orders and conditionals; direct, signed, batch): never
         //     refused;
-        //   * `removePositionMargin`, `setLeverage(+Signed)`, `setMarginType(+Signed)`: refused
-        //     when halted (`<selector>: market halted`, the signed forms with the direct form's
-        //     text, after the signature is spent), allowed under reduce-only;
-        //     `addPositionMargin` is never refused;
+        //   * `removePositionMargin(+Signed)`, `setLeverage(+Signed)`, `setMarginType(+Signed)`:
+        //     refused when halted (`<selector>: market halted`, the signed forms with the direct
+        //     form's text, after the signature is spent), allowed under reduce-only;
+        //     `addPositionMargin(+Signed)` is never refused;
         //   * `liquidate(user, marketId)`: refused when halted (`liquidate: market halted`);
         //   * orders already resting stay in the book under either status (under reduce-only they
         //     still match; on a halted market nothing can take them) — until the admin or the
@@ -3041,7 +3101,8 @@ sol! {
         //                                            (`MarketReduceOnly`)
         //   `placeAlgoOrder: market halted`          placeAlgoOrder
         //   `placeAlgoOrderSigned: market halted`    placeAlgoOrderSigned (after the burn)
-        //   `removePositionMargin: market halted`    removePositionMargin
+        //   `removePositionMargin: market halted`    removePositionMargin, removePositionMarginSigned
+        //                                            (after the burn)
         //   `setLeverage: market halted`             setLeverage, setLeverageSigned (after the
         //                                            burn)
         //   `setMarginType: market halted`           setMarginType, setMarginTypeSigned (after the

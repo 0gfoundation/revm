@@ -6807,3 +6807,8 @@ mod market_cancel;
 /// and the composition of a market's own status with the global one, through behaviour.
 #[cfg(test)]
 mod trading_status_spec;
+
+/// v46 A1: the signed margin twins — parity with the direct calls, and the signed replay rules
+/// (`docs/perpdex-v46-spec.md` §7.2 A1).
+#[cfg(test)]
+mod position_margin_signed;

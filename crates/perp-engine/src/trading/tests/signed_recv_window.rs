@@ -6,9 +6,10 @@
 //! page's bucket is `R` buckets behind the block (`storage::seen_log`, about 90–105 s), and it may
 //! drop it then ONLY because every site runs the window check BEFORE the probe: a signature old
 //! enough to be collected is refused as expired before its missing marker could matter (the safety
-//! argument at the head of `storage/seen_log.rs`). Each of the eleven sites calls the check itself,
-//! so each is pinned here, all eleven in one table — which is held to `call::SIGNED_SELECTORS`, so
-//! the next signed selector cannot silently miss it:
+//! argument at the head of `storage/seen_log.rs`). Each signed site calls the check itself (the v46
+//! ones through the shared `account::signing::authenticate_and_burn`), so each is pinned here, all
+//! of them in one table — which is held to `call::SIGNED_SELECTORS`, so the next signed selector
+//! cannot silently miss it:
 //! * outside its window a signature is refused — `<selector>: timestamp expired (outside
 //!   recvWindow)` or `<selector>: timestamp is in the future` — and nothing is written, the marker
 //!   included; both edges of the window are inclusive;
@@ -30,6 +31,7 @@ use crate::interface::IPerpDex::{
     batchCancelOrdersSignedCall, batchPlaceOrdersSignedCall, cancelAlgoOrderSignedCall,
     cancelAllOrdersSignedCall, cancelOrderSignedCall, placeAlgoOrderSignedCall, placeOrderSignedCall, setLeverageSignedCall,
     setMarginTypeSignedCall, transferFromPerpSignedCall, transferToPerpSignedCall, PlaceItem,
+    addPositionMarginSignedCall, removePositionMarginSignedCall,
 };
 use crate::storage::{SEEN_BUCKET_WIDTH_SECS as W, SEEN_RETENTION_BUCKETS as R};
 use alloy_sol_types::SolError;
@@ -358,8 +360,59 @@ fn cancel_all_orders(sk: &SigningKey, ts: u64, recv: u64) -> Signed {
     signed(input, &signature)
 }
 
-/// All eleven signed selectors.
-const SELECTORS: [Selector; 11] = [
+/// `addPositionMarginSigned` / `removePositionMarginSigned` (v46 A1): ALICE holds no position, so
+/// either passes the window and is refused after its burn (`… no open position`).
+fn position_margin(sk: &SigningKey, add: bool, ts: u64, recv: u64) -> Signed {
+    let amount = 1_000u64;
+    let prefix: &[u8] = if add { b"perpdex_v1_margin_add" } else { b"perpdex_v1_margin_remove" };
+    let signature = sign(
+        sk,
+        prefix,
+        &[
+            ALICE.as_slice(),
+            &MARKET_ID.to_be_bytes(),
+            &amount.to_be_bytes(),
+            &ts.to_be_bytes(),
+            &recv.to_be_bytes(),
+            &[0],
+        ],
+    );
+    let input = if add {
+        addPositionMarginSignedCall {
+            account: ALICE,
+            marketId: MARKET_ID,
+            amount,
+            timestamp: ts,
+            recvWindow: recv,
+            keyId: 0,
+            signature: signature.clone(),
+        }
+        .abi_encode()
+    } else {
+        removePositionMarginSignedCall {
+            account: ALICE,
+            marketId: MARKET_ID,
+            amount,
+            timestamp: ts,
+            recvWindow: recv,
+            keyId: 0,
+            signature: signature.clone(),
+        }
+        .abi_encode()
+    };
+    signed(input, &signature)
+}
+
+fn add_position_margin(sk: &SigningKey, ts: u64, recv: u64) -> Signed {
+    position_margin(sk, true, ts, recv)
+}
+
+fn remove_position_margin(sk: &SigningKey, ts: u64, recv: u64) -> Signed {
+    position_margin(sk, false, ts, recv)
+}
+
+/// Every signed selector.
+const SELECTORS: [Selector; 13] = [
     Selector { name: "placeOrderSigned", build: place_order },
     Selector { name: "cancelOrderSigned", build: cancel_order },
     Selector { name: "batchPlaceOrdersSigned", build: batch_place },
@@ -371,6 +424,8 @@ const SELECTORS: [Selector; 11] = [
     Selector { name: "transferToPerpSigned", build: transfer_to_perp },
     Selector { name: "transferFromPerpSigned", build: transfer_from_perp },
     Selector { name: "cancelAllOrdersSigned", build: cancel_all_orders },
+    Selector { name: "addPositionMarginSigned", build: add_position_margin },
+    Selector { name: "removePositionMarginSigned", build: remove_position_margin },
 ];
 
 /// The table is EVERY signed selector — the shell's own list, `call::SIGNED_SELECTORS` — so a new

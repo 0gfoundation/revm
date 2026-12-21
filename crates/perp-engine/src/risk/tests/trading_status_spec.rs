@@ -47,7 +47,8 @@ use crate::account::signing::{put, write_signed_header};
 use crate::batch::{PerpBatchReason, BATCH_STATUS_RECORD_LEN};
 use crate::call::selectors_map;
 use crate::interface::IPerpDex::{
-    addPositionMarginCall, asSubAccountCall, batchCancelOrdersCall, batchCancelOrdersSignedCall,
+    addPositionMarginCall, addPositionMarginSignedCall, asSubAccountCall, batchCancelOrdersCall,
+    batchCancelOrdersSignedCall,
     batchPlaceOrdersCall, batchPlaceOrdersSignedCall, cancelAlgoOrderCall,
     cancelAlgoOrderSignedCall, cancelOrderCall, cancelOrderSignedCall, createSubAccountCall,
     depositInsuranceFundCall, drainDeferredWorkCall, getAccountCall,
@@ -60,7 +61,8 @@ use crate::interface::IPerpDex::{
     getSubAccountsCall, getSymbolConfigCall, getTradingStatusCall, getUserFeeRatesCall,
     initAdminCall, internalTransferCall, liquidateCall, placeAlgoOrderCall,
     placeAlgoOrderSignedCall, placeOrderCall, placeOrderSignedCall, registerApiKeyCall,
-    removePositionMarginCall, revokeApiKeyCall, setBasisModeCall, setGlobalStatusCall,
+    removePositionMarginCall, removePositionMarginSignedCall, revokeApiKeyCall, setBasisModeCall,
+    setGlobalStatusCall,
     setGuardianAddressCall, setLeverageCall, setLeverageSignedCall, setMarginTiersCall,
     setMarginTypeCall, setMarginTypeSignedCall, setMarketManagerAddressCall, setMarketStatusCall,
     setMaxMakerRebateCall, setOracleAddressCall, setUserFeeRatesCall, setWithdrawalsPausedCall,
@@ -407,6 +409,30 @@ fn spec_table() -> Vec<Row> {
                 let before = position(ctx, ALICE).margin;
                 let input = removePositionMarginCall { marketId: MARKET_ID, amount: USDC };
                 act(ALICE, input.abi_encode()).then(move |ctx, _| {
+                    assert_eq!(position(ctx, ALICE).margin, before - USDC as i64);
+                })
+            },
+        ),
+        // v46 A1 (spec §3.6): the signed twins follow their direct forms — add is never refused,
+        // remove is refused on a halted market with the direct text, after the burn.
+        row(
+            "addPositionMarginSigned",
+            addPositionMarginSignedCall::SELECTOR,
+            Unaffected,
+            |ctx, sk| {
+                let before = position(ctx, ALICE).margin;
+                relayed(signed_position_margin(ctx, sk, true)).then(move |ctx, _| {
+                    assert_eq!(position(ctx, ALICE).margin, before + USDC as i64);
+                })
+            },
+        ),
+        row(
+            "removePositionMarginSigned",
+            removePositionMarginSignedCall::SELECTOR,
+            HaltRefuses(E_REMOVE_HALTED),
+            |ctx, sk| {
+                let before = position(ctx, ALICE).margin;
+                relayed(signed_position_margin(ctx, sk, false)).then(move |ctx, _| {
                     assert_eq!(position(ctx, ALICE).margin, before - USDC as i64);
                 })
             },
@@ -1547,6 +1573,44 @@ fn signed_transfer(ctx: &TestCtx, sk: &SigningKey, to_perp: bool) -> Signed {
     signed(input, &signature)
 }
 
+/// ALICE's signed `addPositionMargin` (`add`) or `removePositionMargin` of 1 USDC (v46 A1).
+fn signed_position_margin(ctx: &TestCtx, sk: &SigningKey, add: bool) -> Signed {
+    let fields: [&[u8]; 6] = [
+        ALICE.as_slice(),
+        &MARKET_ID.to_be_bytes(),
+        &USDC.to_be_bytes(),
+        &T.to_be_bytes(),
+        &RECV.to_be_bytes(),
+        &[0],
+    ];
+    let prefix: &[u8] = if add { b"perpdex_v1_margin_add" } else { b"perpdex_v1_margin_remove" };
+    let signature = sign(ctx, sk, prefix, &fields);
+    let input = if add {
+        addPositionMarginSignedCall {
+            account: ALICE,
+            marketId: MARKET_ID,
+            amount: USDC,
+            timestamp: T,
+            recvWindow: RECV,
+            keyId: 0,
+            signature: signature.clone(),
+        }
+        .abi_encode()
+    } else {
+        removePositionMarginSignedCall {
+            account: ALICE,
+            marketId: MARKET_ID,
+            amount: USDC,
+            timestamp: T,
+            recvWindow: RECV,
+            keyId: 0,
+            signature: signature.clone(),
+        }
+        .abi_encode()
+    };
+    signed(input, &signature)
+}
+
 // ── §9 the rule table ────────────────────────────────────────────────────────────────────────
 
 /// One cell: a fresh fixture, the row's arrangement on a normal market, the switches, the call.
@@ -1633,8 +1697,9 @@ fn every_selector_follows_the_spec_rule_table() {
     // +getFeeRecipient +setWithdrawalLimit +getWithdrawalLimit +getOpenInterest, then v44's
     // +getPriceBand +getPendingAdminTransfer +setMarketMinNotional +getMarketMinNotional
     // +cancelAllOrders +cancelAllOrdersSigned +cancelMarketOrders); placeOrder and placeOrderSigned
-    // twice (plain and reduce-only).
-    assert_eq!((shell.len(), table.len()), (106, 108));
+    // twice (plain and reduce-only); then v46 A1's +addPositionMarginSigned
+    // +removePositionMarginSigned.
+    assert_eq!((shell.len(), table.len()), (108, 110));
     for r in &table {
         let is_static = selectors_map()[&r.selector].1;
         assert_eq!(matches!(r.rule, Rule::View), is_static, "{}: view iff static", r.name);

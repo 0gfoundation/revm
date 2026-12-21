@@ -218,6 +218,7 @@ call_table!(
     registerApiKeyCall, revokeApiKeyCall, getApiKeyCall, getApiKeysCall, placeOrderSignedCall,
     cancelOrderSignedCall, batchCancelOrdersSignedCall, batchPlaceOrdersSignedCall,
     cancelAllOrdersCall, cancelAllOrdersSignedCall, cancelMarketOrdersCall,
+    addPositionMarginSignedCall, removePositionMarginSignedCall,
 );
 
 macro_rules! event_table {
