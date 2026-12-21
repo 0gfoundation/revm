@@ -184,8 +184,11 @@ fn sorted<const N: usize>(mut ids: [Id; N]) -> Vec<Id> {
     ids.to_vec()
 }
 
-/// `(tag, orderId, reason)` of every 34-byte status record of `blob`.
-fn records(blob: &[u8]) -> Vec<(u8, Id, u8)> {
+/// One 34-byte status record: `(tag, orderId, reason)`.
+type Record = (u8, Id, u8);
+
+/// Every status record of `blob`.
+fn records(blob: &[u8]) -> Vec<Record> {
     blob.chunks(crate::batch::BATCH_STATUS_RECORD_LEN)
         .map(|c| (c[0], c[1..33].try_into().unwrap(), c[33]))
         .collect()
@@ -390,7 +393,7 @@ pub(in crate::tests) mod v46_round {
     }
 
     /// The two status blobs of the last modify.
-    fn modify_records(r: &Recorder) -> (Vec<(u8, Id, u8)>, Vec<(u8, Id, u8)>) {
+    fn modify_records(r: &Recorder) -> (Vec<Record>, Vec<Record>) {
         let ret = modifyOrdersCall::abi_decode_returns(&r.last_ret).unwrap();
         (records(&ret.cancelStatuses), records(&ret.placeStatuses))
     }
