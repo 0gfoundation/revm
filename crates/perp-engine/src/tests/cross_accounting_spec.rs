@@ -769,7 +769,13 @@ struct Call {
 /// against every surface.
 fn attempt(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> Result<Call, String> {
     let _ = take_logs(ctx);
-    keep_prices_fresh(ctx);
+    let sel = selector_of(input);
+    let liquidation_path = sel == updateIndexPriceCall::SELECTOR
+        || sel == liquidateCall::SELECTOR
+        || sel == drainDeferredWorkCall::SELECTOR;
+    if !liquidation_path {
+        keep_prices_fresh(ctx);
+    }
     let world_before = world(ctx);
     let writes = ctx.perp_write_count();
     let before = total_custody(ctx);
@@ -798,10 +804,6 @@ fn attempt(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> Result<Call, Str
         selector_of(input)
     );
 
-    let sel = selector_of(input);
-    let liquidation_path = sel == updateIndexPriceCall::SELECTOR
-        || sel == liquidateCall::SELECTOR
-        || sel == drainDeferredWorkCall::SELECTOR;
     let if_call = sel == depositInsuranceFundCall::SELECTOR
         || sel == executeInsuranceFundWithdrawalCall::SELECTOR;
     let if_after = storage::load_insurance_fund(ctx).unwrap();
@@ -841,11 +843,14 @@ fn attempt(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> Result<Call, Str
 
 /// v46 C: this suite's oracle publishes ONE market at a time (`tick` moves the block clock with
 /// it), so the markets it is not ticking age — where the devnet's feeds push every market
-/// together. Before each call, every market the stale-price guard would call stale (its mark more
-/// than `5 × 15 s` old) has its mark re-stamped at the block time (`storage::save_mark_price`,
-/// the fixture shorthand). The suite models the accounting, not the feed; the guard is
-/// `risk::tests::stale_price_spec`'s subject. A leg between 3 and 5 intervals old is left as it
-/// is, so a cross episode still skips it (Q10).
+/// together. Before each ORDINARY call ([`attempt`]), every market the stale-price guard would
+/// call stale (its mark more than `5 × 15 s` old) has its mark re-stamped at the block time
+/// (`storage::save_mark_price`, the fixture shorthand): the suite models the accounting, not the
+/// feed, and the guard is `risk::tests::stale_price_spec`'s subject.
+///
+/// Never before a call that can liquidate — an oracle tick, `liquidate`, `drainDeferredWork`: the
+/// marks those meet are as old as the walk left them, so a cross episode still skips a leg older
+/// than 3 intervals (Q10), one past the guard's 5 included ([`stale_leg_skips`] counts both).
 fn keep_prices_fresh(ctx: &mut TestCtx) {
     let now = crate::host::PerpHost::timestamp(ctx);
     for m in MARKETS {
@@ -1215,6 +1220,34 @@ impl Rng {
     }
 }
 
+/// v46 C (Q10) coverage of the randomised walk: whether `c` — an oracle tick on `m` — ran a cross
+/// episode that skipped a stale leg (a `SweepBacklog` with bit 5, `SWEEP_LEG_STALE_MARK`), and
+/// whether a skipped leg was past the stale-price guard's 5 intervals too: an account still in
+/// liquidation after the tick holding a cross leg on another market the guard calls stale.
+fn stale_leg_skips(ctx: &mut TestCtx, c: &Call, m: u64) -> (bool, bool) {
+    let skipped = evs::<crate::interface::IPerpDex::SweepBacklog>(&c.logs)
+        .iter()
+        .any(|b| b.deferredLegs & crate::interface::SWEEP_LEG_STALE_MARK != 0);
+    if !skipped {
+        return (false, false);
+    }
+    let now = PerpHost::timestamp(ctx);
+    for u in users() {
+        if !storage::load_account(ctx, u).unwrap().in_liquidation() {
+            continue;
+        }
+        let md = model(ctx, u);
+        for o in MARKETS.into_iter().filter(|&o| o != m) {
+            let leg = md.leg(o);
+            let market = storage::load_market_ref(ctx, o).unwrap().unwrap();
+            if leg.cross && leg.amount != 0 && crate::risk::price_is_stale(&market, now) {
+                return (true, true);
+            }
+        }
+    }
+    (true, false)
+}
+
 /// A randomised mixed walk: three traders with mixed margin types against DAVE's liquidity —
 /// market and limit orders, taker and maker closes, cancels, leverage moves both ways, margin
 /// moves, money out and back in, oracle ticks (some adverse) with funding epochs of either sign,
@@ -1223,7 +1256,8 @@ impl Rng {
 /// every surface on every third step), or refused write-clean. Where the spec decides a call from
 /// the model alone — money out (`X`), `-4049`, `-4050`, a cross leverage move (`A` against `ΔIM`)
 /// — the outcome is predicted and asserted. Coverage floors: a negative W and `E < ΣMM` are
-/// reached.
+/// reached, and (v46 C, Q10) a cross episode skips a leg whose mark is past the stale-price
+/// guard's 5 intervals.
 #[test]
 fn walk_randomised_mixed_accounts_keep_the_model_and_custody() {
     let mut ctx = crossed_world();
@@ -1241,6 +1275,7 @@ fn walk_randomised_mixed_accounts_keep_the_model_and_custody() {
     let (mut accepted, mut refused, mut predicted) = (0u32, 0u32, 0u32);
     let (mut negative_w, mut below_mm, mut ticks, mut stress) = (0u32, 0u32, 0u32, 0u32);
     let mut cross_episodes = 0u32;
+    let (mut gaps, mut stale_skips, mut stale_past_guard) = (0u32, 0u32, 0u32);
     for step in 0..900u32 {
         VIEWS.with(|v| v.set(step % 3 == 0));
         if step % 100 == 99 {
@@ -1271,7 +1306,48 @@ fn walk_randomised_mixed_accounts_keep_the_model_and_custody() {
                 below_mm += md.below_maintenance() as u32;
                 let c = tick(ctx, l.market, to);
                 cross_episodes += evs::<CrossLiquidationStarted>(&c.logs).len() as u32;
+                let (skip, past_guard) = stale_leg_skips(ctx, &c, l.market);
+                stale_skips += skip as u32;
+                stale_past_guard += past_guard as u32;
                 stress += 1;
+            }
+        }
+        if step % 100 == 49 {
+            // A feed gap (v46 C, Q10), without a draw from `rng`: the first trader holding cross
+            // legs on two markets or more drains X, the clock runs 6 intervals on with no push,
+            // and the oracle comes back on ONE market only, its largest cross leg's, moving against
+            // it until E is half the OTHER legs' maintenance. The episode that tick starts closes
+            // that leg and, the account still under maintenance but solvent, skips the others —
+            // their marks past the stale-price guard's 5 intervals, not only liquidation's 3. The
+            // walk's next ordinary call re-stamps them (`keep_prices_fresh`); a later tick of the
+            // account's markets resumes the episode.
+            for u in traders {
+                let md = model(ctx, u);
+                let mut legs: Vec<Leg> =
+                    md.legs.iter().filter(|l| l.cross && l.amount != 0).copied().collect();
+                if legs.len() < 2 {
+                    continue;
+                }
+                VIEWS.with(|v| v.set(true));
+                if md.x > 0 {
+                    ok(ctx, u, &transferFromPerpCall { amount: md.x as u64 }.abi_encode());
+                }
+                legs.sort_by_key(|l| std::cmp::Reverse(l.n.abs()));
+                let l = legs[0];
+                let rest_mm: i128 = legs[1..].iter().map(|o| o.mm).sum();
+                let per_unit = l.amount.unsigned_abs() as i128 * SCALE;
+                let drop = (model(ctx, u).e - rest_mm / 2).max(1);
+                let mk = mark(ctx, l.market);
+                let d = ((drop + per_unit - 1) / per_unit).min(mk as i128 / 2) as u64;
+                let to = if l.amount > 0 { mk - d } else { mk + d };
+                ctx.block.timestamp += U256::from(6 * INTERVAL);
+                let c = tick(ctx, l.market, to);
+                cross_episodes += evs::<CrossLiquidationStarted>(&c.logs).len() as u32;
+                let (skip, past_guard) = stale_leg_skips(ctx, &c, l.market);
+                stale_skips += skip as u32;
+                stale_past_guard += past_guard as u32;
+                gaps += 1;
+                break;
             }
         }
         let u = rng.pick(&traders);
@@ -1412,6 +1488,9 @@ fn walk_randomised_mixed_accounts_keep_the_model_and_custody() {
                 let to = if up { mk + d } else { mk - d.min(mk / 2) };
                 let c = tick(ctx, m, to);
                 cross_episodes += evs::<CrossLiquidationStarted>(&c.logs).len() as u32;
+                let (skip, past_guard) = stale_leg_skips(ctx, &c, m);
+                stale_skips += skip as u32;
+                stale_past_guard += past_guard as u32;
                 ticks += 1;
                 continue;
             }
@@ -1452,12 +1531,14 @@ fn walk_randomised_mixed_accounts_keep_the_model_and_custody() {
         "random walk: accepted {accepted}, refused {refused}, predicted {predicted}, \
          ticks {ticks}, \
          negative-W account-steps {negative_w}, below-maintenance account-steps {below_mm}, \
-         stress episodes {stress}, cross liquidation episodes {cross_episodes}\n\
+         stress episodes {stress}, cross liquidation episodes {cross_episodes}, \
+         feed gaps {gaps}, stale-leg skips {stale_skips} ({stale_past_guard} past the guard)\n\
          refusals {reasons:#?}"
     );
     assert!(accepted > 250 && refused > 100 && predicted > 150 && ticks > 100, "coverage");
     assert!(negative_w > 0 && below_mm > 0 && stress > 4, "no negative W or E < ΣMM reached");
     assert!(cross_episodes > 0, "no cross liquidation episode ran");
+    assert!(stale_past_guard > 0, "no episode skipped a cross leg past the stale-price guard");
 }
 
 // ═════════════════════════════════════════════════════════════════════════════════════════════
