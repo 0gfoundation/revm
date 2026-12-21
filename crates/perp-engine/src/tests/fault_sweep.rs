@@ -1069,6 +1069,17 @@ mod fixtures {
         let s = fixture("flip_fee", fx::fixture_export_flip_fee, fixture_stride());
         assert_eq!(s.key_calls, fx::V45_KEY_CALLS, "{s:?}");
     }
+    /// The v46 round scene: the stride plus its KEY calls — the modifies (direct and signed), the
+    /// signed add and revoke, the scoped key's accepted order, the close on a stale market and
+    /// the two pushes of the cross episode that skips a stale leg. (`rearm` is not swept: its
+    /// vehicle is an engine fault on purpose, as `engine_faults`'.)
+    #[test]
+    fn v46_round() {
+        let s = fixture("v46_round", fx::fixture_export_v46_round, fixture_stride());
+        assert_eq!(s.key_calls, fx::V46_KEY_CALLS, "{s:?}");
+        assert!(s.kept_burn > 0, "no signed call kept its burn through a rollback: {s:?}");
+        assert!(s.absorbed.liquidation_skip > 0, "{s:?}");
+    }
     /// The stride, plus the scenario's KEY calls whatever the stride (amendment T3): the
     /// liquidation and trigger-fire ticks of same-second blocks, and the first signed call that
     /// collects the seen log's burst — so its sticky GC deletes, the liquidation skips and the fire
@@ -1148,6 +1159,11 @@ mod full {
     #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
     fn flip_fee() {
         full("flip_fee", fx::fixture_export_flip_fee);
+    }
+    #[test]
+    #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+    fn v46_round() {
+        full("v46_round", fx::fixture_export_v46_round);
     }
     /// Every call of the same-second scenario: the seen log's sticky GC deletes, the liquidation
     /// and trigger sweeps of same-second blocks, all absorbed.
@@ -1274,6 +1290,11 @@ mod reads {
     fn fixtures_flip_fee() {
         let s = fixture_reads("flip_fee", fx::fixture_export_flip_fee, fixture_stride());
         assert_eq!(s.key_calls, fx::V45_KEY_CALLS, "{s:?}");
+    }
+    #[test]
+    fn fixtures_v46_round() {
+        let s = fixture_reads("v46_round", fx::fixture_export_v46_round, fixture_stride());
+        assert_eq!(s.key_calls, fx::V46_KEY_CALLS, "{s:?}");
     }
     /// The stride plus the scenario's key calls, as in `fixtures::same_second`.
     #[test]
@@ -1484,6 +1505,11 @@ mod reads {
         #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
         fn flip_fee() {
             full("flip_fee", fx::fixture_export_flip_fee);
+        }
+        #[test]
+        #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+        fn v46_round() {
+            full("v46_round", fx::fixture_export_v46_round);
         }
         #[test]
         #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]

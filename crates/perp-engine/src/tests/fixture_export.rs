@@ -83,6 +83,18 @@
 //!   bounded by the reserve of its bid on another market (whose later fill is funded), one with
 //!   cross exposure (v44's split), one with a stop armed on another market (v44's split), and a
 //!   crossing GTC flip whose remainder rests (v44's split).
+//! * `v46_round` — v46 (`fixture_export/v46_scenes.rs`) on two markets (ids 90 / 91):
+//!   `modifyOrders` in both modes (STOP_ON_FAILURE over a filled target refused whole,
+//!   ALLOW_FAILURE recording it gone, a STOP_ON_FAILURE replace); a legacy key's
+//!   `modifyOrdersSigned`, `addPositionMarginSigned` and `revokeApiKeySigned` (a signature it made
+//!   before then refused at the key check), all relayed; a SCOPED key
+//!   (`registerApiKeyWithPermissions`) refused outside its market after the burn and without
+//!   TRANSFER, accepted inside; the stale-price guard (38 on the stale market, its closes passing;
+//!   40 and the money-out refusal for a CROSSED holder of it); and a crash push whose cross
+//!   episode skips the stale leg — a `SweepBacklog` row with bit 5.
+//! * `rearm` — v46: a liquidation quarantined by `engine_faults`' vehicle, listed by
+//!   `getLiquidationQuarantine`, re-armed by the admin (`rearmLiquidation`, after its refusals),
+//!   and liquidated by the next tick.
 //!
 //! Every checkpoint also reads `getAccountMargin` over no market (the STORED wallet, which
 //! `AccountBalanceChanged` carries) and over each market an actor holds a position in (that leg's
@@ -4691,6 +4703,102 @@ pub(super) fn fixture_export_flip_fee() {
          rest (lien 40_250). U, on M83 (no minimum notional), rests a far BID of 1 at 0.0700 \
          next to the m8 SELL of 3_726 and S buys it: the maker flip is cancelled \
          MakerInsolvent, as in v44.",
+        None,
+    );
+}
+
+// ── (m) v46 scenes: modify, the signed twins, key scopes, the stale guard, backlog, re-arm ──────
+
+mod v46_scenes;
+
+/// The calls `v46_round` marks as KEY calls, which `tests::fault_sweep` sweeps whatever the
+/// stride. (`rearm` is not swept: its vehicle is an engine fault on purpose.)
+#[cfg(feature = "fault-inject")]
+pub(super) const V46_KEY_CALLS: u64 = v46_scenes::v46_round::KEY_CALLS;
+
+#[test]
+#[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
+            fixture_export -- --ignored"]
+pub(super) fn fixture_export_v46_round() {
+    let r = v46_scenes::v46_round::scenario();
+    for (key, want) in [
+        ("ApiKeyPermissionsSet", 1),
+        ("ApiKeyRevoked", 1),
+        ("PositionMarginAdjusted", 1),
+        ("CrossLiquidationStarted", 1),
+        ("CrossLiquidationEnded", 1),
+        ("Liquidation", 2),
+        ("SweepBacklog", 1),
+    ] {
+        assert_eq!(count(&r, key), want, "v46_round: {key}");
+    }
+    for (function, want) in [
+        ("modifyOrders", 2),
+        ("modifyOrdersSigned", 1),
+        ("addPositionMarginSigned", 1),
+        ("revokeApiKeySigned", 1),
+        ("registerApiKeyWithPermissions", 1),
+    ] {
+        assert_eq!(ok_calls(&r, function), want, "v46_round: successful {function} calls");
+    }
+    emit(
+        &r,
+        "v46_round",
+        "v46, the round's new calls and rules, on two markets (ids 90 / 91, 0 / 2 decimals, $100, \
+         one 5x tier: 10% maintenance, no fees, no minimum notional). B registers a LEGACY key 0 \
+         (registerApiKey: ApiKeyRegistered only), K a SCOPED key 1 \
+         (registerApiKeyWithPermissions: permissions 0, markets [90]; ApiKeyRegistered then \
+         ApiKeyPermissionsSet at the next log index). C goes CROSSED long 10 on both markets and \
+         keeps 420 of its 1_000; B ISOLATED long 2 on M90 at 1x; D ISOLATED long 5 on M91. \
+         modifyOrders by A, whose ask a1 LP has filled: STOP_ON_FAILURE over [a1, a2] reverts \
+         whole ('cancel item 0: cancelOrder: order not found'); ALLOW_FAILURE over the same \
+         records a1 gone (tag 0, reason 1), cancels a2 and places two asks; STOP_ON_FAILURE over \
+         [a3] replaces it. Relayed by R: B's modifyOrdersSigned (STOP_ON_FAILURE, the new id \
+         keccak256(signature || u32BE(0))), B's addPositionMarginSigned (+5 USDC; its resend a \
+         duplicate); K's signed order on M91 refused after the burn ('placeOrder: api key not \
+         permitted for this market', its resend a duplicate), on M90 accepted, and its \
+         transferFromPerpSigned refused ('api key lacks the transfer permission'); B's key \
+         revokes itself, and an order it signed before is refused at the key check. With M91 \
+         unpushed for 90 s (stale; getPriceStaleness recorded): D's non-reduce-only bid there is \
+         refused (reason 38's text) while its reduce-only ask and an unflagged IOC close of 1 \
+         pass; C is refused an order on the FRESH M90 (reason 40's text) and transferFromPerp. \
+         M90's crash push ($60; the mark $61.80, the window basis clamped to +3%) runs C's cross \
+         episode: the M90 leg is closed first (ADL at the mark), which leaves C below M91's \
+         maintenance, and the M91 leg (its mark 105 s old, past 3 intervals) is skipped - \
+         SweepBacklog(90, false, 32, 0, ...), the push's last log; C stays flagged \
+         (getLiquidationQuarantine recorded: inLiquidation). M91's push then lifts the guard and \
+         finishes the episode: the M91 leg closed, CrossLiquidationEnded, no row.",
+        None,
+    );
+}
+
+#[test]
+#[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
+            fixture_export -- --ignored"]
+pub(super) fn fixture_export_rearm() {
+    let r = v46_scenes::rearm::scenario();
+    for (key, want) in [
+        ("SweepItemSkipped.kind=0.quarantined=true", 1),
+        ("LiquidationRearmed", 1),
+        ("Liquidation", 1),
+    ] {
+        assert_eq!(count(&r, key), want, "rearm: {key}");
+    }
+    emit(
+        &r,
+        "rearm",
+        "v46, the liquidation quarantine re-arm, on one ISOLATED market (id 92, 0 / 2 decimals, \
+         $100, a 20x tier). A is long 10 at 10x; MK (a 0.1% maker fee) bids 5 at $90, LP 100 at \
+         $84. Between two blocks the fee recipient's (the admin's) COMMITTED account record is \
+         replaced by the byte 0xc1 (it decodes to 'msgpack decode error') and restored after the \
+         next block, as in engine_faults: the $85 crash tick's liquidation of A fills MK's bid \
+         and cannot credit its fee after writing, so it is rolled back and QUARANTINED \
+         (SweepItemSkipped kind 0, quarantined). getLiquidationQuarantine(A) then returns \
+         (false, false, [92]); rearmLiquidation is refused for a stranger, an unknown market, \
+         kind 2 and kind 1 (no cross quarantine); the admin's rearmLiquidation(A, 92, 0) emits \
+         LiquidationRearmed and the view returns (false, false, []); a repeat is 'position not \
+         quarantined'. The next tick liquidates A. These vehicles are not calls: nothing but \
+         this text records them.",
         None,
     );
 }
