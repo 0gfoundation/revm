@@ -82,10 +82,11 @@ fn world() -> TestCtx {
     let mut b = storage::load_market(&mut ctx, MARKET_ID).unwrap().unwrap();
     b.market_id = MARKET_B;
     storage::save_market(&mut ctx, &b).unwrap();
+    // The clock first: a mark set as a fixture is "as of this block".
+    ctx.block.timestamp = U256::from(T);
     for m in [MARKET_A, MARKET_B] {
         storage::save_mark_price(&mut ctx, m, PRICE).unwrap();
     }
-    ctx.block.timestamp = U256::from(T);
     let legacy = registerApiKeyCall { keyId: LEGACY, pubkey: pubkey(LEGACY), expiry: 0 };
     ok(&mut ctx, ALICE, &legacy.abi_encode());
     ok(&mut ctx, ALICE, &register_scoped_input(SCOPED, 1, &[MARKET_A]));
