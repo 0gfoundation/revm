@@ -458,3 +458,88 @@ fn a_faulted_fire_is_a_placing_fire() {
     assert_eq!(liquidated(&logs), losers[SWEEP - PLACING..].to_vec());
     assert_eq!(flag(&mut ctx), 0);
 }
+
+// ── v46 F: the `SweepBacklog` rows of these budgets (`docs/perpdex-v46-spec.md` §5.9, §7.2 F) ──
+
+/// Every `SweepBacklog` row of `logs`, as `(moreRemaining, deferredLegs, uncheckedPositions,
+/// liquidationSteps, placingFires, noopFires)`.
+fn backlog(logs: &[primitives::Log]) -> Vec<(bool, u8, u32, u16, u16, u16)> {
+    decode_events::<crate::interface::IPerpDex::SweepBacklog>(logs)
+        .into_iter()
+        .map(|b| {
+            assert_eq!(b.marketId, MARKET_ID);
+            (
+                b.moreRemaining,
+                b.deferredLegs,
+                b.uncheckedPositions,
+                b.liquidationSteps,
+                b.placingFires,
+                b.noopFires,
+            )
+        })
+        .collect()
+}
+
+/// The registry entries the liquidation sweep never reached when it stopped on its budget right
+/// after liquidating the `n`-th of `losers`: every entry after that one (Q73, `len − i`).
+fn unchecked_after(ctx: &mut TestCtx, losers: &[Address], n: usize) -> u32 {
+    let reg = storage::load_position_registry(ctx, MARKET_ID).unwrap();
+    let (idx, _) = reg.iter().enumerate().filter(|(_, u)| losers.contains(u)).nth(n - 1).unwrap();
+    u32::try_from(reg.len() - (idx + 1)).unwrap()
+}
+
+/// **F test 1.** The tick of (b) stops on the step budget: ONE row, its last log —
+/// `moreRemaining`, the liquidations' bit (16), the 12 losers and every other entry the sweep
+/// never reached (`len − i`), 43 steps, 7 placing fires. The drain that finishes the work emits
+/// the closing row (`moreRemaining = false`, 12 steps); the next clean tick emits nothing.
+#[test]
+fn f1_a_tick_stopped_on_the_step_budget_reports_its_backlog_and_the_drain_closes_it() {
+    use crate::interface::SWEEP_LEG_LIQUIDATIONS;
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    let losers = seed_underwater_longs(&mut ctx, 55);
+    real_stops(&mut ctx, 7, TRIGGER, 0);
+    let unchecked = unchecked_after(&mut ctx, &losers, 43);
+    assert!(unchecked >= 12, "the 12 losers left at least");
+
+    let logs = crash(&mut ctx);
+    assert_eq!(backlog(&logs), vec![(true, SWEEP_LEG_LIQUIDATIONS, unchecked, 43, 7, 0)]);
+    let last = logs.last().unwrap().data.topics()[0];
+    assert_eq!(last, crate::interface::IPerpDex::SweepBacklog::SIGNATURE_HASH, "the last log");
+
+    let (more, logs) = drain(&mut ctx);
+    assert!(!more);
+    assert_eq!(backlog(&logs), vec![(false, 0, 0, 12, 0, 0)], "the closing row");
+
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    oracle_tick(&mut ctx, CRASH, 46);
+    assert!(backlog(&JournalTr::take_logs(ctx.journal_mut())).is_empty(), "nothing to report");
+}
+
+/// **F test 2.** The crowds: (a)'s 30 placing fires stop the fixed-trigger walk (bit 1, value 2)
+/// and leave the liquidations 20 of 50 (bit 4, value 16); (i)'s 64 no-op fires stop it on the
+/// no-op cap with the liquidations given the full 50.
+#[test]
+fn f2_a_trigger_crowd_reports_its_legs_and_its_fires() {
+    use crate::interface::{SWEEP_LEG_LIQUIDATIONS, SWEEP_LEG_TRIGGERS};
+    let legs = SWEEP_LEG_TRIGGERS | SWEEP_LEG_LIQUIDATIONS;
+
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    let losers = seed_underwater_longs(&mut ctx, 25);
+    real_stops(&mut ctx, 40, TRIGGER, 0);
+    let unchecked = unchecked_after(&mut ctx, &losers, SWEEP - PLACING);
+    let logs = crash(&mut ctx);
+    assert_eq!(backlog(&logs), vec![(true, legs, unchecked, 20, 30, 0)]);
+    let (_, logs) = drain(&mut ctx);
+    assert_eq!(backlog(&logs), vec![(false, 0, 0, 5, 10, 0)]);
+
+    let mut ctx = make_ctx();
+    setup_market(&mut ctx);
+    let losers = seed_underwater_longs(&mut ctx, 55);
+    dummies(&mut ctx, NOOP + 1, TRIGGER + 1);
+    real_stops(&mut ctx, 1, TRIGGER, 0);
+    let unchecked = unchecked_after(&mut ctx, &losers, SWEEP);
+    let logs = crash(&mut ctx);
+    assert_eq!(backlog(&logs), vec![(true, legs, unchecked, 50, 0, 64)]);
+}

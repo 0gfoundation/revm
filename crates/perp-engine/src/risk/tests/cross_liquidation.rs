@@ -3570,3 +3570,7 @@ fn a_quarantined_isolated_position_can_only_be_reduced_or_closed() {
 /// v46 E: the liquidation quarantine's view and the admin's re-arm, on this suite's fixture and
 /// its fault vehicle (`docs/perpdex-v46-spec.md` §7.2 E).
 mod rearm_spec;
+
+/// v46 C: the stale-price guard and isolated liquidation outside a push, with F's rows they
+/// produce, on this suite's three-market fixture (`docs/perpdex-v46-spec.md` §7.2 C, F).
+mod stale_price_spec;

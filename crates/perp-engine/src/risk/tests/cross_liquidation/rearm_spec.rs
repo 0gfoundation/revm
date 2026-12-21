@@ -404,3 +404,82 @@ fn a_re_arm_keeps_the_invariants_and_is_accepted_on_a_halted_market() {
     let logs = drain(&mut ctx);
     assert_eq!(evs::<Liquidation>(&logs)[0].user, CAROL);
 }
+
+// ── v46 F: the rows of a faulting sweep (`docs/perpdex-v46-spec.md` §7.2 F tests 5 and 7) ─────
+
+/// Every `SweepBacklog` row of `logs`, as `(marketId, moreRemaining, deferredLegs,
+/// uncheckedPositions)`.
+fn backlog(logs: &[Log]) -> Vec<(u64, bool, u8, u32)> {
+    evs::<crate::interface::IPerpDex::SweepBacklog>(logs)
+        .into_iter()
+        .map(|b| (b.marketId, b.moreRemaining, b.deferredLegs, b.uncheckedPositions))
+        .collect()
+}
+
+/// **F test 5 (C6).** The 4-fault cap stops a PUSH's sweep (the bit clear, no deferral of its
+/// own): still ONE row, `moreRemaining = false`, and `uncheckedPositions = len − i − 1` — the
+/// faulted candidate `i` (L4) was examined, the entries after it (L5 among them) were not.
+#[test]
+fn the_fault_cap_stop_reports_what_it_left_unchecked() {
+    let _lock = crate::trading::tests::lock_tripwire_counter();
+    let _allow = crate::sweep_skip::allow_sweep_skip();
+    let mut ctx = make_ctx();
+    for i in 1..=4 {
+        isolated_long(&mut ctx, loser(i), 10);
+    }
+    isolated_long(&mut ctx, loser(5), 5);
+    arm_fault(&mut ctx);
+    let reg = storage::load_position_registry(&mut ctx, M1).unwrap();
+    let i = reg.iter().position(|u| *u == loser(4)).unwrap();
+    let unchecked = u32::try_from(reg.len() - i - 1).unwrap();
+    assert!(reg[i + 1..].contains(&loser(5)));
+    assert_eq!(deferred_of(&mut ctx, M1), 0);
+
+    let logs = tick_at(&mut ctx, M1, MARK, 15);
+    assert_eq!(quarantined_skips(&logs).len(), 4, "the cap");
+    assert!(evs::<Liquidation>(&logs).is_empty());
+    assert_eq!(backlog(&logs), vec![(M1, false, 0, unchecked)]);
+    assert_eq!(deferred_of(&mut ctx, M1), 0, "the stop sets no deferral");
+}
+
+/// **F test 7 (N4).** A cross episode run by M3's drain closes the trigger leg, SKIPS the stale M2
+/// leg — and then FAULTS on M1 (MAKER's fee). The attempt is reverted and its locals restored:
+/// the skip it noted is gone, so the drain's row carries no bit 5. With the fault fixed, the same
+/// episode completes past the skip, and the row carries it.
+#[test]
+fn a_reverted_episode_does_not_report_its_stale_skip() {
+    use crate::interface::SWEEP_LEG_STALE_MARK;
+    let _lock = crate::trading::tests::lock_tripwire_counter();
+    let _allow = crate::sweep_skip::allow_sweep_skip();
+    for faulting in [true, false] {
+        let mut ctx = make_ctx();
+        // ALICE (CROSSED): M3 the trigger, M2 the stale leg (the larger MM, so it comes before
+        // M1 in the close order), M1 the faulting one. `E = $500 − $250` against `Σ MM = $475`.
+        trade(&mut ctx, M3, ALICE, BOB, BUY, px(100), 1);
+        trade(&mut ctx, M2, ALICE, CAROL, BUY, px(100), 20);
+        trade(&mut ctx, M1, ALICE, BOB, BUY, px(100), 10);
+        set_mark(&mut ctx, M2, px(100));
+        ctx.block.timestamp = U256::from(100);
+        set_mark(&mut ctx, M1, px(100));
+        set_mark(&mut ctx, M3, px(100));
+        arm_fault(&mut ctx);
+        set_wallet(&mut ctx, ALICE, usd(500));
+        if !faulting {
+            fix(&mut ctx);
+        }
+        storage::save_deferred_work(&mut ctx, M3, true).unwrap();
+        let _ = JournalTr::take_logs(ctx.journal_mut());
+        let logs = ok(&mut ctx, KEEPER, &drainDeferredWorkCall { marketId: M3 }.abi_encode());
+        let rows = backlog(&logs);
+        assert_eq!(rows.len(), 1, "faulting {faulting}");
+        if faulting {
+            assert_eq!(quarantined_skips(&logs), vec![(ALICE, CROSS_KIND)]);
+            assert_eq!(rows[0].2 & SWEEP_LEG_STALE_MARK, 0, "the reverted skip is not reported");
+        } else {
+            assert!(quarantined_skips(&logs).is_empty());
+            let closed: Vec<u64> = evs::<Liquidation>(&logs).iter().map(|l| l.marketId).collect();
+            assert!(closed.contains(&M3) && !closed.contains(&M2), "{closed:?}");
+            assert_eq!(rows[0].2 & SWEEP_LEG_STALE_MARK, SWEEP_LEG_STALE_MARK);
+        }
+    }
+}

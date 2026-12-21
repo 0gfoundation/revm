@@ -3122,3 +3122,7 @@ fn a_market_halted_on_its_own_stays_halted_through_every_global_change() {
     ok(&mut ctx, KEEPER, &drainDeferredWorkCall { marketId: 1 }.abi_encode());
     assert_eq!(storage::load_market(&mut ctx, 1).unwrap().unwrap().deferred_work, 0);
 }
+
+/// v46 C: the stale-price guard's own rule table, over every row of [`spec_table`]
+/// (`docs/perpdex-v46-spec.md` §7.2 C test 1).
+mod stale_matrix;
