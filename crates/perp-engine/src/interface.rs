@@ -76,8 +76,9 @@ sol! {
         //     it and judges nothing, so the next sweep judges the candidate normally; emits
         //     `LiquidationRearmed(user, marketId, kind, by)`.
         //   * Sweep backlog. `SweepBacklog(marketId, moreRemaining, deferredLegs,
-        //     uncheckedPositions, liquidationSteps, placingFires, noopFires)` ends a push (its LAST
-        //     log) or a `drainDeferredWork` that left work behind, the one that clears it, one that
+        //     uncheckedPositions, liquidationSteps, placingFires, noopFires)` ends a push or a
+        //     `drainDeferredWork` (the handler's last log; end-of-call `AccountBalanceChanged`
+        //     snapshots, if any, follow it) that left work behind, the one that clears it, one that
         //     the 4-fault cap stopped, and one where a stale mark left something unexamined
         //     (`deferredLegs` bit 5, value 32: an isolated position on this market, or a cross
         //     episode's stale leg); never otherwise — not on a halted market, not on the drain's
@@ -1586,9 +1587,10 @@ sol! {
         /// follow): it passes it over — no flag, no budget, no deferral — and the market's next
         /// push judges it at a fresh mark. A keeper loop on such a market ends after one call.
         ///
-        /// ⚠️ v46 (F): a drain that runs its sweeps (the flag was set) ends with a `SweepBacklog`
-        /// row: what is still left (`moreRemaining`), or the closing row (`moreRemaining = false`).
-        /// The fast path and a halted market emit none.
+        /// ⚠️ v46 (F): a drain that runs its sweeps (the flag was set) ends its handler with a
+        /// `SweepBacklog` row: what is still left (`moreRemaining`), or the closing row
+        /// (`moreRemaining = false`). End-of-call `AccountBalanceChanged` snapshots, if any,
+        /// follow it. The fast path and a halted market emit none.
         function drainDeferredWork(uint64 marketId) external returns (bool moreRemaining);
 
         // ── Conditional (algo) orders — stop-loss / take-profit ─────────────────────────────────
@@ -3540,9 +3542,10 @@ sol! {
         /// Its liquidation sweep judges at the mark it just computed, whatever the stamp's age.
         ///
         /// ⚠️ v46 (F): when the sweeps leave work behind, clear the `deferredWork` they found, are
-        /// stopped by the 4-fault cap, or pass something over at a stale mark, the push's LAST log
-        /// is `SweepBacklog` (after `MarkPriceUpdated` and any `FundingRateComputed`); in normal
-        /// operation there is none. Never on a HALTED market (no sweep runs).
+        /// stopped by the 4-fault cap, or pass something over at a stale mark, the handler's last
+        /// log is `SweepBacklog` (after `MarkPriceUpdated` and any `FundingRateComputed`);
+        /// end-of-call `AccountBalanceChanged` snapshots, if any, follow it. In normal operation
+        /// there is none. Never on a HALTED market (no sweep runs).
         function updateIndexPrice(uint64 marketId, uint64 indexPrice, uint64 timestamp) external;
 
         /// Advance the index price from THIS MARKET'S OWN BOOK, for use while the external
@@ -4804,8 +4807,9 @@ sol! {
             address indexed by
         );
         // ⚠️ ABI CHANGE (v46, F): NEW. What an oracle push (`updateIndexPrice`,
-        // `updateIndexPriceFromBook`, its LAST log) or a `drainDeferredWork` (after its sweep) left
-        // undone on `marketId`:
+        // `updateIndexPriceFromBook`) or a `drainDeferredWork` (after its sweep) left undone on
+        // `marketId` — the handler's last log; end-of-call `AccountBalanceChanged` snapshots, if
+        // any, follow it:
         //   * `moreRemaining` — the market's new `deferredWork` bit (the drain's return);
         //   * `deferredLegs` — `SWEEP_LEG_*` bits: which sweep leg stopped on a per-call budget
         //     (1 band expiry, 2 fixed triggers, 4 trailing fires, 8 trailing activations, 16

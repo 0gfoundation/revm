@@ -1368,8 +1368,9 @@ impl SweepReport {
         self.deferred || self.prior || self.unchecked > 0 || self.legs != 0
     }
 
-    /// Emits `SweepBacklog` under [`Self::should_emit`]: the push's LAST log, the drain's after
-    /// its sweep.
+    /// Emits `SweepBacklog` under [`Self::should_emit`]: the push's or the drain's last log after
+    /// its sweep — the HANDLER's last; the shell's end-of-call `AccountBalanceChanged` snapshots,
+    /// if any, follow it.
     pub(crate) fn emit<H: PerpHost>(&self, context: &mut H, market_id: u64) {
         if !self.should_emit() {
             return;

@@ -867,9 +867,10 @@ use primitives::{B256, U256};
 //     it widens a restricted slot); every signed selector that touches a market checks the key's
 //     whitelist right after the burn (batch reasons 5 / 39), the two signed transfers its
 //     TRANSFER bit; `revokeApiKeySigned` is never restricted.
-//   * EXECUTION, `SweepBacklog` (a log, no write): a push (its last log) or a drain whose sweeps
-//     leave work, clear the `deferredWork` they found, stop at the 4-fault cap or pass something
-//     over at a stale mark (`deferredLegs` bit 5) reports what is left.
+//   * EXECUTION, `SweepBacklog` (a log, no write): a push or a drain whose sweeps leave work,
+//     clear the `deferredWork` they found, stop at the 4-fault cap or pass something over at a
+//     stale mark (`deferredLegs` bit 5) reports what is left, as its handler's last log (the
+//     end-of-call `AccountBalanceChanged` snapshots, if any, follow it).
 //   WRITE SET of existing calls: unchanged, but for "mw" on every push's `mkt` write; the new
 //   refusals write nothing (the signed ones only their burn).
 // Both goldens were re-timed for the guard and re-pinned within 45 (phase III, with "mw"): the

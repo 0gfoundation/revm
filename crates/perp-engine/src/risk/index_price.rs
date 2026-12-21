@@ -605,8 +605,9 @@ fn apply_index_price_update<H: PerpHost>(
             .to_log_data(),
         });
     }
-    // v46 F (spec Q72, Q74): what the sweeps left undone, as the push's LAST log — only when
-    // there is something to say.
+    // v46 F (spec Q72, Q74): what the sweeps left undone, as the handler's last log — only when
+    // there is something to say. The shell's end-of-call `AccountBalanceChanged` snapshots, if
+    // any, follow it (`call::run_perp_dex_call`).
     if let Some(report) = backlog {
         report.emit(context, market_id);
     }
