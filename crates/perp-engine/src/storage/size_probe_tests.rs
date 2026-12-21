@@ -142,6 +142,8 @@ fn probe_encoded_sizes() {
         taker_fee_ppm: 0,
         // v44 V4: what `addMarket` stores (10 USDC, 5 bytes on the wire).
         min_notional: crate::math::DEFAULT_MIN_NOTIONAL,
+        // v46 C: a pushed market's window (5 bytes on the wire at today's clock).
+        mark_ts: 1_750_000_000,
     };
     let buf = encode(&market).unwrap();
     println!("Market: {} bytes", buf.len());

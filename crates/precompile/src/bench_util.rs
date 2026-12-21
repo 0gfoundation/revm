@@ -109,6 +109,9 @@ fn the_market() -> Market {
         maker_fee_ppm: 0,
         taker_fee_ppm: 0,
         min_notional: 0,
+        // v46 C: the bench context's block time (the `BlockEnv` default, never advanced) — a
+        // fresh price, as if the oracle had pushed in this block.
+        mark_ts: 1,
     }
 }
 
@@ -476,6 +479,9 @@ fn faithful_market() -> Market {
         maker_fee_ppm: 0,
         taker_fee_ppm: 0,
         min_notional: 0,
+        // v46 C: the bench context's block time (the `BlockEnv` default, never advanced) — a
+        // fresh price, as if the oracle had pushed in this block.
+        mark_ts: 1,
     }
 }
 pub fn hl_ctx_faithful() -> BenchCtx {

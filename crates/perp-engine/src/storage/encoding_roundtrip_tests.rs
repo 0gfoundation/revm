@@ -146,6 +146,7 @@ fn market_all_fields_incl_defaulted() {
             taker_fee_ppm: 0,
             // v44 V4: the appended `mn` at its extreme, so a dropped field cannot round-trip.
             min_notional: u64::MAX,
+            mark_ts: u64::MAX,
         },
     );
 }

@@ -124,6 +124,7 @@ fn market(id: u64, max_quantity: u64) -> Market {
         taker_fee_ppm: 0,
         // What `addMarket` stores.
         min_notional: MIN,
+        mark_ts: 0,
     }
 }
 

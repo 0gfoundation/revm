@@ -108,6 +108,7 @@ fn store_market(ctx: &mut TestCtx, id: u64, bd: u32, pd: u32, mark: u64) {
             maker_fee_ppm: 0,
             taker_fee_ppm: 0,
             min_notional: 0,
+            mark_ts: 0,
         },
     )
     .unwrap();

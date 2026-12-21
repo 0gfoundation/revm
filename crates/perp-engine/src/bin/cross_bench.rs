@@ -163,6 +163,8 @@ fn market(id: u64) -> Market {
         maker_fee_ppm: 0,
         taker_fee_ppm: 0,
         min_notional: 0,
+        // v46 C: fresh at the host's clock (`T1`) until `seal`'s tick, which re-stamps it.
+        mark_ts: T1,
     }
 }
 

@@ -45,6 +45,9 @@ fn market() -> Market {
         maker_fee_ppm: 0,
         taker_fee_ppm: 0,
         min_notional: 0,
+        // v46 C: the mark's window is the hosts' clock below — a fresh price, as if the oracle
+        // had pushed in this block (a never-pushed market only takes reduce-only orders).
+        mark_ts: 1_700_000_000,
     }
 }
 

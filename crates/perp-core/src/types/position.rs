@@ -855,6 +855,28 @@ pub struct Market {
     /// minimum affects only orders submitted afterwards. A `u64`, the type of `calc_value`'s output.
     #[serde(default, rename = "mn")]
     pub min_notional: u64,
+    /// `mw` — the WINDOW of this market's mark: a MIRROR of
+    /// [`crate::types::IndexPriceState::mark_ts`] (v46 C, `docs/perpdex-v46-spec.md` Q37–Q38).
+    /// APPENDED LAST — positional msgpack; serde default `0`, which is also what `addMarket`
+    /// writes: a market whose oracle never pushed (`initialMarkPrice` only) has no mark window.
+    ///
+    /// # Why the window is copied here (the `fx` argument)
+    ///
+    /// The stale-price guard compares it with the block time on every placement, and every
+    /// placement already holds this `Market` (`validate_place_order`), so the guard is a compare
+    /// with no read; the account-wide walk loads `Market` per leg anyway. The push rewrites this
+    /// blob on every tick (`storage::save_mark`), so the mirror adds no key to any block delta.
+    ///
+    /// # One production writer
+    ///
+    /// The normal push (`updateIndexPrice`, `updateIndexPriceFromBook` on a non-halted market)
+    /// saves the mark and this window in ONE write (`storage::save_mark`). A halted push records
+    /// the index only and leaves both alone, so the mark ages through a halt; `updateMarket` keeps
+    /// it (load-modify-save). `storage::save_mark_price` (fixtures, benches) stamps the block time:
+    /// "fresh as of this block". So `mark_ts >= IndexPriceState::mark_ts()` wherever both exist,
+    /// equal on every production path (checked in `debug_assertions` builds by the drain).
+    #[serde(default, rename = "mw")]
+    pub mark_ts: u64,
 }
 
 impl Market {
@@ -1339,8 +1361,10 @@ mod tests {
             cumulative_funding_index: -12_345_678_901_234_567_890,
             maker_fee_ppm: 0,
             taker_fee_ppm: 0,
-            // Non-zero for the same reason: `mn` is now the LAST element (v44 V4).
+            // Non-zero for the same reason (v44 V4).
             min_notional: crate::math::DEFAULT_MIN_NOTIONAL,
+            // Non-zero for the same reason: `mw` is now the LAST element (v46 C).
+            mark_ts: 1_700_000_015,
         };
         m.tiers =
             MarginTiers::from_tiers(&[tier(0, 3), tier(50_000, 2), tier(250_000, 1)]).unwrap();
@@ -1356,11 +1380,11 @@ mod tests {
         assert_eq!(back.tiers.notional_cap(), 1_800_000);
     }
 
-    /// v44 V4 (spec Q24, §4): `mn` is APPENDED LAST with a serde default. The market blob is a
-    /// 22-element array16 (`0xdc 0x00 0x16`); 10 USDC is its last 5 bytes (`0xce` + a big-endian
-    /// u32), and 0 a single fixint byte. A blob written before the field existed — this one minus
-    /// its last element, with the header's count one lower — decodes with NO minimum (0), every
-    /// other field unchanged.
+    /// v44 V4 (spec Q24, §4): `mn` is APPENDED with a serde default (v46's `mw` follows it, a
+    /// single fixint `0` here). The market blob is a 23-element array16 (`0xdc 0x00 0x17`); 10
+    /// USDC is the 5 bytes before the last (`0xce` + a big-endian u32), and 0 a single fixint
+    /// byte. A blob written before the field existed — this one minus its last two elements, with
+    /// the header's count two lower — decodes with NO minimum (0), every other field unchanged.
     #[test]
     fn the_min_notional_is_appended_and_an_older_blob_decodes_as_none() {
         let m = Market {
@@ -1386,21 +1410,68 @@ mod tests {
             maker_fee_ppm: 7,
             taker_fee_ppm: 9,
             min_notional: crate::math::DEFAULT_MIN_NOTIONAL,
+            mark_ts: 0,
         };
         let bytes = crate::codec::encode(&m).unwrap();
-        assert_eq!(&bytes[..3], &[0xdc, 0x00, 22], "array16 of 22 elements");
-        assert_eq!(&bytes[bytes.len() - 5..], &[0xce, 0x00, 0x98, 0x96, 0x80], "10_000_000 LAST");
+        assert_eq!(&bytes[..3], &[0xdc, 0x00, 23], "array16 of 23 elements");
+        assert_eq!(
+            &bytes[bytes.len() - 6..],
+            &[0xce, 0x00, 0x98, 0x96, 0x80, 0x00],
+            "10_000_000, then `mw` = 0 LAST"
+        );
         assert_eq!(crate::codec::decode::<Market>(&bytes).unwrap(), m);
         let zero = Market { min_notional: 0, ..m.clone() };
         let zero_bytes = crate::codec::encode(&zero).unwrap();
         assert_eq!(zero_bytes.len(), bytes.len() - 4, "0 is one fixint byte");
-        assert_eq!(zero_bytes.last(), Some(&0));
+        assert_eq!(&zero_bytes[zero_bytes.len() - 2..], &[0, 0]);
+
+        let mut old = bytes[..bytes.len() - 6].to_vec();
+        old[2] -= 2;
+        let back: Market = crate::codec::decode(&old).unwrap();
+        assert_eq!(back.min_notional, 0, "no `mn`: no minimum");
+        assert_eq!(back, zero);
+    }
+
+    /// v46 C (spec Q38, §4): `mw` — the mark's window — is APPENDED LAST with a serde default. A
+    /// window is a 5-byte `0xce` u32 at today's clock; a blob written before the field existed —
+    /// this one minus its last element, with the header's count one lower — decodes with `mw = 0`
+    /// (no mark window: stale until the first push), every other field unchanged.
+    #[test]
+    fn the_mark_window_is_appended_and_an_older_blob_decodes_as_never_pushed() {
+        let m = Market {
+            market_id: 3,
+            base_decimals: 8,
+            price_decimals: 2,
+            tick_size: 1,
+            step_size: 1,
+            min_quantity: 1,
+            max_quantity: 1_000,
+            max_price: 1_000,
+            price_update_interval: 15,
+            status: 0,
+            funding_interval: 0,
+            interest_rate: 0,
+            liquidation_fee_rate_bps: 0,
+            price_band_bps: 0,
+            mark_price: 100,
+            tiers: MarginTiers::default(),
+            basis_mode: 0,
+            deferred_work: 0,
+            cumulative_funding_index: 0,
+            maker_fee_ppm: 0,
+            taker_fee_ppm: 0,
+            min_notional: 0,
+            mark_ts: 1_700_000_010,
+        };
+        let bytes = crate::codec::encode(&m).unwrap();
+        assert_eq!(&bytes[..3], &[0xdc, 0x00, 23], "array16 of 23 elements");
+        assert_eq!(&bytes[bytes.len() - 5..], &[0xce, 0x65, 0x53, 0xf1, 0x0a], "the window LAST");
+        assert_eq!(crate::codec::decode::<Market>(&bytes).unwrap(), m);
 
         let mut old = bytes[..bytes.len() - 5].to_vec();
         old[2] -= 1;
         let back: Market = crate::codec::decode(&old).unwrap();
-        assert_eq!(back.min_notional, 0, "no `mn`: no minimum");
-        assert_eq!(back, zero);
+        assert_eq!(back, Market { mark_ts: 0, ..m }, "no `mw`: never pushed");
     }
 
     /// The terminal `notionalCap` is a fourth positional element of the LAST row only, emitted only

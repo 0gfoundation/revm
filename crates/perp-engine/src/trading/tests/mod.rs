@@ -115,6 +115,7 @@ fn setup_on<H: PerpHost>(ctx: &mut H) {
             maker_fee_ppm: 0,
             taker_fee_ppm: 0,
             min_notional: 0,
+            mark_ts: 0,
         },
     )
     .unwrap();
@@ -457,6 +458,7 @@ fn setup_banded(ctx: &mut TestCtx, band_bps: u32) {
             maker_fee_ppm: 0,
             taker_fee_ppm: 0,
             min_notional: 0,
+            mark_ts: 0,
         },
     )
     .unwrap();
@@ -2119,6 +2121,7 @@ fn margin_uses_market_price_decimals() {
             maker_fee_ppm: 0,
             taker_fee_ppm: 0,
             min_notional: 0,
+            mark_ts: 0,
         },
     )
     .unwrap();

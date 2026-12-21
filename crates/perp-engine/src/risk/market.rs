@@ -113,6 +113,9 @@ pub fn run_add_market<H: PerpHost>(
         // always reports what applies. No event announces it — like the tiers, the basis mode and
         // the 0 / 0 fee rates above. Provisioning retunes it with `setMarketMinNotional`.
         min_notional: DEFAULT_MIN_NOTIONAL,
+        // v46 C (spec Q44): no mark window. `initialMarkPrice` is an admin-set mark, not a
+        // price, so the market is STALE until the oracle's first push: no new risk before it.
+        mark_ts: 0,
     };
     storage::save_market(context, &market)?;
 

@@ -2711,6 +2711,7 @@ mod tests {
             maker_fee_ppm: 0,
             taker_fee_ppm: 0,
             min_notional: 0,
+            mark_ts: 0,
         }
     }
 
