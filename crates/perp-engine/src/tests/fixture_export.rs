@@ -249,7 +249,7 @@ event_table!(
     InsuranceFundDepleted, InsuranceFundWithdrawalProposed, InsuranceFundWithdrawalCancelled,
     InsuranceFundWithdrawalExecuted, MarketManagerUpdated, OracleAddressUpdated, GuardianUpdated,
     MarketStatusChanged, GlobalStatusChanged, WithdrawalsPausedChanged, FundingRateComputed,
-    MarketOrdersCancelled,
+    MarketOrdersCancelled, SweepBacklog,
 );
 
 fn call_name(sel: [u8; 4]) -> &'static str {

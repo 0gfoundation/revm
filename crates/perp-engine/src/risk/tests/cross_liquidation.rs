@@ -1130,6 +1130,7 @@ fn an_episode_out_of_budget_records_a_continuation_the_drain_resumes() {
         &mut budget,
         &mut adl_budget,
         &mut deferred,
+        &mut false,
     )
     .unwrap();
     let logs = JournalTr::take_logs(ctx.journal_mut());
@@ -1195,6 +1196,7 @@ fn budgeted_episode(
         &mut budget,
         &mut adl_budget,
         &mut deferred,
+        &mut false,
     )
     .unwrap();
     storage::flush_account_snapshots(ctx).unwrap();
@@ -2006,6 +2008,7 @@ fn a_drained_episode_closing_the_last_position_clears_the_negative_wallet() {
         &mut budget,
         &mut adl_budget,
         &mut deferred,
+        &mut false,
     )
     .unwrap();
     storage::flush_account_snapshots(&mut ctx).unwrap();

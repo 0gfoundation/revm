@@ -2609,7 +2609,7 @@ fn the_v46_abi_delta_is_pinned() {
         assert_eq!(crate::call::is_signed_selector(got), signed, "{name}: signed");
     }
     // The new events' signatures and topic0s (spec §3.2).
-    use crate::interface::IPerpDex::{ApiKeyPermissionsSet, LiquidationRearmed};
+    use crate::interface::IPerpDex::{ApiKeyPermissionsSet, LiquidationRearmed, SweepBacklog};
     for (name, (sig, got), want) in [
         (
             "ApiKeyPermissionsSet(address,uint8,uint8,uint64[])",
@@ -2621,9 +2621,27 @@ fn the_v46_abi_delta_is_pinned() {
             (LiquidationRearmed::SIGNATURE, LiquidationRearmed::SIGNATURE_HASH),
             primitives::b256!("49ad5ead3374a6052e0afd290bb2b7510828542e4c3d09da2f3494ebd89ef55d"),
         ),
+        (
+            "SweepBacklog(uint64,bool,uint8,uint32,uint16,uint16,uint16)",
+            (SweepBacklog::SIGNATURE, SweepBacklog::SIGNATURE_HASH),
+            primitives::b256!("e1bf283669baf675727e35d69a4f4954d4898998b7cecf35d4484fd5ff9f64a1"),
+        ),
     ] {
         assert_eq!((sig, got), (name, want), "{name}");
     }
+    // The C and F constants (spec §3.3).
+    assert_eq!(crate::interface::STALE_PRICE_INTERVALS, 5);
+    assert_eq!(
+        [
+            crate::interface::SWEEP_LEG_BAND_EXPIRY,
+            crate::interface::SWEEP_LEG_TRIGGERS,
+            crate::interface::SWEEP_LEG_TRAILING_FIRES,
+            crate::interface::SWEEP_LEG_TRAILING_ACTIVATIONS,
+            crate::interface::SWEEP_LEG_LIQUIDATIONS,
+            crate::interface::SWEEP_LEG_STALE_MARK,
+        ],
+        [1, 2, 4, 8, 16, 32]
+    );
     // The D constants (spec §3.3), equal to the engine's own.
     assert_eq!(
         (

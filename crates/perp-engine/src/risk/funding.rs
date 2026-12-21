@@ -859,8 +859,14 @@ pub fn run_drain_deferred_work<H: PerpHost>(
         args.marketId,
         market.mark_ts
     );
-    let more =
+    let report =
         run_deferred_sweeps(context, args.marketId, &market, seq, mark_price, false, status)?;
+    // v46 F (spec Q72, Q74): the backlog row after the sweep. Reaching here, the bit was set, so a
+    // drain that sweeps always reports — the closing row included.
+    if let Some(report) = report {
+        report.emit(context, args.marketId);
+    }
+    let more = report.is_some_and(|r| r.deferred);
 
     Ok(Bytes::from(drainDeferredWorkCall::abi_encode_returns(&more)))
 }

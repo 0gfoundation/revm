@@ -550,7 +550,7 @@ fn apply_index_price_update<H: PerpHost>(
     // what the close absorbs — while the BBO cache is still provably live, which is what lets the
     // removal use the cheap cancel-path variant and get its top-of-book invariant check for free.
     // Capped; see MAX_BAND_EXPIRIES_PER_UPDATE.
-    run_deferred_sweeps(
+    let backlog = run_deferred_sweeps(
         context,
         market_id,
         &market,
@@ -604,6 +604,11 @@ fn apply_index_price_update<H: PerpHost>(
             }
             .to_log_data(),
         });
+    }
+    // v46 F (spec Q72, Q74): what the sweeps left undone, as the push's LAST log — only when
+    // there is something to say.
+    if let Some(report) = backlog {
+        report.emit(context, market_id);
     }
 
     Ok(Bytes::new())

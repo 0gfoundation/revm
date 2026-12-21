@@ -196,7 +196,8 @@ pub(crate) struct EpisodeCaller {
 /// `budget` / `adl_budget` are the caller's step and ADL-fill budgets, spent here. `deferred` is
 /// OR-ed with `true` when work this call could not finish belongs to `caller.sweep_market` (the
 /// sweep reports it as its own deferral); work belonging to any other market sets that market's
-/// `deferred_work` directly.
+/// `deferred_work` directly. `stale_skipped` is OR-ed with `true` when a leg was left open because
+/// its mark is stale (Q10) — the sweep's `SweepBacklog` bit 5 (v46 F, spec C7).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn liquidate_cross_account<H: PerpHost>(
     context: &mut H,
@@ -207,6 +208,7 @@ pub(crate) fn liquidate_cross_account<H: PerpHost>(
     budget: &mut u32,
     adl_budget: &mut u32,
     deferred: &mut bool,
+    stale_skipped: &mut bool,
 ) -> Result<CrossLiquidationOutcome, PerpError> {
     // ── (a) VALIDATE — the account-level predicate on the TOTAL health check; NO write before a
     // refusal ──
@@ -315,8 +317,10 @@ pub(crate) fn liquidate_cross_account<H: PerpHost>(
         if leg_is_halted(&market, global_status) {
             continue;
         }
-        // Q10: a stale mark is not a price to liquidate at.
+        // Q10: a stale mark is not a price to liquidate at. Reported to the caller (v46 F, C7):
+        // the leg stays open until a push re-prices it.
         if caller.fresh_market != Some(k) && liq_mark_is_stale(&market, context.timestamp()) {
+            *stale_skipped = true;
             continue;
         }
         if *budget == 0 {

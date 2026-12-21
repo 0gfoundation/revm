@@ -3415,6 +3415,16 @@ sol! {
         /// a halted market too; the admin is refused like anyone else. Checked before the market
         /// is read: `not authorised: oracle not set` when none is set, else `not authorised:
         /// caller is not oracle` (they replace `not authorised: caller is not admin or oracle`).
+        ///
+        /// ⚠️ v46 (C): an accepted push on a market that is not HALTED is what makes its price
+        /// FRESH: the mark's window becomes this push's floored window (`getPriceStaleness`), and
+        /// the stale-price guard lifts in the same block. A stale-window no-op refreshes nothing.
+        /// Its liquidation sweep judges at the mark it just computed, whatever the stamp's age.
+        ///
+        /// ⚠️ v46 (F): when the sweeps leave work behind, clear the `deferredWork` they found, are
+        /// stopped by the 4-fault cap, or pass something over at a stale mark, the push's LAST log
+        /// is `SweepBacklog` (after `MarkPriceUpdated` and any `FundingRateComputed`); in normal
+        /// operation there is none. Never on a HALTED market (no sweep runs).
         function updateIndexPrice(uint64 marketId, uint64 indexPrice, uint64 timestamp) external;
 
         /// Advance the index price from THIS MARKET'S OWN BOOK, for use while the external
@@ -3446,6 +3456,10 @@ sol! {
         /// ⚠️ v44 (V2b): callable by the configured oracle address ONLY, on a halted market too,
         /// with `updateIndexPrice`'s two refusals (`not authorised: oracle not set`, `not
         /// authorised: caller is not oracle`), checked before the market is read.
+        ///
+        /// ⚠️ v46 (C, F): as `updateIndexPrice` — an accepted push on a market that is not HALTED
+        /// refreshes the mark's window (the floored block time), and the push may end with a
+        /// `SweepBacklog` row.
         function updateIndexPriceFromBook(uint64 marketId) external;
 
         /// Query the latest oracle index price and its timestamp for a market. `lastTimestamp` is
@@ -4671,6 +4685,35 @@ sol! {
             uint8 kind,
             address indexed by
         );
+        // ⚠️ ABI CHANGE (v46, F): NEW. What an oracle push (`updateIndexPrice`,
+        // `updateIndexPriceFromBook`, its LAST log) or a `drainDeferredWork` (after its sweep) left
+        // undone on `marketId`:
+        //   * `moreRemaining` — the market's new `deferredWork` bit (the drain's return);
+        //   * `deferredLegs` — `SWEEP_LEG_*` bits: which sweep leg stopped on a per-call budget
+        //     (1 band expiry, 2 fixed triggers, 4 trailing fires, 8 trailing activations, 16
+        //     liquidations, incl. the ADL budget and the distinct-maker cap), and 32
+        //     (`SWEEP_LEG_STALE_MARK`) when a stale mark left something unexamined: outside a push,
+        //     an ISOLATED position whose mark is older than 3 intervals, or a stale leg a cross
+        //     episode of this sweep skipped. 32 is not a deferral and leaves `moreRemaining` alone;
+        //   * `uncheckedPositions` — the market's positions the liquidation sweep never reached
+        //     (it stopped on its budget, or on the 4-fault cap): an UPPER bound on the backlog,
+        //     not a count of positions below maintenance;
+        //   * `liquidationSteps` — the steps it spent of `50 − placingFires`;
+        //   * `placingFires` / `noopFires` — the trigger fires that placed an order (≤ 30) / that
+        //     placed nothing (≤ 64).
+        // Emitted only when `moreRemaining`, when the call found `deferredWork` set (the closing
+        // row), when `uncheckedPositions > 0` (a fault-cap stop sets no deferral) or when
+        // `deferredLegs != 0` — never in normal operation, never when no sweep runs (a halted
+        // market, the drain's fast path).
+        event SweepBacklog(
+            uint64 indexed marketId,
+            bool moreRemaining,
+            uint8 deferredLegs,
+            uint32 uncheckedPositions,
+            uint16 liquidationSteps,
+            uint16 placingFires,
+            uint16 noopFires
+        );
 
         // Auto-deleveraging: one per forced trade closing a liquidated position's book-unfillable
         // residual (`liquidatedUser`) against an opposite-side holder (`adlUser`) at `price`: the
@@ -5040,3 +5083,19 @@ pub const API_KEY_PERM_TRANSFER: u8 = 1;
 pub const API_KEY_PERMISSIONS_LEGACY: u8 = 0x01;
 /// The longest market whitelist `registerApiKeyWithPermissions` accepts.
 pub const MAX_API_KEY_MARKETS: usize = 30;
+
+// `SweepBacklog.deferredLegs` bits (v46 F), plain values for the same reason.
+
+/// Bit 0: the out-of-band expiry stopped on its budget.
+pub const SWEEP_LEG_BAND_EXPIRY: u8 = 1;
+/// Bit 1: the fixed stop-loss / take-profit fires stopped on a trigger counter.
+pub const SWEEP_LEG_TRIGGERS: u8 = 2;
+/// Bit 2: the trailing-stop fires stopped on a trigger counter.
+pub const SWEEP_LEG_TRAILING_FIRES: u8 = 4;
+/// Bit 3: the trailing-stop activations stopped on their cap.
+pub const SWEEP_LEG_TRAILING_ACTIVATIONS: u8 = 8;
+/// Bit 4: the liquidations stopped on the step budget, the ADL budget or the distinct-maker cap.
+pub const SWEEP_LEG_LIQUIDATIONS: u8 = 16;
+/// Bit 5: a stale mark left something unexamined — an isolated position on this market outside a
+/// push, or a stale leg a cross episode of this sweep skipped. Not a deferral.
+pub const SWEEP_LEG_STALE_MARK: u8 = 32;

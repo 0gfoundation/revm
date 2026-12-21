@@ -711,8 +711,9 @@ fn run_liquidate_episode<H: PerpHost>(
     let mut budget = cross_liquidation::MANUAL_CROSS_STEP_BUDGET;
     let mut adl_budget = ADL_BUDGET_PER_UPDATE;
     // No sweep owns this call: the episode writes any continuation to its market's `deferred_work`
-    // directly, so this stays false.
+    // directly, so this stays false. Nor does it report a stale-leg skip (no `SweepBacklog`).
     let mut deferred = false;
+    let mut stale_skipped = false;
     let caller = cross_liquidation::EpisodeCaller {
         sweep_market: None,
         fresh_market: None,
@@ -727,6 +728,7 @@ fn run_liquidate_episode<H: PerpHost>(
         &mut budget,
         &mut adl_budget,
         &mut deferred,
+        &mut stale_skipped,
     )? {
         // Unreachable after `will_write` (kept total: the same refusal, still write-free).
         cross_liquidation::CrossLiquidationOutcome::Healthy => {
@@ -873,7 +875,7 @@ fn run_liquidation_sweep<H: PerpHost>(
     // This market's mark was published by THIS transaction (an oracle tick) — exempt from the
     // cross episode's stale-mark guard. `false` on a drain.
     fresh_mark: bool,
-) -> Result<bool, PerpError> {
+) -> Result<SweepOutcome, PerpError> {
     use crate::sweep_skip::{
         record_sweep_skip, skip_log, Skip, SkipLocals, MAX_APPLY_FAULTS_PER_SWEEP,
         MAX_PRECHECK_SKIP_EVENTS_PER_SWEEP,
@@ -883,6 +885,7 @@ fn run_liquidation_sweep<H: PerpHost>(
     // a candidate already closed by an earlier cascade in this sweep resolves to
     // NoPosition (skipped), and cascade-created candidates are picked up next update.
     let candidates = storage::load_position_registry(context, market_id)?;
+    let len = candidates.len();
     // One ADL-fill budget shared across every liquidation in this sweep (bounds per-tx
     // ADL work regardless of how many positions liquidate).
     let mut adl_budget = ADL_BUDGET_PER_UPDATE;
@@ -891,11 +894,15 @@ fn run_liquidation_sweep<H: PerpHost>(
     // rather than ADL'd, for the drain to walk the book again (Q6); the shared ADL budget is read
     // directly below, since it lives here.
     let mut deferred = false;
+    // v46 F (spec Q73, C5, C7): a stale mark left something unexamined — an isolated candidate
+    // with a position passed over above, or a stale leg a cross episode of this sweep skipped.
+    // `SweepBacklog` bit 5; never a deferral.
+    let mut stale_passed = false;
     // T4: APPLY-stage skips so far (A2's cap), and pre-checkpoint skip EVENTS so far (A3's cap).
     let mut apply_faults = 0u32;
     let mut precheck_events = 0u32;
-    for user in candidates {
-        let before = SweepLocals { budget: *budget, adl_budget, deferred };
+    for (i, user) in candidates.into_iter().enumerate() {
+        let before = SweepLocals { budget: *budget, adl_budget, deferred, stale_passed };
         // The candidate's checkpoint: opened INSIDE `sweep_candidate`, closed HERE on every path —
         // committed on `Ok`, reverted on any `Err` (a `Fatal` included). `kind` is known once the
         // probe has classified the candidate.
@@ -911,6 +918,7 @@ fn run_liquidation_sweep<H: PerpHost>(
             budget,
             &mut adl_budget,
             &mut deferred,
+            &mut stale_passed,
             &mut cp,
             &mut kind,
         );
@@ -930,7 +938,12 @@ fn run_liquidation_sweep<H: PerpHost>(
                 // NEGATIVE here would be the harmful direction, and the return cannot produce one.
                 // (A quarantined candidate is passed over before this, so it never causes it.)
                 debug_assert!(cp.is_none(), "the cap stops before any checkpoint");
-                return Ok(true);
+                // v46 F (Q73): candidate `i` was not examined, nor any after it.
+                return Ok(SweepOutcome {
+                    deferred: true,
+                    unchecked: saturate_u32(len - i),
+                    stale_passed,
+                });
             }
             Err(e) => {
                 // FIRST, on every error — a `Fatal` included, so the journal depth stays balanced.
@@ -952,7 +965,7 @@ fn run_liquidation_sweep<H: PerpHost>(
             // PRE-CHECKPOINT (A3): the probe or the check failed write-free. Nothing was written or
             // spent, so nothing is restored, charged or flagged; it is re-reported every pass.
             debug_assert_eq!(
-                SweepLocals { budget: *budget, adl_budget, deferred },
+                SweepLocals { budget: *budget, adl_budget, deferred, stale_passed },
                 before,
                 "a write-free probe/check spent nothing"
             );
@@ -984,7 +997,13 @@ fn run_liquidation_sweep<H: PerpHost>(
             deferred_before: before.deferred,
             deferred_at_fault: deferred,
         };
-        let spent = settle_skip_locals(before, budget, &mut adl_budget, &mut deferred);
+        let spent = settle_skip_locals(
+            before,
+            budget,
+            &mut adl_budget,
+            &mut deferred,
+            &mut stale_passed,
+        );
         let quarantined = quarantine_candidate(context, user, market_id, kind)?;
         context.log(skip_log(kind, user, market_id, [0; 32], quarantined, &reason));
         record_sweep_skip(&Skip {
@@ -1002,7 +1021,13 @@ fn run_liquidation_sweep<H: PerpHost>(
             // A2: stop trying candidates in this call. No deferral of its own: the untried
             // candidates are retried by the next sweep — the next tick, or a drain the bit allows
             // for other work — and a drain for this stop alone would only meet the same fault.
-            break;
+            // v46 F (Q73, C6): candidate `i` WAS examined (it is the one that faulted); the ones
+            // after it were not.
+            return Ok(SweepOutcome {
+                deferred: adl_budget == 0 || deferred,
+                unchecked: saturate_u32(len - i - 1),
+                stale_passed,
+            });
         }
     }
     // Walked every candidate without hitting the cap (or stopped on A2's fault cap).
@@ -1027,16 +1052,35 @@ fn run_liquidation_sweep<H: PerpHost>(
     // `adl_budget == 0` can be a false POSITIVE (the last fill may have been the last one needed);
     // the drain then finds nothing and clears the bit. A false NEGATIVE would be the harmful
     // direction and neither term can produce one.
-    Ok(adl_budget == 0 || deferred)
+    Ok(SweepOutcome { deferred: adl_budget == 0 || deferred, unchecked: 0, stale_passed })
 }
 
-/// The liquidation sweep's shared locals — the step budget, the ADL-fill budget and the deferral —
-/// as they were before one candidate ([`settle_skip_locals`]).
+/// What [`run_liquidation_sweep`] reports (v46 F, spec §5.9 step 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SweepOutcome {
+    /// Cap pressure: work a later attempt in the same block could finish (see the sweep's end).
+    deferred: bool,
+    /// Registry entries the sweep never reached: `len − i` at the step-budget stop (candidate `i`
+    /// unexamined), `len − i − 1` at the fault-cap break (candidate `i` the faulted one), else 0
+    /// (spec Q73, C6). An UPPER bound on the liquidation backlog.
+    unchecked: u32,
+    /// A stale mark left something unexamined (`SweepBacklog` bit 5, spec C5 / C7).
+    stale_passed: bool,
+}
+
+/// `n` as a `u32`, saturated (a registry is far below `u32::MAX` entries; the event field is one).
+fn saturate_u32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// The liquidation sweep's shared locals — the step budget, the ADL-fill budget, the deferral and
+/// the stale-mark note (v46 F) — as they were before one candidate ([`settle_skip_locals`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SweepLocals {
     pub(super) budget: u32,
     pub(super) adl_budget: u32,
     pub(super) deferred: bool,
+    pub(super) stale_passed: bool,
 }
 
 /// What the PROBE found a candidate to be.
@@ -1087,6 +1131,7 @@ fn sweep_candidate<H: PerpHost>(
     budget: &mut u32,
     adl_budget: &mut u32,
     deferred: &mut bool,
+    stale_passed: &mut bool,
     cp: &mut Option<H::Checkpoint>,
     kind: &mut Option<CandidateKind>,
 ) -> Result<Step, PerpError> {
@@ -1196,6 +1241,7 @@ fn sweep_candidate<H: PerpHost>(
                 budget,
                 adl_budget,
                 deferred,
+                stale_passed,
             )?;
             debug_assert_ne!(
                 _out,
@@ -1207,21 +1253,24 @@ fn sweep_candidate<H: PerpHost>(
     Ok(Step::Next)
 }
 
-/// After an APPLY-stage skip: restores the ADL budget and the deferral to what they were before
-/// the faulted attempt (owner decision), and charges the step budget `max(1, spent)` — the steps
-/// the attempt had spent (a cross episode's; an isolated attempt charges its step only on success,
-/// so 0), at least one, so the per-tick step bound is unchanged. Returns `spent`.
+/// After an APPLY-stage skip: restores the ADL budget, the deferral and the stale-mark note (v46
+/// F, spec N4: a reverted episode's stale-leg skip is not reported) to what they were before the
+/// faulted attempt (owner decision), and charges the step budget `max(1, spent)` — the steps the
+/// attempt had spent (a cross episode's; an isolated attempt charges its step only on success, so
+/// 0), at least one, so the per-tick step bound is unchanged. Returns `spent`.
 pub(super) fn settle_skip_locals(
     before: SweepLocals,
     budget: &mut u32,
     adl_budget: &mut u32,
     deferred: &mut bool,
+    stale_passed: &mut bool,
 ) -> u32 {
     debug_assert!(before.budget >= 1 && *budget <= before.budget);
     let spent = before.budget.saturating_sub(*budget);
     *budget = before.budget.saturating_sub(spent.max(1));
     *adl_budget = before.adl_budget;
     *deferred = before.deferred;
+    *stale_passed = before.stale_passed;
     spent
 }
 
@@ -1249,10 +1298,67 @@ fn quarantine_candidate<H: PerpHost>(
     }
 }
 
+/// What one [`run_deferred_sweeps`] left undone — the fields of `SweepBacklog` (v46 F,
+/// `docs/perpdex-v46-spec.md` Q72–Q75), from the call's own locals: no read, no write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SweepReport {
+    /// The new `deferred_work` bit — `moreRemaining`, and the drain's return.
+    pub(crate) deferred: bool,
+    /// `market.deferred_work` as the call found it (Q74's `prior_bit`).
+    pub(crate) prior: bool,
+    /// `deferredLegs`: the `crate::interface::SWEEP_LEG_*` bits — which leg stopped on a budget
+    /// (bits 0–4), and bit 5 when a stale mark left something unexamined (not a deferral).
+    pub(crate) legs: u8,
+    /// `uncheckedPositions`: registry entries the liquidation sweep never reached (an upper bound
+    /// on the backlog, Q73).
+    pub(crate) unchecked: u32,
+    /// `liquidationSteps`: the steps the liquidation sweep spent of its `50 − placing fires`.
+    pub(crate) liq_steps: u16,
+    /// `placingFires` / `noopFires`: what the trigger walks spent of their two counters.
+    pub(crate) placing: u16,
+    pub(crate) noop: u16,
+}
+
+impl SweepReport {
+    /// Q74: a row when the call leaves work, clears the bit it found, was stopped by the 4-fault
+    /// cap (`unchecked > 0` with no deferral), or passed something over at a stale mark (bit 5)
+    /// — never in normal operation.
+    pub(crate) fn should_emit(&self) -> bool {
+        self.deferred || self.prior || self.unchecked > 0 || self.legs != 0
+    }
+
+    /// Emits `SweepBacklog` under [`Self::should_emit`]: the push's LAST log, the drain's after
+    /// its sweep.
+    pub(crate) fn emit<H: PerpHost>(&self, context: &mut H, market_id: u64) {
+        if !self.should_emit() {
+            return;
+        }
+        context.log(Log {
+            address: PERP_DEX_ADDRESS,
+            data: IPerpDex::SweepBacklog {
+                marketId: market_id,
+                moreRemaining: self.deferred,
+                deferredLegs: self.legs,
+                uncheckedPositions: self.unchecked,
+                liquidationSteps: self.liq_steps,
+                placingFires: self.placing,
+                noopFires: self.noop,
+            }
+            .to_log_data(),
+        });
+    }
+}
+
+/// `n` as a `u16`, saturated (every counter it carries is bounded by a per-call budget ≤ 64).
+fn saturate_u16(n: u32) -> u16 {
+    u16::try_from(n).unwrap_or(u16::MAX)
+}
+
 /// The two capped sweeps, in order, plus the `Market::deferred_work` bookkeeping they share.
 ///
 /// Both the oracle path and [`run_drain_deferred_work`] go through here, so the ORDER and the bit's
-/// meaning are defined once. Returns whether work was left behind.
+/// meaning are defined once. Returns what was left behind ([`SweepReport`], whose `deferred` is
+/// the new bit), or `None` when no sweep ran (a halted market): no `SweepBacklog` then.
 ///
 /// # The order is not arbitrary
 ///
@@ -1297,9 +1403,9 @@ pub(super) fn run_deferred_sweeps<H: PerpHost>(
     // `market`'s EFFECTIVE trading status (`storage::effective_trading_status`), as the caller
     // read it.
     status: crate::types::TradingStatus,
-) -> Result<bool, PerpError> {
+) -> Result<Option<SweepReport>, PerpError> {
     if status.is_halted() {
-        return Ok(false);
+        return Ok(None);
     }
 
     // ── Trailing stops, step 1: fold the mark into the peaks — FIRST and NOT budgeted ─────────
@@ -1369,17 +1475,43 @@ pub(super) fn run_deferred_sweeps<H: PerpHost>(
         &mut activation_cap,
     )?;
     // At least `50 − 30` = 20 (the const assertion next to the caps).
-    let mut budget = MAX_SWEEP_ACTIONS_PER_UPDATE - fires;
-    let sweep_deferred =
+    let liq_budget = MAX_SWEEP_ACTIONS_PER_UPDATE - fires;
+    let mut budget = liq_budget;
+    let sweep =
         run_liquidation_sweep(context, market_id, market, mark_price, &mut budget, fresh_mark)?;
     let deferred = gc_deferred
         || trigger_deferred
         || trailing_deferred
         || activation_deferred
-        || sweep_deferred;
+        || sweep.deferred;
 
-    if (market.deferred_work != 0) != deferred {
+    let prior = market.deferred_work != 0;
+    if prior != deferred {
         storage::save_deferred_work(context, market_id, deferred)?;
     }
-    Ok(deferred)
+    // v46 F (spec Q73): which leg stopped on a budget, from the five deferrals above, and bit 5.
+    use crate::interface::{
+        SWEEP_LEG_BAND_EXPIRY, SWEEP_LEG_LIQUIDATIONS, SWEEP_LEG_STALE_MARK,
+        SWEEP_LEG_TRAILING_ACTIVATIONS, SWEEP_LEG_TRAILING_FIRES, SWEEP_LEG_TRIGGERS,
+    };
+    let legs = [
+        (gc_deferred, SWEEP_LEG_BAND_EXPIRY),
+        (trigger_deferred, SWEEP_LEG_TRIGGERS),
+        (trailing_deferred, SWEEP_LEG_TRAILING_FIRES),
+        (activation_deferred, SWEEP_LEG_TRAILING_ACTIVATIONS),
+        (sweep.deferred, SWEEP_LEG_LIQUIDATIONS),
+        (sweep.stale_passed, SWEEP_LEG_STALE_MARK),
+    ]
+    .into_iter()
+    .filter(|&(on, _)| on)
+    .fold(0u8, |acc, (_, bit)| acc | bit);
+    Ok(Some(SweepReport {
+        deferred,
+        prior,
+        legs,
+        unchecked: sweep.unchecked,
+        liq_steps: saturate_u16(liq_budget.saturating_sub(budget)),
+        placing: saturate_u16(fires),
+        noop: saturate_u16(MAX_NOOP_FIRES_PER_UPDATE - triggers.noop),
+    }))
 }

@@ -289,25 +289,26 @@ fn a_quarantined_candidate_costs_no_budget_no_checkpoint_and_no_deferral() {
     }
 }
 
-/// **E6.** `settle_skip_locals` restores the ADL budget and the deferral and charges
-/// `max(1, spent)` steps.
+/// **E6.** `settle_skip_locals` restores the ADL budget, the deferral and the stale-mark note
+/// (v46 F, spec N4) and charges `max(1, spent)` steps.
 #[test]
 fn settle_skip_locals_restores_and_charges() {
     use crate::risk::liquidation::{settle_skip_locals, SweepLocals};
-    let before = SweepLocals { budget: 5, adl_budget: 128, deferred: false };
-    // A cross episode that had spent 3 steps and 28 ADL fills and set the deferral.
-    let (mut budget, mut adl, mut deferred) = (2, 100, true);
-    assert_eq!(settle_skip_locals(before, &mut budget, &mut adl, &mut deferred), 3);
-    assert_eq!((budget, adl, deferred), (2, 128, false));
+    let before = SweepLocals { budget: 5, adl_budget: 128, deferred: false, stale_passed: false };
+    // A cross episode that had spent 3 steps and 28 ADL fills, set the deferral and skipped a
+    // stale leg.
+    let (mut budget, mut adl, mut deferred, mut stale) = (2, 100, true, true);
+    assert_eq!(settle_skip_locals(before, &mut budget, &mut adl, &mut deferred, &mut stale), 3);
+    assert_eq!((budget, adl, deferred, stale), (2, 128, false, false));
     // An isolated attempt (its step is charged only on success): spent 0, charged 1.
-    let (mut budget, mut adl, mut deferred) = (5, 90, true);
-    assert_eq!(settle_skip_locals(before, &mut budget, &mut adl, &mut deferred), 0);
-    assert_eq!((budget, adl, deferred), (4, 128, false));
-    // A deferral set BEFORE the attempt stays set.
-    let before = SweepLocals { budget: 1, adl_budget: 7, deferred: true };
-    let (mut budget, mut adl, mut deferred) = (1, 0, true);
-    assert_eq!(settle_skip_locals(before, &mut budget, &mut adl, &mut deferred), 0);
-    assert_eq!((budget, adl, deferred), (0, 7, true));
+    let (mut budget, mut adl, mut deferred, mut stale) = (5, 90, true, false);
+    assert_eq!(settle_skip_locals(before, &mut budget, &mut adl, &mut deferred, &mut stale), 0);
+    assert_eq!((budget, adl, deferred, stale), (4, 128, false, false));
+    // A deferral and a stale note set BEFORE the attempt stay set.
+    let before = SweepLocals { budget: 1, adl_budget: 7, deferred: true, stale_passed: true };
+    let (mut budget, mut adl, mut deferred, mut stale) = (1, 0, true, true);
+    assert_eq!(settle_skip_locals(before, &mut budget, &mut adl, &mut deferred, &mut stale), 0);
+    assert_eq!((budget, adl, deferred, stale), (0, 7, true, true));
 }
 
 /// Fault sweep (`fault-inject`) of the Q6 maker-capped tick with a CLEARANCE FEE (the testnet 5000
