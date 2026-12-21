@@ -1224,6 +1224,34 @@ fn touched_and_settle_marks_come_back_lifo_and_the_memo_is_cleared() {
     assert!(s.market_epoch() > epoch, "market_epoch moves on a real rollback");
 }
 
+/// v46 C (`docs/perpdex-v46-spec.md` §7.2 C test 6, C4): the stale-price guard's memo of the
+/// account-wide walk's "none" is a pure cache of the CURRENT call, keyed by (account, block time).
+/// A rollback with nothing to undo keeps it; a real rollback — a reverted batch item — clears it,
+/// so the next item walks again; `begin_call` clears it for the next call.
+#[test]
+fn the_stale_cross_none_memo_is_call_scoped_and_cleared_by_a_real_rollback() {
+    const NOW: u64 = 1_000;
+    let mut s = world(Start::LiveCold);
+    s.memo_stale_cross_none(u(), NOW);
+    s.memo_stale_cross_none(u(), NOW);
+    assert!(s.stale_cross_none_memo(u(), NOW));
+    assert!(!s.stale_cross_none_memo(u(), NOW + 1), "keyed by the block time too");
+    assert!(!s.stale_cross_none_memo(addr(0x22), NOW), "and by the account");
+
+    let pos = s.savepoint();
+    s.rollback_to(pos);
+    assert!(s.stale_cross_none_memo(u(), NOW), "nothing undone: the memo stays");
+
+    let pos = s.savepoint();
+    s.account_mut(u()).unwrap().nonce = 41;
+    s.rollback_to(pos);
+    assert!(!s.stale_cross_none_memo(u(), NOW), "a real rollback clears it");
+
+    s.memo_stale_cross_none(u(), NOW);
+    s.begin_call();
+    assert!(!s.stale_cross_none_memo(u(), NOW), "the next call starts without it");
+}
+
 // ── Release points and counters ───────────────────────────────────────────────
 
 #[test]
