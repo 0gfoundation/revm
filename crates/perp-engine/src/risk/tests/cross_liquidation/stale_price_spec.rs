@@ -1159,3 +1159,42 @@ fn the_backlog_row_is_rare_and_last() {
     assert_eq!(topics.last(), Some(&SweepBacklog::SIGNATURE_HASH), "the row is the last log");
     assert_eq!(backlog(&logs), vec![(M2, false, 0, 0)]);
 }
+
+/// **F test 4, at the shell.** The row is the HANDLER's last log, not the call's: the call shell
+/// (`run_perp_dex_call`) drains the coalesced `AccountBalanceChanged` snapshots after the
+/// dispatch, so a mark that survives the handler follows the row. Here an ISOLATED liquidation's
+/// clearance fee (`InsuranceClear`, after the close published its owner) is that mark — on a push
+/// and on a `drainDeferredWork`, each ending with the closing row of the `deferredWork` bit it
+/// found.
+#[test]
+fn end_of_call_account_snapshots_follow_the_backlog_row() {
+    for via_push in [false, true] {
+        let mut ctx = make_ctx();
+        underwater_isolated_long(&mut ctx);
+        set_fee_rate(&mut ctx, M1, 5_000);
+        at(&mut ctx, T0 + 15);
+        let logs = if via_push {
+            storage::save_deferred_work(&mut ctx, M1, true).unwrap();
+            let _ = JournalTr::take_logs(ctx.journal_mut());
+            push(&mut ctx, M1, px(70), T0 + 15)
+        } else {
+            drain(&mut ctx, M1).1
+        };
+        assert_eq!(evs::<Liquidation>(&logs).len(), 1, "push {via_push}");
+        assert_eq!(pos(&mut ctx, KEEPER, M1).amount, 0, "push {via_push}");
+        let fee = evs::<InsuranceFundChanged>(&logs).last().map(|e| e.delta);
+        assert!(fee.is_some_and(|d| d > 0), "a clearance fee was charged (push {via_push})");
+        assert_eq!(backlog(&logs), vec![(M1, false, 0, 0)], "the closing row (push {via_push})");
+
+        let topics: Vec<_> = logs.iter().map(|l| l.data.topics()[0]).collect();
+        let row = topics.iter().position(|t| *t == SweepBacklog::SIGNATURE_HASH).unwrap();
+        let tail = &logs[row + 1..];
+        assert!(!tail.is_empty(), "a snapshot follows the row (push {via_push})");
+        let snapshots = evs::<AccountBalanceChanged>(tail);
+        assert_eq!(snapshots.len(), tail.len(), "only snapshots follow it (push {via_push})");
+        assert!(
+            snapshots.iter().any(|s| s.user == KEEPER && s.reason == INSURANCE_CLEAR),
+            "the liquidated owner's clearance-fee row (push {via_push})"
+        );
+    }
+}
