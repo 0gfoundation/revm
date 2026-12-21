@@ -5930,6 +5930,10 @@ mod reduce_only_e2e;
 #[cfg(test)]
 mod abi_message_layout;
 
+/// v46 B: `modifyOrders` / `modifyOrdersSigned` (`docs/perpdex-v46-spec.md` §7.2 B).
+#[cfg(test)]
+mod modify_orders;
+
 // ── Per-market open-order cap ───────────────────────────────────────────────────────────────
 //
 // `algo::MAX_OPEN_ORDERS_PER_MARKET` (200): book buys + book sells + untriggered conditionals per

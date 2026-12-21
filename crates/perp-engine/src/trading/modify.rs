@@ -275,6 +275,10 @@ fn precheck<H: PerpHost>(
     cancel_ids: &[FixedBytes<32>],
     new_orders: &[PlaceItem],
 ) -> Result<(), PerpError> {
+    #[cfg(test)]
+    if test_hooks::skip_cancel_precheck() {
+        return precheck_orders(context, sel, account, new_orders);
+    }
     // ≤ 256 ids; a BTreeSet keeps the check deterministic and O(n log n).
     let mut seen = std::collections::BTreeSet::new();
     for (k, id) in cancel_ids.iter().enumerate() {
@@ -357,4 +361,36 @@ pub(crate) fn modify_message(
     debug_assert_eq!(msg.len(), len, "modifyOrdersSigned message layout");
     debug_assert_eq!(HEADER, 71);
     msg
+}
+
+/// Test-only hooks (`docs/perpdex-v46-spec.md` §7.2 B test 11).
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static SKIP_CANCEL_PRECHECK: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// While the guard lives, the `STOP_ON_FAILURE` pre-check skips its CANCEL half on this
+    /// thread — the fault the Q25 post-condition exists for: a cancel that fails after a passed
+    /// pre-check.
+    pub(crate) fn skip_cancel_precheck_guard() -> Guard {
+        SKIP_CANCEL_PRECHECK.with(|c| c.set(true));
+        Guard(())
+    }
+
+    pub(super) fn skip_cancel_precheck() -> bool {
+        SKIP_CANCEL_PRECHECK.with(|c| c.get())
+    }
+
+    /// RAII guard of [`skip_cancel_precheck_guard`].
+    #[must_use = "the hook lasts only while the guard lives"]
+    pub(crate) struct Guard(());
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SKIP_CANCEL_PRECHECK.with(|c| c.set(false));
+        }
+    }
 }
