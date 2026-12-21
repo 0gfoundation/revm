@@ -466,7 +466,7 @@ fn get_account_reports_available_wallet_net_of_allocations() {
     // since `getAccount` sums `pos.margin` over the per-user market index while the stored
     // `total_position_margin` aggregate covers every market. The market has to exist because the
     // position puts ALICE into the per-user index, which `getAccount` walks.
-    storage::save_market(
+    crate::tests::save_live_market(
         &mut ctx,
         &crate::types::Market {
             market_id: 1,

@@ -102,7 +102,7 @@ fn make_ctx() -> TestCtx {
     // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
     storage::save_oracle(&mut ctx, ADMIN).unwrap();
     for id in MARKETS {
-        storage::save_market(&mut ctx, &market(id)).unwrap();
+        crate::tests::save_live_market(&mut ctx, &market(id)).unwrap();
     }
     for u in USERS {
         let a = UserAccount { perp_wallet_balance: i128::from(WALLET), ..UserAccount::default() };
@@ -531,7 +531,7 @@ fn a_multi_loser_adl_tick_is_the_same_with_and_without_the_memo() {
     // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
     storage::save_oracle(&mut world, ADMIN).unwrap();
     for m in MARKETS {
-        storage::save_market(&mut world, &market(m)).unwrap();
+        crate::tests::save_live_market(&mut world, &market(m)).unwrap();
     }
     storage::save_insurance_fund(&mut world, i128::from(1_000_000_000 * USD)).unwrap();
     wallet(&mut world, BOB, WALLET);

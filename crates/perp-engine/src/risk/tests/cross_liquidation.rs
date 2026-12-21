@@ -142,7 +142,7 @@ fn make_ctx() -> TestCtx {
     // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
     storage::save_oracle(&mut ctx, ADMIN).unwrap();
     for id in MARKETS {
-        storage::save_market(&mut ctx, &market(id)).unwrap();
+        crate::tests::save_live_market(&mut ctx, &market(id)).unwrap();
     }
     for u in [ALICE, BOB, CAROL, MAKER, KEEPER] {
         let a = UserAccount { perp_wallet_balance: i128::from(WALLET), ..UserAccount::default() };
@@ -335,6 +335,28 @@ fn tick(ctx: &mut TestCtx, m: u64, index: u64) -> Vec<Log> {
 
 fn liquidate(user: Address, m: u64) -> Vec<u8> {
     liquidateCall { user, marketId: m }.abi_encode()
+}
+
+/// v46 C: MAKER's fresh quote `input` on `m` for the randomised runs, its logs into `logs`. Their
+/// markets tick independently, so one can fall `5 × 15 s` behind the clock: then the quote is
+/// refused, write-free, with the own-market stale text (batch reason 38) — a market maker backs off
+/// until the next tick — and this returns `false`. Any other refusal fails the run.
+fn maker_quote(ctx: &mut TestCtx, m: u64, input: &[u8], logs: &mut Vec<Log>) -> bool {
+    let market = storage::load_market_ref(ctx, m).unwrap().unwrap();
+    let stale = crate::risk::price_is_stale(&market, crate::host::PerpHost::timestamp(ctx));
+    let writes = ctx.perp_write_count();
+    let out = call(ctx, MAKER, input);
+    let l = JournalTr::take_logs(ctx.journal_mut());
+    if stale {
+        assert!(out.reverted, "a quote on stale market {m} was accepted");
+        assert_eq!(revert_reason(&out), crate::trading::MARKET_PRICE_STALE_REJECT);
+        assert_eq!(ctx.perp_write_count(), writes, "a refused quote wrote");
+        assert!(l.is_empty(), "a refused quote logged");
+        return false;
+    }
+    assert!(!out.reverted, "call reverted: {}", revert_reason(&out));
+    logs.extend(l);
+    true
 }
 
 // ── The custody identity ────────────────────────────────────────────────────────
@@ -859,7 +881,9 @@ fn a_stale_market_is_skipped_and_its_own_tick_resumes_the_episode() {
     assert!(evs::<CrossLiquidationEnded>(&logs).is_empty());
     assert!(flagged(&mut ctx, ALICE));
     assert!(fold(&mut ctx, ALICE).below_cross_maintenance());
-    // In between: only reducing orders.
+    // In between: only reducing orders. (M3 re-stamped fresh at the new clock — v46 C — so the
+    // order meets `-2023`, not the own-market stale check that comes first.)
+    set_mark(&mut ctx, M3, px(100));
     rejects(
         &mut ctx,
         ALICE,
@@ -1075,7 +1099,7 @@ fn the_cancel_all_reaches_a_conditional_order_in_a_market_with_nothing_else() {
 fn a_conditional_order_counts_toward_the_user_market_cap() {
     let mut ctx = make_ctx();
     for id in 4..=17 {
-        storage::save_market(&mut ctx, &market(id)).unwrap();
+        crate::tests::save_live_market(&mut ctx, &market(id)).unwrap();
     }
     for id in 1..=16 {
         ok(&mut ctx, ALICE, &stop_sell(id, px(50), 1));
@@ -1366,7 +1390,7 @@ fn a_reduce_only_fill_while_flagged_restores_the_account_and_the_drain_ends_it()
 /// (its mark is older than `3 × 15 s`): flagged, below maintenance, and NO continuation recorded —
 /// a same-block retry could not close at a price the oracle no longer publishes. A keeper's
 /// `liquidate(ALICE, M2)` meanwhile is no way around the guard: it skips M2 too, writes nothing and
-/// fails nothing. Once M2's oracle publishes again (its index timestamp fresh — here the fixture
+/// fails nothing. Once M2's oracle publishes again (its mark's window fresh — here the fixture
 /// stands in for a tick whose own sweep did not reach her), the same `liquidate()` closes M2 and
 /// ends the episode.
 #[test]
@@ -1397,6 +1421,9 @@ fn a_stopped_oracle_holds_the_market_until_it_publishes_again() {
         &IndexPriceState { index_price: px(90), timestamp: 10_000, ..Default::default() },
     )
     .unwrap();
+    // …and the mark with its window, as the push writes them (v46 C: the stale test reads the
+    // `Market` mirror, `Market::mark_ts`).
+    storage::save_mark(&mut ctx, M2, px(90), 10_000).unwrap();
     let logs = ok(&mut ctx, KEEPER, &liquidate(ALICE, M2));
     ledger.check(&mut ctx, "after liquidate()");
     let liq = evs::<Liquidation>(&logs);
@@ -2590,8 +2617,12 @@ fn randomised_multi_market_run(fee_bps: u32, seed: u64) -> (u32, u32, u32) {
                 } else {
                     mark.saturating_sub(rng.below(mark / 50 + 1)).max(1)
                 };
-                ok(&mut ctx, MAKER, &order(m, 1 - side, p, qty, GTC));
-                // Refusals (margin, `-2023`) are part of the run.
+                if !maker_quote(&mut ctx, m, &order(m, 1 - side, p, qty, GTC), &mut Vec::new()) {
+                    // Stale (v46 C): no quote, no trade this step.
+                    ledger.check(&mut ctx, &format!("step {step}"));
+                    continue;
+                }
+                // Refusals (margin, `-2023`, a stale cross leg) are part of the run.
                 let _ = call(&mut ctx, u, &order(m, side, p, qty, IOC));
                 let _ = JournalTr::take_logs(ctx.journal_mut());
                 // Whatever the taker did not take is withdrawn again.
@@ -2638,7 +2669,13 @@ fn randomised_multi_market_run(fee_bps: u32, seed: u64) -> (u32, u32, u32) {
                 index[m_i] =
                     if rng.below(2) == 0 { index[m_i] + d } else { index[m_i].saturating_sub(d) }
                         .max(px(5));
-                let logs = tick(&mut ctx, m, index[m_i]);
+                // The feed publishes `m` at the CURRENT window (or one interval after its last,
+                // when that is later): a market ticked less often catches up with the clock
+                // instead of trailing it for good — which, at an old window, would leave its
+                // price stale for the v46 guard however often it ticked.
+                let now = PerpHost::timestamp(&ctx);
+                let last = storage::load_index_price_state(&mut ctx, m).unwrap().timestamp;
+                let logs = tick_at(&mut ctx, m, index[m_i], (last + 15).max(now - now % 15));
                 assert!(
                     evs::<crate::interface::IPerpDex::InsuranceFundDepleted>(&logs).is_empty(),
                     "step {step}: the fund ran dry"
@@ -2819,9 +2856,11 @@ fn a_randomised_run_with_deep_negative_wallets_and_an_empty_fund_never_panics() 
                 } else {
                     mark.saturating_sub(rng.below(mark / 20 + 1)).max(1)
                 };
-                assert!(run(&mut ctx, MAKER, &order(m, 1 - side, p, qty, GTC), &mut logs));
-                run(&mut ctx, u, &order(m, side, p, qty, IOC), &mut logs);
-                withdraw_quotes(&mut ctx, m, &mut logs);
+                // (A stale market's quote is refused — v46 C — and the step trades nothing.)
+                if maker_quote(&mut ctx, m, &order(m, 1 - side, p, qty, GTC), &mut logs) {
+                    run(&mut ctx, u, &order(m, side, p, qty, IOC), &mut logs);
+                    withdraw_quotes(&mut ctx, m, &mut logs);
+                }
             }
             9..=10 => {
                 // A trader closes a whole position with a reduce-only IOC, at whatever the book
@@ -2835,9 +2874,10 @@ fn a_randomised_run_with_deep_negative_wallets_and_an_empty_fund_never_panics() 
                     } else {
                         mark + rng.below(mark / 10 + 1)
                     };
-                    assert!(run(&mut ctx, MAKER, &order(m, 1 - side, p, qty, GTC), &mut logs));
-                    run(&mut ctx, u, &order_flags(m, side, p, qty, IOC, RO), &mut logs);
-                    withdraw_quotes(&mut ctx, m, &mut logs);
+                    if maker_quote(&mut ctx, m, &order(m, 1 - side, p, qty, GTC), &mut logs) {
+                        run(&mut ctx, u, &order_flags(m, side, p, qty, IOC, RO), &mut logs);
+                        withdraw_quotes(&mut ctx, m, &mut logs);
+                    }
                 }
             }
             11 => {

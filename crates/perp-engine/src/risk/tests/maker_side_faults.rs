@@ -26,7 +26,7 @@ fn market(ctx: &mut TestCtx, base_decimals: u32, max_quantity: u64, mark: u64) {
     storage::save_admin(ctx, ADMIN).unwrap();
     // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
     storage::save_oracle(ctx, ADMIN).unwrap();
-    storage::save_market(
+    crate::tests::save_live_market(
         ctx,
         &Market {
             market_id: MARKET_ID,

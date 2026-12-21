@@ -289,15 +289,17 @@ pub(in crate::tests) mod flip_fee {
             (W, M82),
             (W, M83),
         ];
+        // The first ticks, before the leverage below: a never-pushed market's price is stale,
+        // and a leverage raise there is refused (v46 C, Q44).
+        for m in [M80, M81, M82, M83] {
+            let u = updateIndexPriceCall { marketId: m, indexPrice: PX, timestamp: T0 };
+            r.ok(ORACLE, &u.abi_encode());
+        }
         for (u, m) in accounts {
             if m == M80 || (m >= M82 && u != G && u != S) {
                 r.ok(u, &setMarginTypeCall { marketId: m, marginType: ISOLATED }.abi_encode());
             }
             r.ok(u, &setLeverageCall { marketId: m, leverage: LEVERAGE }.abi_encode());
-        }
-        for m in [M80, M81, M82, M83] {
-            let u = updateIndexPriceCall { marketId: m, indexPrice: PX, timestamp: T0 };
-            r.ok(ORACLE, &u.abi_encode());
         }
         r.checkpoint(
             "setup: M80 (ISOLATED), M81 (CROSSED) and M82 (ISOLATED makers) at $0.0803, 500 / 500 \

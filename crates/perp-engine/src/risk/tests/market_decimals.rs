@@ -83,7 +83,7 @@ fn update_market(ctx: &mut TestCtx, id: u64) -> crate::PerpOutput {
 /// A market written straight to storage, bypassing `addMarket`'s checks — the only way a sum past
 /// 18 can exist.
 fn store_market(ctx: &mut TestCtx, id: u64, bd: u32, pd: u32, mark: u64) {
-    storage::save_market(
+    crate::tests::save_live_market(
         ctx,
         &Market {
             market_id: id,
@@ -273,6 +273,9 @@ impl AtTheBound {
         .abi_encode();
         let out = run_perp_dex_call(&input, GAS, ADMIN, U256::ZERO, false, h).unwrap();
         assert!(!out.reverted, "{self:?}: {}", reason(&out));
+        // v46 C: `addMarket`'s initial mark is not a price (stale until the first push, Q44); the
+        // fixture stamps it fresh as of the listing block instead of pushing.
+        storage::save_mark_price(h, PROBE, mark).unwrap();
         let market = storage::load_market(h, PROBE).unwrap().unwrap();
         assert!(crate::math::position_fits_market(&market, mark, self.a_max), "{self:?}");
         if self.a_max < i64::MAX {

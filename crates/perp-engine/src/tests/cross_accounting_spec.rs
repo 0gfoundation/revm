@@ -259,7 +259,7 @@ fn fresh() -> TestCtx {
     // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
     storage::save_oracle(&mut ctx, ADMIN).unwrap();
     for (i, m) in MARKETS.into_iter().enumerate() {
-        storage::save_market(&mut ctx, &the_market(m)).unwrap();
+        crate::tests::save_live_market(&mut ctx, &the_market(m)).unwrap();
         storage::save_mark_price(&mut ctx, m, MARK0[i]).unwrap();
     }
     for u in [ALICE, BOB, CAROL, DAVE, ERIN, ADMIN] {
@@ -769,6 +769,7 @@ struct Call {
 /// against every surface.
 fn attempt(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> Result<Call, String> {
     let _ = take_logs(ctx);
+    keep_prices_fresh(ctx);
     let world_before = world(ctx);
     let writes = ctx.perp_write_count();
     let before = total_custody(ctx);
@@ -836,6 +837,23 @@ fn attempt(ctx: &mut TestCtx, caller: Address, input: &[u8]) -> Result<Call, Str
     }
     check_all(ctx);
     Ok(Call { out, logs })
+}
+
+/// v46 C: this suite's oracle publishes ONE market at a time (`tick` moves the block clock with
+/// it), so the markets it is not ticking age — where the devnet's feeds push every market
+/// together. Before each call, every market the stale-price guard would call stale (its mark more
+/// than `5 × 15 s` old) has its mark re-stamped at the block time (`storage::save_mark_price`,
+/// the fixture shorthand). The suite models the accounting, not the feed; the guard is
+/// `risk::tests::stale_price_spec`'s subject. A leg between 3 and 5 intervals old is left as it
+/// is, so a cross episode still skips it (Q10).
+fn keep_prices_fresh(ctx: &mut TestCtx) {
+    let now = crate::host::PerpHost::timestamp(ctx);
+    for m in MARKETS {
+        let market = storage::load_market_ref(ctx, m).unwrap().unwrap();
+        if crate::risk::price_is_stale(&market, now) {
+            storage::save_mark_price(ctx, m, market.mark_price).unwrap();
+        }
+    }
 }
 
 /// One SUCCESSFUL call, every [`attempt`] check passed.

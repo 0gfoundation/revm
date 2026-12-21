@@ -1161,7 +1161,7 @@ fn t13_the_accept_boundary_is_the_get_position_risk_cap_on_random_states() {
 
         let mut ctx = make_ctx();
         storage::save_admin(&mut ctx, ADMIN).unwrap();
-        storage::save_market(
+        crate::tests::save_live_market(
             &mut ctx,
             &Market {
                 market_id,

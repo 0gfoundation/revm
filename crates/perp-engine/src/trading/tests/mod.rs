@@ -90,7 +90,7 @@ fn setup(ctx: &mut TestCtx) {
 /// [`setup`] on any host (the tx-framed perf harness runs on a context with a committed store).
 fn setup_on<H: PerpHost>(ctx: &mut H) {
     storage::save_admin(ctx, ADMIN).unwrap();
-    storage::save_market(
+    crate::tests::save_live_market(
         ctx,
         &Market {
             market_id: MARKET_ID,
@@ -433,7 +433,7 @@ fn rejects_quantity_below_minimum() {
 /// the band active (an unset mark == 0 skips the band by design).
 fn setup_banded(ctx: &mut TestCtx, band_bps: u32) {
     storage::save_admin(ctx, ADMIN).unwrap();
-    storage::save_market(
+    crate::tests::save_live_market(
         ctx,
         &Market {
             market_id: MARKET_ID,
@@ -2096,7 +2096,7 @@ fn resting_sell_commits_open_order_margin_without_debiting_the_wallet() {
 #[test]
 fn margin_uses_market_price_decimals() {
     let mut ctx = make_ctx();
-    storage::save_market(
+    crate::tests::save_live_market(
         &mut ctx,
         &Market {
             market_id: MARKET_ID,

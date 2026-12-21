@@ -36,7 +36,7 @@ fn world() -> TestCtx {
         JournalTr::load_account(ctx.journal_mut(), a).unwrap();
     }
     ctx.block.timestamp = U256::from(T);
-    storage::save_market(
+    crate::tests::save_live_market(
         &mut ctx,
         &Market {
             market_id: MARKET_ID,

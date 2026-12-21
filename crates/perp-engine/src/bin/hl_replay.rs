@@ -402,7 +402,9 @@ fn main() {
         engine_calls: 0,
     };
     storage::save_admin(&mut r.host, ADMIN).unwrap();
-    storage::save_market(&mut r.host, &market()).unwrap();
+    // v46 C: the mark's window is the replay's clock — a fresh price for the stale-price guard
+    // (the host's clock never moves in a replay).
+    storage::save_market(&mut r.host, &Market { mark_ts: now, ..market() }).unwrap();
 
     // ── seed book0 (no price shift when warmup replays the gap) ──
     let shift: i64 = if warmup.is_some() { 0 } else { HL_BOOK0_SHIFT };

@@ -422,7 +422,7 @@ fn a_disabled_band_expires_nothing() {
     // the two cases cannot share one context.
     fn disable_band(ctx: &mut TestCtx) {
         let market = storage::load_market(ctx, MARKET_ID).unwrap().unwrap();
-        storage::save_market(
+        crate::tests::save_live_market(
             ctx,
             &Market {
                 price_band_bps: 1_000_000,

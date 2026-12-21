@@ -520,7 +520,7 @@ fn world_base() -> InMemoryHost {
     storage::save_admin(&mut h, ADMIN).unwrap();
     // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
     storage::save_oracle(&mut h, ADMIN).unwrap();
-    storage::save_market(&mut h, &market()).unwrap();
+    crate::tests::save_live_market(&mut h, &market()).unwrap();
     fund(&mut h, ALICE, 1_000_000_000_000);
     fund(&mut h, BOB, 1_000_000_000_000);
     h.commit_tx();

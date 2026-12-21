@@ -68,7 +68,7 @@ fn market_at(id: u64) -> Market {
 fn setup_markets(ctx: &mut TestCtx, ids: &[u64], users: &[Address], wallet: u64) {
     storage::save_admin(ctx, ADMIN).unwrap();
     for &id in ids {
-        storage::save_market(ctx, &market_at(id)).unwrap();
+        crate::tests::save_live_market(ctx, &market_at(id)).unwrap();
     }
     for &u in users {
         fund(ctx, u, wallet);

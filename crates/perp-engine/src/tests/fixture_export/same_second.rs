@@ -568,6 +568,15 @@ pub(super) fn scenario() -> Recorder {
         r.deposit(u, 10_000 * USD);
         r.ok(u, &transferToPerpCall { amount: 5_000 * USD }.abi_encode());
     }
+    // The first ticks, before the leverage below: a never-pushed market's price is stale, and
+    // a leverage raise there is refused (v46 C, Q44).
+    let mut side_slots: Vec<(u64, i128)> = Vec::new();
+    for m in MARKETS {
+        let logs = tick(r, m, px(100), T0);
+        if m == SIDE {
+            side_slots.push(landed(r, &logs));
+        }
+    }
     for m in MARKETS {
         r.ok(LP, &setMarginTypeCall { marketId: m, marginType: ISOLATED }.abi_encode());
     }
@@ -583,13 +592,6 @@ pub(super) fn scenario() -> Recorder {
         expiry: 0,
     };
     r.ok(Q, &reg.abi_encode());
-    let mut side_slots: Vec<(u64, i128)> = Vec::new();
-    for m in MARKETS {
-        let logs = tick(r, m, px(100), T0);
-        if m == SIDE {
-            side_slots.push(landed(r, &logs));
-        }
-    }
     r.checkpoint(
         "setup: roles, six markets at $100 (SIG 60, MID 61, FUND 62, ALGO 63, LIQ 64, SIDE 65), \
          money in, Q's API key, margin types, leverage, the first ticks",

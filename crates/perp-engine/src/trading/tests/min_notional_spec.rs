@@ -137,7 +137,7 @@ fn fresh() -> TestCtx {
     // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
     storage::save_oracle(&mut ctx, ADMIN).unwrap();
     storage::save_market_manager(&mut ctx, MANAGER).unwrap();
-    storage::save_market(&mut ctx, &market(MARKET_ID, 1_000_000)).unwrap();
+    crate::tests::save_live_market(&mut ctx, &market(MARKET_ID, 1_000_000)).unwrap();
     for u in [ALICE, BOB, CAROL, DAVE] {
         set_wallet(&mut ctx, u, WALLET);
     }
@@ -681,7 +681,7 @@ fn fired_conditionals_below_the_minimum_are_accepted_and_their_children_fill() {
 #[test]
 fn close_position_tranches_below_the_minimum_fill() {
     let mut ctx = fresh();
-    storage::save_market(&mut ctx, &market(SMALL_MAX, 3)).unwrap();
+    crate::tests::save_live_market(&mut ctx, &market(SMALL_MAX, 3)).unwrap();
     seed_pos(&mut ctx, ALICE, SMALL_MAX, 7, 1);
     seed_pos(&mut ctx, BOB, SMALL_MAX, -9, 1);
     for _ in 0..3 {
@@ -747,8 +747,8 @@ fn liquidations_of_positions_below_the_minimum_execute() {
 #[test]
 fn the_reject_order_is_21_then_37_then_35() {
     let mut ctx = fresh();
-    storage::save_market(&mut ctx, &Market { min_quantity: 5, ..market(MARKET_ID, 1_000_000) })
-        .unwrap();
+    let m = Market { min_quantity: 5, ..market(MARKET_ID, 1_000_000) };
+    crate::tests::save_live_market(&mut ctx, &m).unwrap();
     rejected(&mut ctx, ALICE, &limit(BUY, MARK, 3, GTC), "placeOrder: quantity below minimum");
     rejected(&mut ctx, ALICE, &limit(BUY, MARK, 9, GTC), E_MIN);
 
@@ -852,6 +852,8 @@ fn add_market_stores_ten_usdc_and_update_market_and_the_oracle_keep_the_minimum(
     assert!(evs::<MarketMinNotionalUpdated>(&logs).is_empty(), "addMarket announces no minimum");
     assert_eq!(get_min(&mut ctx, 3), Ok(10_000_000));
     assert_eq!(min_notional(&mut ctx, 3), 10_000_000);
+    // v46 C: a new market takes orders after its oracle's first push (Q44).
+    tick(&mut ctx, 3, MARK, 15);
     let input = order_in(3, BUY, MARK, 9, LIMIT, GTC, 0);
     rejected(&mut ctx, ALICE, &input, E_MIN);
 

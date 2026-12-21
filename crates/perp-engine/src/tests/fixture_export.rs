@@ -577,7 +577,11 @@ impl Recorder {
 
     #[track_caller]
     fn ok(&mut self, from: Address, input: &[u8]) -> Vec<Log> {
-        self.send(from, input).unwrap_or_else(|e| panic!("unexpected revert: {e}"))
+        // A `match`, not `unwrap_or_else`: a closure would hide the caller's line.
+        match self.send(from, input) {
+            Ok(logs) => logs,
+            Err(e) => panic!("unexpected revert: {e}"),
+        }
     }
 
     #[track_caller]
@@ -3157,6 +3161,11 @@ mod cross_scenes {
             r.deposit(u, wallet(u));
             r.ok(u, &transferToPerpCall { amount: wallet(u) }.abi_encode());
         }
+        // v46 C: every market's first push, at its $100 initial mark (no book, no trade: the mark
+        // stays $100), so its price is fresh for the scenes below (Q44).
+        for m in MARKETS {
+            tick(r, m, 100);
+        }
         for m in MARKETS {
             r.ok(LP, &setMarginTypeCall { marketId: m, marginType: ISOLATED }.abi_encode());
             for u in TRADERS {
@@ -3187,7 +3196,8 @@ mod cross_scenes {
         r.checkpoint("ADL of L2 against the under-water W2 (winner's address below)");
 
         // ── A CROSSED maker whose wallet the fund cleared: its opening bid is refused (2) ──
-        r.next_block(T0 + 75);
+        // (v46 C: M21 and M22 were last pushed at T0; this scene and the next stay within 75 s.)
+        r.next_block(T0 + 66);
         r.ok(C, &limit(M21, BUY, px(90), 10, 0));
         r.ok(LP, &limit(M22, SELL, px(100), 40, 0));
         r.ok(C, &market(M22, BUY, 40));
@@ -3201,7 +3211,7 @@ mod cross_scenes {
         assert_eq!(r.view(&getPositionCall { user: C, marketId: M21 }).amount, 0);
 
         // ── A maker whose fill would carry its leverage past its tier: refused (2) ──
-        r.next_block(T0 + 90);
+        r.next_block(T0 + 72);
         r.ok(D, &limit(M22, BUY, px(100), 80, 0));
         r.ok(LP, &market(M22, SELL, 80));
         let d = r.view(&getPositionCall { user: D, marketId: M22 });
@@ -3410,6 +3420,12 @@ mod cross_episodes {
             r.deposit(u, 2_000 * USD);
             r.ok(u, &transferToPerpCall { amount: 2_000 * USD }.abi_encode());
         }
+        // Every market's first push, at its $100 initial mark (no book, no trade: the mark stays
+        // $100) — before the leverage below, which a never-pushed market's stale price would
+        // refuse (v46 C, Q44). M24–M26 start their funding epochs here.
+        for m in MARKETS {
+            tick(r, m, px(100));
+        }
         for m in MARKETS {
             r.ok(LP, &setMarginTypeCall { marketId: m, marginType: ISOLATED }.abi_encode());
             for u in TRADERS {
@@ -3418,9 +3434,6 @@ mod cross_episodes {
         }
         // H: ISOLATED on M26 (an isolated leg next to its cross wallet).
         r.ok(H, &setMarginTypeCall { marketId: M26, marginType: ISOLATED }.abi_encode());
-        for m in [M24, M25, M26] {
-            tick(r, m, px(100));
-        }
         r.checkpoint("setup: roles, markets, money in, traders CROSSED at 20x, H ISOLATED on M26");
 
         // ── F: CROSSED on M24 and M25; G and H on M24 too; H ISOLATED on M26 ──
@@ -3470,7 +3483,11 @@ mod cross_episodes {
 
         // ── E: three fresh CROSSED legs, made bankrupt by a crash on one of them ──
         // MM = N / 40 per leg: M27 $10,000 → 250, M28 $3,000 → 75, M29 $6,000 → 150.
+        // (v46 C: their setup push is 160 s old — the three are pushed again, at $100, first.)
         r.next_block(T0 + 160);
+        for m in [M27, M28, M29] {
+            tick(r, m, px(100));
+        }
         for (m, qty) in [(M27, 100), (M28, 30), (M29, 60)] {
             r.ok(LP, &limit(m, SELL, px(100), qty, 0));
             r.ok(E, &market(m, BUY, qty));
@@ -3596,7 +3613,9 @@ mod cross_adl_window {
     const MW: u64 = 40;
     /// A second, priced leg (S5's next leg, S6's winner's kept leg).
     const MG: u64 = 41;
-    /// Never ticked: stale from the first scene on (S8's unpriced leg).
+    /// Pushed at setup and once more at T0 + 60, never after (v46 C): fresh for S8's opening
+    /// order at T0 + 120 (60 s ≤ 5 intervals), stale for its liquidation in the same block (60 s >
+    /// 3 intervals, Q10) — S8's unpriced leg.
     const MS: u64 = 42;
     /// Where each loser realizes the loss that sets its wallet.
     const ML: u64 = 49;
@@ -3720,6 +3739,14 @@ mod cross_adl_window {
         fee_bps: u32,
     ) -> Vec<(Address, u64, u64, u64)> {
         r.next_block(t);
+        // v46 C: after S10's 72-hour wait, every last push is days old. MW and ML are traded
+        // here, and MG holds LP's CROSSED short of 1 (S6): a stale MG would refuse LP's opening
+        // sell on ML (a stale cross leg, reason 40). MS stays stale (S8's leg).
+        if t > T0 + 300 {
+            for m in [MW, ML, MG] {
+                tick(r, m);
+            }
+        }
         open(r, MW, loser, side, winner, 10, 3);
         tick(r, MW);
         realize_loss(r, loser, 18, px(50));
@@ -3806,6 +3833,12 @@ mod cross_adl_window {
             notionalCap: 0,
         };
         r.ok(ADMIN, &tiers.abi_encode());
+        // v46 C: every market's first push, at its $100 initial mark, before the leverage below
+        // (a never-pushed market's price is stale, Q44). ML and MW are pushed again where a scene
+        // would otherwise trade them more than 75 s after their last push.
+        for m in MARKETS {
+            tick(r, m);
+        }
         r.deposit(ADMIN, 1_000_000 * USD);
         r.ok(ADMIN, &transferToPerpCall { amount: 500_000 * USD }.abi_encode());
         r.ok(ADMIN, &depositInsuranceFundCall { amount: 1_000 * USD }.abi_encode());
@@ -3845,6 +3878,8 @@ mod cross_adl_window {
         assert_eq!(w_e(r, A3).0, 150 * i128::from(USD));
         // S4: a short loser at $60, the clean 1x winner first, the 3x one fallback.
         r.next_block(T0 + 60);
+        // MS's last push (see `MS`).
+        tick(r, MS);
         open(r, MW, A4, SELL, B4, 5, 3);
         open(r, MW, A4, SELL, C4, 5, 1);
         tick(r, MW);
@@ -3872,6 +3907,8 @@ mod cross_adl_window {
         assert_eq!(w_e(r, A5).0, 0);
         // S6: a CROSSED long winner that cannot carry the sale at $60, keeping its MG leg.
         r.next_block(T0 + 90);
+        // ML's setup push is 90 s old (v46 C): pushed again, fresh through S9.
+        tick(r, ML);
         r.ok(D6, &limit(MW, BUY, px(100), 10, 0));
         r.ok(A6, &market(MW, SELL, 10));
         r.ok(LP, &limit(MG, SELL, px(100), 1, 0));
@@ -4197,11 +4234,13 @@ mod engine_faults {
             r.ok(u, &setMarginTypeCall { marketId: M, marginType: ISOLATED }.abi_encode());
         }
         r.ok(LP, &setMarginTypeCall { marketId: M, marginType: ISOLATED }.abi_encode());
+        // The first tick before the leverage: a never-pushed market's price is stale, and a
+        // leverage raise there is refused (v46 C, Q44).
+        tick(r, px(100));
         // A and P at 10x (under water below ~$92.5), S at 2x (safe).
         for (u, lev) in [(A, 10), (P, 10), (S, 2)] {
             r.ok(u, &setLeverageCall { marketId: M, leverage: lev }.abi_encode());
         }
-        tick(r, px(100));
         r.checkpoint("setup: one ISOLATED market at $100, +/-10% band, no fees yet");
 
         // ── The longs, the stop, the book ──

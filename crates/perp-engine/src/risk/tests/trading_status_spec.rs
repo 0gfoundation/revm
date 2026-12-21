@@ -1109,6 +1109,10 @@ fn spec_table() -> Vec<Row> {
 fn fixture() -> (TestCtx, SigningKey) {
     let mut ctx = roles_fixture();
     ctx.block.timestamp = U256::from(T);
+    // v46 C: the market's mark is FRESH at the clock every cell runs at — re-stamped at `T` (the
+    // fixture set it at the genesis block), so no row meets the stale-price guard. Its own matrix
+    // is `stale_price_spec`.
+    storage::save_mark_price(&mut ctx, MARKET_ID, ENTRY_PRICE).unwrap();
     for a in [GUARDIAN, STRANGER, VICTIM, WHALE] {
         JournalTr::load_account(ctx.journal_mut(), a).unwrap();
     }

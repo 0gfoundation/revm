@@ -88,7 +88,7 @@ fn add_market(
     price_decimals: u32,
     mark_price: u64,
 ) {
-    storage::save_market(
+    crate::tests::save_live_market(
         ctx,
         &Market {
             market_id,

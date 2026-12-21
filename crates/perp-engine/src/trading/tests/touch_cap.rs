@@ -95,7 +95,7 @@ fn make_ctx() -> TestCtx {
 fn fresh() -> TestCtx {
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
-    storage::save_market(
+    crate::tests::save_live_market(
         &mut ctx,
         &Market {
             market_id: MARKET_ID,

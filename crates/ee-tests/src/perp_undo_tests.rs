@@ -23,7 +23,8 @@ use perp_engine::{
     fault::{self, FaultKind},
     interface::IPerpDex::{
         addMarketCall, initAdminCall, initVaultCall, placeOrderCall, placeOrderSignedCall,
-        registerApiKeyCall, transferToPerpCall, vaultDepositCall,
+        registerApiKeyCall, setOracleAddressCall, transferToPerpCall, updateIndexPriceCall,
+        vaultDepositCall,
     },
     storage::keys::{is_replay_guard_key, position_key},
     PERP_DEX_ADDRESS,
@@ -426,6 +427,11 @@ pub(crate) fn world() -> PerpEvm {
         }
         .abi_encode(),
     );
+    // The oracle's first push (v46 C): a market whose oracle never pushed takes only reduce-only
+    // orders.
+    ok(&mut evm, ADMIN, &setOracleAddressCall { oracle: ADMIN }.abi_encode());
+    let push = updateIndexPriceCall { marketId: MARKET_ID, indexPrice: PRICE, timestamp: NOW };
+    ok(&mut evm, ADMIN, &push.abi_encode());
     for user in [ALICE, BOB] {
         via_vault(&mut evm, user, &vault_deposit(user, 5_000));
         ok(&mut evm, user, &transferToPerpCall { amount: 4_000 * USD }.abi_encode());

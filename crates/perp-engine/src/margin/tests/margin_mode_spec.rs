@@ -222,9 +222,9 @@ fn fresh() -> TestCtx {
     storage::save_admin(&mut ctx, ADMIN).unwrap();
     // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
     storage::save_oracle(&mut ctx, ADMIN).unwrap();
-    storage::save_market(&mut ctx, &the_market(M1, 0, 1_000_000)).unwrap();
-    storage::save_market(&mut ctx, &the_market(M2, 0, 1_000_000)).unwrap();
-    storage::save_market(&mut ctx, &the_market(TM, 4, 1 << 60)).unwrap();
+    crate::tests::save_live_market(&mut ctx, &the_market(M1, 0, 1_000_000)).unwrap();
+    crate::tests::save_live_market(&mut ctx, &the_market(M2, 0, 1_000_000)).unwrap();
+    crate::tests::save_live_market(&mut ctx, &the_market(TM, 4, 1 << 60)).unwrap();
     storage::save_mark_price(&mut ctx, M1, MARK).unwrap();
     storage::save_mark_price(&mut ctx, M2, MARK).unwrap();
     storage::save_mark_price(&mut ctx, TM, 1).unwrap();
@@ -1867,7 +1867,7 @@ fn mt_signed_unknown_market_spends_the_signature() {
     let unknown = Msg::new(&ctx, ALICE, NO_MARKET, ISOLATED).call(&sk);
     rejected_after_burn(&mut ctx, &unknown, E_MARKET);
 
-    storage::save_market(&mut ctx, &the_market(NO_MARKET, 0, 1_000_000)).unwrap();
+    crate::tests::save_live_market(&mut ctx, &the_market(NO_MARKET, 0, 1_000_000)).unwrap();
     rejected(&mut ctx, ERIN, &unknown, E_DUP);
     assert_eq!(reported(&mut ctx, ALICE, NO_MARKET), CROSSED, "the type never switched");
 }

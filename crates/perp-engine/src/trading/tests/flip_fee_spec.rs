@@ -361,7 +361,7 @@ fn m8() -> Market {
 fn fresh(crossed: bool) -> TestCtx {
     let mut ctx = make_ctx();
     storage::save_admin(&mut ctx, ADMIN).unwrap();
-    storage::save_market(&mut ctx, &m8()).unwrap();
+    crate::tests::save_live_market(&mut ctx, &m8()).unwrap();
     for u in [ALICE, BOB, LP] {
         storage::mutate_account(&mut ctx, u, |a| a.perp_wallet_balance = i128::from(WALLET))
             .unwrap();
@@ -458,7 +458,7 @@ fn set_wallet(ctx: &mut TestCtx, user: Address, w: i128) {
 
 /// Another market of market 8's shape, `id`.
 fn add_m8_like(ctx: &mut TestCtx, id: u64) {
-    storage::save_market(ctx, &Market { market_id: id, ..m8() }).unwrap();
+    crate::tests::save_live_market(ctx, &Market { market_id: id, ..m8() }).unwrap();
 }
 
 /// `user` CROSSED at 3x on `m`, long `qty` from LP's ask at the mark.
@@ -673,7 +673,8 @@ fn a_taker_flip_next_to_a_cross_leg_above_its_initial_margin_takes_v44s_split() 
         },
     ])
     .unwrap();
-    storage::save_market(&mut ctx, &Market { market_id: M9, tiers, ..m8() }).unwrap();
+    let m9 = Market { market_id: M9, tiers, ..m8() };
+    crate::tests::save_live_market(&mut ctx, &m9).unwrap();
     trade(&mut ctx, ALICE, LP, BUY, CLOSE);
     rates(&mut ctx, ALICE, 0, RATE);
     let f = crate::margin::view::cross_fold_checked(&mut ctx, ALICE, None, None, None).unwrap();
@@ -709,7 +710,8 @@ fn a_taker_flip_with_an_armed_stop_takes_v44s_split_and_the_stop_still_fires() {
         maint_margin_rate_ppm: 10_000,
     }])
     .unwrap();
-    storage::save_market(&mut ctx, &Market { market_id: M9, tiers, ..m8() }).unwrap();
+    let m9 = Market { market_id: M9, tiers, ..m8() };
+    crate::tests::save_live_market(&mut ctx, &m9).unwrap();
     storage::save_oracle(&mut ctx, ORACLE).unwrap();
     ok(&mut ctx, ALICE, &setLeverageCall { marketId: M9, leverage: LEVERAGE }.abi_encode());
     trade(&mut ctx, ALICE, LP, BUY, CLOSE); // market 8, fee-free
@@ -853,7 +855,7 @@ fn a_taker_flip_at_the_i64_edge_keeps_the_debit_representable() {
         mark_price: P,
         ..m8()
     };
-    storage::save_market(&mut ctx, &market).unwrap();
+    crate::tests::save_live_market(&mut ctx, &market).unwrap();
     for u in [ALICE, BOB, LP] {
         set_wallet(&mut ctx, u, 100_000_000_000_000_000_000);
     }
@@ -1112,7 +1114,8 @@ fn maker_flips_with_cross_exposure_settle_as_in_v44() {
                 },
             ])
             .unwrap();
-            storage::save_market(&mut ctx, &Market { market_id: M9, tiers, ..m8() }).unwrap();
+            let m9 = Market { market_id: M9, tiers, ..m8() };
+            crate::tests::save_live_market(&mut ctx, &m9).unwrap();
         }
         trade(&mut ctx, BOB, LP, BUY, CLOSE);
         rates(&mut ctx, BOB, RATE as i64, 0);

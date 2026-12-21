@@ -5,7 +5,7 @@ use crate::interface::IPerpDex::{liquidateCall, setLeverageCall};
 /// `calc_value(price, qty) == price × qty / 10` and every number below is exact.
 fn setup_probe(ctx: &mut TestCtx) {
     storage::save_admin(ctx, ADMIN).unwrap();
-    storage::save_market(
+    crate::tests::save_live_market(
         ctx,
         &Market {
             market_id: MARKET_ID,

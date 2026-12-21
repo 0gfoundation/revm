@@ -118,7 +118,7 @@ fn world() -> InMemoryHost {
 fn world_of(v: &Vehicle) -> InMemoryHost {
     let mut h = InMemoryHost::new(1_700_000_000);
     storage::save_admin(&mut h, ADMIN).unwrap();
-    storage::save_market(
+    crate::tests::save_live_market(
         &mut h,
         &Market {
             market_id: MARKET_ID,

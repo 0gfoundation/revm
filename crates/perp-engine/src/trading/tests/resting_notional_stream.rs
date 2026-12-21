@@ -29,7 +29,7 @@ fn cancel(ctx: &mut TestCtx, caller: Address, id: [u8; 32]) {
 /// away from testing the band instead.
 fn setup_notional_market(ctx: &mut TestCtx) {
     storage::save_admin(ctx, ADMIN).unwrap();
-    storage::save_market(
+    crate::tests::save_live_market(
         ctx,
         &Market {
             market_id: MARKET_ID,

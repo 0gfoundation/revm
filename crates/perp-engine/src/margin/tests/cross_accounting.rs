@@ -90,7 +90,7 @@ fn make_ctx() -> TestCtx {
     // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
     storage::save_oracle(&mut ctx, ADMIN).unwrap();
     for id in [M1, M2] {
-        storage::save_market(&mut ctx, &market(id)).unwrap();
+        crate::tests::save_live_market(&mut ctx, &market(id)).unwrap();
     }
     for u in [ALICE, BOB] {
         let a = UserAccount { perp_wallet_balance: i128::from(WALLET), ..UserAccount::default() };
@@ -229,9 +229,11 @@ fn save_funding_state_rewrites_the_market_only_when_the_index_moves() {
     assert_eq!(funding_index(&mut ctx, M1), (moved, moved));
     // Only the mirror field moved on the Market.
     let stored = storage::load_market_ref(&mut ctx, M1).unwrap().unwrap();
+    // (`mark_ts`: the fixture saved it live, at the block time — v46 C.)
+    let now = crate::host::PerpHost::timestamp(&ctx);
     assert_eq!(
         Market { cumulative_funding_index: 0, ..(*stored).clone() },
-        market(M1),
+        Market { mark_ts: now, ..market(M1) },
         "nothing else on the Market moves"
     );
 
@@ -254,7 +256,7 @@ fn a_diverged_mirror_is_caught_at_settlement() {
         FundingState { last_funding_rate: 0, next_funding_ts: 0, cumulative_funding_index: 5 };
     storage::save_funding_state(&mut ctx, M1, &fs).unwrap();
     // Clobber the mirror with a whole-blob write of a stale copy.
-    storage::save_market(&mut ctx, &market(M1)).unwrap();
+    crate::tests::save_live_market(&mut ctx, &market(M1)).unwrap();
     trade(&mut ctx, M1, ALICE, BOB, BUY, 1);
 }
 
@@ -587,7 +589,7 @@ fn mixed_account(ctx: &mut TestCtx) -> (Vec<Leg>, Vec<(u64, ModelMarket)>) {
 #[test]
 fn the_cross_fold_matches_an_independent_model_on_a_mixed_account() {
     let mut ctx = make_ctx();
-    storage::save_market(&mut ctx, &market(M3)).unwrap();
+    crate::tests::save_live_market(&mut ctx, &market(M3)).unwrap();
     let (legs, markets) = mixed_account(&mut ctx);
     set_wallet(&mut ctx, ALICE, 5_000 * USD);
 
@@ -622,7 +624,7 @@ fn the_cross_fold_matches_an_independent_model_on_a_mixed_account() {
 #[test]
 fn gated_off_the_fold_is_the_isolated_basis_it_always_was() {
     let mut ctx = make_ctx();
-    storage::save_market(&mut ctx, &market(M3)).unwrap();
+    crate::tests::save_live_market(&mut ctx, &market(M3)).unwrap();
     // Plant with cross on (the cross legs must be margin-free), then read with it off.
     let (legs, markets) = mixed_account(&mut ctx);
     let _off = crate::margin::margin_type::test_gate::disable();
@@ -906,7 +908,7 @@ fn liquidatable_at(ctx: &mut TestCtx, user: Address, market: u64, mark: u64) -> 
 #[test]
 fn get_account_reports_the_cross_quantities() {
     let mut ctx = make_ctx();
-    storage::save_market(&mut ctx, &market(M3)).unwrap();
+    crate::tests::save_live_market(&mut ctx, &market(M3)).unwrap();
     let (legs, markets) = mixed_account(&mut ctx);
     set_wallet(&mut ctx, ALICE, 5_000 * USD);
     let want = model(&legs, &markets, 5_000 * USD);

@@ -126,7 +126,7 @@ fn make_ctx() -> TestCtx {
     // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
     storage::save_oracle(&mut ctx, ADMIN).unwrap();
     for id in MARKETS {
-        storage::save_market(&mut ctx, &market(id)).unwrap();
+        crate::tests::save_live_market(&mut ctx, &market(id)).unwrap();
     }
     for u in [ALICE, BOB, CAROL] {
         let a = UserAccount {

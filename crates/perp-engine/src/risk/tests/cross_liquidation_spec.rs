@@ -410,7 +410,7 @@ impl World {
         // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
         storage::save_oracle(&mut ctx, ADMIN).unwrap();
         for s in &specs {
-            storage::save_market(
+            crate::tests::save_live_market(
                 &mut ctx,
                 &Market {
                     market_id: s.id,
@@ -2677,8 +2677,19 @@ impl Fuzz {
                     _ => d(1 + self.rng.below(3_000) as i128),
                 }
                 .max(1);
+                // v46 C: no money out at all while a cross market of the account is stale.
+                let stale =
+                    crate::margin::view::stale_cross_market(&mut self.w.ctx, u).unwrap().is_some();
                 let r = self.call(u, &transferFromPerpCall { amount: amount as u64 }.abi_encode());
-                assert_eq!(r.is_ok(), amount <= x, "money out against X = {x}: {amount} {r:?}");
+                assert_eq!(
+                    r.is_ok(),
+                    amount <= x && !stale,
+                    "money out against X = {x} (a stale cross leg: {stale}): {amount} {r:?}"
+                );
+                if stale {
+                    let e = r.unwrap_err();
+                    assert!(e.contains("transferFromPerp: a cross market's price is stale"), "{e}");
+                }
             }
             14 => {
                 let amount = d(1 + self.rng.below(5_000) as i128) as u64;

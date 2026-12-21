@@ -949,6 +949,10 @@ fn at(ctx: &mut TestCtx, t: u64) {
 fn a_modify_samples_the_mid_once_from_the_final_book() {
     let mut ctx = world();
     at(&mut ctx, 100);
+    // v46 C: the fixture's mark, re-stamped fresh at the new clock (it was set at the genesis
+    // block).
+    let mark = storage::load_mark_price(&mut ctx, MARKET_ID).unwrap();
+    storage::save_mark_price(&mut ctx, MARKET_ID, mark).unwrap();
     let bid = place(&mut ctx, ALICE, 0, PRICE - TICK, QTY, 0, 0);
     let ask = place(&mut ctx, ALICE, 1, PRICE + TICK, QTY, 0, 0);
     let w0 = basis(&mut ctx);

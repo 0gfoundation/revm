@@ -542,7 +542,7 @@ fn perf_update_index_price_with_funding() {
     setup(&mut ctx);
     // Same market but with funding enabled (premium-index accumulation
     // every update + funding-rate computation every 3600/15 = 240 updates).
-    storage::save_market(
+    crate::tests::save_live_market(
         &mut ctx,
         &Market {
             market_id: MARKET_ID,

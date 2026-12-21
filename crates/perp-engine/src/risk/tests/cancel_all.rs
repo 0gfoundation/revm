@@ -344,7 +344,7 @@ fn standalone(funded: &[Address]) -> InMemoryHost {
     let mut h = InMemoryHost::new(1);
     storage::save_admin(&mut h, ADMIN).unwrap();
     storage::save_oracle(&mut h, ADMIN).unwrap();
-    storage::save_market(&mut h, &risk_market()).unwrap();
+    crate::tests::save_live_market(&mut h, &risk_market()).unwrap();
     for u in funded {
         storage::save_account(
             &mut h,

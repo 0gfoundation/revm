@@ -88,6 +88,9 @@ const PAIRS: [(u8, u8); 9] =
 fn gates_fixture() -> (TestCtx, SigningKey) {
     let mut ctx = roles_fixture();
     ctx.block.timestamp = U256::from(T);
+    // v46 C: the mark is FRESH at `T` (re-stamped: the fixture set it at the genesis block), so the
+    // stale-price guard stays out of these status gates.
+    storage::save_mark_price(&mut ctx, MARKET_ID, ENTRY_PRICE).unwrap();
     JournalTr::load_account(ctx.journal_mut(), GUARDIAN).unwrap();
     ok(&mut ctx, ADMIN, &setGuardianAddressCall { guardian: GUARDIAN }.abi_encode());
     seed_position_account(&mut ctx, ALICE, QTY, -ENTRY_VALUE, ALICE_MARGIN, 3, ALICE_WALLET);
@@ -681,6 +684,8 @@ fn batch_place_rejects_each_item_by_the_effective_status() {
 fn a_batch_item_reads_its_own_market_status() {
     let (mut ctx, _) = gates_fixture();
     ok(&mut ctx, MANAGER, &add_market_call(2, ENTRY_PRICE));
+    // v46 C: a new market is stale until its first push; the fixture stamps its mark fresh.
+    storage::save_mark_price(&mut ctx, 2, ENTRY_PRICE).unwrap();
     let input = batchPlaceOrdersCall {
         orders: vec![item(MARKET_ID, BUY, BID, 0, 0), item(2, BUY, BID, 0, 0)],
     }

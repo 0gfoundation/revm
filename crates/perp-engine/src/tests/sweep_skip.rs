@@ -104,7 +104,7 @@ fn world() -> InMemoryHost {
     storage::save_admin(&mut h, ADMIN).unwrap();
     // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
     storage::save_oracle(&mut h, ADMIN).unwrap();
-    storage::save_market(&mut h, &market()).unwrap();
+    crate::tests::save_live_market(&mut h, &market()).unwrap();
     for u in std::iter::once(VICTIM).chain(OTHERS) {
         seed(&mut h, u, 10, 0, MarginType::Isolated);
     }
@@ -240,7 +240,7 @@ fn only_candidates_that_will_write_open_a_checkpoint() {
     storage::save_admin(&mut h, ADMIN).unwrap();
     // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
     storage::save_oracle(&mut h, ADMIN).unwrap();
-    storage::save_market(&mut h, &market()).unwrap();
+    crate::tests::save_live_market(&mut h, &market()).unwrap();
     seed(&mut h, VICTIM, 10, 0, MarginType::Isolated);
     for i in 0..9u8 {
         // Shorts: in profit at the lower mark.
@@ -277,7 +277,7 @@ fn adl_holder_tick(
     storage::save_admin(&mut h, ADMIN).unwrap();
     // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
     storage::save_oracle(&mut h, ADMIN).unwrap();
-    storage::save_market(&mut h, &market()).unwrap();
+    crate::tests::save_live_market(&mut h, &market()).unwrap();
     for u in OTHERS {
         seed(&mut h, u, 10, 0, MarginType::Isolated);
     }
@@ -377,7 +377,7 @@ fn an_undecodable_stranded_order_is_its_own_expiry_skip() {
     // Oracle-only price pushes (v44 V2b): the admin is this fixture's oracle too.
     storage::save_oracle(&mut h, ADMIN).unwrap();
     // ±10%: the out-of-band expiry runs.
-    storage::save_market(&mut h, &Market { price_band_bps: 1_000, ..market() }).unwrap();
+    crate::tests::save_live_market(&mut h, &Market { price_band_bps: 1_000, ..market() }).unwrap();
     let a = UserAccount { perp_wallet_balance: 1_000_000_000_000, ..UserAccount::default() };
     storage::save_account(&mut h, MAKER, a, AccountUpdateReason::Adjustment).unwrap();
     h.commit_tx();

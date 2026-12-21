@@ -1595,6 +1595,8 @@ fn remaining_signed_selectors_swept(sweeping: Sweeping) -> Stats {
     h.end_block();
     h.now = t0 + crate::storage::SEEN_RETENTION_BUCKETS * crate::storage::SEEN_BUCKET_WIDTH_SECS;
     let t1 = h.now;
+    // v46 C: the mark re-stamped at the new clock (the orders below would meet a stale price).
+    storage::save_mark_price(&mut h, MARKET_ID, PRICE).unwrap();
 
     // setMarginTypeSigned: ALICE goes ISOLATED on the market (flat, no orders there yet).
     let mut msg = [0u8; 75];
@@ -1803,6 +1805,10 @@ fn seen_log_shapes_swept(sweeping: Sweeping) -> Stats {
     let mut send = |h: &mut InMemoryHost| {
         calls += 1;
         let (ts, leverage, recv) = (h.now, 2 + calls % 2, 60 + calls);
+        // v46 C: the mark is kept fresh at each call's clock (every other call RAISES the
+        // leverage, which a stale price refuses); the scenario's subject is the seen log.
+        let mark = storage::load_mark_price(h, MARKET_ID).unwrap();
+        storage::save_mark_price(h, MARKET_ID, mark).unwrap();
         let mut msg = [0u8; 80];
         let mut c = write_signed_header(&mut msg, b"perpdex_v1_leverage", chain);
         c = put(&mut msg, c, ALICE.as_slice());

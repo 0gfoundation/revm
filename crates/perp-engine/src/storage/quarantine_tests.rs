@@ -93,7 +93,7 @@ fn make_ctx() -> TestCtx {
     }
     storage::save_admin(&mut ctx, ADMIN).unwrap();
     for id in MARKETS {
-        storage::save_market(&mut ctx, &market(id)).unwrap();
+        crate::tests::save_live_market(&mut ctx, &market(id)).unwrap();
     }
     for u in USERS {
         let a = UserAccount { perp_wallet_balance: i128::from(WALLET), ..UserAccount::default() };

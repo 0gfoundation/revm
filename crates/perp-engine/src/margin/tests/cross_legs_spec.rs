@@ -1397,6 +1397,10 @@ fn refused_calls_leave_the_legs_untouched() {
     assert!(evs::<CrossLiquidationEnded>(&logs).is_empty(), "the episode is left open");
     assert!(w.flagged(ALICE));
     assert_eq!(w.legs_of(ALICE), vec![(M2, 10)]);
+    // v46 C: M3's last tick is 100 s old too; re-stamped fresh, so the order meets `-2023` rather
+    // than the own-market stale check (38), which comes first.
+    let m3_mark = w.mark(M3);
+    storage::save_mark_price(&mut w.h, M3, m3_mark).unwrap();
     w.rejected(ALICE, &gtc(M3, BUY, 900, 1), "-2023");
     let switch = setMarginTypeCall { marketId: M4, marginType: ISOLATED }.abi_encode();
     w.rejected(ALICE, &switch, "-2023");

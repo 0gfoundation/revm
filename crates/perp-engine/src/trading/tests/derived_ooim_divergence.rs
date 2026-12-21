@@ -39,7 +39,7 @@ fn market_with(mark: u64, tiers: MarginTiers) -> Market {
 /// separate that artefact from the real numbers.
 fn setup_marked(ctx: &mut TestCtx, mark: u64) {
     storage::save_admin(ctx, ADMIN).unwrap();
-    storage::save_market(ctx, &market_with(mark, MarginTiers::default())).unwrap();
+    crate::tests::save_live_market(ctx, &market_with(mark, MarginTiers::default())).unwrap();
     fund(ctx, ALICE, WALLET * 100);
     fund(ctx, BOB, WALLET * 100);
 }
@@ -335,7 +335,7 @@ fn the_tier_table_does_not_enter_the_open_order_requirement() {
     for (lots, want) in [(1u64, 90_000u64), (2, 180_000)] {
         let mut ctx = make_ctx();
         storage::save_admin(&mut ctx, ADMIN).unwrap();
-        storage::save_market(&mut ctx, &market_with(PRICE, tiers)).unwrap();
+        crate::tests::save_live_market(&mut ctx, &market_with(PRICE, tiers)).unwrap();
         fund(&mut ctx, ALICE, WALLET * 100);
         seed_position(&mut ctx, ALICE, 1, 10);
         place(&mut ctx, ALICE, 0, P_LOW, lots);
@@ -391,7 +391,7 @@ fn the_sum_spans_every_market_in_the_index_and_only_those() {
     for id in 1..=3u64 {
         let mut m = market_with(PRICE, MarginTiers::default());
         m.market_id = id;
-        storage::save_market(&mut ctx, &m).unwrap();
+        crate::tests::save_live_market(&mut ctx, &m).unwrap();
     }
     fund(&mut ctx, ALICE, WALLET * 100);
 

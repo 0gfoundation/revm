@@ -67,3 +67,17 @@ mod sweep_skip;
 /// scenario still ending at its pinned values.
 #[cfg(all(test, feature = "fault-inject"))]
 pub(crate) mod fault_sweep;
+
+/// v46 C (`docs/perpdex-v46-spec.md` §7.2, the test-churn note): saves `market` as a LIVE fixture
+/// market — its mark window ([`crate::types::Market::mark_ts`]) stamped with the block time, as if
+/// its oracle had pushed in this block — so the stale-price guard sees a fresh price until the
+/// clock moves `5 × priceUpdateInterval` past it (`storage::save_mark_price` re-stamps). A fixture
+/// that models a market its oracle never priced saves its literal as is (`mark_ts: 0`).
+#[cfg(test)]
+pub(crate) fn save_live_market<H: crate::host::PerpHost>(
+    ctx: &mut H,
+    market: &crate::types::Market,
+) -> Result<(), crate::PerpError> {
+    let now = ctx.timestamp();
+    crate::storage::save_market(ctx, &crate::types::Market { mark_ts: now, ..market.clone() })
+}
