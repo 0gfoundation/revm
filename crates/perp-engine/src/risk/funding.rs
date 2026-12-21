@@ -850,6 +850,15 @@ pub fn run_drain_deferred_work<H: PerpHost>(
     // The MARK's window (`mark_ts`), not the index's: on a market resumed from a halt, before its
     // first push, halted pushes have moved the index's timestamp past the frozen mark's window.
     let seq = storage::load_index_price_state(context, args.marketId)?.mark_ts();
+    // v46 C (spec Q38, C8): the `Market` mirror of the mark's window never trails the state's.
+    // `>=`, not `==`: a fixture that sets a mark with `storage::save_mark_price` after a push
+    // stamps the block time; every production path writes the two together.
+    debug_assert!(
+        market.mark_ts >= seq,
+        "market {}: Market.mark_ts {} trails IndexPriceState::mark_ts {seq}",
+        args.marketId,
+        market.mark_ts
+    );
     let more =
         run_deferred_sweeps(context, args.marketId, &market, seq, mark_price, false, status)?;
 

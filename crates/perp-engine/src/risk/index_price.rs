@@ -482,7 +482,9 @@ fn apply_index_price_update<H: PerpHost>(
         storage::save_price_basis_ewma(context, market_id, basis)?;
     }
     storage::save_index_mode_state(context, market_id, mode)?;
-    storage::save_mark_price(context, market_id, mark_price)?;
+    // The mark and its window in one `Market` write (v46 C, spec Q38): `Market::mark_ts` mirrors
+    // the `IndexPriceState::mark_ts()` just saved (`mark_lag: 0`, so this window).
+    storage::save_mark(context, market_id, mark_price, effective_timestamp)?;
     if let Some((save_funding, acc)) = &funding_writes {
         if *save_funding {
             storage::save_funding_state(context, market_id, &funding)?;
@@ -496,7 +498,7 @@ fn apply_index_price_update<H: PerpHost>(
     // attach to this receipt, and there is zero window before the sweep runs).
     //
     // RE-LOAD, do not reuse the `market` captured at the top of this function: that Arc predates
-    // `save_mark_price` above, so its `mark_price` is the OLD one. The sweep threads this `Market`
+    // `save_mark` above, so its `mark_price` is the OLD one. The sweep threads this `Market`
     // down to `match_order`, which centres the fill-time price band on `market.mark_price` — so
     // reusing it would check maintenance against the NEW mark while banding the close around the
     // OLD one, disagreeing by exactly the move that triggered the sweep. At the default band that
@@ -509,6 +511,7 @@ fn apply_index_price_update<H: PerpHost>(
         market.mark_price, mark_price,
         "liquidation sweep: the band centre must be the mark the maintenance check uses"
     );
+    debug_assert_eq!(market.mark_ts, effective_timestamp, "the mirror is this push's window");
 
     // ── 4b. Out-of-band resting-order expiry, BEFORE the sweep ──────────────────
     // The band just moved, which is the only thing that strands a level at the touch, so this is

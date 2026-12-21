@@ -308,7 +308,7 @@ pub(crate) fn liquidate_cross_account<H: PerpHost>(
         // never closed, charged a fee or ADL'd from another market's episode. Skipped exactly like
         // a stale leg (Q10) — it also makes `priced` false — and ahead of the staleness test: the
         // freeze holds however recently the mark was computed. Its own sweep does not run while it
-        // is halted; once it resumes, its frozen mark is judged by its OWN age (`mark_is_stale`
+        // is halted; once it resumes, its frozen mark is judged by its OWN age (`liq_mark_is_stale`
         // reads the mark's window, not the index's, which halted pushes keep advancing) until its
         // first push recomputes it, and that push (or any later tick) resumes the episode, as for
         // a stale leg.
@@ -316,7 +316,7 @@ pub(crate) fn liquidate_cross_account<H: PerpHost>(
             continue;
         }
         // Q10: a stale mark is not a price to liquidate at.
-        if caller.fresh_market != Some(k) && mark_is_stale(context, &market)? {
+        if caller.fresh_market != Some(k) && liq_mark_is_stale(&market, context.timestamp()) {
             continue;
         }
         if *budget == 0 {
@@ -774,7 +774,7 @@ fn every_cross_leg_is_priced<H: PerpHost>(
         };
         if market.mark_price == 0
             || leg_is_halted(&market, global_status)
-            || (caller.fresh_market != Some(k) && mark_is_stale(context, &market)?)
+            || (caller.fresh_market != Some(k) && liq_mark_is_stale(&market, context.timestamp()))
         {
             return Ok(false);
         }
@@ -950,24 +950,27 @@ fn mark_deferred<H: PerpHost>(
     Ok(())
 }
 
-/// Q10: `market`'s stored mark is older than `STALE_MULT × price_update_interval`, judged by the
-/// window the MARK was computed at (`IndexPriceState::mark_ts`) against the block time. A window
-/// ahead of the block — at most `MAX_ORACLE_FUTURE_SKEW_SECS` ahead (Q2), an oracle that stamps
-/// its own clock — is fresh.
+/// Q10 / Q48: `market`'s stored mark is older than `STALE_MULT × price_update_interval` at block
+/// time `now` — no LIQUIDATION closes at it outside the push that computed it. Judged by the
+/// window the MARK was computed at, through its `Market` mirror (`Market::mark_ts`, v46 C, spec
+/// Q38: the same verdict as `IndexPriceState::mark_ts`, without the extra load). A window ahead
+/// of the block — at most `MAX_ORACLE_FUTURE_SKEW_SECS` ahead (Q2), an oracle that stamps its own
+/// clock — is fresh.
 ///
 /// The mark's window, NOT the index's `timestamp`: on a normal market the two are one (every push
 /// recomputes the mark), but a push on a HALTED market records the index and leaves the mark
-/// frozen, so the index's time runs on while the mark ages (`mark_lag`). While halted the leg is
-/// skipped before this test ([`leg_is_halted`]); once the market resumes (to normal or
-/// reduce-only), its frozen mark is judged by its own age until that market's first push
-/// recomputes it — an hours-old mark is stale here, its leg is skipped (and makes `priced` false,
-/// so no deficit sets an ADL price off it) whichever market's sweep, drain or `liquidate()` runs
-/// the episode, and the resumed market's own first push finishes it. Same blob, same single read
-/// per leg as before.
-fn mark_is_stale<H: PerpHost>(context: &mut H, market: &Market) -> Result<bool, PerpError> {
-    let marked = storage::load_index_price_state(context, market.market_id)?.mark_ts();
+/// frozen, so the index's time runs on while the mark ages. While halted the leg is skipped before
+/// this test ([`leg_is_halted`]); once the market resumes (to normal or reduce-only), its frozen
+/// mark is judged by its own age until that market's first push recomputes it — an hours-old mark
+/// is stale here, its leg is skipped (and makes `priced` false, so no deficit sets an ADL price
+/// off it) whichever market's sweep, drain or `liquidate()` runs the episode, and the resumed
+/// market's own first push finishes it.
+///
+/// The ONE form of the rule: the cross episode's legs and, since v46 (Q48), an ISOLATED candidate
+/// outside a push (`risk::liquidation`: the drain's pass-over and `liquidate()`'s refusal). Pure.
+pub(crate) fn liq_mark_is_stale(market: &Market, now: u64) -> bool {
     let max_age = STALE_MULT.saturating_mul(market.price_update_interval);
-    Ok(context.timestamp().saturating_sub(marked) > max_age)
+    now.saturating_sub(market.mark_ts) > max_age
 }
 
 fn is_crossed(pos: &PerpPosition) -> bool {

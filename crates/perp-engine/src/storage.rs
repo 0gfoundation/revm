@@ -2591,12 +2591,32 @@ pub fn load_mark_price<H: PerpHost>(
         .unwrap_or(0))
 }
 
+/// The mark and the window it was computed at, in ONE `Market` write (v46 C, spec Q38): the
+/// production writer of both [`Market::mark_price`] and its mirror [`Market::mark_ts`] — the
+/// normal oracle push, with its floored window. A halted push writes neither.
+pub fn save_mark<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+    price: u64,
+    window: u64,
+) -> Result<(), PerpError> {
+    mutate_market(context, market_id, |m| {
+        m.mark_price = price;
+        m.mark_ts = window;
+    })
+}
+
+/// The fixture / bench shorthand: [`save_mark`] stamped with the BLOCK time — a mark "fresh as of
+/// this block" for the stale-price guard (v46 C). No production path calls it; the oracle push
+/// calls [`save_mark`] with its own window. A fixture that re-stamps a mark after a push therefore
+/// also makes that mark fresh (`Market::mark_ts` ≥ the push's `IndexPriceState::mark_ts`).
 pub fn save_mark_price<H: PerpHost>(
     context: &mut H,
     market_id: u64,
     price: u64,
 ) -> Result<(), PerpError> {
-    mutate_market(context, market_id, |m| m.mark_price = price)
+    let now = context.timestamp();
+    save_mark(context, market_id, price, now)
 }
 
 /// Set [`crate::types::Market::deferred_work`] — the "a sweep stopped on its budget" hint.
