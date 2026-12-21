@@ -205,12 +205,17 @@ fn a_re_armed_candidate_is_judged_by_the_next_sweep() {
     // The quarantine holds: the next sweep passes it over.
     assert!(quarantined_skips(&drain(&mut ctx)).is_empty());
 
-    // A premature re-arm: the fault recurs and quarantines it again.
+    // A premature re-arm: the fault recurs and quarantines it again — at the cost of one of the
+    // sweep's fault slots and `max(1, spent)` of its steps (an isolated attempt: one), which the
+    // drain's closing row reports.
     rearm(&mut ctx, CAROL, M1, ISOLATED_KIND);
     let before = pos(&mut ctx, CAROL, M1);
     let logs = drain(&mut ctx);
     assert_eq!(quarantined_skips(&logs), vec![(CAROL, ISOLATED_KIND)]);
     assert!(evs::<Liquidation>(&logs).is_empty());
+    let rows = evs::<crate::interface::IPerpDex::SweepBacklog>(&logs);
+    assert_eq!(rows.len(), 1, "the drained bit's closing row");
+    assert_eq!((rows[0].moreRemaining, rows[0].liquidationSteps), (false, 1), "max(1, spent)");
     let mut want = before;
     want.liq_quarantined = true;
     assert_eq!(pos(&mut ctx, CAROL, M1), want);
@@ -308,11 +313,19 @@ fn faulting_re_arms_use_the_sweeps_fault_slots() {
     for i in 1..=4 {
         rearm(&mut ctx, loser(i), M1, ISOLATED_KIND);
     }
+    let reg = storage::load_position_registry(&mut ctx, M1).unwrap();
+    let i = reg.iter().position(|u| *u == loser(4)).unwrap();
+    let unchecked = u32::try_from(reg.len() - i - 1).unwrap();
+    assert!(unchecked > 0 && reg[i + 1..].contains(&loser(5)));
     let logs = drain(&mut ctx);
     let skipped: Vec<Address> = quarantined_skips(&logs).iter().map(|s| s.0).collect();
     assert_eq!(skipped, (1..=4).map(loser).collect::<Vec<_>>(), "four fault again");
     assert!(evs::<Liquidation>(&logs).is_empty(), "the fourth fault stopped the sweep");
     assert_ne!(pos(&mut ctx, loser(5), M1).amount, 0, "L5 waits");
+    // The stop is not a deferral (`moreRemaining` false: the bit the drain found is cleared), and
+    // the row counts what it never reached.
+    assert_eq!(backlog(&logs), vec![(M1, false, 0, unchecked)]);
+    assert_eq!(deferred_of(&mut ctx, M1), 0);
     let logs = drain(&mut ctx);
     assert!(quarantined_skips(&logs).is_empty());
     assert_eq!(evs::<Liquidation>(&logs)[0].user, loser(5));
@@ -467,6 +480,14 @@ fn a_reverted_episode_does_not_report_its_stale_skip() {
         if !faulting {
             fix(&mut ctx);
         }
+        // The premise, asserted: the close order (D2, `cross_liquidation_spec::ep_close_order_*`)
+        // is the trigger market, then the other cross legs by `MM_k` descending — so the stale M2
+        // is reached, and skipped, BEFORE M1 faults. Were M1 first, the fault would revert the
+        // attempt before any skip and the faulting branch's missing bit would prove nothing.
+        let mut legs = Vec::new();
+        crate::margin::view::cross_health(&mut ctx, ALICE, Some(&mut legs)).unwrap();
+        let mm = |m: u64| legs.iter().find(|l| l.market_id == m).unwrap().mm;
+        assert!(mm(M2) > mm(M1), "M2 before M1 in the close order: {legs:?}");
         storage::save_deferred_work(&mut ctx, M3, true).unwrap();
         let _ = JournalTr::take_logs(ctx.journal_mut());
         let logs = ok(&mut ctx, KEEPER, &drainDeferredWorkCall { marketId: M3 }.abi_encode());
@@ -478,7 +499,7 @@ fn a_reverted_episode_does_not_report_its_stale_skip() {
         } else {
             assert!(quarantined_skips(&logs).is_empty());
             let closed: Vec<u64> = evs::<Liquidation>(&logs).iter().map(|l| l.marketId).collect();
-            assert!(closed.contains(&M3) && !closed.contains(&M2), "{closed:?}");
+            assert_eq!(closed, vec![M3, M1], "the trigger first; M2, before M1, skipped");
             assert_eq!(rows[0].2 & SWEEP_LEG_STALE_MARK, SWEEP_LEG_STALE_MARK);
         }
     }

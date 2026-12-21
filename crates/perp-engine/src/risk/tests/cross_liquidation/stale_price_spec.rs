@@ -813,6 +813,8 @@ fn a_drain_passes_an_isolated_position_over_past_three_intervals() {
     assert!(!pos(&mut ctx, KEEPER, M1).liq_quarantined);
     assert_eq!(deferred_of(&mut ctx, M1), 0, "the bit is cleared");
     assert_eq!(backlog(&logs), vec![(M1, false, STALE_BIT, 0)]);
+    let row = &evs::<SweepBacklog>(&logs)[0];
+    assert_eq!((row.liquidationSteps, row.placingFires, row.noopFires), (0, 0, 0), "no budget");
     // Between 3 and 5 intervals: users still trade there (the placement guard's 5).
     let id = rest(&mut ctx, CAROL, M1, BUY, px(60), 1);
     cancel(&mut ctx, CAROL, M1, id);
@@ -820,6 +822,86 @@ fn a_drain_passes_an_isolated_position_over_past_three_intervals() {
     let logs = push(&mut ctx, M1, px(70), T0 + 60);
     assert_eq!(evs::<Liquidation>(&logs).len(), 1);
     assert_eq!(pos(&mut ctx, KEEPER, M1).amount, 0);
+}
+
+/// **Q48 test 1, the budget (C5).** The pass-over comes BEFORE the budget check, so an ISOLATED
+/// candidate at a stale mark is passed over even after the drain's 50 steps are spent, and is never
+/// counted unchecked. M1 is drained at `T0 + 46` (its mark 46 s old, M2's 1 s). Its registry holds
+/// thirteen CROSSED accounts, each long 1 on M1 and 10 on M2 with a bid resting on M1, M2 and M3,
+/// below maintenance at M2's $60: each episode spends 3 cancels and 1 close (the stale M1 leg is
+/// skipped; the M2 close into MAKER's $59 bid makes it healthy) — 48 steps for twelve, and the
+/// thirteenth runs out in its cancels. Then KEEPER, an underwater ISOLATED long: passed over, not
+/// liquidated, not flagged, and not a stop. Then a fourteenth CROSSED account: the sweep stops
+/// there, so `uncheckedPositions` counts it and what follows, never KEEPER.
+#[test]
+fn a_stale_isolated_candidate_after_the_budget_ran_out_is_passed_over_not_counted() {
+    use crate::interface::SWEEP_LEG_LIQUIDATIONS;
+    let cross = |k: u8| Address::from([0xD0 + k; 20]);
+    let mut ctx = make_ctx();
+    push_all(&mut ctx, T0);
+    set_leverage(&mut ctx, KEEPER, M1, 3);
+    for k in 1..=14u8 {
+        if k == 14 {
+            trade(&mut ctx, M1, KEEPER, CAROL, BUY, px(100), 10);
+        }
+        let x = cross(k);
+        newcomer(&mut ctx, x);
+        trade(&mut ctx, M1, x, BOB, BUY, px(100), 1);
+        trade(&mut ctx, M2, x, CAROL, BUY, px(100), 10);
+        for m in MARKETS {
+            rest(&mut ctx, x, m, BUY, px(50), 1);
+        }
+    }
+    rest(&mut ctx, MAKER, M2, BUY, px(59), 200);
+    // M1 at $70, still in its T0 window; M2 at $60, fresh. Each CROSSED account: E = 480 − 30 −
+    // 400 = 50 against a maintenance well above it; KEEPER under water at $70.
+    storage::save_mark(&mut ctx, M1, px(70), T0).unwrap();
+    storage::save_mark(&mut ctx, M2, px(60), T0 + LIQ_AGE).unwrap();
+    for k in 1..=14u8 {
+        set_wallet(&mut ctx, cross(k), usd(480));
+    }
+    let reg = storage::load_position_registry(&mut ctx, M1).unwrap();
+    let at_of = |u: Address| reg.iter().position(|r| *r == u).unwrap();
+    assert!(at_of(cross(13)) < at_of(KEEPER) && at_of(KEEPER) < at_of(cross(14)));
+    let unchecked = u32::try_from(reg.len() - at_of(cross(14))).unwrap();
+
+    at(&mut ctx, T0 + LIQ_AGE + 1);
+    let (more, logs) = drain(&mut ctx, M1);
+    assert!(more, "the budget stop is a deferral");
+    let liq: Vec<(Address, u64)> =
+        evs::<Liquidation>(&logs).iter().map(|l| (l.user, l.marketId)).collect();
+    let want: Vec<(Address, u64)> = (1..=12).map(|k| (cross(k), M2)).collect();
+    assert_eq!(liq, want, "twelve M2 closes, the stale M1 legs skipped");
+    assert!(flagged(&mut ctx, cross(13)), "out of budget in its cancels");
+    assert!(!flagged(&mut ctx, cross(14)), "never reached");
+    assert_eq!(pos(&mut ctx, KEEPER, M1).amount, 10, "passed over");
+    assert!(!pos(&mut ctx, KEEPER, M1).liq_quarantined);
+    let rows = evs::<SweepBacklog>(&logs);
+    assert_eq!(rows.len(), 1);
+    let r = &rows[0];
+    assert_eq!(
+        (r.moreRemaining, r.deferredLegs, r.uncheckedPositions, r.liquidationSteps),
+        (true, SWEEP_LEG_LIQUIDATIONS | STALE_BIT, unchecked, 50),
+        "KEEPER is not counted: the stop is the account after it"
+    );
+}
+
+/// **F test 6 (C5).** A registry entry whose position is already FLAT is nothing left unexamined:
+/// passed over like any ISOLATED candidate past 3 intervals, it does not set bit 5 — the drain's
+/// row is the drained bit's closing row alone. (In production an earlier candidate's ADL in the
+/// same sweep can leave one; here the registry is written as it would then be read.)
+#[test]
+fn a_flat_registry_entry_passed_over_does_not_set_bit_5() {
+    let mut ctx = make_ctx();
+    push_all(&mut ctx, T0);
+    let key = perp_core::keys::position_registry_key(M1);
+    storage::store_blob(&mut ctx, key, CAROL.as_slice()).unwrap();
+    assert_eq!(storage::load_position_registry(&mut ctx, M1).unwrap(), vec![CAROL]);
+    assert_eq!(pos(&mut ctx, CAROL, M1).amount, 0, "flat");
+    at(&mut ctx, T0 + LIQ_AGE + 1);
+    let (more, logs) = drain(&mut ctx, M1);
+    assert!(!more);
+    assert_eq!(backlog(&logs), vec![(M1, false, 0, 0)], "the closing row, no bit 5");
 }
 
 /// **Q48 test 2.** `liquidate()` of a liquidatable ISOLATED position at a stale mark is refused,
