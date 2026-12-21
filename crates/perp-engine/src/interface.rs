@@ -3,6 +3,109 @@ use alloy_sol_types::sol;
 
 sol! {
     interface IPerpDex {
+        // ⚠️ ABI CHANGE (v46 round, `docs/perpdex-v46-spec.md`; ONE `BLOCK_COMMITMENT_VERSION` 46
+        // wipe). Additions, and new refusals on existing selectors:
+        //   * Signed twins. `addPositionMarginSigned` / `removePositionMarginSigned` (prefixes
+        //     `perpdex_v1_margin_add`, 82 bytes, and `perpdex_v1_margin_remove`, 85) do what the
+        //     direct calls do, for `account`, with the direct calls' refusal texts after the
+        //     signature is spent. `revokeApiKeySigned` (prefix `perpdex_v1_key_revoke`, 66 bytes)
+        //     revokes the signing key itself — there is no target argument. All three: EOA-direct
+        //     only, refused through `asSubAccount` (a sub's own key signs with `account` = the
+        //     sub), spent by submission (one signature per payload per second).
+        //   * Modify. `modifyOrders(mode, cancelOrderIds, newOrders)` and `modifyOrdersSigned(…)`
+        //     (prefix `perpdex_v1_modify`, `71 + 32·Nc + 44·Np` bytes): ONE call cancels up to 256
+        //     of the caller's book orders, THEN places up to 64 new orders (new ids, back of the
+        //     queue), and returns `(cancelStatuses, placeStatuses)` — the batch selectors' 34-byte
+        //     records, one blob each. `mode` 0 = STOP_ON_FAILURE: if any target is not the caller's
+        //     live book order (unknown, filled, cancelled, another account's, an untriggered
+        //     conditional's id, a market gone, listed twice) or any new order fails a static check
+        //     (market, trading status, side / type / tif, size, price, step, tick, minimum
+        //     notional, `-2023`, its own market's stale price, and on the signed path the key's
+        //     markets, for both lists), the call reverts and nothing is cancelled or placed (a
+        //     signed call's signature stays spent). `mode` 1 = ALLOW_FAILURE: gone targets are
+        //     tag-0 records (reasons 1–4; 5 for a signed target outside the key's markets) and the
+        //     orders are placed anyway. In both modes an order refused by the market (PostOnly
+        //     would cross, FOK, margin, the open-order and reduce-only caps, the touch caps) or by
+        //     the account-wide stale rule (reason 40, never pre-checked: the call's own cancels can
+        //     lift it) is a tag-0 record and the cancels stand. Released margin and order slots are
+        //     available to the new orders. Gas `20_000 + 80_000·Nc + 200_000·Np`, from the
+        //     pre-decode lengths. `modifyOrders` is allowed through `asSubAccount`. The book's mid
+        //     is sampled for the basis window once per market the call moved, after the call, from
+        //     the final book.
+        //   * Stale price. A market's price is STALE when its oracle never pushed or the block is
+        //     more than `5 × priceUpdateInterval` s past its mark's window (`getPriceStaleness`; a
+        //     halted market's frozen mark ages). While stale: a non-reduce-only order there is
+        //     refused on every placement path (`placeOrder: market price is stale; only reduce-only
+        //     orders are accepted`, batch reason 38); `removePositionMargin` there is refused;
+        //     `setLeverage` may not raise leverage there; and, while any market where the account
+        //     holds a CROSSED position or book orders is stale (a HALTED market excepted; a market
+        //     holding only conditional orders does not count), every non-reduce-only order of the
+        //     account is refused, on EVERY market and whatever its margin type (`placeOrder: a
+        //     cross market's price is stale; only reduce-only orders are accepted`, batch reason
+        //     40), and `transferFromPerp(+Signed)` / `internalTransfer` from the PERP wallet are
+        //     refused. For 38 and 40 an IOC / FOK / market order on the closing side, no larger
+        //     than the position, counts as reduce-only. Cancels, conditionals, adding margin,
+        //     deposits and `vaultWithdraw` are unaffected; a resting order can still be filled. It
+        //     is not a status: it ends with the next accepted push. Outside a push, an ISOLATED
+        //     position whose mark is older than 3 intervals is not liquidated (`drainDeferredWork`
+        //     passes it over; `liquidate()` refuses `liquidate: mark price is stale`, a flagged
+        //     account taking the episode instead), as cross legs already were not; a cross episode
+        //     outside a push may still flag and cancel before it skips a stale leg.
+        //   * API key permissions. `registerApiKeyWithPermissions(keyId, pubkey, expiry,
+        //     permissions, marketIds)`: `permissions` bit 0 = TRANSFER (the two signed transfers);
+        //     other bits refused. `marketIds` (≤ 30, no duplicates, listed markets; empty = all)
+        //     binds every signed call that touches a market — orders, cancels (the target's
+        //     market), conditionals (`cancelAlgoOrderSigned` by its `marketId` argument),
+        //     cancel-all, leverage, margin type, position margin. Refusals come after the signature
+        //     is spent: `placeOrder: api key not permitted for this market` (place reason 39),
+        //     `cancelOrder: api key not permitted for this market` (cancel reason 5; an unknown,
+        //     foreign or conditional target keeps its own text), `<sel>: api key not permitted for
+        //     this market`, `<sel>: api key lacks the transfer permission`. `revokeApiKeySigned` is
+        //     never restricted. Keys from `registerApiKey` get the v46 set, TRANSFER and every
+        //     market (`getApiKeyPermissions` → `(true, 0x01, [])`); a permission added by a later
+        //     round is not granted to them by default; re-registering through `registerApiKey`
+        //     widens a restricted slot to that set. Events: `ApiKeyRegistered`, then
+        //     `ApiKeyPermissionsSet` at the next log index (an `ApiKeyRegistered` without it
+        //     registered a legacy key). A narrowed key cannot cancel its orders in markets it
+        //     dropped. Allowed through `asSubAccount`. Both registration selectors now refuse
+        //     `expiry != 0 && expiry <= block time` (`<sel>: expiry must be 0 or in the future`).
+        //   * Liquidation quarantine. `getLiquidationQuarantine(user)` returns `(inLiquidation,
+        //     crossQuarantined, isolatedMarketIds)`. `rearmLiquidation(user, marketId, kind)`
+        //     (admin; `kind` as in the `SweepItemSkipped` row: 0 the ISOLATED position's
+        //     quarantine, 1 the account's cross quarantine, refused if that flag is not set) clears
+        //     it and judges nothing, so the next sweep judges the candidate normally; emits
+        //     `LiquidationRearmed(user, marketId, kind, by)`.
+        //   * Sweep backlog. `SweepBacklog(marketId, moreRemaining, deferredLegs,
+        //     uncheckedPositions, liquidationSteps, placingFires, noopFires)` ends a push (its LAST
+        //     log) or a `drainDeferredWork` that left work behind, the one that clears it, one that
+        //     the 4-fault cap stopped, and one where a stale mark left something unexamined
+        //     (`deferredLegs` bit 5, value 32: an isolated position on this market, or a cross
+        //     episode's stale leg); never otherwise — not on a halted market, not on the drain's
+        //     fast path.
+        //   * Constants. `MODIFY_MODE_STOP_ON_FAILURE = 0`, `MODIFY_MODE_ALLOW_FAILURE = 1`,
+        //     `STALE_PRICE_INTERVALS = 5`, `API_KEY_PERM_TRANSFER = 1`,
+        //     `API_KEY_PERMISSIONS_LEGACY = 0x01`, `MAX_API_KEY_MARKETS = 30`,
+        //     `SWEEP_LEG_*` = 1 / 2 / 4 / 8 / 16 / 32. Batch reasons 5, 38, 39, 40.
+        //   * Revert texts. `<sel>: invalid calldata` for each new selector; the signed preamble's
+        //     `<sel>: no api key registered for account`, `<sel>: timestamp is in the future`,
+        //     `<sel>: timestamp expired (outside recvWindow)`, `<sel>: api key has expired`,
+        //     `<sel>: signature verification failed` (and the two key / length texts), `<sel>:
+        //     duplicate signature (already submitted)`; `modifyOrders(Signed): invalid mode`, `…:
+        //     empty batch`, `…: too many cancels (max 256)`, `…: too many orders (max 64)`, `…:
+        //     cancel item {k}: <cancelOrder text>`, `…: cancel item {k}: duplicate order id`, `…:
+        //     order item {k}: <placeOrder text>`; an engine fault `batch item {k}: …` with `k` over
+        //     cancels then orders; `registerApiKeyWithPermissions: pubkey cannot be zero` /
+        //     `unknown permission bits` / `too many markets (max 30)` / `duplicate marketId` /
+        //     `unknown market`; `rearmLiquidation: unknown market` / `invalid kind` / `position not
+        //     quarantined` / `account not quarantined`; `liquidate: mark price is stale`;
+        //     `getPriceStaleness: unknown market`; `removePositionMargin: market price is stale`;
+        //     `setLeverage: market price is stale; leverage cannot be raised`; `transferFromPerp: a
+        //     cross market's price is stale` and its `internalTransfer:` twin; and the C / D texts
+        //     above.
+        //   * State (no new key): `Market` gains its mark's window; an API key with a permission
+        //     scope gains the mask and the whitelist, while a key with the legacy scope keeps its
+        //     pre-v46 bytes.
+        //
         // NO ABI CHANGE (v45 round, `docs/perpdex-v45-flip-fee.md`; ONE `BLOCK_COMMITMENT_VERSION`
         // 45 wipe). Business change, TAKER fills on ISOLATED positions only: when a taker order's
         // fills close an isolated position and open the opposite side (a flip), the new
