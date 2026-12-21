@@ -347,7 +347,8 @@ fn spec_table() -> Vec<Row> {
         // refused), then `batch_items()` are placed — in both modes, direct and signed.
         row("modifyOrders (ALLOW_FAILURE)", modifyOrdersCall::SELECTOR, Modify(None), |ctx, _| {
             let id = rest_bid(ctx);
-            act(ALICE, modify_input(id, MODIFY_ALLOW)).then(move |ctx, d| assert_modified(ctx, d, id))
+            act(ALICE, modify_input(id, MODIFY_ALLOW))
+                .then(move |ctx, d| assert_modified(ctx, d, id))
         }),
         row(
             "modifyOrders (STOP_ON_FAILURE)",
@@ -1453,7 +1454,8 @@ fn signed_order(ctx: &TestCtx, sk: &SigningKey, side: u8, price: u64, flags: u8)
 fn signed_modify(ctx: &TestCtx, sk: &SigningKey, id: [u8; 32], mode: u8) -> Signed {
     let ids = vec![FixedBytes(id)];
     let orders = batch_items();
-    let msg = crate::trading::modify_message(ctx.chain_id(), ALICE, 0, T, RECV, mode, &ids, &orders);
+    let msg =
+        crate::trading::modify_message(ctx.chain_id(), ALICE, 0, T, RECV, mode, &ids, &orders);
     let signature: Bytes = sk.sign(&msg).to_bytes().to_vec().into();
     let input = modifyOrdersSignedCall {
         account: ALICE,
@@ -1798,7 +1800,10 @@ fn run_cell(row: &Row, (market, global, how): (u8, u8, &str), paused: bool) {
             };
             assert_eq!(got, items.to_vec(), "[{label}] the per-item verdicts");
             // (A modify's cancel writes whatever its new orders meet.)
-            if items == [R_HALTED, R_HALTED] && act.burns.is_none() && matches!(row.rule, Rule::BatchPlace) {
+            if items == [R_HALTED, R_HALTED]
+                && act.burns.is_none()
+                && matches!(row.rule, Rule::BatchPlace)
+            {
                 assert_eq!(wrote, 0, "[{label}] an all-refused batch wrote");
             }
             let done = Done { ret: &out.bytes, logs: &logs, writes: wrote, effective };
@@ -2491,7 +2496,8 @@ fn the_v46_abi_delta_is_pinned() {
         ),
         // The table entry is the floor; the charge is `batch::modify_gas` (spec Q27).
         (
-            "modifyOrders(uint8,bytes32[],(uint64,uint8,uint64,uint64,uint8,uint8,bytes16,uint8)[])",
+            "modifyOrders(uint8,bytes32[],\
+             (uint64,uint8,uint64,uint64,uint8,uint8,bytes16,uint8)[])",
             modifyOrdersCall::SELECTOR,
             hex!("e7e26ac6"),
             20_000,
@@ -2513,7 +2519,10 @@ fn the_v46_abi_delta_is_pinned() {
     // The modify constants and the two-blob return: two offsets, then each `bytes` (length word,
     // data padded to a word).
     assert_eq!(
-        (crate::interface::MODIFY_MODE_STOP_ON_FAILURE, crate::interface::MODIFY_MODE_ALLOW_FAILURE),
+        (
+            crate::interface::MODIFY_MODE_STOP_ON_FAILURE,
+            crate::interface::MODIFY_MODE_ALLOW_FAILURE
+        ),
         (0, 1)
     );
     let uint = |v: u64| primitives::B256::from(U256::from(v));
@@ -2537,7 +2546,8 @@ fn the_v46_abi_delta_is_pinned() {
         cancelStatuses: a.into(),
         placeStatuses: b.into(),
     };
-    assert_eq!(modifyOrdersSignedCall::abi_encode_returns(&ret), want, "modifyOrdersSigned returns");
+    let signed = modifyOrdersSignedCall::abi_encode_returns(&ret);
+    assert_eq!(signed, want, "modifyOrdersSigned returns");
 }
 
 /// **The vault round's event and getter SHAPES, pinned word by word** — which parameters are

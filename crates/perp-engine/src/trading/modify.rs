@@ -19,13 +19,14 @@
 //!
 //! What is its own:
 //!
-//! * `mode` ([`ModifyMode`]): `STOP_ON_FAILURE` runs a write-free PRE-CHECK of every verdict that is
-//!   constant for the call — each cancel target is the account's live book order, no id twice, and
-//!   each new order passes the static placement checks — and reverts the whole call on the first
-//!   failure, so a "move my order" whose original just filled places nothing. `ALLOW_FAILURE`
-//!   skips it: a gone target is a tag-0 cancel record and the new orders run anyway. A verdict the
-//!   pre-check cannot know in advance (PostOnly would cross, FOK, margin, the caps) is a tag-0
-//!   place record in both modes, and the cancels stand (validate-then-apply forbids undoing them).
+//! * `mode` ([`ModifyMode`]): `STOP_ON_FAILURE` runs a write-free PRE-CHECK of every verdict that
+//!   is constant for the call — each cancel target is the account's live book order, no id twice,
+//!   and each new order passes the static placement checks — and reverts the whole call on the
+//!   first failure, so a "move my order" whose original just filled places nothing.
+//!   `ALLOW_FAILURE` skips it: a gone target is a tag-0 cancel record and the new orders run
+//!   anyway. A verdict the pre-check cannot know in advance (PostOnly would cross, FOK, margin, the
+//!   caps) is a tag-0 place record in both modes, and the cancels stand (validate-then-apply
+//!   forbids undoing them).
 //! * the mid-price samples for the basis window are DEFERRED to the end of the call
 //!   (`risk::record_mid_price_sample_for_best_quote_change`): the cancels-first transient book —
 //!   on a thin book often one-sided — must not become price2's newest observation.

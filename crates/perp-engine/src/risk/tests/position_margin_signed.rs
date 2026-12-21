@@ -165,7 +165,13 @@ fn delta_without_burn(ctx: &TestCtx) -> BTreeMap<B256, Vec<u8>> {
 
 /// The full net perp delta so far, by key.
 fn full_delta(ctx: &TestCtx) -> BTreeMap<B256, Vec<u8>> {
-    ctx.journal_ref().inner.clone().take_perp_delta().into_iter().map(|(k, e)| (k, e.bytes)).collect()
+    ctx.journal_ref()
+        .inner
+        .clone()
+        .take_perp_delta()
+        .into_iter()
+        .map(|(k, e)| (k, e.bytes))
+        .collect()
 }
 
 fn halt_market(ctx: &mut TestCtx) {
@@ -390,7 +396,8 @@ fn the_signed_twins_write_log_and_answer_exactly_what_the_direct_calls_do() {
         }
         assert_eq!(d_res, s_res, "[{}] the answer", c.name);
         assert_eq!(d_logs, s_logs, "[{}] the logs", c.name);
-        assert_eq!(delta_without_burn(&direct), delta_without_burn(&signed), "[{}] the delta", c.name);
+        let (d_delta, s_delta) = (delta_without_burn(&direct), delta_without_burn(&signed));
+        assert_eq!(d_delta, s_delta, "[{}] the delta", c.name);
         // The burn is the only extra, accepted or refused: the signature is spent either way.
         assert!(
             storage::is_signature_seen(&mut signed, &sig_hash(&input)).unwrap(),
@@ -462,7 +469,8 @@ fn an_add_signature_cannot_be_run_as_a_remove_and_the_reverse() {
         long(&mut ctx, 2 * MARGIN, 5);
         let chain = ctx.chain_id();
         // Signed under `add`'s prefix, sent to the OTHER selector.
-        let swapped = signed_input_full(prefix(add), !add, ALICE, MARKET_ID, 1_000_000, T, 0, chain);
+        let swapped =
+            signed_input_full(prefix(add), !add, ALICE, MARKET_ID, 1_000_000, T, 0, chain);
         let sel = if add { "removePositionMarginSigned" } else { "addPositionMarginSigned" };
         let w = writes(&mut ctx);
         let (res, logs) = send(&mut ctx, RELAYER, &swapped);
@@ -494,12 +502,14 @@ fn eoa_direct_only_refused_through_as_sub_account_and_a_sub_signs_for_itself() {
         ctx.journal_mut().inner.depth = 0;
 
         // Through `asSubAccount` (ALICE's sub): the wrapper refuses every `*Signed`.
-        let (ret, _) = send(&mut ctx, ALICE, &createSubAccountCall { name: "desk".into() }.abi_encode());
+        let create = createSubAccountCall { name: "desk".into() }.abi_encode();
+        let (ret, _) = send(&mut ctx, ALICE, &create);
         let sub = createSubAccountCall::abi_decode_returns(&ret.unwrap()).unwrap();
         let wrapped = asSubAccountCall { subAccount: sub, data: input.clone().into() }.abi_encode();
         let w = writes(&mut ctx);
         let (res, _) = send(&mut ctx, ALICE, &wrapped);
-        assert_eq!(res.unwrap_err(), "asSubAccount: inner selector is not allowed for a sub-account");
+        let denied = "asSubAccount: inner selector is not allowed for a sub-account";
+        assert_eq!(res.unwrap_err(), denied);
         assert_eq!(writes(&mut ctx), w);
 
         // The same payload relayed directly by an EOA goes through.

@@ -103,7 +103,13 @@ fn cancel_all(ctx: &TestCtx, sk: &SigningKey, key_id: u8) -> Vec<u8> {
         ctx,
         sk,
         b"perpdex_v1_mass_cancel",
-        &[ALICE.as_slice(), &MARKET_ID.to_be_bytes(), &T.to_be_bytes(), &RECV.to_be_bytes(), &[key_id]],
+        &[
+            ALICE.as_slice(),
+            &MARKET_ID.to_be_bytes(),
+            &T.to_be_bytes(),
+            &RECV.to_be_bytes(),
+            &[key_id],
+        ],
     );
     cancelAllOrdersSignedCall {
         account: ALICE,
@@ -123,7 +129,13 @@ fn to_perp(ctx: &TestCtx, sk: &SigningKey, key_id: u8) -> Vec<u8> {
         ctx,
         sk,
         b"perpdex_v1_xfer_to",
-        &[ALICE.as_slice(), &amount.to_be_bytes(), &T.to_be_bytes(), &RECV.to_be_bytes(), &[key_id]],
+        &[
+            ALICE.as_slice(),
+            &amount.to_be_bytes(),
+            &T.to_be_bytes(),
+            &RECV.to_be_bytes(),
+            &[key_id],
+        ],
     );
     transferToPerpSignedCall {
         account: ALICE,
@@ -199,14 +211,16 @@ fn a_key_revokes_itself_and_its_pending_signatures_die() {
     assert_eq!(key_ids(&mut ctx, ALICE), vec![2]);
     assert!(storage::is_signature_seen(&mut ctx, &revoke_hash(&input)).unwrap(), "spent");
 
-    let h = sig_hash_of(&cancelAllOrdersSignedCall::abi_decode(&pending_cancel_all).unwrap().signature);
+    let h =
+        sig_hash_of(&cancelAllOrdersSignedCall::abi_decode(&pending_cancel_all).unwrap().signature);
     refused_clean(
         &mut ctx,
         &pending_cancel_all,
         h,
         "cancelAllOrdersSigned: no api key registered for account",
     );
-    let h = sig_hash_of(&transferToPerpSignedCall::abi_decode(&pending_transfer).unwrap().signature);
+    let h =
+        sig_hash_of(&transferToPerpSignedCall::abi_decode(&pending_transfer).unwrap().signature);
     refused_clean(
         &mut ctx,
         &pending_transfer,
@@ -226,12 +240,13 @@ fn a_key_cannot_revoke_another_key() {
     let mut ctx = world();
     // Signed by key 1 over a message naming slot 2.
     let input = revoke(&ctx, &key(1), ALICE, 2, T);
-    refused_clean(&mut ctx, &input, revoke_hash(&input), "revokeApiKeySigned: signature verification failed");
+    let bad_signature = "revokeApiKeySigned: signature verification failed";
+    refused_clean(&mut ctx, &input, revoke_hash(&input), bad_signature);
     // Key 1's own revoke (message naming slot 1) with the calldata's keyId rewritten to 2.
     let mut call = revokeApiKeySignedCall::abi_decode(&revoke(&ctx, &key(1), ALICE, 1, T)).unwrap();
     call.keyId = 2;
     let input = call.abi_encode();
-    refused_clean(&mut ctx, &input, revoke_hash(&input), "revokeApiKeySigned: signature verification failed");
+    refused_clean(&mut ctx, &input, revoke_hash(&input), bad_signature);
     assert_eq!(key_ids(&mut ctx, ALICE), vec![1, 2]);
 }
 
@@ -254,9 +269,11 @@ fn an_expired_key_cannot_revoke_itself() {
         "revokeApiKeySigned: timestamp expired (outside recvWindow)",
     );
     let ahead = revoke(&ctx, &key(1), ALICE, 1, T + 6);
-    refused_clean(&mut ctx, &ahead, revoke_hash(&ahead), "revokeApiKeySigned: timestamp is in the future");
+    let ahead_text = "revokeApiKeySigned: timestamp is in the future";
+    refused_clean(&mut ctx, &ahead, revoke_hash(&ahead), ahead_text);
     let none = revoke(&ctx, &key(9), ALICE, 9, T);
-    refused_clean(&mut ctx, &none, revoke_hash(&none), "revokeApiKeySigned: no api key registered for account");
+    let none_text = "revokeApiKeySigned: no api key registered for account";
+    refused_clean(&mut ctx, &none, revoke_hash(&none), none_text);
 }
 
 /// **§7.2 A2 test 4.** A replay of a landed revoke is refused at the key check (the key is gone)
@@ -295,7 +312,8 @@ fn a_contract_cannot_relay_a_revoke() {
     let input = revoke(&ctx, &key(1), ALICE, 1, T);
     ctx.journal_mut().inner.depth = 2;
     ctx.journal_mut().set_precompile_call_target(Some(crate::PERP_DEX_ADDRESS));
-    refused_clean(&mut ctx, &input, revoke_hash(&input), "perpdex: signed calls must be sent directly by an EOA");
+    let gate = "perpdex: signed calls must be sent directly by an EOA";
+    refused_clean(&mut ctx, &input, revoke_hash(&input), gate);
     ctx.journal_mut().set_precompile_call_target(None);
     ctx.journal_mut().inner.depth = 0;
     assert!(send(&mut ctx, RELAYER, &input).0.is_ok());

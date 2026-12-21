@@ -254,8 +254,8 @@ fn a_modify_cancels_then_places_and_the_new_orders_queue_at_the_back() {
     let bobs = place(&mut ctx, BOB, 0, PRICE - 3 * TICK, QTY, 0, 0);
     let base = nonce(&mut ctx, ALICE);
 
-    let m = modify(&mut ctx, ALICE, STOP, &[a, b], &[gtc(0, PRICE - 3 * TICK), gtc(0, PRICE - 4 * TICK)])
-        .unwrap();
+    let new = [gtc(0, PRICE - 3 * TICK), gtc(0, PRICE - 4 * TICK)];
+    let m = modify(&mut ctx, ALICE, STOP, &[a, b], &new).unwrap();
     let (n0, n1) = (derive_order_id(ALICE, base), derive_order_id(ALICE, base + 1));
     assert_eq!(m.cancels, vec![accepted(a), accepted(b)]);
     assert_eq!(m.places, vec![accepted(n0), accepted(n1)]);
@@ -663,7 +663,8 @@ fn the_freed_order_slots_admit_the_new_orders() {
         .collect();
     let one_more = item(MARKET_ID, 1, PRICE + 20 * TICK, QTY, 0, RO);
     let m = modify(&mut ctx, ALICE, ALLOW, &[], std::slice::from_ref(&one_more)).unwrap();
-    assert_eq!(m.places, vec![rejected([0; 32], PerpBatchReason::Other)], "{REDUCE_ONLY_CAP_REJECT}");
+    let capped = vec![rejected([0; 32], PerpBatchReason::Other)];
+    assert_eq!(m.places, capped, "{REDUCE_ONLY_CAP_REJECT}");
     let m = modify(&mut ctx, ALICE, STOP, &ro[..2], &[one_more.clone(), one_more]).unwrap();
     assert!(m.places.iter().all(|s| s.tag == PerpBatchTag::Accepted as u8), "{:?}", m.places);
 }
@@ -680,7 +681,8 @@ fn stp_and_post_only_inside_a_modify() {
     let goes = place(&mut ctx, ALICE, 1, PRICE + 2 * TICK, QTY, 0, 0);
     let m = modify(&mut ctx, ALICE, ALLOW, &[goes], &[gtc(0, PRICE + TICK)]).unwrap();
     assert_eq!(m.cancels, vec![accepted(goes)]);
-    assert_eq!(cancel_reasons(&m.logs), vec![(goes, 0), (stays, 9)], "STP cancels the remaining ask");
+    let want = vec![(goes, 0), (stays, 9)];
+    assert_eq!(cancel_reasons(&m.logs), want, "STP cancels the remaining ask");
 
     let mut ctx = world();
     let goes = place(&mut ctx, ALICE, 1, PRICE + TICK, QTY, 0, 0);
@@ -715,7 +717,8 @@ fn the_new_orders_share_the_batch_touch_budget() {
         place(&mut ctx, BOB, 1, PRICE, QTY, 0, 0);
         place(&mut ctx, CAROL, 1, PRICE, QTY, 0, 0);
     }
-    let mut items: Vec<PlaceItem> = (0..4).map(|_| item(MARKET_ID, 0, PRICE, 64 * QTY, 1, 0)).collect();
+    let mut items: Vec<PlaceItem> =
+        (0..4).map(|_| item(MARKET_ID, 0, PRICE, 64 * QTY, 1, 0)).collect();
     items.push(gtc(0, PRICE));
     let m = modify(&mut ctx, ALICE, ALLOW, &[], &items).unwrap();
     for s in &m.places[..4] {
@@ -735,7 +738,8 @@ fn the_gas_is_the_batch_rule_over_both_lists() {
     let mut ctx = world();
     let a = place(&mut ctx, ALICE, 0, PRICE - TICK, QTY, 0, 0);
 
-    let too_many_cancels: Vec<[u8; 32]> = (0..257u32).map(|i| keccak256(i.to_be_bytes()).0).collect();
+    let too_many_cancels: Vec<[u8; 32]> =
+        (0..257u32).map(|i| keccak256(i.to_be_bytes()).0).collect();
     let too_many_orders: Vec<PlaceItem> = (0..65).map(|_| gtc(0, PRICE - TICK)).collect();
     let good = modify_input(ALLOW, &[a], &[gtc(0, PRICE - 2 * TICK)]);
     // The second array's offset is head word 2 (bytes 4 + 64 .. 4 + 96): canonically 0xa0 here.

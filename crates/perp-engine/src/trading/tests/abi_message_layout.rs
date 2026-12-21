@@ -91,7 +91,10 @@ fn the_modify_message_width_matches_the_code() {
         }
     }
     assert_eq!(header, 71, "interface.rs's modify header widths do not sum to 71");
-    assert!(IFACE.contains("= 71 + 32·Nc + 44·Np bytes"), "the doc's modify length formula drifted");
+    assert!(
+        IFACE.contains("= 71 + 32·Nc + 44·Np bytes"),
+        "the doc's modify length formula drifted"
+    );
     let item = crate::interface::IPerpDex::PlaceItem {
         marketId: 1,
         side: 0,
@@ -105,7 +108,8 @@ fn the_modify_message_width_matches_the_code() {
     for (nc, np) in [(0usize, 1usize), (1, 0), (3, 2), (256, 64)] {
         let ids = vec![primitives::FixedBytes([7u8; 32]); nc];
         let orders = vec![item.clone(); np];
-        let msg = crate::trading::modify_message(1, primitives::Address::ZERO, 0, 0, 0, 0, &ids, &orders);
+        let zero = primitives::Address::ZERO;
+        let msg = crate::trading::modify_message(1, zero, 0, 0, 0, 0, &ids, &orders);
         assert_eq!(msg.len(), 71 + 32 * nc + 44 * np, "({nc}, {np})");
     }
 }

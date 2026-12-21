@@ -3174,8 +3174,8 @@ sol! {
         //                                            {k}: <that text>`
         //   `placeAlgoOrder: market halted`          placeAlgoOrder
         //   `placeAlgoOrderSigned: market halted`    placeAlgoOrderSigned (after the burn)
-        //   `removePositionMargin: market halted`    removePositionMargin, removePositionMarginSigned
-        //                                            (after the burn)
+        //   `removePositionMargin: market halted`    removePositionMargin,
+        //                                            removePositionMarginSigned (after the burn)
         //   `setLeverage: market halted`             setLeverage, setLeverageSigned (after the
         //                                            burn)
         //   `setMarginType: market halted`           setMarginType, setMarginTypeSigned (after the

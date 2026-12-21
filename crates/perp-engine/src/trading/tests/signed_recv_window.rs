@@ -450,7 +450,8 @@ fn modify(sk: &SigningKey, ts: u64, recv: u64) -> Signed {
         flags: 0,
     }];
     let mode = crate::interface::MODIFY_MODE_ALLOW_FAILURE;
-    let msg = crate::trading::modify_message(TEST_CHAIN_ID, ALICE, 0, ts, recv, mode, &ids, &orders);
+    let msg =
+        crate::trading::modify_message(TEST_CHAIN_ID, ALICE, 0, ts, recv, mode, &ids, &orders);
     let signature: Bytes = sk.sign(&msg).to_bytes().to_vec().into();
     let input = modifyOrdersSignedCall {
         account: ALICE,

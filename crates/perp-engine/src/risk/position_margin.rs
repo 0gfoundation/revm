@@ -379,7 +379,8 @@ pub(crate) fn remove_position_margin_core<H: PerpHost>(
         apply_funding_settlement(context, p, 0)?;
     }
     // Position BEFORE account — see `add_position_margin_core` for why.
-    // `MarginTransfer` — see `add_position_margin_core`; this is the same operation, other direction.
+    // `MarginTransfer` — see `add_position_margin_core`; this is the same operation, other
+    // direction.
     storage::save_position(
         context,
         user,
