@@ -705,6 +705,8 @@ fn signed_domain_prefixes_are_pairwise_distinct_and_non_nesting() {
         (b"perpdex_v1_margin_remove", Some(85)),
         // v46 A2.
         (b"perpdex_v1_key_revoke", Some(66)),
+        // v46 B: variable length, so it may nest with nothing.
+        (b"perpdex_v1_modify", None),
     ];
     assert_eq!(prefixes.len(), crate::call::SIGNED_SELECTORS.len(), "one prefix per signed selector");
     for (i, (a, a_len)) in prefixes.iter().enumerate() {

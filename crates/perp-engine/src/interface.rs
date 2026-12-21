@@ -1125,10 +1125,10 @@ sol! {
         ///
         /// `data` is a complete inner calldata (4-byte selector + ABI args) for one of the
         /// whitelisted direct per-user selectors — placeOrder, cancelOrder, batchPlaceOrders,
-        /// batchCancelOrders, cancelAllOrders (v44), placeAlgoOrder, cancelAlgoOrder, setLeverage,
-        /// setMarginType, addPositionMargin, removePositionMargin, transferToPerp,
-        /// transferFromPerp, registerApiKey, revokeApiKey, internalTransfer — which then runs
-        /// exactly as if `subAccount` had called it directly.
+        /// batchCancelOrders, modifyOrders (v46), cancelAllOrders (v44), placeAlgoOrder,
+        /// cancelAlgoOrder, setLeverage, setMarginType, addPositionMargin, removePositionMargin,
+        /// transferToPerp, transferFromPerp, registerApiKey, revokeApiKey, internalTransfer — which
+        /// then runs exactly as if `subAccount` had called it directly.
         /// Everything else is rejected: the custody calls (`vaultDeposit` / `vaultWithdraw` take the
         /// vault as their caller, never a user; a sub's money leaves through its master via
         /// `internalTransfer`), createSubAccount, asSubAccount, every `*Signed`
@@ -2406,6 +2406,74 @@ sol! {
         /// Reverts as a whole (zero writes) for: bad calldata, N == 0, N > 64, insufficient gas, and
         /// an item that fails after writing (above).
         function batchPlaceOrders(PlaceItem[] orders) external returns (bytes statuses);
+        /// ⚠️ ABI CHANGE (v46, B): NEW. "Modify orders", Binance-style: ONE call cancels up to
+        /// MAX_BATCH_CANCEL (256) of the caller's book orders, THEN places up to MAX_BATCH_PLACE
+        /// (64) new orders, in that order, with nothing else in between. A new order is an
+        /// ordinary order with its OWN quantity (the size to place now — not Binance's total
+        /// including what already filled): it gets a NEW order id and joins the back of its
+        /// level's queue, so queue priority is lost, as on Binance. Either list may be empty, not
+        /// both. A target may be in any market and the new orders in any markets: nothing ties a
+        /// new order to a cancelled one (reuse the old `clientOrderId` to keep a link).
+        ///
+        /// `mode` (`MODIFY_MODE_*`, after this block):
+        ///   0 = STOP_ON_FAILURE — if any target is not one of the caller's live BOOK orders
+        ///       (unknown, already filled, cancelled or expired, another account's, an untriggered
+        ///       conditional's id, a market gone, or listed twice) or any new order fails a
+        ///       static check — its market, the market's trading status, its side / orderType /
+        ///       tif and their pair, quantity, price, step and tick, the minimum notional, `-2023`
+        ///       for an account in liquidation — the call reverts and NOTHING is cancelled or
+        ///       placed: `modifyOrders: cancel item {k}: <cancelOrder text>`, `modifyOrders:
+        ///       cancel item {k}: duplicate order id` or `modifyOrders: order item {k}: <placeOrder
+        ///       text>` (`k` 0-based in its own list; the first failure in calldata order, cancels
+        ///       first). Use it for a one-order "move my order": when the original has just
+        ///       filled, its replacement must not be placed.
+        ///   1 = ALLOW_FAILURE — a target that is gone is a tag-0 cancel record (reasons 1–4) and
+        ///       the new orders are placed anyway, each judged on its own. Use it to re-quote a
+        ///       ladder.
+        ///   Any other value reverts `modifyOrders: invalid mode`.
+        /// In BOTH modes a new order refused by the market itself — PostOnly would cross (27), FOK
+        /// unfillable (28), margin (29 / 30), the open-order cap (33), the reduce-only cap and
+        /// admission, the maker-touch caps — is a tag-0 place record and the cancels STAND: those
+        /// verdicts depend on the book and on the cancels just made, so no pre-check can promise
+        /// them.
+        ///
+        /// The cancels run first and release before any new order runs: the margin they free (in
+        /// every market of the account) and the per-market order slots they free are available to
+        /// the new orders. A new order that crosses the caller's REMAINING orders meets self-trade
+        /// prevention as in a batch (reason 9 under EXPIRE_MAKER); a cancelled order is gone and
+        /// cannot meet it. Every rule of `batchPlaceOrders` applies to each new order, and the new
+        /// orders share its 256-order maker-touch budget. Market orders, IOC, FOK, PostOnly, GTC
+        /// and reduce-only are all allowed as new orders; conditional (algo) orders are neither
+        /// cancelled nor placed here (`cancelAlgoOrder` + `placeAlgoOrder`), but a TRIGGERED
+        /// conditional's child is an ordinary order and can be a target.
+        ///
+        /// Returns two blobs, each the batch selectors' 34-byte records index-aligned to its own
+        /// list: `cancelStatuses` exactly as `batchCancelOrders` (tag 1 cancelled, the id echoed;
+        /// tag 0 with reason 1 not found — unknown, filled, cancelled, expired or listed twice —
+        /// 2 not owner, 3 not cancellable, 4 unknown market), `placeStatuses` exactly as
+        /// `batchPlaceOrders` (tag 1 rests, tag 2 terminal, tag 0 refused with id 0). An item that
+        /// fails AFTER it started writing — an engine fault, never a market condition — reverts the
+        /// WHOLE call with `Error("batch item {k}: …")`, `k` counted over the cancels (0..Nc) then
+        /// the new orders (Nc..).
+        /// Events: per order only — `OrderCancelled(…, reason 0)` per cancel, then each new order's
+        /// `OrderPlaced` / `Trade` / `OrderRested` / `OrderExpired` / `PositionChanged` as on
+        /// `batchPlaceOrders`. No summary event, and no money moves in the cancel phase.
+        /// The book's mid is sampled for the basis window (price2) ONCE, after the call, from the
+        /// final best bid / ask of each market the call moved — never from the transient book
+        /// between the cancels and the new orders.
+        /// orderIds: the per-user nonce chain of `placeOrder`, advanced by the number of ACCEPTED
+        /// new orders; cancels consume nothing.
+        /// Gas: BASE_BATCH + Nc * cancelOrder-cost + Np * placeOrder-cost (20_000 + 80_000·Nc +
+        /// 200_000·Np), charged up front from the pre-decode lengths. Reverts as a whole (zero
+        /// writes) for bad calldata, both lists empty (`modifyOrders: empty batch`), Nc > 256
+        /// (`modifyOrders: too many cancels (max 256)`), Np > 64 (`modifyOrders: too many orders
+        /// (max 64)`), an invalid mode, insufficient gas, a STOP_ON_FAILURE refusal, and an item
+        /// that fails after writing. Allowed through `asSubAccount` (the sub's orders and nonce).
+        /// Trading status: cancels are never refused; under ALLOW_FAILURE each new order is judged
+        /// as a `batchPlaceOrders` item (halted 17, reduce-only 36); under STOP_ON_FAILURE such a
+        /// new order reverts the whole call.
+        function modifyOrders(uint8 mode, bytes32[] cancelOrderIds, PlaceItem[] newOrders)
+            external returns (bytes cancelStatuses, bytes placeStatuses);
         /// Query order details.
         /// marketId is accepted for ABI compatibility but ignored — orders are looked up globally by orderId.
         function getOrder(bytes32 orderId, uint64 marketId) external view returns (
@@ -3018,7 +3086,9 @@ sol! {
         //
         // What each status allows — "the market" is the one a call names, and its status is the
         // EFFECTIVE one:
-        //   * new orders (`placeOrder`, `placeOrderSigned`, both batch selectors, item by item):
+        //   * new orders (`placeOrder`, `placeOrderSigned`, both batch selectors item by item, and
+        //     `modifyOrders(+Signed)`'s new orders — under STOP_ON_FAILURE such a refusal reverts
+        //     the whole modify, `modifyOrders: order item {k}: <text>`):
         //     reduce-only accepts only an order carrying the reduce-only flag (`placeOrder: market
         //     is reduce-only; only reduce-only orders are accepted`, batch reason 36); halted
         //     accepts none (`placeOrder: market halted`, batch reason 17);
@@ -3029,8 +3099,8 @@ sol! {
         //     sweep runs, so an activated trailing stop's peak does not move either) and nothing is
         //     spent — the first oracle tick after it resumes re-tests them all at its own mark, as
         //     for any untriggered conditional (NOT latched);
-        //   * cancels of every form (orders and conditionals; direct, signed, batch): never
-        //     refused;
+        //   * cancels of every form (orders and conditionals; direct, signed, batch, and a
+        //     modify's cancels): never refused;
         //   * `removePositionMargin(+Signed)`, `setLeverage(+Signed)`, `setMarginType(+Signed)`:
         //     refused when halted (`<selector>: market halted`, the signed forms with the direct
         //     form's text, after the signature is spent), allowed under reduce-only;
@@ -3094,11 +3164,14 @@ sol! {
         //
         // Every status refusal (reason strings are not ABI, but a backend maps them):
         //   `placeOrder: market halted`              placeOrder, placeOrderSigned (after the burn),
-        //                                            asSubAccount; batch items: reason 17
-        //                                            (`MarketHalted`)
+        //                                            asSubAccount; batch and modify items:
+        //                                            reason 17 (`MarketHalted`); a STOP_ON_FAILURE
+        //                                            modify: `<sel>: order item {k}: <that text>`
         //   `placeOrder: market is reduce-only; only reduce-only orders are accepted`
-        //                                            the same selectors; batch items: reason 36
-        //                                            (`MarketReduceOnly`)
+        //                                            the same selectors; batch and modify items:
+        //                                            reason 36 (`MarketReduceOnly`); a
+        //                                            STOP_ON_FAILURE modify: `<sel>: order item
+        //                                            {k}: <that text>`
         //   `placeAlgoOrder: market halted`          placeAlgoOrder
         //   `placeAlgoOrderSigned: market halted`    placeAlgoOrderSigned (after the burn)
         //   `removePositionMargin: market halted`    removePositionMargin, removePositionMarginSigned
@@ -3528,6 +3601,50 @@ sol! {
             PlaceItem[] orders,
             bytes calldata signature
         ) external returns (bytes statuses);
+
+        /// ⚠️ ABI CHANGE (v46, B): NEW. `modifyOrders` for `account`, authenticated by ONE ed25519
+        /// signature covering the whole call: the same two lists, modes, order of operations,
+        /// per-item rules, records, events, limits and gas.
+        ///
+        /// Message: "perpdex_v1_modify"(17) || chainId(8) || account(20) || keyId(1)
+        ///          || timestamp(8) || recvWindow(8) || mode(1) || Nc(4, big-endian)
+        ///          || Nc x orderId(32) || Np(4, big-endian)
+        ///          || Np x [ marketId(8) || side(1) || price(8) || quantity(8) || orderType(1)
+        ///                    || tif(1) || clientOrderId(16) || flags(1) ]
+        /// = 71 + 32·Nc + 44·Np bytes; each new order is `batchPlaceOrdersSigned`'s 44-byte item.
+        /// Both counts are inside the digest, so the size, the content, the order and the boundary
+        /// between the two lists cannot be tampered with, and `mode` is signed, so a relayer cannot
+        /// turn STOP_ON_FAILURE into ALLOW_FAILURE. timestamp: Unix seconds. recvWindow: max age in
+        /// seconds (capped at 60).
+        ///
+        /// orderId derivation is `batchPlaceOrdersSigned`'s — the per-user nonce is not touched:
+        ///   orderId[k] = keccak256(signature || uint32(k) big-endian), `k` its index in
+        ///   `newOrders`.
+        ///
+        /// The calldata checks (lengths, caps, `mode`: `modifyOrdersSigned: invalid mode`,
+        /// `…: empty batch`, `…: too many cancels (max 256)`, `…: too many orders (max 64)`) come
+        /// BEFORE the key and spend nothing. Then, as on every signed selector, the signature is
+        /// spent by SUBMISSION once it has passed the key, recvWindow, expiry, signature and
+        /// duplicate checks: every refusal after that — a STOP_ON_FAILURE refusal
+        /// (`modifyOrdersSigned: cancel item {k}: …` / `… order item {k}: …`, nothing cancelled or
+        /// placed) included — leaves it burned, and so does a whole revert by an item fault (the
+        /// burn is sticky). ONE SIGNATURE PER PAYLOAD PER SECOND (the replay rule, stated on
+        /// `placeOrderSigned`): change a new order's `clientOrderId`, or `recvWindow`, to send the
+        /// same modify again within one second. A relay delayed by up to the window places the
+        /// signer's prices late, as `batchPlaceOrdersSigned` does: sign with a short `recvWindow`,
+        /// and use STOP_ON_FAILURE when a re-quote must not land after a fill.
+        /// EOA-direct only, like every signed selector; refused through `asSubAccount` (a sub's own
+        /// API key signs with `account` = the sub).
+        function modifyOrdersSigned(
+            address account,
+            uint8 keyId,
+            uint64 timestamp,
+            uint64 recvWindow,
+            uint8 mode,
+            bytes32[] cancelOrderIds,
+            PlaceItem[] newOrders,
+            bytes calldata signature
+        ) external returns (bytes cancelStatuses, bytes placeStatuses);
 
         // ── Events ───────────────────────────────────────────────────────
         event AdminInitialized(address indexed admin);
@@ -4663,3 +4780,11 @@ pub const TRADING_STATUS_NORMAL: u8 = 0;
 pub const TRADING_STATUS_REDUCE_ONLY: u8 = 1;
 /// Trading status 2: halted.
 pub const TRADING_STATUS_HALTED: u8 = 2;
+
+// `modifyOrders(+Signed)`'s `mode` (v46 B), plain `u8`s for the same reason.
+
+/// Modify mode 0: any gone cancel target or any statically invalid new order reverts the call,
+/// and nothing is cancelled or placed.
+pub const MODIFY_MODE_STOP_ON_FAILURE: u8 = 0;
+/// Modify mode 1: a gone cancel target is a tag-0 record, and the new orders run anyway.
+pub const MODIFY_MODE_ALLOW_FAILURE: u8 = 1;

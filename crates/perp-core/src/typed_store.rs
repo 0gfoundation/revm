@@ -700,6 +700,13 @@ pub struct TypedPerpStore {
     /// second one on (`perp_engine::risk::adl`), so a call that ranks once pays nothing
     /// for it. CALL-scoped (the same [`Self::begin_call`] reset); not a storage key.
     adl_rankings: u32,
+    /// v46 B (`docs/perpdex-v46-spec.md` Q33): while `Some`, a best-quote change only NOTES its
+    /// market here instead of recording a mid-price sample, and the call that opened the scope
+    /// (`modifyOrders(+Signed)`) records one sample per noted market, ascending, from the final
+    /// book. `None` = no scope open, the normal case. CALL-scoped (the same [`Self::begin_call`]
+    /// reset), so a reverted call leaves nothing behind; a `BTreeSet` so the order is
+    /// deterministic. Not a storage key: no dirty entry, no `write_count`, no commitment.
+    deferred_mid_samples: Option<std::collections::BTreeSet<u64>>,
 }
 
 impl TypedPerpStore {
@@ -2054,6 +2061,36 @@ impl TypedPerpStore {
         self.settle_accounts.clear();
         self.cross_health_memo.clear();
         self.adl_rankings = 0;
+        self.deferred_mid_samples = None;
+    }
+
+    /// Opens the deferred mid-sample scope ([`Self::deferred_mid_samples`]), empty.
+    #[inline]
+    pub fn begin_deferred_mid_samples(&mut self) {
+        self.deferred_mid_samples = Some(std::collections::BTreeSet::new());
+    }
+
+    /// While the deferred mid-sample scope is open, notes `market_id` and returns `true` (the
+    /// caller records nothing now); otherwise returns `false`.
+    #[inline]
+    pub fn defer_mid_sample(&mut self, market_id: u64) -> bool {
+        match self.deferred_mid_samples.as_mut() {
+            Some(noted) => {
+                noted.insert(market_id);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Closes the deferred mid-sample scope and returns the noted markets, ascending (empty when
+    /// none was open).
+    #[inline]
+    pub fn take_deferred_mid_samples(&mut self) -> Vec<u64> {
+        self.deferred_mid_samples
+            .take()
+            .map(|noted| noted.into_iter().collect())
+            .unwrap_or_default()
     }
 
     /// Counts one more ADL ranking in the current call and returns how many there have been,

@@ -1884,6 +1884,25 @@ pub fn note_adl_ranking<H: PerpHost>(context: &mut H) -> u32 {
     typed_store_mut(context).note_adl_ranking()
 }
 
+/// Opens the call's deferred mid-sample scope (v46 B, `docs/perpdex-v46-spec.md` Q33): until
+/// [`take_deferred_mid_samples`], `risk::record_mid_price_sample_for_best_quote_change` only notes
+/// its market. Call-scoped (cleared by [`begin_perp_call`]), no storage key. Opened only by
+/// `modifyOrders(+Signed)`.
+pub fn begin_deferred_mid_samples<H: PerpHost>(context: &mut H) {
+    typed_store_mut(context).begin_deferred_mid_samples();
+}
+
+/// While the deferred mid-sample scope is open, notes `market_id` and returns `true`; otherwise
+/// `false` (record the sample now).
+pub fn defer_mid_sample<H: PerpHost>(context: &mut H, market_id: u64) -> bool {
+    typed_store_mut(context).defer_mid_sample(market_id)
+}
+
+/// Closes the deferred mid-sample scope; the noted markets, ascending.
+pub fn take_deferred_mid_samples<H: PerpHost>(context: &mut H) -> Vec<u64> {
+    typed_store_mut(context).take_deferred_mid_samples()
+}
+
 /// Replaces the leg a still-valid memo of `user` carries ([`memo_cross_health`]) with the terms
 /// of its leg in `leg_market`, priced against the same inputs.
 pub fn memo_cross_health_leg<H: PerpHost>(

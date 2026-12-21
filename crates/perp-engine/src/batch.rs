@@ -39,7 +39,7 @@ use crate::{
         errors::perp_err,
     interface::IPerpDex::{
         batchCancelOrdersCall, batchCancelOrdersSignedCall, batchPlaceOrdersCall,
-        batchPlaceOrdersSignedCall,
+        batchPlaceOrdersSignedCall, modifyOrdersCall, modifyOrdersSignedCall,
     },
     storage, CANCEL_ORDER_GAS, PLACE_ORDER_GAS,
     PerpError,
@@ -281,6 +281,22 @@ pub fn modify_gas(nc: usize, np: usize) -> u64 {
 /// The per-item unit is taken straight from the single-order selector's cost (`CANCEL_ORDER_GAS`,
 /// `PLACE_ORDER_GAS`) — never a re-invented number.
 pub fn batch_dynamic_gas(selector: [u8; 4], input: &[u8]) -> Option<u64> {
+    // v46 B: the modify selectors bill both lists (spec Q27), under the same rules — the floor
+    // only when either length word is untrustworthy or over its cap.
+    let modify = if selector == modifyOrdersCall::SELECTOR {
+        Some(MODIFY_DIRECT_LAYOUT)
+    } else if selector == modifyOrdersSignedCall::SELECTOR {
+        Some(MODIFY_SIGNED_LAYOUT)
+    } else {
+        None
+    };
+    if let Some(layout) = modify {
+        let (nc, np) = layout.checked_lens(input).ok()?;
+        if nc > MAX_BATCH_CANCEL || np > MAX_BATCH_PLACE {
+            return None;
+        }
+        return Some(modify_gas(nc, np));
+    }
     let (layout, unit, max) = if selector == batchCancelOrdersCall::SELECTOR {
         (CANCEL_DIRECT_LAYOUT, CANCEL_ORDER_GAS, MAX_BATCH_CANCEL)
     } else if selector == batchCancelOrdersSignedCall::SELECTOR {

@@ -31,7 +31,8 @@ use crate::interface::IPerpDex::{
     batchCancelOrdersSignedCall, batchPlaceOrdersSignedCall, cancelAlgoOrderSignedCall,
     cancelAllOrdersSignedCall, cancelOrderSignedCall, placeAlgoOrderSignedCall, placeOrderSignedCall, setLeverageSignedCall,
     setMarginTypeSignedCall, transferFromPerpSignedCall, transferToPerpSignedCall, PlaceItem,
-    addPositionMarginSignedCall, removePositionMarginSignedCall, revokeApiKeySignedCall,
+    addPositionMarginSignedCall, modifyOrdersSignedCall, removePositionMarginSignedCall,
+    revokeApiKeySignedCall,
 };
 use crate::storage::{SEEN_BUCKET_WIDTH_SECS as W, SEEN_RETENTION_BUCKETS as R};
 use alloy_sol_types::SolError;
@@ -434,8 +435,39 @@ fn revoke_api_key(sk: &SigningKey, ts: u64, recv: u64) -> Signed {
     signed(input, &signature)
 }
 
+/// `modifyOrdersSigned` (v46 B), ALLOW_FAILURE: one cancel of an unknown id (a tag-0 record) and
+/// one resting bid — accepted.
+fn modify(sk: &SigningKey, ts: u64, recv: u64) -> Signed {
+    let ids = vec![FixedBytes([0x0d; 32])];
+    let orders = vec![PlaceItem {
+        marketId: MARKET_ID,
+        side: 0,
+        price: PRICE - 3 * TICK,
+        quantity: QTY,
+        orderType: 0,
+        tif: 0,
+        clientOrderId: FixedBytes::default(),
+        flags: 0,
+    }];
+    let mode = crate::interface::MODIFY_MODE_ALLOW_FAILURE;
+    let msg = crate::trading::modify_message(TEST_CHAIN_ID, ALICE, 0, ts, recv, mode, &ids, &orders);
+    let signature: Bytes = sk.sign(&msg).to_bytes().to_vec().into();
+    let input = modifyOrdersSignedCall {
+        account: ALICE,
+        keyId: 0,
+        timestamp: ts,
+        recvWindow: recv,
+        mode,
+        cancelOrderIds: ids,
+        newOrders: orders,
+        signature: signature.clone(),
+    }
+    .abi_encode();
+    signed(input, &signature)
+}
+
 /// Every signed selector.
-const SELECTORS: [Selector; 14] = [
+const SELECTORS: [Selector; 15] = [
     Selector { name: "placeOrderSigned", build: place_order },
     Selector { name: "cancelOrderSigned", build: cancel_order },
     Selector { name: "batchPlaceOrdersSigned", build: batch_place },
@@ -450,6 +482,7 @@ const SELECTORS: [Selector; 14] = [
     Selector { name: "addPositionMarginSigned", build: add_position_margin },
     Selector { name: "removePositionMarginSigned", build: remove_position_margin },
     Selector { name: "revokeApiKeySigned", build: revoke_api_key },
+    Selector { name: "modifyOrdersSigned", build: modify },
 ];
 
 /// The table is EVERY signed selector — the shell's own list, `call::SIGNED_SELECTORS` — so a new

@@ -447,12 +447,15 @@ fn is_batch(sel: [u8; 4]) -> bool {
         batchCancelOrdersCall::SELECTOR,
         batchPlaceOrdersSignedCall::SELECTOR,
         batchCancelOrdersSignedCall::SELECTOR,
+        // v46 B: one driver run over a modify's cancels then its new orders.
+        modifyOrdersCall::SELECTOR,
+        modifyOrdersSignedCall::SELECTOR,
     ]
     .contains(&sel)
 }
 
-/// A signed selector — the shell's own list (`call::SIGNED_SELECTORS`, eleven since v44 V5a's
-/// `cancelAllOrdersSigned`), so a new one is swept as signed without being listed here too.
+/// A signed selector — the shell's own list (`call::SIGNED_SELECTORS`, fifteen since v46), so a new
+/// one is swept as signed without being listed here too.
 fn is_signed(sel: [u8; 4]) -> bool {
     crate::call::is_signed_selector(sel)
 }

@@ -25,6 +25,8 @@
 //! PlainOrder           yes      `…reduce-only…` (36)        `…market halted` (17) yes
 //! ReduceOnlyOrder      yes      yes                         `…market halted` (17) yes
 //! BatchPlace           both     plain 36, reduce-only yes   both 17               yes
+//! Modify (ALLOW)       cancel + both   cancel + BatchPlace's    cancel + both 17      yes
+//! Modify (STOP)        yes      `<sel>: order item 0: …36`  `<sel>: order item 0: …17` yes
 //! HaltRefuses(text)    yes      yes                         text                  yes
 //! OnlyWhenHalted(text) text     text                        yes                   yes
 //! PauseRefuses(text)   yes      yes                         yes                   text
@@ -48,7 +50,7 @@ use crate::batch::{PerpBatchReason, BATCH_STATUS_RECORD_LEN};
 use crate::call::selectors_map;
 use crate::interface::IPerpDex::{
     addPositionMarginCall, addPositionMarginSignedCall, asSubAccountCall, batchCancelOrdersCall,
-    batchCancelOrdersSignedCall,
+    batchCancelOrdersSignedCall, modifyOrdersCall, modifyOrdersSignedCall,
     batchPlaceOrdersCall, batchPlaceOrdersSignedCall, cancelAlgoOrderCall,
     cancelAlgoOrderSignedCall, cancelOrderCall, cancelOrderSignedCall, createSubAccountCall,
     depositInsuranceFundCall, drainDeferredWorkCall, getAccountCall,
@@ -137,6 +139,13 @@ const E_NOT_ADMIN: &str = "not authorised: caller is not admin";
 const E_NOT_ADMIN_OR_GUARDIAN: &str = "not authorised: caller is not admin or guardian";
 const E_NOT_SWITCH_ROLE: &str = "not authorised: caller is not admin, guardian or market manager";
 const E_MARKET_CANCEL_NOT_HALTED: &str = "cancelMarketOrders: market is not halted";
+/// v46 B: a STOP_ON_FAILURE modify whose first new order (the plain one) a status refuses.
+const E_MODIFY_HALTED: &str = "modifyOrders: order item 0: placeOrder: market halted";
+const E_MODIFY_REDUCE_ONLY: &str = "modifyOrders: order item 0: placeOrder: market is reduce-only; \
+     only reduce-only orders are accepted";
+const E_MODIFY_SIGNED_HALTED: &str = "modifyOrdersSigned: order item 0: placeOrder: market halted";
+const E_MODIFY_SIGNED_REDUCE_ONLY: &str = "modifyOrdersSigned: order item 0: placeOrder: market is \
+     reduce-only; only reduce-only orders are accepted";
 
 /// A batch status record's `(tag, reason)`.
 const ACCEPTED: (u8, u8) = (1, 0);
@@ -187,6 +196,11 @@ enum Rule {
     /// Allowed ONLY when halted, refused with exactly this text under normal and reduce-only — the
     /// pause plays no part (v44 V5b, `cancelMarketOrders`, spec Q41).
     OnlyWhenHalted(&'static str),
+    /// v46 B (`docs/perpdex-v46-spec.md` §3.6): a modify of one cancel (never refused) and the
+    /// `[plain, reduce-only]` batch. `None` = ALLOW_FAILURE: the call succeeds and decides each new
+    /// order as `BatchPlace` does (17 / 36). `Some((halted, reduce_only))` = STOP_ON_FAILURE: the
+    /// plain item's refusal reverts the whole call with that text.
+    Modify(Option<(&'static str, &'static str)>),
 }
 
 /// What a cell must see.
@@ -219,6 +233,10 @@ fn want(rule: Rule, effective: u8, paused: bool) -> Want {
         Rule::PauseRefuses(_) => Want::Ok,
         Rule::OnlyWhenHalted(_) if halted => Want::Ok,
         Rule::OnlyWhenHalted(text) => Want::Refused(text),
+        Rule::Modify(None) => want(Rule::BatchPlace, effective, paused),
+        Rule::Modify(Some((text, _))) if halted => Want::Refused(text),
+        Rule::Modify(Some((_, text))) if reduce_only => Want::Refused(text),
+        Rule::Modify(Some(_)) => Want::Ok,
     }
 }
 
@@ -325,6 +343,42 @@ fn spec_table() -> Vec<Row> {
         row("batchPlaceOrdersSigned", batchPlaceOrdersSignedCall::SELECTOR, BatchPlace, |ctx, sk| {
             relayed(signed_batch(ctx, sk)).then(|ctx, d| assert_accepted_items_rest(ctx, d.ret))
         }),
+        // v46 B (spec §3.6): a modify — ALICE's bid rested while normal is cancelled (never
+        // refused), then `batch_items()` are placed — in both modes, direct and signed.
+        row("modifyOrders (ALLOW_FAILURE)", modifyOrdersCall::SELECTOR, Modify(None), |ctx, _| {
+            let id = rest_bid(ctx);
+            act(ALICE, modify_input(id, MODIFY_ALLOW)).then(move |ctx, d| assert_modified(ctx, d, id))
+        }),
+        row(
+            "modifyOrders (STOP_ON_FAILURE)",
+            modifyOrdersCall::SELECTOR,
+            Modify(Some((E_MODIFY_HALTED, E_MODIFY_REDUCE_ONLY))),
+            |ctx, _| {
+                let id = rest_bid(ctx);
+                act(ALICE, modify_input(id, MODIFY_STOP))
+                    .then(move |ctx, d| assert_modified(ctx, d, id))
+            },
+        ),
+        row(
+            "modifyOrdersSigned (ALLOW_FAILURE)",
+            modifyOrdersSignedCall::SELECTOR,
+            Modify(None),
+            |ctx, sk| {
+                let id = rest_bid(ctx);
+                relayed(signed_modify(ctx, sk, id, MODIFY_ALLOW))
+                    .then(move |ctx, d| assert_modified(ctx, d, id))
+            },
+        ),
+        row(
+            "modifyOrdersSigned (STOP_ON_FAILURE)",
+            modifyOrdersSignedCall::SELECTOR,
+            Modify(Some((E_MODIFY_SIGNED_HALTED, E_MODIFY_SIGNED_REDUCE_ONLY))),
+            |ctx, sk| {
+                let id = rest_bid(ctx);
+                relayed(signed_modify(ctx, sk, id, MODIFY_STOP))
+                    .then(move |ctx, d| assert_modified(ctx, d, id))
+            },
+        ),
         // §4: "asSubAccount applies the rule of the call it wraps" — here a plain placeOrder for
         // ALICE's funded sub-account.
         row("asSubAccount (placeOrder)", asSubAccountCall::SELECTOR, PlainOrder, |ctx, _| {
@@ -1242,6 +1296,32 @@ fn assert_accepted_items_rest(ctx: &mut TestCtx, ret: &Bytes) {
     }
 }
 
+const MODIFY_ALLOW: u8 = crate::interface::MODIFY_MODE_ALLOW_FAILURE;
+const MODIFY_STOP: u8 = crate::interface::MODIFY_MODE_STOP_ON_FAILURE;
+
+fn modify_input(id: [u8; 32], mode: u8) -> Vec<u8> {
+    modifyOrdersCall { mode, cancelOrderIds: vec![FixedBytes(id)], newOrders: batch_items() }
+        .abi_encode()
+}
+
+/// What an allowed modify did: its cancel landed (the id echoed, the order gone), and every new
+/// order its place blob ACCEPTED rests (`assert_accepted_items_rest`'s rule).
+fn assert_modified(ctx: &mut TestCtx, d: &Done<'_>, id: [u8; 32]) {
+    let r = modifyOrdersCall::abi_decode_returns(d.ret).unwrap();
+    assert_eq!(r.cancelStatuses.len(), BATCH_STATUS_RECORD_LEN);
+    assert_eq!((r.cancelStatuses[0], r.cancelStatuses[33]), ACCEPTED, "the cancel landed");
+    assert_eq!(&r.cancelStatuses[1..33], id.as_slice(), "its id echoed");
+    assert_gone(ctx, id);
+    for (i, rec) in r.placeStatuses.chunks(BATCH_STATUS_RECORD_LEN).enumerate() {
+        if (rec[0], rec[33]) != ACCEPTED {
+            continue;
+        }
+        let oid: [u8; 32] = rec[1..33].try_into().unwrap();
+        let order = storage::load_order(ctx, &oid).unwrap().expect("an accepted item rests");
+        assert_eq!(order.reduce_only, i == 1, "item {i}'s reduce-only flag");
+    }
+}
+
 /// The leverage an allowed `setLeverage(+Signed)` row moves ALICE to (from 3x).
 const NEW_LEVERAGE: u64 = 5;
 
@@ -1283,7 +1363,15 @@ fn assert_moved(ctx: &mut TestCtx, before: (i128, i128), to_perp: bool) {
 
 /// A batch's `(tag, reason)` per item.
 fn verdicts(ret: &Bytes) -> Vec<(u8, u8)> {
-    let statuses = batchPlaceOrdersCall::abi_decode_returns(ret).unwrap();
+    records(&batchPlaceOrdersCall::abi_decode_returns(ret).unwrap())
+}
+
+/// A modify's `(tag, reason)` per NEW order (its place blob; v46 B).
+fn modify_verdicts(ret: &Bytes) -> Vec<(u8, u8)> {
+    records(&modifyOrdersCall::abi_decode_returns(ret).unwrap().placeStatuses)
+}
+
+fn records(statuses: &[u8]) -> Vec<(u8, u8)> {
     assert_eq!(statuses.len() % BATCH_STATUS_RECORD_LEN, 0);
     statuses.chunks(BATCH_STATUS_RECORD_LEN).map(|r| (r[0], r[33])).collect()
 }
@@ -1355,6 +1443,26 @@ fn signed_order(ctx: &TestCtx, sk: &SigningKey, side: u8, price: u64, flags: u8)
         recvWindow: RECV,
         keyId: 0,
         flags,
+        signature: signature.clone(),
+    }
+    .abi_encode();
+    signed(input, &signature)
+}
+
+/// ALICE's signed modify (v46 B): cancel `id`, then place `batch_items()`.
+fn signed_modify(ctx: &TestCtx, sk: &SigningKey, id: [u8; 32], mode: u8) -> Signed {
+    let ids = vec![FixedBytes(id)];
+    let orders = batch_items();
+    let msg = crate::trading::modify_message(ctx.chain_id(), ALICE, 0, T, RECV, mode, &ids, &orders);
+    let signature: Bytes = sk.sign(&msg).to_bytes().to_vec().into();
+    let input = modifyOrdersSignedCall {
+        account: ALICE,
+        keyId: 0,
+        timestamp: T,
+        recvWindow: RECV,
+        mode,
+        cancelOrderIds: ids,
+        newOrders: orders,
         signature: signature.clone(),
     }
     .abi_encode();
@@ -1683,8 +1791,14 @@ fn run_cell(row: &Row, (market, global, how): (u8, u8, &str), paused: bool) {
         }
         Want::Items(items) => {
             assert!(!out.reverted, "[{label}] the batch reverted: {}", reason(&out));
-            assert_eq!(verdicts(&out.bytes), items.to_vec(), "[{label}] the per-item verdicts");
-            if items == [R_HALTED, R_HALTED] && act.burns.is_none() {
+            let got = if matches!(row.rule, Rule::Modify(_)) {
+                modify_verdicts(&out.bytes)
+            } else {
+                verdicts(&out.bytes)
+            };
+            assert_eq!(got, items.to_vec(), "[{label}] the per-item verdicts");
+            // (A modify's cancel writes whatever its new orders meet.)
+            if items == [R_HALTED, R_HALTED] && act.burns.is_none() && matches!(row.rule, Rule::BatchPlace) {
                 assert_eq!(wrote, 0, "[{label}] an all-refused batch wrote");
             }
             let done = Done { ret: &out.bytes, logs: &logs, writes: wrote, effective };
@@ -1720,8 +1834,9 @@ fn every_selector_follows_the_spec_rule_table() {
     // +getPriceBand +getPendingAdminTransfer +setMarketMinNotional +getMarketMinNotional
     // +cancelAllOrders +cancelAllOrdersSigned +cancelMarketOrders); placeOrder and placeOrderSigned
     // twice (plain and reduce-only); then v46 A1's +addPositionMarginSigned
-    // +removePositionMarginSigned; then v46 A2's +revokeApiKeySigned.
-    assert_eq!((shell.len(), table.len()), (109, 111));
+    // +removePositionMarginSigned; then v46 A2's +revokeApiKeySigned; then v46 B's +modifyOrders
+    // +modifyOrdersSigned, each twice (ALLOW_FAILURE and STOP_ON_FAILURE).
+    assert_eq!((shell.len(), table.len()), (111, 115));
     for r in &table {
         let is_static = selectors_map()[&r.selector].1;
         assert_eq!(matches!(r.rule, Rule::View), is_static, "{}: view iff static", r.name);
@@ -1758,6 +1873,8 @@ fn the_verdicts_are_the_spec_section_4_table() {
                 Items([R_HALTED, R_HALTED]),
             ]
         );
+        assert_eq!(w(Modify(None)), w(BatchPlace), "a modify's new orders are batch items");
+        assert_eq!(w(Modify(Some(("h", "r")))), [Yes, No("r"), No("h")]);
         for rule in [Unaffected, View, OraclePush, BookPush, Drain] {
             assert_eq!(w(rule), [Yes, Yes, Yes], "{rule:?}");
         }
@@ -2372,11 +2489,55 @@ fn the_v46_abi_delta_is_pinned() {
             20_000,
             true,
         ),
+        // The table entry is the floor; the charge is `batch::modify_gas` (spec Q27).
+        (
+            "modifyOrders(uint8,bytes32[],(uint64,uint8,uint64,uint64,uint8,uint8,bytes16,uint8)[])",
+            modifyOrdersCall::SELECTOR,
+            hex!("e7e26ac6"),
+            20_000,
+            false,
+        ),
+        (
+            "modifyOrdersSigned(address,uint8,uint64,uint64,uint8,bytes32[],\
+             (uint64,uint8,uint64,uint64,uint8,uint8,bytes16,uint8)[],bytes)",
+            modifyOrdersSignedCall::SELECTOR,
+            hex!("321d89f8"),
+            20_000,
+            true,
+        ),
     ] {
         assert_eq!(got, want, "{name}");
         assert_eq!(selectors_map()[&got], (gas, false), "{name}: gas / static");
         assert_eq!(crate::call::is_signed_selector(got), signed, "{name}: signed");
     }
+    // The modify constants and the two-blob return: two offsets, then each `bytes` (length word,
+    // data padded to a word).
+    assert_eq!(
+        (crate::interface::MODIFY_MODE_STOP_ON_FAILURE, crate::interface::MODIFY_MODE_ALLOW_FAILURE),
+        (0, 1)
+    );
+    let uint = |v: u64| primitives::B256::from(U256::from(v));
+    let (a, b) = (vec![0xaa; 34], vec![0xbb; 68]);
+    let pad = |v: &[u8]| {
+        let mut w = v.to_vec();
+        w.resize(v.len().div_ceil(32) * 32, 0);
+        w
+    };
+    let mut want: Vec<u8> = [uint(0x40), uint(0x40 + 0x20 + 64)].iter().flat_map(|w| w.0).collect();
+    want.extend(uint(34).0);
+    want.extend(pad(&a));
+    want.extend(uint(68).0);
+    want.extend(pad(&b));
+    let ret = crate::interface::IPerpDex::modifyOrdersReturn {
+        cancelStatuses: a.clone().into(),
+        placeStatuses: b.clone().into(),
+    };
+    assert_eq!(modifyOrdersCall::abi_encode_returns(&ret), want, "modifyOrders returns");
+    let ret = crate::interface::IPerpDex::modifyOrdersSignedReturn {
+        cancelStatuses: a.into(),
+        placeStatuses: b.into(),
+    };
+    assert_eq!(modifyOrdersSignedCall::abi_encode_returns(&ret), want, "modifyOrdersSigned returns");
 }
 
 /// **The vault round's event and getter SHAPES, pinned word by word** — which parameters are

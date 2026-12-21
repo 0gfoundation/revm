@@ -902,6 +902,12 @@ pub(crate) fn record_mid_price_sample_for_best_quote_change<H: PerpHost>(
     best_bid: u64,
     best_ask: u64,
 ) -> Result<(), PerpError> {
+    // v46 B (spec Q33): inside a `modifyOrders(+Signed)` the change is only NOTED; the call
+    // records one sample per market from its final book ([`record_deferred_mid_samples`]), so the
+    // transient book between its cancels and its new orders never reaches the basis window.
+    if storage::defer_mid_sample(context, market_id) {
+        return Ok(());
+    }
     let mid_price = match (best_bid, best_ask) {
         (0, 0) => return Ok(()),
         (0, ask) => ask,
@@ -917,6 +923,23 @@ pub(crate) fn record_mid_price_sample_for_best_quote_change<H: PerpHost>(
     // per-call commitment log and churning the overlay (P4/#17).
     if window.record_observation(timestamp, mid_price) {
         storage::save_price_basis_window(context, market_id, &window)?;
+    }
+    Ok(())
+}
+
+/// The end of a deferred mid-sample scope (v46 B, spec Q33): one sample per noted market, in the
+/// given (ascending) order, from the book's FINAL cached best bid / ask — through
+/// [`record_mid_price_sample_for_best_quote_change`] itself, so the `(0, 0)` rule and the
+/// first-change-per-block-second rule apply unchanged. Call it after the scope is closed
+/// (`storage::take_deferred_mid_samples`); a closed scope makes every sample a real one.
+pub(crate) fn record_deferred_mid_samples<H: PerpHost>(
+    context: &mut H,
+    markets: &[u64],
+) -> Result<(), PerpError> {
+    for &market_id in markets {
+        let best_bid = storage::load_best_bid(context, market_id)?;
+        let best_ask = storage::load_best_ask(context, market_id)?;
+        record_mid_price_sample_for_best_quote_change(context, market_id, best_bid, best_ask)?;
     }
     Ok(())
 }

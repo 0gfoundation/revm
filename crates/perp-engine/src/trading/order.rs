@@ -514,6 +514,37 @@ pub(crate) fn place_order_core<H: PerpHost>(
     })
 }
 
+/// **The static half of a placement's refusals, as pure reads** (v46 B, `modifyOrders`'
+/// `STOP_ON_FAILURE` pre-check, Q20): exactly what [`place_order_core`] checks before anything
+/// that depends on the book, on the account's other orders or on its margin — the flags, the
+/// market, its effective trading status, side / orderType / tif and their pair, quantity, price,
+/// step, tick, the minimum notional ([`validate_place_order`]), then `-2023`
+/// ([`refuse_unless_reducing_in_liquidation`]) — with their texts. Every one of these verdicts is
+/// constant for a call: nothing a user call does moves the mark, the trading status, the market or
+/// the liquidation flag. The item itself is judged again when it runs.
+pub(super) fn precheck_place_item<H: PerpHost>(
+    context: &mut H,
+    account: Address,
+    item: &PlaceItem,
+) -> Result<(), PerpError> {
+    let validated = validate_place_order(
+        context,
+        item.marketId,
+        item.side,
+        item.price,
+        item.quantity,
+        item.orderType,
+        item.tif,
+        item.flags,
+    )?;
+    refuse_unless_reducing_in_liquidation(
+        context,
+        account,
+        validated.reduce_only,
+        IN_LIQUIDATION_REJECT,
+    )
+}
+
 /// `placeOrder`'s refusal for an account in liquidation (owner decision Q11) — Binance's `-2023` —
 /// and, the same rule, for one whose liquidation is QUARANTINED (T4): the account's cross
 /// quarantine, or the order's market's quarantined ISOLATED position.
