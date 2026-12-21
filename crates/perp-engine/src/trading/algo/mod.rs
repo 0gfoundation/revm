@@ -791,13 +791,6 @@ pub fn run_place_algo_order_signed<H: PerpHost>(
     let a = placeAlgoOrderSignedCall::abi_decode_validate(input_bytes)
         .map_err(|_| perp_err("placeAlgoOrderSigned: invalid calldata"))?;
 
-    let api_key = storage::load_api_key(context, a.account, a.keyId)?
-        .ok_or_else(|| perp_err("placeAlgoOrderSigned: no api key registered for account"))?;
-    crate::account::signing::check_recv_window(context, a.timestamp, a.recvWindow)
-        .map_err(|e| perp_err(&format!("placeAlgoOrderSigned: {e}")))?;
-    crate::account::signing::check_api_key_expiry(context, &api_key)
-        .map_err(|e| perp_err(&format!("placeAlgoOrderSigned: {e}")))?;
-
     // Canonical fixed-layout message. ⚠️ No byte total is quoted: the array literal IS the length
     // and the closing `debug_assert_eq!` enforces it. A number in a comment here went stale three
     // times on the sibling entrypoints before it was removed.
@@ -825,25 +818,13 @@ pub fn run_place_algo_order_signed<H: PerpHost>(
     c = crate::account::signing::put(&mut msg, c, &[a.keyId]);
     debug_assert_eq!(c, msg.len(), "placeAlgoOrderSigned message layout");
 
-    crate::account::signing::verify_ed25519(&api_key.pubkey, &msg, &a.signature)
-        .map_err(|e| perp_err(&format!("placeAlgoOrderSigned: {e}")))?;
-
-    // algoId = keccak256(signature); the SAME hash keys the seen-signature replay set, exactly as
-    // on `placeOrderSigned`.
-    let algo_id: [u8; 32] = primitives::keccak256(a.signature.as_ref()).0;
-    if storage::is_signature_seen(context, &algo_id)? {
-        return Err(perp_err(
-            "placeAlgoOrderSigned: duplicate signature (already submitted)",
-        ));
-    }
-
-    // ── last pre-write fault has passed; the first write happens here ──
-    //
-    // The signature is burned UNCONDITIONALLY, right after the duplicate check and BEFORE anything
-    // else is checked — the rule every signed entrypoint follows: a one-shot authorization is
-    // consumed by SUBMISSION, not by success, the way an Ethereum nonce is spent by a failed
-    // transaction. Burning only on success leaves a REJECTED signature replayable for the rest of
-    // its recv window, which is reachable whenever the rejection was transient.
+    // The signed preamble (`authenticate_and_burn`): key → recvWindow → expiry → verify →
+    // duplicate probe, then the signature is burned UNCONDITIONALLY, right after the duplicate
+    // check and BEFORE anything else is checked — the rule every signed entrypoint follows: a
+    // one-shot authorization is consumed by SUBMISSION, not by success, the way an Ethereum nonce
+    // is spent by a failed transaction. Burning only on success leaves a REJECTED signature
+    // replayable for the rest of its recv window, which is reachable whenever the rejection was
+    // transient.
     //
     // TS-3b: the market, its trading status and `validate` used to run BEFORE the burn, as
     // refusals "permanent for this message" that could cost no write. None of them is: each reads
@@ -852,10 +833,19 @@ pub fn run_place_algo_order_signed<H: PerpHost>(
     // and `addMarket` lists an unknown one. A signature refused on a halted market stayed live,
     // and once the market was resumed anyone could relay the byte-identical calldata and PLACE
     // the order its owner had seen refused.
-    storage::mark_signature_seen(context, &algo_id, a.timestamp)?;
-    // On the BLOCK clock, like every other signed selector. Best-effort inside: an ordinary error
-    // is dropped there; only a `Fatal` (a node / DB fault) propagates.
-    crate::account::signing::gc_seen_buckets_best_effort(context)?;
+    //
+    // algoId = keccak256(signature); the SAME hash keys the seen-signature replay set, exactly as
+    // on `placeOrderSigned`.
+    let (api_key, algo_id) = crate::account::signing::authenticate_and_burn_hashed(
+        context,
+        "placeAlgoOrderSigned",
+        a.account,
+        a.keyId,
+        a.timestamp,
+        a.recvWindow,
+        &msg,
+        &a.signature,
+    )?;
 
     // Everything after this point either succeeds or is a reject after the (sticky) burn: the
     // shell rolls the rest back, the burn survives, and a resubmission is `duplicate signature`.
@@ -896,13 +886,6 @@ pub fn run_cancel_algo_order_signed<H: PerpHost>(
     let a = cancelAlgoOrderSignedCall::abi_decode_validate(input_bytes)
         .map_err(|_| perp_err("cancelAlgoOrderSigned: invalid calldata"))?;
 
-    let api_key = storage::load_api_key(context, a.account, a.keyId)?
-        .ok_or_else(|| perp_err("cancelAlgoOrderSigned: no api key registered for account"))?;
-    crate::account::signing::check_recv_window(context, a.timestamp, a.recvWindow)
-        .map_err(|e| perp_err(&format!("cancelAlgoOrderSigned: {e}")))?;
-    crate::account::signing::check_api_key_expiry(context, &api_key)
-        .map_err(|e| perp_err(&format!("cancelAlgoOrderSigned: {e}")))?;
-
     //   "perpdex_v1_algocancel" || chainId(8) || account(20) || algoId(32) || marketId(8)
     //   || timestamp(8) || recvWindow(8) || keyId(1)
     let mut msg = [0u8; 106];
@@ -919,12 +902,9 @@ pub fn run_cancel_algo_order_signed<H: PerpHost>(
     c = crate::account::signing::put(&mut msg, c, &[a.keyId]);
     debug_assert_eq!(c, msg.len(), "cancelAlgoOrderSigned message layout");
 
-    crate::account::signing::verify_ed25519(&api_key.pubkey, &msg, &a.signature)
-        .map_err(|e| perp_err(&format!("cancelAlgoOrderSigned: {e}")))?;
-
-    // Burned unconditionally, after verification and before the cancel — exactly as
-    // `cancelOrderSigned` does (see `run_place_order_signed`'s burn site for why SUBMISSION, not
-    // success, spends a signed authorization).
+    // The signed preamble, then the burn — unconditionally, after verification and before the
+    // cancel, exactly as `cancelOrderSigned` does (see `authenticate_and_burn` for why SUBMISSION,
+    // not success, spends a signed authorization).
     //
     // This adds no safety the deletion did not already give: a cancelled conditional order is
     // DELETED and algo ids are never reused (a signed one is `keccak256(signature)`, a direct one
@@ -932,16 +912,16 @@ pub fn run_cancel_algo_order_signed<H: PerpHost>(
     // It was the ONE signed selector that skipped the burn, on that reasoning; it now matches the
     // other eight, so "a signature is spent on submission" holds for every signed entrypoint with
     // no exception to remember, and a replay is refused as what it is — a duplicate.
-    let sig_hash: [u8; 32] = primitives::keccak256(a.signature.as_ref()).0;
-    if storage::is_signature_seen(context, &sig_hash)? {
-        return Err(perp_err(
-            "cancelAlgoOrderSigned: duplicate signature (already submitted)",
-        ));
-    }
-
-    // ── last pre-write fault has passed; the first write happens here ──
-    storage::mark_signature_seen(context, &sig_hash, a.timestamp)?;
-    crate::account::signing::gc_seen_buckets_best_effort(context)?;
+    let api_key = crate::account::signing::authenticate_and_burn(
+        context,
+        "cancelAlgoOrderSigned",
+        a.account,
+        a.keyId,
+        a.timestamp,
+        a.recvWindow,
+        &msg,
+        &a.signature,
+    )?;
 
     // v46 D (spec Q57, D7): scoped by the `marketId` ARGUMENT, with no read — it is authoritative,
     // because `cancel_core` refuses an order of another market (`marketId mismatch`).

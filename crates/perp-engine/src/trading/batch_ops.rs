@@ -78,18 +78,6 @@ pub fn run_batch_cancel_orders_signed<H: PerpHost>(
         "batchCancelOrdersSigned",
     )?;
 
-    // Same validation ORDER as the other signed entry points: api key → recvWindow → expiry →
-    // verify. Every step below is a pure read, so any failure reverts the whole call write-clean.
-    let api_key = storage::load_api_key(context, args.account, args.keyId)?
-        .ok_or_else(|| perp_err("batchCancelOrdersSigned: no api key registered for account"))?;
-
-    check_recv_window(context, args.timestamp, args.recvWindow)
-        .map_err(|e| perp_err(format!("batchCancelOrdersSigned: {e}")))?;
-
-    check_api_key_expiry(context, &api_key)
-        .map_err(|e| perp_err(format!("batchCancelOrdersSigned: {e}")))?;
-
-    let pubkey = api_key.pubkey;
     let msg = batch_cancel_message(
         context.chain_id(),
         args.account,
@@ -98,24 +86,26 @@ pub fn run_batch_cancel_orders_signed<H: PerpHost>(
         args.recvWindow,
         &ids,
     );
-    verify_ed25519(&pubkey, &msg, &args.signature)
-        .map_err(|e| perp_err(format!("batchCancelOrdersSigned: {e}")))?;
-
-    // Replay guard is MANDATORY here, as on every signed selector: check before the loop
-    // (duplicate → whole-call revert, pre-write) and burn immediately after verification,
-    // UNCONDITIONALLY, before the first item runs. A batch needs it the most, because it returns
-    // Ok on PARTIAL acceptance — an unburned signature would let a partially-accepted (or even an
-    // all-rejected) batch be resubmitted and partly re-execute. The burn is a sticky write, so it
-    // also survives a whole-transaction revert (a post-write item failure).
-    let sig_hash: [u8; 32] = keccak256(args.signature.as_ref()).0;
-    if storage::is_signature_seen(context, &sig_hash)? {
-        return Err(perp_err(
-            "batchCancelOrdersSigned: duplicate signature (already submitted)",
-        ));
-    }
-    // ── last pre-loop fault has passed; the first write happens here ──
-    storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
-    gc_seen_buckets_best_effort(context)?;
+    // The signed preamble, in the order of every signed entry point: api key → recvWindow →
+    // expiry → verify → duplicate probe — pure reads, so any failure there reverts the whole call
+    // write-clean — then the burn, before the first item runs (`authenticate_and_burn`).
+    //
+    // The replay guard is MANDATORY here, as on every signed selector: a duplicate is a whole-call
+    // revert, pre-write, and the burn comes immediately after verification, UNCONDITIONALLY. A
+    // batch needs it the most, because it returns Ok on PARTIAL acceptance — an unburned signature
+    // would let a partially-accepted (or even an all-rejected) batch be resubmitted and partly
+    // re-execute. The burn is a sticky write, so it also survives a whole-transaction revert (a
+    // post-write item failure).
+    let api_key = authenticate_and_burn(
+        context,
+        "batchCancelOrdersSigned",
+        args.account,
+        args.keyId,
+        args.timestamp,
+        args.recvWindow,
+        &msg,
+        &args.signature,
+    )?;
 
     let account = args.account;
     let run = batch::drive_batch(
@@ -271,19 +261,6 @@ pub fn run_batch_place_orders_signed<H: PerpHost>(
         "batchPlaceOrdersSigned",
     )?;
 
-    // Same validation ORDER as every other signed entry point: api key → recvWindow → expiry →
-    // verify → replay. Every step below is a pure read, so any failure reverts the whole call
-    // write-clean.
-    let api_key = storage::load_api_key(context, args.account, args.keyId)?
-        .ok_or_else(|| perp_err("batchPlaceOrdersSigned: no api key registered for account"))?;
-
-    check_recv_window(context, args.timestamp, args.recvWindow)
-        .map_err(|e| perp_err(format!("batchPlaceOrdersSigned: {e}")))?;
-
-    check_api_key_expiry(context, &api_key)
-        .map_err(|e| perp_err(format!("batchPlaceOrdersSigned: {e}")))?;
-
-    let pubkey = api_key.pubkey;
     let msg = batch_place_message(
         context.chain_id(),
         args.account,
@@ -292,8 +269,25 @@ pub fn run_batch_place_orders_signed<H: PerpHost>(
         args.recvWindow,
         &orders,
     );
-    verify_ed25519(&pubkey, &msg, &args.signature)
-        .map_err(|e| perp_err(format!("batchPlaceOrdersSigned: {e}")))?;
+    // The signed preamble, in the order of every signed entry point: api key → recvWindow →
+    // expiry → verify → duplicate probe — pure reads, so any failure there reverts the whole call
+    // write-clean — then the burn, before the first item runs (`authenticate_and_burn`).
+    //
+    // The replay guard is MANDATORY (see `run_batch_cancel_orders_signed`): a batch returns Ok on
+    // partial acceptance, so an unburned signature would let a partially-accepted batch be
+    // resubmitted and partly re-execute; the burn is sticky, so it survives a whole revert too. It
+    // is also what keeps the signed id derivation collision-free across calls — the same signature
+    // can never run twice.
+    let api_key = authenticate_and_burn(
+        context,
+        "batchPlaceOrdersSigned",
+        args.account,
+        args.keyId,
+        args.timestamp,
+        args.recvWindow,
+        &msg,
+        &args.signature,
+    )?;
     // Verification already proved the length; re-taken as a fixed array so per-item id derivation
     // needs no allocation.
     let signature: [u8; 64] = args
@@ -301,21 +295,6 @@ pub fn run_batch_place_orders_signed<H: PerpHost>(
         .as_ref()
         .try_into()
         .map_err(|_| perp_err("batchPlaceOrdersSigned: signature must be 64 bytes"))?;
-
-    // Replay guard is MANDATORY (see `run_batch_cancel_orders_signed`): a batch returns Ok on
-    // partial acceptance, so an unburned signature would let a partially-accepted batch be
-    // resubmitted and partly re-execute; the burn is sticky, so it survives a whole revert too. It
-    // is also what keeps the signed id derivation collision-free across calls — the same signature
-    // can never run twice.
-    let sig_hash: [u8; 32] = keccak256(signature).0;
-    if storage::is_signature_seen(context, &sig_hash)? {
-        return Err(perp_err(
-            "batchPlaceOrdersSigned: duplicate signature (already submitted)",
-        ));
-    }
-    // ── last pre-loop fault has passed; the first write happens here ──
-    storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
-    gc_seen_buckets_best_effort(context)?;
 
     let account = args.account;
     // Q1: the batch-wide maker-touch budget, as on the direct path.

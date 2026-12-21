@@ -3,12 +3,9 @@
 use alloy_primitives::IntoLogData;
 use alloy_sol_types::SolCall;
 use crate::host::PerpHost;
-use primitives::{keccak256, Address, Bytes, FixedBytes, Log};
+use primitives::{Address, Bytes, FixedBytes, Log};
 
 use crate::{
-    account::signing::{
-        check_api_key_expiry, check_recv_window, gc_seen_buckets_best_effort, verify_ed25519,
-    },
         errors::{perp_err, perp_invariant_err, perp_overflow},
     events::emit_position_changed,
     risk::funding::apply_funding_settlement,

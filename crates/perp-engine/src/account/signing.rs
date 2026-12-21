@@ -110,12 +110,11 @@ pub(crate) fn put(buf: &mut [u8], cursor: usize, bytes: &[u8]) -> usize {
     cursor + bytes.len()
 }
 
-// ── The v46 signed preamble ───────────────────────────────────────────────────
+// ── The signed preamble ───────────────────────────────────────────────────────
 
-/// **The signed preamble of the v46 signed selectors** — `addPositionMarginSigned`,
-/// `removePositionMarginSigned`, `revokeApiKeySigned`, `modifyOrdersSigned`
-/// (`docs/perpdex-v46-spec.md` Q3). It is exactly the sequence every older signed entry point
-/// spells out inline (`trading::run_cancel_order_signed`), in the same order:
+/// **The signed preamble of every signed selector** — all fifteen run it, in this order and with
+/// these texts (`docs/perpdex-v46-spec.md` Q3; the eleven older selectors spelled it out inline
+/// until it was shared):
 ///
 /// 1. the key in `(account, key_id)` — `<sel>: no api key registered for account`;
 /// 2. [`check_recv_window`] — `<sel>: timestamp is in the future` / `… expired (outside
@@ -132,10 +131,35 @@ pub(crate) fn put(buf: &mut [u8], cursor: usize, bytes: &[u8]) -> usize {
 ///    best-effort GC ([`gc_seen_buckets_best_effort`]).
 ///
 /// `msg` is the selector's canonical message, built by the caller (pure: it does not depend on the
-/// key, so building it before step 1 changes nothing observable). Returns the verified key: every
-/// check the caller runs after this returns — first the key's permission scope (v46 D, spec §5.7:
-/// [`refuse_unless_key_permits_market`] and its siblings), then its core's refusals — comes AFTER
-/// the burn, so a refusal that can lift later still spends the signature (TS-3b).
+/// key, and the chain id it carries is a pure read, so building it before step 1 changes nothing
+/// observable). Returns the verified key: every check the caller runs after this returns — first
+/// the key's permission scope (v46 D, spec §5.7: [`refuse_unless_key_permits_market`] and its
+/// siblings), then its core's refusals — comes AFTER the burn, so a refusal that can lift later
+/// still spends the signature (TS-3b).
+///
+/// # Why the burn sits where it does
+///
+/// A signed one-shot authorization is consumed by SUBMISSION, not by success — exactly how an
+/// Ethereum nonce is spent by a failed transaction. The burn is a STICKY write
+/// (`storage::store_blob_sticky`): it survives the call shell's rollback of the rejected work and
+/// the frame revert a rejected call triggers (a revert undoes, then re-applies the sticky writes it
+/// undid), so the burn outlives the reject it exists to outlive. Only a discarded transaction (a
+/// `Fatal`, a handler error) loses it — and then nothing of the call happened at all. Burning only
+/// on success left a REJECTED signature replayable for the rest of its recv window (≤ 65 s),
+/// reachable whenever the rejection was TRANSIENT (a FOK that could not fill, a PostOnly that would
+/// have crossed, a halted market, an insufficient balance): an observer then landed the call at a
+/// moment its owner believed it had failed.
+///
+/// ⚠️ Two invariants hold this together, and both are load-bearing:
+///   * the burn stays AFTER [`verify_ed25519`] — burning before authentication would let anyone
+///     write replay markers from arbitrary bytes;
+///   * ONLY the replay-guard namespace is sticky (the markers and the seen log:
+///     [`storage::mark_signature_seen`] / `storage::gc_seen_buckets`). Anything a core writes
+///     before its own reject is rolled back by the shell and counted by its validate-then-apply
+///     witness, exactly as on the direct path.
+///
+/// The GC is best-effort ([`gc_seen_buckets_best_effort`]): a fallible write running after a
+/// sticky burn, so surfacing its `Err` would revert a call whose signature is already spent.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn authenticate_and_burn<H: PerpHost>(
     context: &mut H,
@@ -147,6 +171,33 @@ pub(crate) fn authenticate_and_burn<H: PerpHost>(
     msg: &[u8],
     signature: &[u8],
 ) -> Result<ApiKey, PerpError> {
+    authenticate_and_burn_hashed(
+        context,
+        sel,
+        account,
+        key_id,
+        timestamp,
+        recv_window,
+        msg,
+        signature,
+    )
+    .map(|(api_key, _)| api_key)
+}
+
+/// [`authenticate_and_burn`], also returning the replay marker it burned — `keccak256(signature)`,
+/// which `placeOrderSigned` and `placeAlgoOrderSigned` take as the new order's id, so the
+/// signature is hashed once.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn authenticate_and_burn_hashed<H: PerpHost>(
+    context: &mut H,
+    sel: &str,
+    account: Address,
+    key_id: u8,
+    timestamp: u64,
+    recv_window: u64,
+    msg: &[u8],
+    signature: &[u8],
+) -> Result<(ApiKey, [u8; 32]), PerpError> {
     let api_key = storage::load_api_key(context, account, key_id)?
         .ok_or_else(|| perp_err(format!("{sel}: no api key registered for account")))?;
 
@@ -165,10 +216,10 @@ pub(crate) fn authenticate_and_burn<H: PerpHost>(
     }
 
     // ── last pre-write fault has passed; the first write happens here ──
-    // Spent by SUBMISSION, not by success: see `trading::run_place_order_signed`'s burn site.
+    // Spent by SUBMISSION, not by success: see the function doc.
     storage::mark_signature_seen(context, &sig_hash, timestamp)?;
     gc_seen_buckets_best_effort(context)?;
-    Ok(api_key)
+    Ok((api_key, sig_hash))
 }
 
 // ── v46 D: the key's permission scope ─────────────────────────────────────────

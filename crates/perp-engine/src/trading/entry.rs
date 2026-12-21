@@ -47,24 +47,13 @@ pub fn run_place_order<H: PerpHost>(
 /// is safe).
 ///
 /// The signature is spent by SUBMISSION, not by success: a rejected placement has spent it just the
-/// same, so it cannot be resubmitted once conditions change. See the note at the burn site.
+/// same, so it cannot be resubmitted once conditions change. See `authenticate_and_burn`.
 pub fn run_place_order_signed<H: PerpHost>(
     input_bytes: &[u8],
     context: &mut H,
 ) -> Result<Bytes, PerpError> {
     let args = placeOrderSignedCall::abi_decode_validate(input_bytes)
         .map_err(|_| perp_err("placeOrderSigned: invalid calldata"))?;
-
-    let api_key = storage::load_api_key(context, args.account, args.keyId)?
-        .ok_or_else(|| perp_err("placeOrderSigned: no api key registered for account"))?;
-
-    check_recv_window(context, args.timestamp, args.recvWindow)
-        .map_err(|e| perp_err(&format!("placeOrderSigned: {e}")))?;
-
-    check_api_key_expiry(context, &api_key)
-        .map_err(|e| perp_err(&format!("placeOrderSigned: {e}")))?;
-
-    let pubkey = api_key.pubkey;
 
     // Canonical fixed-layout message. ⚠️ No total is quoted here on purpose: the array literal
     // below IS the length and the closing `debug_assert_eq!` enforces it, so a number in this
@@ -89,52 +78,26 @@ pub fn run_place_order_signed<H: PerpHost>(
     c = put(&mut msg, c, &[args.keyId, args.flags]);
     debug_assert_eq!(c, msg.len(), "placeOrderSigned message layout");
 
-    verify_ed25519(&pubkey, &msg, &args.signature)
-        .map_err(|e| perp_err(&format!("placeOrderSigned: {e}")))?;
-
-    // orderId = keccak256(signature); the SAME hash keys the seen-signature replay set.
-    let order_id: [u8; 32] = keccak256(args.signature.as_ref()).0;
-    if storage::is_signature_seen(context, &order_id)? {
-        return Err(perp_err(
-            "placeOrderSigned: duplicate signature (already submitted)",
-        ));
-    }
-
-    // ── last pre-write fault has passed; the first write happens here ──
+    // The signed preamble: key → recvWindow → expiry → verify → duplicate probe, then the sticky
+    // burn and the GC — every refusal below comes after the burn. See `authenticate_and_burn` for
+    // why SUBMISSION, not success, spends a signed authorization: burning only on success left a
+    // REJECTED placement replayable for the rest of its recv window (a FOK that could not fill, a
+    // PostOnly that would have crossed, an insufficient-`available` reject all flip within
+    // seconds), and made a relayer's idempotent re-send genuinely re-execute. That ordering was
+    // inherited, not chosen: before delete-on-terminal the ORDER MAP was the replay witness and a
+    // rejected placement wrote no order, so the id stayed free.
     //
-    // # The signature is burned UNCONDITIONALLY, BEFORE the placement runs
-    //
-    // Same rule as the two signed batch entrypoints. A signed one-shot authorization is consumed
-    // by SUBMISSION, not by success — exactly how an Ethereum nonce is spent by a failed
-    // transaction. The burn is a STICKY write (`storage::store_blob_sticky`): it survives the call
-    // shell's rollback of the rejected work and the frame revert a rejected placement triggers
-    // (a revert undoes, then re-applies the sticky writes it undid), so the burn outlives the
-    // reject it exists to outlive. Only a discarded transaction (a `Fatal`, a handler error) loses
-    // it — and then nothing of the call happened at all.
-    //
-    // Burning only on success left a REJECTED signature replayable for the rest of its recv window
-    // (≤65s), which is reachable whenever the rejection was TRANSIENT — a FOK that could not be
-    // filled, a PostOnly that would have crossed, an insufficient-`available` reject all flip
-    // within seconds as the book moves or margin frees. An observer then landed the order at a
-    // moment the owner believed it had failed. It also made a relayer's idempotent re-send
-    // genuinely re-execute instead of bouncing off this guard.
-    //
-    // That ordering was inherited, not chosen: before delete-on-terminal the ORDER MAP was the
-    // replay witness and a rejected placement wrote no order, so the id stayed free. The side
-    // effect was carried over verbatim when the guard moved into its own namespace.
-    //
-    // ⚠️ Two invariants hold this together, and both are load-bearing:
-    //   * the burn stays AFTER `verify_ed25519` — burning before authentication would let anyone
-    //     write replay markers from arbitrary bytes;
-    //   * ONLY the replay-guard namespace is sticky (the markers and the seen log:
-    //     `mark_signature_seen` / `gc_seen_buckets`).
-    //     Anything `place_order_core` writes before its own reject is rolled back by the shell and
-    //     counted by its validate-then-apply witness, exactly as for an unsigned placement.
-    //
-    // The GC is best-effort — see `gc_seen_buckets_best_effort`: a fallible write running after a
-    // sticky burn, so surfacing its `Err` would revert a call whose signature is already spent.
-    storage::mark_signature_seen(context, &order_id, args.timestamp)?;
-    gc_seen_buckets_best_effort(context)?;
+    // orderId = keccak256(signature): the SAME hash keys the seen-signature replay set.
+    let (api_key, order_id) = authenticate_and_burn_hashed(
+        context,
+        "placeOrderSigned",
+        args.account,
+        args.keyId,
+        args.timestamp,
+        args.recvWindow,
+        &msg,
+        &args.signature,
+    )?;
 
     // v46 D (spec Q57): the key's market scope, first after the burn — the slot can be
     // re-registered wider, so a refused signature must not stay live.
@@ -181,17 +144,6 @@ pub fn run_cancel_order_signed<H: PerpHost>(
     let args = cancelOrderSignedCall::abi_decode_validate(input_bytes)
         .map_err(|_| perp_err("cancelOrderSigned: invalid calldata"))?;
 
-    let api_key = storage::load_api_key(context, args.account, args.keyId)?
-        .ok_or_else(|| perp_err("cancelOrderSigned: no api key registered for account"))?;
-
-    check_recv_window(context, args.timestamp, args.recvWindow)
-        .map_err(|e| perp_err(&format!("cancelOrderSigned: {e}")))?;
-
-    check_api_key_expiry(context, &api_key)
-        .map_err(|e| perp_err(&format!("cancelOrderSigned: {e}")))?;
-
-    let pubkey = api_key.pubkey;
-
     // Canonical fixed-layout message; the array literal and the closing assert carry the length.
     //   "perpdex_v1_cancel" || chainId(8) || account(20) || orderId(32) || marketId(8)
     //   || timestamp(8) || recvWindow(8) || keyId(1)
@@ -206,26 +158,23 @@ pub fn run_cancel_order_signed<H: PerpHost>(
     c = put(&mut msg, c, &[args.keyId]);
     debug_assert_eq!(c, msg.len(), "cancelOrderSigned message layout");
 
-    verify_ed25519(&pubkey, &msg, &args.signature)
-        .map_err(|e| perp_err(&format!("cancelOrderSigned: {e}")))?;
-
-    // Burned unconditionally, after verification and before the cancel — see the long note at
-    // `run_place_order_signed`'s burn site for why submission (not success) spends a signed
-    // authorization, and why the burn (a sticky write) survives the cancel's reject.
+    // The signed preamble, then the burn — unconditionally, after verification and before the
+    // cancel (see `authenticate_and_burn` for why submission, not success, spends a signed
+    // authorization, and why the burn, a sticky write, survives the cancel's reject).
     //
     // Keyed on `keccak256(signature)` like the others. Note this is NOT the orderId here: the
     // cancel takes its target as an argument rather than deriving it, so the two namespaces are
     // unrelated and the `PFX_SEEN_SIG` prefix keeps them from aliasing.
-    let sig_hash: [u8; 32] = keccak256(args.signature.as_ref()).0;
-    if storage::is_signature_seen(context, &sig_hash)? {
-        return Err(perp_err(
-            "cancelOrderSigned: duplicate signature (already submitted)",
-        ));
-    }
-
-    // ── last pre-write fault has passed; the first write happens here ──
-    storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
-    gc_seen_buckets_best_effort(context)?;
+    let api_key = authenticate_and_burn(
+        context,
+        "cancelOrderSigned",
+        args.account,
+        args.keyId,
+        args.timestamp,
+        args.recvWindow,
+        &msg,
+        &args.signature,
+    )?;
 
     // v46 D (spec Q57): the TARGET's market must be in the key's scope; a target the core refuses
     // anyway (absent, another account's, a conditional) keeps the core's text.

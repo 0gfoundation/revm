@@ -42,17 +42,6 @@ pub fn run_cancel_all_orders_signed<H: PerpHost>(
     let args = cancelAllOrdersSignedCall::abi_decode_validate(input_bytes)
         .map_err(|_| perp_err("cancelAllOrdersSigned: invalid calldata"))?;
 
-    let api_key = storage::load_api_key(context, args.account, args.keyId)?
-        .ok_or_else(|| perp_err("cancelAllOrdersSigned: no api key registered for account"))?;
-
-    check_recv_window(context, args.timestamp, args.recvWindow)
-        .map_err(|e| perp_err(format!("cancelAllOrdersSigned: {e}")))?;
-
-    check_api_key_expiry(context, &api_key)
-        .map_err(|e| perp_err(format!("cancelAllOrdersSigned: {e}")))?;
-
-    let pubkey = api_key.pubkey;
-
     // Canonical fixed-layout message; the array literal and the closing assert carry the length.
     //   "perpdex_v1_mass_cancel" || chainId(8) || account(20) || marketId(8)
     //   || timestamp(8) || recvWindow(8) || keyId(1)
@@ -67,23 +56,19 @@ pub fn run_cancel_all_orders_signed<H: PerpHost>(
     c = put(&mut msg, c, &[args.keyId]);
     debug_assert_eq!(c, 75, "cancelAllOrdersSigned message layout");
 
-    verify_ed25519(&pubkey, &msg, &args.signature)
-        .map_err(|e| perp_err(format!("cancelAllOrdersSigned: {e}")))?;
-
-    let sig_hash: [u8; 32] = keccak256(args.signature.as_ref()).0;
-    if storage::is_signature_seen(context, &sig_hash)? {
-        return Err(perp_err(
-            "cancelAllOrdersSigned: duplicate signature (already submitted)",
-        ));
-    }
-
-    // ── last pre-write fault has passed; the first write happens here ──
-    //
-    // Burned unconditionally, after verification and before the cancel — see the long note at
-    // `run_place_order_signed`'s burn site for why submission (not success) spends a signed
+    // The signed preamble, then the burn — unconditionally, after verification and before the
+    // cancel: see `authenticate_and_burn` for why submission (not success) spends a signed
     // authorization, and why the burn (a sticky write) survives the core's refusal.
-    storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
-    gc_seen_buckets_best_effort(context)?;
+    let api_key = crate::account::signing::authenticate_and_burn(
+        context,
+        "cancelAllOrdersSigned",
+        args.account,
+        args.keyId,
+        args.timestamp,
+        args.recvWindow,
+        &msg,
+        &args.signature,
+    )?;
 
     // v46 D (spec Q57): the key's market scope, first after the burn.
     crate::account::signing::refuse_unless_key_permits_market(

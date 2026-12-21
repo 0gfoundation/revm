@@ -6,13 +6,10 @@
 use alloy_primitives::IntoLogData;
 use alloy_sol_types::SolCall;
 use crate::host::PerpHost;
-use primitives::{keccak256, Address, Bytes, Log, U256};
+use primitives::{Address, Bytes, Log, U256};
 
 use crate::{
-    account::signing::{
-        check_api_key_expiry, check_recv_window, gc_seen_buckets_best_effort,
-        refuse_unless_key_permits_transfer, verify_ed25519,
-    },
+    account::signing::refuse_unless_key_permits_transfer,
     errors::{perp_err, perp_overflow},
     interface::IPerpDex::{
         getAccountCall, getAccountReturn, transferFromPerpCall, transferFromPerpSignedCall,
@@ -173,10 +170,10 @@ fn transfer_from_perp_core<H: PerpHost>(
 /// versions of the two inter-wallet transfers, so an API key can fund and defund its own perp
 /// wallet without the owner reaching for the master key.
 ///
-/// Both follow the shape every signed entrypoint now shares: decode → load key → recv window →
-/// key expiry → verify → seen-check → **burn unconditionally** (a sticky write) → core. A core
-/// reject is rolled back by the call shell's backstop except for the burn, which survives it. See
-/// `trading::run_place_order_signed`'s burn site for the full argument.
+/// Both follow the shape every signed entrypoint shares: decode → load key → recv window → key
+/// expiry → verify → seen-check → **burn unconditionally** (a sticky write) → core. A core reject
+/// is rolled back by the call shell's backstop except for the burn, which survives it. See
+/// [`crate::account::signing::authenticate_and_burn`] (the shared preamble) for the full argument.
 ///
 /// # The two directions MUST NOT share a domain prefix
 ///
@@ -217,15 +214,6 @@ pub fn run_transfer_to_perp_signed<H: PerpHost>(
     let args = transferToPerpSignedCall::abi_decode_validate(input_bytes)
         .map_err(|_| perp_err("transferToPerpSigned: invalid calldata"))?;
 
-    let api_key = storage::load_api_key(context, args.account, args.keyId)?
-        .ok_or_else(|| perp_err("transferToPerpSigned: no api key registered for account"))?;
-
-    check_recv_window(context, args.timestamp, args.recvWindow)
-        .map_err(|e| perp_err(&format!("transferToPerpSigned: {e}")))?;
-
-    check_api_key_expiry(context, &api_key)
-        .map_err(|e| perp_err(&format!("transferToPerpSigned: {e}")))?;
-
     // "perpdex_v1_xfer_to"(18) || account(20) || amount(8) || timestamp(8) || recvWindow(8)
     //   || keyId(1) = 71 bytes  (chainId sits right after the prefix)
     let msg = transfer_signed_message::<71>(
@@ -238,19 +226,18 @@ pub fn run_transfer_to_perp_signed<H: PerpHost>(
         args.keyId,
     );
 
-    verify_ed25519(&api_key.pubkey, &msg, &args.signature)
-        .map_err(|e| perp_err(&format!("transferToPerpSigned: {e}")))?;
-
-    let sig_hash: [u8; 32] = keccak256(args.signature.as_ref()).0;
-    if storage::is_signature_seen(context, &sig_hash)? {
-        return Err(perp_err(
-            "transferToPerpSigned: duplicate signature (already submitted)",
-        ));
-    }
-
-    // ── last pre-write fault has passed; the first write happens here ──
-    storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
-    gc_seen_buckets_best_effort(context)?;
+    // The signed preamble (`authenticate_and_burn`): key → recvWindow → expiry → verify →
+    // duplicate probe, then the sticky burn — every refusal below spends the signature.
+    let api_key = crate::account::signing::authenticate_and_burn(
+        context,
+        "transferToPerpSigned",
+        args.account,
+        args.keyId,
+        args.timestamp,
+        args.recvWindow,
+        &msg,
+        &args.signature,
+    )?;
 
     // v46 D (spec Q59): the TRANSFER bit, after the burn.
     refuse_unless_key_permits_transfer(&api_key, "transferToPerpSigned")?;
@@ -266,15 +253,6 @@ pub fn run_transfer_from_perp_signed<H: PerpHost>(
     let args = transferFromPerpSignedCall::abi_decode_validate(input_bytes)
         .map_err(|_| perp_err("transferFromPerpSigned: invalid calldata"))?;
 
-    let api_key = storage::load_api_key(context, args.account, args.keyId)?
-        .ok_or_else(|| perp_err("transferFromPerpSigned: no api key registered for account"))?;
-
-    check_recv_window(context, args.timestamp, args.recvWindow)
-        .map_err(|e| perp_err(&format!("transferFromPerpSigned: {e}")))?;
-
-    check_api_key_expiry(context, &api_key)
-        .map_err(|e| perp_err(&format!("transferFromPerpSigned: {e}")))?;
-
     // "perpdex_v1_xfer_from"(20) || account(20) || amount(8) || timestamp(8) || recvWindow(8)
     //   || keyId(1) = 73 bytes  (chainId sits right after the prefix)
     let msg = transfer_signed_message::<73>(
@@ -287,19 +265,18 @@ pub fn run_transfer_from_perp_signed<H: PerpHost>(
         args.keyId,
     );
 
-    verify_ed25519(&api_key.pubkey, &msg, &args.signature)
-        .map_err(|e| perp_err(&format!("transferFromPerpSigned: {e}")))?;
-
-    let sig_hash: [u8; 32] = keccak256(args.signature.as_ref()).0;
-    if storage::is_signature_seen(context, &sig_hash)? {
-        return Err(perp_err(
-            "transferFromPerpSigned: duplicate signature (already submitted)",
-        ));
-    }
-
-    // ── last pre-write fault has passed; the first write happens here ──
-    storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
-    gc_seen_buckets_best_effort(context)?;
+    // The signed preamble (`authenticate_and_burn`): key → recvWindow → expiry → verify →
+    // duplicate probe, then the sticky burn — every refusal below spends the signature.
+    let api_key = crate::account::signing::authenticate_and_burn(
+        context,
+        "transferFromPerpSigned",
+        args.account,
+        args.keyId,
+        args.timestamp,
+        args.recvWindow,
+        &msg,
+        &args.signature,
+    )?;
 
     // v46 D (spec Q59): the TRANSFER bit, after the burn.
     refuse_unless_key_permits_transfer(&api_key, "transferFromPerpSigned")?;

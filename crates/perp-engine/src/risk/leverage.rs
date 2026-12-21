@@ -24,15 +24,6 @@ pub fn run_set_leverage_signed<H: PerpHost>(
     let args = setLeverageSignedCall::abi_decode_validate(input_bytes)
         .map_err(|_| perp_err("setLeverageSigned: invalid calldata"))?;
 
-    let api_key = storage::load_api_key(context, args.account, args.keyId)?
-        .ok_or_else(|| perp_err("setLeverageSigned: no api key registered for account"))?;
-
-    check_recv_window(context, args.timestamp, args.recvWindow)
-        .map_err(|e| perp_err(&format!("setLeverageSigned: {e}")))?;
-
-    check_api_key_expiry(context, &api_key)
-        .map_err(|e| perp_err(&format!("setLeverageSigned: {e}")))?;
-
     // Canonical fixed-layout message; the array literal and the closing assert carry the length.
     //   "perpdex_v1_leverage" || chainId(8) || account(20) || marketId(8) || leverage(8)
     //   || timestamp(8) || recvWindow(8) || keyId(1)
@@ -49,9 +40,6 @@ pub fn run_set_leverage_signed<H: PerpHost>(
     c = crate::account::signing::put(&mut msg, c, &args.recvWindow.to_be_bytes());
     c = crate::account::signing::put(&mut msg, c, &[args.keyId]);
     debug_assert_eq!(c, msg.len(), "setLeverageSigned message layout");
-
-    verify_ed25519(&api_key.pubkey, &msg, &args.signature)
-        .map_err(|e| perp_err(&format!("setLeverageSigned: {e}")))?;
 
     // ── Replay guard ──────────────────────────────────────────────────────────────────────────
     //
@@ -77,23 +65,23 @@ pub fn run_set_leverage_signed<H: PerpHost>(
     // it — `-2028`). No fund path — this is risk-control integrity.
     //
     // Burned unconditionally, after verification and BEFORE `set_leverage_core` — a signed
-    // authorization is spent by submission, not by success. See the long note at
-    // `trading::run_place_order_signed`'s burn site for the full argument and for why the reject
-    // has to carry the measured write count.
+    // authorization is spent by submission, not by success. See `authenticate_and_burn` (the
+    // signed preamble: key → recvWindow → expiry → verify → duplicate probe → burn) for the full
+    // argument.
     //
     // ⚠️ NOT closed by this: ORDERING. Two in-flight leverage signatures still have no defined
     // order, because a timestamp is a freshness bound and not a sequence. Only a per-key nonce
     // would let the owner say "this supersedes that".
-    let sig_hash: [u8; 32] = keccak256(args.signature.as_ref()).0;
-    if storage::is_signature_seen(context, &sig_hash)? {
-        return Err(perp_err(
-            "setLeverageSigned: duplicate signature (already submitted)",
-        ));
-    }
-
-    // ── last pre-write fault has passed; the first write happens here ──
-    storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
-    gc_seen_buckets_best_effort(context)?;
+    let api_key = crate::account::signing::authenticate_and_burn(
+        context,
+        "setLeverageSigned",
+        args.account,
+        args.keyId,
+        args.timestamp,
+        args.recvWindow,
+        &msg,
+        &args.signature,
+    )?;
 
     // v46 D (spec Q57): the key's market scope, first after the burn.
     crate::account::signing::refuse_unless_key_permits_market(
