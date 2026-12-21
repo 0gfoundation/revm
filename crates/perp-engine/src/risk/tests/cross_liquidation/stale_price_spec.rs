@@ -375,6 +375,149 @@ fn a_stale_cross_leg_stops_internal_transfers_and_a_subs_money_out() {
     ok(&mut ctx, MASTER, &internal(sub, WALLET_SPOT, WALLET_PERP, 1));
 }
 
+/// **C test 4, sub-accounts, the sub's legs alone.** `asSubAccount(transferFromPerp)` is judged on
+/// the SUB's legs only: sub A, holding a stale CROSSED M2 leg, is refused, while sub B (no leg) and
+/// the master itself (no leg) move money out as before. (The test above has both the master and
+/// its sub on M2, so it cannot tell whose legs were read.)
+#[test]
+fn a_subs_money_out_is_judged_on_the_subs_own_legs() {
+    let mut ctx = make_ctx();
+    newcomer(&mut ctx, MASTER);
+    let stale_at = only_m2_stale_at(&mut ctx);
+    let mut subs = Vec::new();
+    for name in ["a", "b"] {
+        let create = createSubAccountCall { name: name.into() }.abi_encode();
+        let out = call(&mut ctx, MASTER, &create);
+        assert!(!out.reverted, "{}", revert_reason(&out));
+        let sub = createSubAccountCall::abi_decode_returns(&out.bytes).unwrap();
+        JournalTr::load_account(ctx.journal_mut(), sub).unwrap();
+        ok(&mut ctx, MASTER, &internal(sub, WALLET_PERP, WALLET_PERP, 10_000 * USD as u64));
+        subs.push(sub);
+    }
+    let as_sub = |sub: Address, data: Vec<u8>| {
+        asSubAccountCall { subAccount: sub, data: data.into() }.abi_encode()
+    };
+    ok(&mut ctx, BOB, &order(M2, SELL, px(100), 1, GTC));
+    ok(&mut ctx, MASTER, &as_sub(subs[0], order(M2, BUY, px(100), 1, IOC)));
+    assert_eq!(pos(&mut ctx, subs[0], M2).amount, 1);
+    assert_eq!((pos(&mut ctx, subs[1], M2).amount, pos(&mut ctx, MASTER, M2).amount), (0, 0));
+
+    at(&mut ctx, stale_at);
+    rejects(&mut ctx, MASTER, &as_sub(subs[0], transfer_out(1)), E_XFER_STALE);
+    ok(&mut ctx, MASTER, &as_sub(subs[1], transfer_out(1)));
+    ok(&mut ctx, MASTER, &transfer_out(1));
+}
+
+// ── C test 6 / 8: the signed paths ───────────────────────────────────────────────────────────
+
+/// **C test 6 and 8, the signed paths (Q47, C test 8's write witness).** With ALICE's cross M2 leg
+/// stale, her API key's order on the FRESH M1 is refused with 40's text and her signed transfer
+/// out with the money-out text — each AFTER the burn: nothing but the burn is written (the world is
+/// bit-identical, the write counter moved) and the resend is `duplicate signature`. A signed batch
+/// reports reason 40 for its item, its signature spent all the same.
+#[test]
+fn the_signed_paths_burn_before_the_account_wide_refusals() {
+    use crate::account::signing::{put, write_signed_header};
+    use crate::interface::IPerpDex::{
+        batchPlaceOrdersSignedCall, placeOrderSignedCall, transferFromPerpSignedCall,
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+    const RECV: u64 = 60;
+    let mut ctx = make_ctx();
+    let stale_at = only_m2_stale_at(&mut ctx);
+    trade(&mut ctx, M2, ALICE, BOB, BUY, px(100), 10);
+    let sk = SigningKey::from_bytes(&[0x47; 32]);
+    let key = crate::types::ApiKey::legacy(sk.verifying_key().to_bytes(), 0);
+    storage::save_api_key(&mut ctx, ALICE, 0, key).unwrap();
+    at(&mut ctx, stale_at);
+    let (chain, ts) = (ctx.chain_id(), stale_at);
+
+    let bid = item(M1, BUY, px(90), 1, GTC, 0);
+    let mut msg = [0u8; 105];
+    let mut c = write_signed_header(&mut msg, b"perpdex_v1_order", chain);
+    c = put(&mut msg, c, ALICE.as_slice());
+    c = put(&mut msg, c, &M1.to_be_bytes());
+    c = put(&mut msg, c, &[BUY]);
+    c = put(&mut msg, c, &bid.price.to_be_bytes());
+    c = put(&mut msg, c, &bid.quantity.to_be_bytes());
+    c = put(&mut msg, c, &[0, GTC]);
+    c = put(&mut msg, c, bid.clientOrderId.as_slice());
+    c = put(&mut msg, c, &ts.to_be_bytes());
+    c = put(&mut msg, c, &RECV.to_be_bytes());
+    c = put(&mut msg, c, &[0, 0]);
+    assert_eq!(c, msg.len());
+    let place = placeOrderSignedCall {
+        account: ALICE,
+        marketId: M1,
+        side: BUY,
+        price: bid.price,
+        quantity: bid.quantity,
+        orderType: 0,
+        tif: GTC,
+        clientOrderId: bid.clientOrderId,
+        timestamp: ts,
+        recvWindow: RECV,
+        keyId: 0,
+        signature: sk.sign(&msg).to_bytes().to_vec().into(),
+        flags: 0,
+    }
+    .abi_encode();
+    let mut msg = [0u8; 73];
+    let mut c = write_signed_header(&mut msg, b"perpdex_v1_xfer_from", chain);
+    c = put(&mut msg, c, ALICE.as_slice());
+    c = put(&mut msg, c, &1u64.to_be_bytes());
+    c = put(&mut msg, c, &ts.to_be_bytes());
+    c = put(&mut msg, c, &RECV.to_be_bytes());
+    c = put(&mut msg, c, &[0]);
+    assert_eq!(c, msg.len());
+    let transfer = transferFromPerpSignedCall {
+        account: ALICE,
+        amount: 1,
+        timestamp: ts,
+        recvWindow: RECV,
+        keyId: 0,
+        signature: sk.sign(&msg).to_bytes().to_vec().into(),
+    }
+    .abi_encode();
+
+    for (input, text, sel) in [
+        (place, E_CROSS_STALE, "placeOrderSigned"),
+        (transfer, E_XFER_STALE, "transferFromPerpSigned"),
+    ] {
+        let (before, writes) = (world(&mut ctx), ctx.perp_write_count());
+        let out = call(&mut ctx, KEEPER, &input);
+        assert!(out.reverted, "{sel}");
+        assert_eq!(revert_reason(&out), text, "{sel}");
+        assert!(JournalTr::take_logs(ctx.journal_mut()).is_empty());
+        assert_eq!(world(&mut ctx), before, "{sel}: only the burn");
+        assert!(ctx.perp_write_count() > writes, "{sel}: the burn");
+        let out = call(&mut ctx, KEEPER, &input);
+        let dup = format!("{sel}: duplicate signature (already submitted)");
+        assert_eq!(revert_reason(&out), dup);
+    }
+
+    let orders = vec![bid];
+    let msg = crate::trading::batch_place_message(chain, ALICE, 0, ts, RECV, &orders);
+    let batch_input = batchPlaceOrdersSignedCall {
+        account: ALICE,
+        keyId: 0,
+        timestamp: ts,
+        recvWindow: RECV,
+        orders,
+        signature: sk.sign(&msg).to_bytes().to_vec().into(),
+    }
+    .abi_encode();
+    let out = call(&mut ctx, KEEPER, &batch_input);
+    assert!(!out.reverted, "{}", revert_reason(&out));
+    let _ = JournalTr::take_logs(ctx.journal_mut());
+    let statuses = batchPlaceOrdersSignedCall::abi_decode_returns(&out.bytes).unwrap();
+    let r40 = PerpBatchReason::CrossMarketPriceStale as u8;
+    assert_eq!(records(&statuses), vec![(0, r40)]);
+    let out = call(&mut ctx, KEEPER, &batch_input);
+    let dup = "batchPlaceOrdersSigned: duplicate signature (already submitted)";
+    assert_eq!(revert_reason(&out), dup);
+}
+
 // ── C test 5: what stays allowed ─────────────────────────────────────────────────────────────
 
 /// **C test 5 (Q41, Q42).** On a stale market a RESTING non-reduce-only maker is still filled (by
