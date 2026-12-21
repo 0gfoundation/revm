@@ -3,7 +3,11 @@
 //! blob encoder, and the item driver.
 //!
 //! Everything here is selector-agnostic on purpose — Phase 1 (`batchCancelOrders`) and Phase 2
-//! (`batchPlaceOrders`) share it verbatim; only the per-item closure differs.
+//! (`batchPlaceOrders`) share it verbatim; only the per-item closure differs. v46's
+//! `modifyOrders(Signed)` (`trading::modify`) is one more user of the same driver: ONE run over its
+//! cancels then its new orders, in one working set, under the same contract below — with its own
+//! two-array pre-decode reader ([`ModifyLayout`]), gas ([`modify_gas`]) and length gate
+//! ([`check_modify_lens`]).
 //!
 //! # The batch contract (T4, owner decision 4)
 //!
@@ -189,6 +193,77 @@ impl BatchArrayLayout {
     }
 }
 
+/// Where the two dynamic arrays of a modify selector live (v46 B, `docs/perpdex-v46-spec.md`
+/// §7.1): `cancelOrderIds` (`bytes32[]`) and then `newOrders` (`PlaceItem[]`), so both lengths can
+/// be read **before** ABI decoding, each through [`BatchArrayLayout::checked_len`].
+///
+/// The first array is read as any batch array (its canonical tail sits right after the head). The
+/// second one's canonical tail is built FROM the first one's length — `first_tail + 0x20 + 32·Nc`,
+/// the end of the first array's body — so a canonical encoder's layout is the only one accepted
+/// and the second length word is held to the calldata exactly like the first.
+#[derive(Clone, Copy, Debug)]
+pub struct ModifyLayout {
+    /// 0-based head word of `cancelOrderIds`, counted after the selector.
+    pub cancel_head_word: usize,
+    /// 0-based head word of `newOrders`.
+    pub orders_head_word: usize,
+    /// Canonical offset of `cancelOrderIds`' tail: the head's size, `head_words * 32`.
+    pub cancel_tail_offset: usize,
+}
+
+/// `modifyOrders(uint8,bytes32[],PlaceItem[])` — three head words (`mode`, then the two array
+/// offsets); `cancelOrderIds` is the first dynamic argument, its tail at 3*32 = 0x60.
+pub const MODIFY_DIRECT_LAYOUT: ModifyLayout = ModifyLayout {
+    cancel_head_word: 1,
+    orders_head_word: 2,
+    cancel_tail_offset: 0x60,
+};
+
+/// `modifyOrdersSigned(address,uint8,uint64,uint64,uint8,bytes32[],PlaceItem[],bytes)` — eight
+/// head words; `cancelOrderIds` (word 5) is the first dynamic argument, its tail at 8*32 = 0x100;
+/// `newOrders` is word 6.
+pub const MODIFY_SIGNED_LAYOUT: ModifyLayout = ModifyLayout {
+    cancel_head_word: 5,
+    orders_head_word: 6,
+    cancel_tail_offset: 0x100,
+};
+
+impl ModifyLayout {
+    /// `(Nc, Np)`, the two declared lengths, read without decoding and each backed by real
+    /// calldata bytes (see [`BatchArrayLayout::checked_len`] for why that gates the decode too).
+    pub fn checked_lens(&self, input: &[u8]) -> Result<(usize, usize), PerpError> {
+        let nc = BatchArrayLayout {
+            head_word: self.cancel_head_word,
+            tail_offset: self.cancel_tail_offset,
+            elem_size: 32,
+        }
+        .checked_len(input)?;
+        // `checked_len` proved `0x20 + 32·Nc` bytes past the first tail exist, so this cannot
+        // overflow; checked anyway, like every calldata-derived size here.
+        let orders_tail = nc
+            .checked_mul(32)
+            .and_then(|body| body.checked_add(self.cancel_tail_offset + 0x20))
+            .ok_or_else(|| perp_err("batch: array length out of range"))?;
+        let np = BatchArrayLayout {
+            head_word: self.orders_head_word,
+            tail_offset: orders_tail,
+            elem_size: PLACE_ITEM_ENCODED_LEN,
+        }
+        .checked_len(input)?;
+        Ok((nc, np))
+    }
+}
+
+/// Up-front gas of a modify: `BASE_BATCH_GAS + Nc * CANCEL_ORDER_GAS + Np * PLACE_ORDER_GAS`
+/// (spec Q27) — one batch envelope, each item at its single-order selector's price. Saturating,
+/// like [`batch_gas`].
+#[inline]
+pub fn modify_gas(nc: usize, np: usize) -> u64 {
+    BASE_BATCH_GAS
+        .saturating_add((nc as u64).saturating_mul(CANCEL_ORDER_GAS))
+        .saturating_add((np as u64).saturating_mul(PLACE_ORDER_GAS))
+}
+
 /// The up-front gas of the dynamic-cost batch selectors, computed from the **pre-decode** array
 /// length; `None` for every other selector.
 ///
@@ -235,6 +310,22 @@ pub fn check_batch_len(n: usize, max: usize, what: &str) -> Result<(), PerpError
     }
     if n > max {
         return Err(perp_err(format!("{what}: batch too large (max {max})")));
+    }
+    Ok(())
+}
+
+/// The modify selectors' length gate (spec Q26), on the **decoded** lengths like
+/// [`check_batch_len`]: at least one item in all, at most [`MAX_BATCH_CANCEL`] cancels and at most
+/// [`MAX_BATCH_PLACE`] new orders; either list may be empty. Pre-write.
+pub fn check_modify_lens(nc: usize, np: usize, what: &str) -> Result<(), PerpError> {
+    if nc == 0 && np == 0 {
+        return Err(perp_err(format!("{what}: empty batch")));
+    }
+    if nc > MAX_BATCH_CANCEL {
+        return Err(perp_err(format!("{what}: too many cancels (max {MAX_BATCH_CANCEL})")));
+    }
+    if np > MAX_BATCH_PLACE {
+        return Err(perp_err(format!("{what}: too many orders (max {MAX_BATCH_PLACE})")));
     }
     Ok(())
 }
