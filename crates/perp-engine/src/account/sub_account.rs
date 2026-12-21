@@ -69,6 +69,11 @@ pub const MAX_SUB_ACCOUNT_NAME_LEN: usize = 32;
 /// undecodable or the inner selector is refused (the call then reverts having done no inner work).
 pub const AS_SUB_ACCOUNT_OVERHEAD_GAS: u64 = 5_000;
 
+/// `internalTransfer` out of the PERP wallet while the source account has a stale CROSS market
+/// (v46 C, spec Q40, `margin::view::stale_cross_market`).
+pub(crate) const INTERNAL_TRANSFER_STALE_REJECT: &str =
+    "internalTransfer: a cross market's price is stale";
+
 // ── The asSubAccount whitelist ────────────────────────────────────────────────
 
 /// **May a master run `selector` AS one of its sub-accounts?** Default-DENY: only the selectors
@@ -434,7 +439,13 @@ pub fn run_internal_transfer<H: PerpHost>(
         // withdrawable balance `X` (`perp_wallet_balance − Σ ooIM` floored at 0 for an account with
         // no cross position; no unrealized profit and no negative cross wallet ever leaves),
         // recomputed fresh (never cached — it moves with every market's mark). A positive `amount`
-        // must be covered in full.
+        // must be covered in full. v46 C (spec Q40): and none while a CROSSED market of the
+        // source account is stale — `transferFromPerp`'s rule, before the balance gate.
+        crate::margin::view::refuse_if_stale_cross_market(
+            context,
+            from,
+            INTERNAL_TRANSFER_STALE_REJECT,
+        )?;
         let available = crate::margin::view::derived_withdrawable_balance(context, from)?;
         if !crate::margin::view::derived_can_afford(available, amount as i128) {
             return Err(perp_err(

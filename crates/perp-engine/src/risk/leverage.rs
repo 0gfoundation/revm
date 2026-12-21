@@ -104,6 +104,11 @@ pub fn run_set_leverage_signed<H: PerpHost>(
     set_leverage_core(context, args.account, args.marketId, args.leverage)
 }
 
+/// `setLeverage(+Signed)` RAISING the leverage on a market whose price is STALE (v46 C, spec Q40 /
+/// Q46, `risk::price_is_stale`).
+pub(crate) const LEVERAGE_RAISE_STALE_REJECT: &str =
+    "setLeverage: market price is stale; leverage cannot be raised";
+
 fn set_leverage_core<H: PerpHost>(
     context: &mut H,
     account: Address,
@@ -168,6 +173,12 @@ fn set_leverage_core<H: PerpHost>(
     let cross = crate::margin::margin_type::effective_margin_type(&pos)
         == crate::types::MarginType::Crossed;
     let old_leverage = pos.leverage.max(1);
+    // v46 C (spec Q46): a RAISE releases margin priced at the mark, so it waits for a fresh one;
+    // equal or lower stays allowed. After the range check and `old_leverage`; on the signed path
+    // after the burn.
+    if leverage > old_leverage && crate::risk::price_is_stale(&market, context.timestamp()) {
+        return Err(perp_err(LEVERAGE_RAISE_STALE_REJECT));
+    }
     if !cross && pos.amount != 0 && leverage < old_leverage {
         return Err(perp_err(
             "setLeverage: cannot reduce leverage with open position",

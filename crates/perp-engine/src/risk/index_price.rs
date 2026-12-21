@@ -26,6 +26,36 @@ pub const MAX_ORACLE_FUTURE_SKEW_SECS: u64 = 60;
 pub const ORACLE_FUTURE_TIMESTAMP_REJECT: &str =
     "updateIndexPrice: timestamp is more than 60 s ahead of the block";
 
+/// v46 C (`docs/perpdex-v46-spec.md` Q37): a price is stale `STALE_PRICE_INTERVALS` (5)
+/// `priceUpdateInterval`s past its mark's window. The ABI constant, the one value.
+pub use crate::interface::STALE_PRICE_INTERVALS;
+
+/// The oldest a FRESH mark may be at `market`'s interval: `STALE_PRICE_INTERVALS × P`,
+/// saturating (`getPriceStaleness`'s `maxAge`).
+#[inline]
+pub(crate) fn stale_price_max_age(market: &Market) -> u64 {
+    STALE_PRICE_INTERVALS.saturating_mul(market.price_update_interval)
+}
+
+/// **The stale-price guard's predicate** (v46 C, spec Q37 / Q44): `market`'s price is STALE at
+/// block time `now` when its oracle never computed a mark (`mark_ts == 0`: `addMarket`'s
+/// `initialMarkPrice` is not a price — Q44, whatever the clock), or when
+/// `now − mark_ts > STALE_PRICE_INTERVALS × priceUpdateInterval` (saturating; a window ahead of the
+/// block is fresh). `mark_ts` is the floored window of the push that computed the mark, mirrored in
+/// [`Market::mark_ts`], so this is a compare on the `Market` the caller already holds: no read.
+///
+/// Not a status: each operation judges it at its own block time, and the next accepted push that
+/// recomputes the mark lifts it. A HALTED market's mark ages (a halted push does not compute one);
+/// the halt's own refusals come first wherever a market's own operation is judged, and the
+/// account-wide checks skip halted members (`margin::view::stale_cross_market`, Q43).
+///
+/// Deliberately NOT liquidation's `STALE_MULT` rule (3 intervals, Q45f,
+/// `cross_liquidation::liq_mark_is_stale`).
+#[inline]
+pub(crate) fn price_is_stale(market: &Market, now: u64) -> bool {
+    market.mark_ts == 0 || now.saturating_sub(market.mark_ts) > stale_price_max_age(market)
+}
+
 /// `updateIndexPrice(uint64 marketId, uint64 indexPrice, uint64 timestamp)`
 ///
 /// Callable by the configured oracle address ONLY (v44 V2b: `not authorised: oracle not set` /

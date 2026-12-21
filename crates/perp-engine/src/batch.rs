@@ -474,6 +474,16 @@ pub enum PerpBatchReason {
     ///
     /// ⚠️ ABI CHANGE (v44, V4): a new reason value a status decoder must learn.
     NotionalBelowMinimum = 37,
+    /// `placeOrder: market price is stale; only reduce-only orders are accepted`
+    /// (`trading::MARKET_PRICE_STALE_REJECT`) — the item's own market is STALE (its mark's window
+    /// more than `STALE_PRICE_INTERVALS` × `priceUpdateInterval` old, or never pushed;
+    /// `getPriceStaleness`) and the item does not carry the reduce-only flag, nor is it a
+    /// non-resting order that only closes (IOC / FOK / market, closing side, quantity ≤ the
+    /// position). Judged after the market status and the side / type / tif decode, before every
+    /// size and price check (v46 C).
+    ///
+    /// ⚠️ ABI CHANGE (v46, C): a new reason value a status decoder must learn.
+    MarketPriceStale = 38,
     /// `placeOrder: api key not permitted for this market`
     /// (`account::signing::PLACE_KEY_MARKET_REJECT`) — a signed place item
     /// (`batchPlaceOrdersSigned`, `modifyOrdersSigned`) on a market outside the signing key's
@@ -481,6 +491,16 @@ pub enum PerpBatchReason {
     ///
     /// ⚠️ ABI CHANGE (v46, D): a new reason value a status decoder must learn.
     PlaceKeyMarketNotPermitted = 39,
+    /// `placeOrder: a cross market's price is stale; only reduce-only orders are accepted`
+    /// (`trading::CROSS_MARKET_PRICE_STALE_REJECT`) — the owner holds a CROSSED position or book
+    /// orders on a STALE market that is not halted, so every item without the reduce-only flag is
+    /// refused, on any market and whatever its margin type, unless it only closes (as for 38).
+    /// Judged after `-2023` (35); an item on a stale market of its own reports 38 first (v46 C).
+    /// Re-judged per item: an earlier item that removed the stale exposure lets the later ones
+    /// pass.
+    ///
+    /// ⚠️ ABI CHANGE (v46, C): a new reason value a status decoder must learn.
+    CrossMarketPriceStale = 40,
     /// An arithmetic overflow: `arithmetic overflow (<site>)` (`perp_core::error::perp_overflow`,
     /// matched by its prefix before any other text test, so a site name can never bleed into another
     /// code). The legacy structural texts (`… overflow` / `… underflow` / `exceeds i64…`) are kept
@@ -602,6 +622,17 @@ fn place_reason(rest: &str) -> PerpBatchReason {
         }
         r if Some(r) == crate::trading::MIN_NOTIONAL_REJECT.strip_prefix("placeOrder: ") => {
             PerpBatchReason::NotionalBelowMinimum
+        }
+        // v46 C: the stale-price guard, the item's own market and the account-wide rule.
+        r if Some(r)
+            == crate::trading::MARKET_PRICE_STALE_REJECT.strip_prefix("placeOrder: ") =>
+        {
+            PerpBatchReason::MarketPriceStale
+        }
+        r if Some(r)
+            == crate::trading::CROSS_MARKET_PRICE_STALE_REJECT.strip_prefix("placeOrder: ") =>
+        {
+            PerpBatchReason::CrossMarketPriceStale
         }
         // v46 D: a signed item on a market outside its key's whitelist.
         r if Some(r)

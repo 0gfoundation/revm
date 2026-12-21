@@ -1460,6 +1460,83 @@ pub fn derived_withdrawable_balance<H: PerpHost>(
     Ok(cross_fold_checked(context, user, None, None, None)?.x)
 }
 
+/// **The stale-price guard's account-wide walk** (v46 C, `docs/perpdex-v46-spec.md` Q40, Q43,
+/// Q47, C1, C4, C16): the first member of `user`'s market index (`umkt`, in index order) that is a
+/// STALE CROSS MARKET, or `None`. A member counts when it is
+///
+/// * stale (`risk::price_is_stale` on its `Market`, at the block time) — a pure compare, checked
+///   first, so a fresh member costs only its `Market` load;
+/// * CROSSED in force, and holds a position or book orders (`amount != 0 || total_buy_qty != 0 ||
+///   total_sell_qty != 0`, the resting QUANTITY aggregates — C1, N2). A member holding only
+///   untriggered conditional orders holds no margin and adds no PnL: excluded, so a TP / SL left
+///   behind on a stale market never freezes the account;
+/// * not HALTED in force (Q43): a halted market's mark is frozen on purpose, and no trading status
+///   stops money-out. Once it resumes it counts again until its first push.
+///
+/// Isolated legs never count: the owner's isolated rule is the position's own market, which the
+/// own-market check judges.
+///
+/// The loads are the `_ref` ones the cross fold makes next (`cross_fold_walk`: the index, then
+/// `{Market, position}` per member) and the global status the own-market check already cached, so
+/// on an opening order or a money-out every one of them is a cache hit there. A member naming no
+/// market is corrupt state: an `[INVARIANT]` reject, as on the checked fold (C16).
+///
+/// Only the NEGATIVE verdict is memoised, per `(user, block time)` for the rest of the call
+/// (`storage::stale_cross_none_memo`): a batch of N orders walks once while the account has no
+/// stale member. A positive one is re-walked every time: an earlier item of the call can take the
+/// member out (a reduce-only close, a modify's cancel), and `umkt` is read from the typed store,
+/// which sees that.
+///
+/// Callers: placement (`trading::place_order_core`, after `-2023`, reason 40) and the two money-out
+/// gates (`transferFromPerp(+Signed)`, `internalTransfer` from the perp wallet), through
+/// [`refuse_if_stale_cross_market`].
+pub fn stale_cross_market<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+) -> Result<Option<u64>, PerpError> {
+    let now = context.timestamp();
+    if storage::stale_cross_none_memo(context, user, now) {
+        return Ok(None);
+    }
+    let markets = storage::load_user_markets_ref(context, user)?;
+    for market_id in markets.iter().copied() {
+        let Some(market) = storage::load_market_ref(context, market_id)? else {
+            return Err(perp_invariant_err(format!(
+                "stale-price guard: user market index holds unknown market {market_id}"
+            )));
+        };
+        if !crate::risk::price_is_stale(&market, now) {
+            continue;
+        }
+        let pos = storage::load_position_ref(context, user, market_id)?;
+        let exposed = pos.amount != 0 || pos.total_buy_qty != 0 || pos.total_sell_qty != 0;
+        if !exposed
+            || crate::margin::margin_type::effective_margin_type(&pos)
+                != crate::types::MarginType::Crossed
+        {
+            continue;
+        }
+        if storage::effective_trading_status(context, &market)?.is_halted() {
+            continue;
+        }
+        return Ok(Some(market_id));
+    }
+    storage::memo_stale_cross_none(context, user, now);
+    Ok(None)
+}
+
+/// [`stale_cross_market`] as a refusal: `reject` when `user` has a stale cross market. Pre-write.
+pub fn refuse_if_stale_cross_market<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    reject: &'static str,
+) -> Result<(), PerpError> {
+    match stale_cross_market(context, user)? {
+        Some(_) => Err(perp_err(reject)),
+        None => Ok(()),
+    }
+}
+
 /// The affordability test on the derived basis: `available >= requirement`, with a NON-POSITIVE
 /// requirement always affordable.
 ///

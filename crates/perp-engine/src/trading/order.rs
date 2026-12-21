@@ -283,6 +283,7 @@ pub(crate) fn place_order_core<H: PerpHost>(
 ) -> Result<PlaceOutcome, PerpError> {
     let validated = validate_place_order(
         context,
+        account,
         market_id,
         side_u8,
         price,
@@ -300,6 +301,29 @@ pub(crate) fn place_order_core<H: PerpHost>(
         validated.reduce_only,
         IN_LIQUIDATION_REJECT,
     )?;
+    // ── v46 C: a stale CROSS market puts the whole account in reduce-only (spec Q47) ──────────
+    //
+    // Every non-reduce-only order of an account with a stale cross market — CROSSED in force with
+    // a position or book orders, not halted (`margin::view::stale_cross_market`) — is refused, on
+    // ANY market and whatever its own margin type: its margin check reads the available balance,
+    // which prices every cross leg at its mark. After `-2023` and the own-market check (38, in
+    // `validate_place_order`, so an order on a stale market of its own reports 38), before the
+    // user-market cap. A non-resting closing order passes (Q76). Pre-write; the walk's loads are
+    // the ones the margin gate makes next, and a "none" verdict is memoised for the call. A fired
+    // conditional is reduce-only and never walks.
+    if !validated.reduce_only
+        && crate::margin::view::stale_cross_market(context, account)?.is_some()
+        && !is_immediate_close(
+            context,
+            account,
+            market_id,
+            validated.side,
+            validated.kind,
+            quantity,
+        )?
+    {
+        return Err(perp_err(CROSS_MARKET_PRICE_STALE_REJECT));
+    }
     // Per-user market-index cap. This is the ONLY way into a market the user is not already
     // active in — a position can only appear through a fill of an order they placed, and every
     // other position writer (maker fill, liquidation, ADL, funding) acts on a market where the
@@ -529,6 +553,7 @@ pub(super) fn precheck_place_item<H: PerpHost>(
 ) -> Result<(), PerpError> {
     let validated = validate_place_order(
         context,
+        account,
         item.marketId,
         item.side,
         item.price,
@@ -591,6 +616,49 @@ pub(crate) fn refuse_unless_reducing_in_liquidation<H: PerpHost>(
     Ok(())
 }
 
+/// `placeOrder` WITHOUT the reduce-only flag on a market whose price is STALE (v46 C,
+/// `docs/perpdex-v46-spec.md` Q40 / Q46: `risk::price_is_stale`) — batch reason 38,
+/// `MarketPriceStale`. A non-resting closing order passes (Q76, [`is_immediate_close`]).
+pub(crate) const MARKET_PRICE_STALE_REJECT: &str =
+    "placeOrder: market price is stale; only reduce-only orders are accepted";
+
+/// `placeOrder` WITHOUT the reduce-only flag, on ANY market, from an account with a stale CROSS
+/// market (v46 C, spec Q47: `margin::view::stale_cross_market`) — batch reason 40,
+/// `CrossMarketPriceStale`. A non-resting closing order passes (Q76).
+pub(crate) const CROSS_MARKET_PRICE_STALE_REJECT: &str =
+    "placeOrder: a cross market's price is stale; only reduce-only orders are accepted";
+
+/// **Q76 — a closing order without the flag** (v46 C, `docs/perpdex-v46-spec.md` Q76, C2): for
+/// the stale-price checks (reasons 38 and 40) ONLY, an order without the reduce-only flag counts
+/// as reducing when it is NON-RESTING (IOC, FOK or a market order), on the CLOSING side of
+/// `account`'s position in `market_id`, and no larger than that position (`quantity ≤ |amount|`,
+/// the position as the order meets it). Such an order cannot rest, flip or open, and fills before
+/// any of its owner's resting orders — the bound a fired immediate conditional follows. A GTC or
+/// PostOnly order stays refused: it can rest and fill after the position has changed. Everything
+/// else (`-2023`, the minimum notional, a reduce-only market) still judges by the flag.
+///
+/// Reads the position (`load_position_ref`, the record `place_order_core` loads next) only for a
+/// non-resting order; the callers ask only once an order is about to be refused for staleness.
+fn is_immediate_close<H: PerpHost>(
+    context: &mut H,
+    account: Address,
+    market_id: u64,
+    side: Side,
+    kind: OrderKind,
+    quantity: u64,
+) -> Result<bool, PerpError> {
+    if kind.has_resting_queue_position() {
+        return Ok(false);
+    }
+    let amount = storage::load_position_ref(context, account, market_id)?.amount;
+    let closing_side = match amount.signum() {
+        1 => Side::Sell,
+        -1 => Side::Buy,
+        _ => return Ok(false),
+    };
+    Ok(side == closing_side && quantity <= amount.unsigned_abs())
+}
+
 /// `placeOrder` on a market whose EFFECTIVE trading status is halted
 /// (`docs/perpdex-emergency-stop-spec.md` §4) — batch reason 17, `MarketHalted`.
 pub(crate) const MARKET_HALTED_REJECT: &str = "placeOrder: market halted";
@@ -626,8 +694,11 @@ fn refuse_by_trading_status(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_place_order<H: PerpHost>(
     context: &mut H,
+    // Read only for Q76's closing test, on a stale market (v46 C).
+    account: Address,
     market_id: u64,
     side_u8: u8,
     price: u64,
@@ -657,6 +728,20 @@ fn validate_place_order<H: PerpHost>(
     // engine holds ONE `OrderKind` and the illegal states do not exist to be handled.
     let kind = OrderKind::from_parts(order_type, tif)
         .ok_or_else(|| perp_err("placeOrder: tif not allowed for market order"))?;
+
+    // ── v46 C: the stale-price guard, own market (spec Q46, reason 38) ───────────────────────
+    // Right after the side / kind decode (Q76's closing test needs both), so the status (17 / 36)
+    // and an invalid side, type, tif or pair (18 / 19 / 20 / 32) report first, and before the
+    // size and price checks (21–26) and the minimum notional (37) — and before `-2023` (35) and
+    // the account-wide check (40) in `place_order_core`. The flag, or a non-resting closing order
+    // (Q76); a compare on the market in hand, no read unless the order could be a close. Every
+    // placement path, the modify pre-check included (Q49), comes through here.
+    if !reduce_only
+        && crate::risk::price_is_stale(&market, context.timestamp())
+        && !is_immediate_close(context, account, market_id, side, kind, quantity)?
+    {
+        return Err(perp_err(MARKET_PRICE_STALE_REJECT));
+    }
 
     // reduce-only is EXEMPT from the minimum size. MEASURED (§1.6): a one-step reduce-only order,
     // 0.0037 USDT against a 5 USDT floor, was accepted. It has to be: silent truncation can shrink a

@@ -37,6 +37,9 @@ pub fn run_get_position<H: PerpHost>(
 /// `addPositionMargin` on a market CROSSED in force — Binance's `-4049`.
 pub(crate) const ADD_MARGIN_CROSSED_REJECT: &str =
     "addPositionMargin: -4049 Add margin only support for isolated position.";
+/// `removePositionMargin` on a market whose price is STALE (v46 C, spec Q40 / Q46,
+/// `risk::price_is_stale`).
+pub(crate) const REMOVE_MARGIN_STALE_REJECT: &str = "removePositionMargin: market price is stale";
 /// `removePositionMargin` on a market CROSSED in force — Binance's `-4049`, from the remove side.
 pub(crate) const REMOVE_MARGIN_CROSSED_REJECT: &str =
     "removePositionMargin: -4049 Remove margin only support for isolated position.";
@@ -235,6 +238,13 @@ pub(crate) fn remove_position_margin_core<H: PerpHost>(
     }
     if pos.amount == 0 {
         return Err(perp_err("removePositionMargin: no open position"));
+    }
+    // v46 C (spec Q46, C10): no margin is drawn out of a silo while its market's price is stale —
+    // the G1–G4 caps below are measured at that mark. After `no open position`, so a flat or
+    // CROSSED request keeps its own text; on the signed path after the burn (it lifts with the
+    // next push).
+    if crate::risk::price_is_stale(&market, context.timestamp()) {
+        return Err(perp_err(REMOVE_MARGIN_STALE_REJECT));
     }
     let mut account = storage::load_account(context, user)?;
     // validate-then-apply (#23): compute funding IN MEMORY first so the checks below see the

@@ -96,6 +96,11 @@ pub fn run_transfer_from_perp<H: PerpHost>(
     transfer_from_perp_core(context, caller, args.amount)
 }
 
+/// `transferFromPerp(+Signed)` while the account has a stale CROSS market (v46 C, spec Q40,
+/// `margin::view::stale_cross_market`).
+pub(crate) const TRANSFER_FROM_PERP_STALE_REJECT: &str =
+    "transferFromPerp: a cross market's price is stale";
+
 /// Shared body of `transferFromPerp` / `transferFromPerpSigned`. See [`transfer_to_perp_core`] for
 /// why both directions route through one implementation.
 fn transfer_from_perp_core<H: PerpHost>(
@@ -108,6 +113,15 @@ fn transfer_from_perp_core<H: PerpHost>(
     }
 
     let mut account = storage::load_account(context, account_addr)?;
+    // v46 C (spec Q40, Q47): no money leaves the perp wallet while a CROSSED market of the
+    // account (with a position or book orders, not halted) has a stale price — the balance below
+    // prices its legs at that mark. Before the balance gate; both selectors share this core, so on
+    // the signed path it comes after the burn (it lifts with the next push).
+    crate::margin::view::refuse_if_stale_cross_market(
+        context,
+        account_addr,
+        TRANSFER_FROM_PERP_STALE_REJECT,
+    )?;
     // Derived money-out gate. Cash leaving the perp wallet entirely: `Σ ooIM` is untouched
     // (neither the book nor any position moves), so the requirement is exactly `amount` and it must
     // come out of the WITHDRAWABLE balance. This is THE money-out gate — the one place where getting

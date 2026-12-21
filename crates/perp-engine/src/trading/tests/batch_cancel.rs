@@ -921,7 +921,9 @@ fn reason_code_table_is_pinned() {
         PerpBatchReason::KeyMarketNotPermitted
     );
     assert_eq!(PerpBatchReason::KeyMarketNotPermitted as u8, 5);
+    assert_eq!(PerpBatchReason::MarketPriceStale as u8, 38);
     assert_eq!(PerpBatchReason::PlaceKeyMarketNotPermitted as u8, 39);
+    assert_eq!(PerpBatchReason::CrossMarketPriceStale as u8, 40);
     // Place path (Phase 2). Every message below is copied from `validate_place_order` /
     // `execute_*` / `rest_in_book` / `finalize_compute`; a rename must fail HERE.
     for (msg, want) in [
@@ -985,10 +987,19 @@ fn reason_code_table_is_pinned() {
         ),
         // v44 V4: the minimum order notional.
         ("notional below minimum", PerpBatchReason::NotionalBelowMinimum),
+        // v46 C: the stale-price guard, own market and account-wide.
+        (
+            "market price is stale; only reduce-only orders are accepted",
+            PerpBatchReason::MarketPriceStale,
+        ),
         // v46 D: a signed item outside its key's whitelist.
         (
             "api key not permitted for this market",
             PerpBatchReason::PlaceKeyMarketNotPermitted,
+        ),
+        (
+            "a cross market's price is stale; only reduce-only orders are accepted",
+            PerpBatchReason::CrossMarketPriceStale,
         ),
         ("reserve delta overflow", PerpBatchReason::ArithmeticGuard),
         ("fee reserve overflow", PerpBatchReason::ArithmeticGuard),
@@ -1021,6 +1032,12 @@ fn reason_code_table_is_pinned() {
         (crate::trading::MARKET_REDUCE_ONLY_REJECT, PerpBatchReason::MarketReduceOnly),
         // v44 V4's placement refusal, by its engine constant.
         (crate::trading::MIN_NOTIONAL_REJECT, PerpBatchReason::NotionalBelowMinimum),
+        // v46 C's two stale-price refusals, by their engine constants.
+        (crate::trading::MARKET_PRICE_STALE_REJECT, PerpBatchReason::MarketPriceStale),
+        (
+            crate::trading::CROSS_MARKET_PRICE_STALE_REJECT,
+            PerpBatchReason::CrossMarketPriceStale,
+        ),
         // v46 D's two scope refusals, by their engine constants.
         (
             crate::account::signing::PLACE_KEY_MARKET_REJECT,

@@ -371,6 +371,12 @@ sol! {
         /// past that bound (the fee recipient's, a large realised profit) leaves in steps —
         /// `transferFromPerp` then a vault withdrawal, each keeping the spot balance within it.
         /// ⚠️ BEHAVIOUR CHANGE (T2): the spot balance used to be credited past `int64` max.
+        ///
+        /// ⚠️ v46 (C): refused, nothing written, while the account holds a CROSSED position or book
+        /// orders on a market whose price is stale (`getPriceStaleness`) and that is not HALTED —
+        /// `transferFromPerp: a cross market's price is stale` (also on `transferFromPerpSigned`,
+        /// after the burn), checked before the balance. An isolated position's stale market does
+        /// not block it. The next push of that market lifts it.
         function transferFromPerp(uint64 amount) external;
         /// Move USDC from spot balance into `account`'s perp trading wallet, authenticated by
         /// ed25519 signature.
@@ -435,6 +441,8 @@ sol! {
         /// v46 (D): a key registered without the TRANSFER bit (`registerApiKeyWithPermissions`)
         /// is refused after the burn, `transferFromPerpSigned: api key lacks the transfer
         /// permission`. Not market-scoped.
+        /// v46 (C): `transferFromPerp`'s stale-price refusal applies, after the burn, with its
+        /// text (`transferFromPerp: a cross market's price is stale`).
         function transferFromPerpSigned(
             address account,
             uint64 amount,
@@ -1179,6 +1187,11 @@ sol! {
         /// the vault never calls `internalTransfer` or withdraws for itself, so a credit to it would
         /// be stranded for good. Emits `InternalTransfer`, then one
         /// `AccountBalanceChanged` (reason 8) per account touched, in ascending address order.
+        ///
+        /// ⚠️ v46 (C): a PERP source is refused, nothing written, while the SOURCE account holds a
+        /// CROSSED position or book orders on a market whose price is stale and that is not
+        /// HALTED — `internalTransfer: a cross market's price is stale` (`transferFromPerp`'s
+        /// rule), checked before the balance. A SPOT source is never refused for it.
         function internalTransfer(address to, uint8 fromWallet, uint8 toWallet, uint64 amount) external;
         /// The sub-accounts of `master`, in index order (empty if none). Derived from the stored
         /// count — `subs[i] == derive(master, i)`.
@@ -1255,6 +1268,10 @@ sol! {
         /// `placeOrder`). Not a parameter here and announced by no event; retune it with
         /// `setMarketMinNotional` right after this call, read it with `getMarketMinNotional`.
         /// `updateMarket` and the oracle keep it.
+        ///
+        /// ⚠️ v46 (C): `initialMarkPrice` is not an oracle price: the new market's mark has no
+        /// window, so its price is STALE (`getPriceStaleness`) until the oracle's first accepted
+        /// push — only reduce-only orders until then (see `placeOrder`). Push before trading.
         function addMarket(uint64 marketId, uint32 baseDecimals, uint32 priceDecimals, uint64 tickSize, uint64 stepSize, uint64 minQuantity, uint64 maxQuantity, uint64 maxPrice, uint64 priceUpdateInterval, uint64 fundingInterval, int64 interestRate, uint32 liquidationFeeRateBps, uint64 initialMarkPrice, uint32 priceBandBps) external;
         /// Update mutable market parameters (tick/step/quantity/price limits and funding config).
         /// The market's trading status is NOT a parameter here and is left as it is: it is set by
@@ -1943,6 +1960,11 @@ sol! {
         /// Refused on a market whose EFFECTIVE trading status is halted (`setLeverage: market
         /// halted`, "Emergency stop"), also on `setLeverageSigned` — after its signature is spent;
         /// allowed under reduce-only.
+        ///
+        /// ⚠️ v46 (C): while the market's price is stale (`getPriceStaleness`), leverage cannot be
+        /// RAISED there — `setLeverage: market price is stale; leverage cannot be raised` (also on
+        /// `setLeverageSigned`, after the burn), checked after the range check; the same or a lower
+        /// leverage stays allowed. The next push lifts it.
         function setLeverage(uint64 marketId, uint64 leverage) external;
         /// Set leverage for `account`, authenticated by ed25519 signature.
         /// Message: "perpdex_v1_leverage"(19) || chainId(8) || account(20) || marketId(8) || leverage(8)
@@ -2290,6 +2312,24 @@ sol! {
         /// touch (reason 2). (A rest-time check is a TODO, to be designed with multi-tier leverage
         /// tables.) A pure reduce, and a reduce-only order, is never refused by either; an order
         /// that would flip the position is judged on the side it opens.
+        ///
+        /// ⚠️ v46 (C) — the stale-price guard (`getPriceStaleness`): a market's price is STALE
+        /// when its oracle never pushed, or the block is more than `STALE_PRICE_INTERVALS` (5) ×
+        /// `priceUpdateInterval` past its mark's window. Every placement path (this, the signed and
+        /// batch forms, `modifyOrders(+Signed)`, `asSubAccount`) refuses an order WITHOUT the
+        /// reduce-only flag:
+        ///   * `placeOrder: market price is stale; only reduce-only orders are accepted` (batch
+        ///     reason 38): on a stale market. After the market status (17 / 36) and the side /
+        ///     orderType / tif / pair checks, before the size, price and minimum-notional ones;
+        ///   * `placeOrder: a cross market's price is stale; only reduce-only orders are accepted`
+        ///     (reason 40): on ANY market, cross or isolated, while the account holds a CROSSED
+        ///     position or book orders on a stale market that is not HALTED (a market holding only
+        ///     its conditional orders does not count). After `-2023` (35).
+        /// For these two refusals only, an order without the flag counts as reducing when it is
+        /// IOC, FOK or a market order, on the closing side of the position, for at most its size:
+        /// such a close passes. A GTC or PostOnly order without the flag does not. Resting orders
+        /// are untouched and can still be filled. It is not a status: the next accepted push lifts
+        /// it.
         function placeOrder(uint64 marketId, uint8 side, uint64 price, uint64 quantity, uint8 orderType, uint8 tif, bytes16 clientOrderId, uint8 flags) external returns (bytes32 orderId);
         /// Cancel an open order (caller must be the owner).
         /// marketId is accepted for ABI compatibility but ignored — orders are looked up globally by orderId.
@@ -2363,7 +2403,10 @@ sol! {
         /// reduce-only cap (likewise; reason 255 — see `placeOrder` flags bit 0), PostOnly
         /// would cross, FOK unfillable, insufficient margin, K9
         /// open-into-insolvency, and — cross P2 — the cross margin refusals listed on `placeOrder`
-        /// (reasons 29 / 30) and `-2023` for an account in liquidation (reason 35)) is a tag-0
+        /// (reasons 29 / 30) and `-2023` for an account in liquidation (reason 35), and — v46
+        /// (C) — the stale-price refusals of `placeOrder`, reason 38 (the item's market) and 40 (a
+        /// stale cross market of the account, re-judged per item: an earlier item that closes it
+        /// lets the later ones pass)) is a tag-0
         /// record and does NOT undo the items before it: the batch continues. A rejected item is
         /// write-clean AND log-clean — it emits no `OrderPlaced`. An item that fails AFTER it
         /// started writing — an engine fault (an invariant, an overflow, a post-write failure),
@@ -2490,6 +2533,11 @@ sol! {
         /// Trading status: cancels are never refused; under ALLOW_FAILURE each new order is judged
         /// as a `batchPlaceOrders` item (halted 17, reduce-only 36); under STOP_ON_FAILURE such a
         /// new order reverts the whole call.
+        /// v46 (C): a stale price (see `placeOrder`) is judged per new order like a status —
+        /// reason 38 under ALLOW_FAILURE; under STOP_ON_FAILURE a flagged or resting item on a
+        /// stale market reverts the call (a non-resting close is judged on the position before the
+        /// call, and again when it runs). The account-wide rule (reason 40) is NOT pre-checked: the
+        /// call's own cancels can remove the stale exposure, and every later item is re-judged.
         function modifyOrders(uint8 mode, bytes32[] cancelOrderIds, PlaceItem[] newOrders)
             external returns (bytes cancelStatuses, bytes placeStatuses);
         /// Query order details.
@@ -2849,6 +2897,11 @@ sol! {
         /// Refused on a market whose EFFECTIVE trading status is halted, before anything else is
         /// read (`removePositionMargin: market halted`, "Emergency stop"): a halted market's
         /// positions cannot be liquidated, so no margin may leave them. Allowed under reduce-only.
+        ///
+        /// ⚠️ v46 (C): refused, nothing written, while the market's price is stale
+        /// (`getPriceStaleness`) — `removePositionMargin: market price is stale` (also on
+        /// `removePositionMarginSigned`, after the burn) — after `no open position` and the
+        /// `-4049` refusal, before the cap. The next push lifts it; adding margin stays allowed.
         function removePositionMargin(uint64 marketId, uint64 amount) external;
         /// ⚠️ ABI CHANGE (v46, A1): NEW. `addPositionMargin` for `account`, authenticated by
         /// ed25519 signature — so an API key (a bot, a one-click-trading frontend, a relayer for a
@@ -3587,6 +3640,7 @@ sol! {
         /// v46 (D): a key whose whitelist (`registerApiKeyWithPermissions`) excludes `marketId`
         /// is refused first after the burn, `placeOrder: api key not permitted for this
         /// market` (the batch items' reason 39). Keys from `registerApiKey` cover every market.
+        /// v46 (C): the stale-price refusals of `placeOrder` apply, after the burn.
         function placeOrderSigned(
             address account,
             uint64 marketId,
@@ -4946,6 +5000,12 @@ pub const TRADING_STATUS_HALTED: u8 = 2;
 pub const MODIFY_MODE_STOP_ON_FAILURE: u8 = 0;
 /// Modify mode 1: a gone cancel target is a tag-0 record, and the new orders run anyway.
 pub const MODIFY_MODE_ALLOW_FAILURE: u8 = 1;
+
+// The stale-price guard (v46 C), a plain value for the same reason.
+
+/// A market's price is STALE when the block is more than this many `priceUpdateInterval`s past
+/// its mark's window (`getPriceStaleness`), or its oracle never pushed.
+pub const STALE_PRICE_INTERVALS: u64 = 5;
 
 // API-key permissions (v46 D), plain values for the same reason.
 

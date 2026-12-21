@@ -1935,6 +1935,18 @@ pub fn take_deferred_mid_samples<H: PerpHost>(context: &mut H) -> Vec<u64> {
     typed_store_mut(context).take_deferred_mid_samples()
 }
 
+/// Whether this call already found `user` without a stale cross market at block time `now` (v46
+/// C, spec Q47 / C4 — the negative-verdict memo of `margin::view::stale_cross_market`).
+/// Call-scoped (cleared by [`begin_perp_call`]), no storage key.
+pub fn stale_cross_none_memo<H: PerpHost>(context: &mut H, user: Address, now: u64) -> bool {
+    typed_store_mut(context).stale_cross_none_memo(user, now)
+}
+
+/// Records the negative verdict [`stale_cross_none_memo`] reads, for the rest of the call.
+pub fn memo_stale_cross_none<H: PerpHost>(context: &mut H, user: Address, now: u64) {
+    typed_store_mut(context).memo_stale_cross_none(user, now);
+}
+
 /// Replaces the leg a still-valid memo of `user` carries ([`memo_cross_health`]) with the terms
 /// of its leg in `leg_market`, priced against the same inputs.
 pub fn memo_cross_health_leg<H: PerpHost>(
