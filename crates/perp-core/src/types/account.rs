@@ -350,7 +350,9 @@ pub struct UserAccount {
     ///   engine bug or an overflow), was rolled back and skipped. No sweep and no manual
     ///   `liquidate()` touches the account's cross positions until the account holds no cross
     ///   position any more: the end of the call that closes its LAST cross position, by any route,
-    ///   clears the bit (silently, no event). Set only by the sweep; no re-arm, no admin path. Read
+    ///   clears the bit (silently, no event). Set only by the sweep; besides that end, only the
+    ///   admin's `rearmLiquidation(user, marketId, 1)` clears it (v46 E, after a fixing release:
+    ///   the next sweep then judges the account under the normal rules). Read
     ///   through [`Self::liq_quarantined`]. Independent of bit 0, and of an isolated position's own
     ///   `PerpPosition::liq_quarantined`.
     ///
@@ -416,7 +418,8 @@ pub const LIQ_FLAG_IN_LIQUIDATION: u8 = 1;
 /// [`UserAccount::liq_flags`] bit 1 (T4): the account's cross liquidation is QUARANTINED — the
 /// sweep faulted on it and skipped it. Set by the liquidation sweep only; cleared at the end of the
 /// call that closes the account's last cross position
-/// (`perp_engine::risk::cross_liquidation::end_flag_without_cross_position`).
+/// (`perp_engine::risk::cross_liquidation::end_flag_without_cross_position`), or by the admin's
+/// `rearmLiquidation(user, marketId, 1)` (v46 E).
 pub const LIQ_FLAG_QUARANTINED: u8 = 1 << 1;
 
 /// The bit test behind both [`UserAccount::in_liquidation`] and [`AccountTotals::in_liquidation`].

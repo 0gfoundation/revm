@@ -831,8 +831,8 @@ fn settle_cross_funding<H: PerpHost>(
 /// last of them:
 ///
 /// * **bit 1, the quarantine (T4)** — cleared silently (no event: it was never announced as a
-///   state, only as the sweep's skip). This is the ONLY way it ends; there is no re-arm and no
-///   admin path.
+///   state, only as the sweep's skip). Besides this, only the admin's `rearmLiquidation(user,
+///   marketId, 1)` (v46 E, after a fixing release; `LiquidationRearmed`) clears it.
 /// * **bit 0, the liquidation episode** — ended with `CrossLiquidationEnded`. The episode cannot
 ///   see this itself when the close is not its own: the user's reduce-only orders (accepted while
 ///   flagged, Q11, and filled as a maker, R1), a fired stop, the account ADL'd as a winner, an

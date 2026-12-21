@@ -682,12 +682,14 @@ pub(crate) const LIQUIDATE_FAULTED_REJECT: &str =
 
 /// `liquidate()`'s refusal for a QUARANTINED ISOLATED position (T4: the sweep's attempt on it
 /// faulted after its checkpoint opened and was rolled back, `SweepItemSkipped` kind 0): nothing
-/// written. It lasts until the position's life ends.
+/// written. It lasts until the position's life ends, or until `rearmLiquidation(user, marketId, 0)`
+/// (v46 E).
 pub(crate) const LIQUIDATE_POSITION_QUARANTINED_REJECT: &str = "liquidate: position quarantined";
 
 /// `liquidate()`'s refusal for an account whose CROSS liquidation is QUARANTINED (T4, the
 /// account's `LIQ_FLAG_QUARANTINED` — `SweepItemSkipped` kind 1): nothing written, through any
-/// market. It lasts until the account's last cross position closes.
+/// market. It lasts until the account's last cross position closes, or until
+/// `rearmLiquidation(user, marketId, 1)` (v46 E).
 pub(crate) const LIQUIDATE_ACCOUNT_QUARANTINED_REJECT: &str = "liquidate: account quarantined";
 
 /// `liquidate()`'s cross route: the account-level episode for `user` starting at `market_id`, with
@@ -829,9 +831,10 @@ const ADL_BUDGET_PER_UPDATE: u32 = 128;
 ///   `Trade` row of it survives — the sweep's shared locals are restored
 ///   ([`settle_skip_locals`]: the ADL budget and the deferral as before the attempt, the step
 ///   budget charged `max(1, steps the attempt spent)` so the per-tick step bound holds), the
-///   candidate is permanently QUARANTINED (its ISOLATED position's `liq_quarantined`, or its
-///   ACCOUNT's `LIQ_FLAG_QUARANTINED`: no sweep, `liquidate()` or ADL ranking touches it, and it
-///   trades reduce-only, until what it protects closes), and `SweepItemSkipped(quarantined = true)`
+///   candidate is QUARANTINED (its ISOLATED position's `liq_quarantined`, or its ACCOUNT's
+///   `LIQ_FLAG_QUARANTINED`: no sweep, `liquidate()` or ADL ranking touches it, and it trades
+///   reduce-only, until what it protects closes or the admin's `rearmLiquidation` clears the flag
+///   after a fixing release, v46 E), and `SweepItemSkipped(quarantined = true)`
 ///   is emitted AFTER the revert. After [`MAX_APPLY_FAULTS_PER_SWEEP`] such skips the sweep stops
 ///   trying candidates in this call (amendment A2): a SHARED or third-party fault — a maker every
 ///   candidate's book leg reaches, an ADL winner, the fee recipient — would otherwise quarantine

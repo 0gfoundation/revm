@@ -71,6 +71,7 @@ use crate::interface::IPerpDex::{
     cancelAllOrdersSignedCall, cancelMarketOrdersCall,
     getMarketMinNotionalCall, setMarketMinNotionalCall,
     getApiKeyPermissionsCall, registerApiKeyWithPermissionsCall,
+    getLiquidationQuarantineCall, rearmLiquidationCall,
     AccountBalanceChanged, ApiKeyRegistered, InternalTransfer, Liquidation, OrderPlaced,
     PlaceItem, PositionChanged, SubAccountCreated, Trade, TransferToPerp, UserFeeRatesUpdated,
 };
@@ -1118,6 +1119,8 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         ("updateIndexPrice", updateIndexPriceCall::SELECTOR, Deny),
         ("updateIndexPriceFromBook", updateIndexPriceFromBookCall::SELECTOR, Deny),
         ("depositInsuranceFund", depositInsuranceFundCall::SELECTOR, Deny),
+        // v46 E (spec Q71): the re-arm is an admin role.
+        ("rearmLiquidation", rearmLiquidationCall::SELECTOR, Deny),
         // The 72-hour insurance-fund withdrawal (vault spec §12): admin / guardian only.
         ("proposeInsuranceFundWithdrawal", proposeInsuranceFundWithdrawalCall::SELECTOR, Deny),
         ("cancelInsuranceFundWithdrawal", cancelInsuranceFundWithdrawalCall::SELECTOR, Deny),
@@ -1167,6 +1170,7 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         ("getApiKey", getApiKeyCall::SELECTOR, Deny),
         ("getApiKeys", getApiKeysCall::SELECTOR, Deny),
         ("getApiKeyPermissions", getApiKeyPermissionsCall::SELECTOR, Deny),
+        ("getLiquidationQuarantine", getLiquidationQuarantineCall::SELECTOR, Deny),
         ("getInsuranceFund", getInsuranceFundCall::SELECTOR, Deny),
         ("getAlgoOrder", getAlgoOrderCall::SELECTOR, Deny),
         ("getOpenAlgoOrders", getOpenAlgoOrdersCall::SELECTOR, Deny),
@@ -1208,8 +1212,9 @@ fn the_as_sub_account_whitelist_matches_the_spec_for_every_selector_in_the_table
     // +cancelAllOrdersSigned, DENY; then v44 V5b: +cancelMarketOrders, DENY; then v46 A1:
     // +addPositionMarginSigned +removePositionMarginSigned, DENY; then v46 A2: +revokeApiKeySigned,
     // DENY; then v46 B: +modifyOrders, ALLOW, +modifyOrdersSigned, DENY; then v46 D:
-    // +registerApiKeyWithPermissions, ALLOW, +getApiKeyPermissions, DENY.
-    assert_eq!(table.len(), 113);
+    // +registerApiKeyWithPermissions, ALLOW, +getApiKeyPermissions, DENY; then v46 E:
+    // +rearmLiquidation +getLiquidationQuarantine, DENY.
+    assert_eq!(table.len(), 115);
     assert_eq!(table.iter().filter(|r| matches!(r.2, Wrap::Allow { .. })).count(), 18);
     // `internalTransfer` is not key-signable (spec §5): no signed twin exists.
     assert!(!names.iter().any(|n| n.starts_with("internalTransfer") && n.ends_with("Signed")));

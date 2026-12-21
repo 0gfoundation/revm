@@ -1336,11 +1336,11 @@ pub fn save_position<H: PerpHost>(
     // orders, both liquidation book legs; ADL winners and losers; dust write-offs). The writes that
     // bypass it cannot move `amount`: `_leverage_only` / `_margin_type_only` /
     // `_reservation_only_after_funding` assert it unchanged, `_reservation_only` takes only the side
-    // aggregates, `quarantine_position` writes one flag. A flip counts only its long side (it
-    // leaves through `max(new, 0) = 0` or arrives from `max(old, 0) = 0`); a self-trade nets to
-    // nothing; a margin-only or funding write moves 0 and writes nothing. Mid-call the two sides can
-    // differ (a flush saves its participants one by one, ADL its winners before its loser); at the
-    // end of every call OI equals the short side too.
+    // aggregates, `quarantine_position` / `rearm_position` write one flag. A flip counts only its
+    // long side (it leaves through `max(new, 0) = 0` or arrives from `max(old, 0) = 0`); a
+    // self-trade nets to nothing; a margin-only or funding write moves 0 and writes nothing.
+    // Mid-call the two sides can differ (a flush saves its participants one by one, ADL its
+    // winners before its loser); at the end of every call OI equals the short side too.
     //
     // Next to the cross leg, BEFORE the position write, for the same belt-and-braces reason: the
     // two are written together with the position or not at all, whatever a future caller keeps.
@@ -1377,12 +1377,13 @@ pub fn save_position<H: PerpHost>(
     // cannot end a life; a liquidation of the position itself is refused while it is
     // quarantined). Set from the STORED value, from the same already-paid read, overriding the
     // caller's copy; its only setter is `quarantine_position`, which runs between sweep
-    // candidates — never between a caller's load and this write — so a caller's copy always
-    // agrees, which the `debug_assert` holds every route to.
+    // candidates, and its only other clearer the admin's `rearm_position` (v46 E,
+    // `rearmLiquidation`), a top-level call of its own — neither between a caller's load and this
+    // write — so a caller's copy always agrees, which the `debug_assert` holds every route to.
     debug_assert_eq!(
         pos.liq_quarantined, old_quarantined,
-        "save_position: {user} market {market_id} — only quarantine_position writes \
-         liq_quarantined"
+        "save_position: {user} market {market_id} — only quarantine_position / rearm_position \
+         write liq_quarantined"
     );
     stored.liq_quarantined = old_quarantined && !life_ended;
     typed_store_mut(context).set_position(user, market_id, stored);
@@ -1634,8 +1635,9 @@ fn position_state_fields(
         // And `generation`, owned by `save_position`: a stale copy written back here would revive
         // the position-bound conditional orders of a life that has ended.
         p.generation,
-        // And the liquidation quarantine (T4), owned by `save_position` and set by
-        // `quarantine_position` alone: a settings route may neither set nor clear it.
+        // And the liquidation quarantine (T4), owned by `save_position`, set by
+        // `quarantine_position` alone and otherwise cleared only by `rearm_position` (v46 E): a
+        // settings route may neither set nor clear it.
         p.liq_quarantined,
     )
 }
@@ -1646,9 +1648,9 @@ fn position_state_fields(
 ///
 /// **Silent**, by construction: it writes the one flag on the stored position and nothing else —
 /// no registry, no per-user index, no cross leg, no account, no snapshot mark, no settle record, no
-/// log. The flag is in no published field (no view exposes it), so there is nothing to announce;
-/// the sweep's own skip event is the record. Idempotent: an already-quarantined position is not
-/// re-written.
+/// log. The flag is in no published field (only the `getLiquidationQuarantine` view reads it, v46
+/// E), so there is nothing to announce; the sweep's own skip event is the record. Idempotent: an
+/// already-quarantined position is not re-written.
 ///
 /// It runs BETWEEN candidates (after the faulted one's revert), so no caller holds a copy of the
 /// position across it, and [`save_position`] — which carries the stored flag and clears it when the
@@ -1670,6 +1672,36 @@ pub(crate) fn quarantine_position<H: PerpHost>(
         return Ok(());
     }
     p.liq_quarantined = true;
+    typed_store_mut(context).set_position(user, market_id, p);
+    crate::fault::after_write()
+}
+
+/// Clears `user`'s ISOLATED position's quarantine in `market_id` — the admin's
+/// `rearmLiquidation(user, marketId, 0)` (v46 E, `docs/perpdex-v46-spec.md` Q64–Q66), once the
+/// handler has checked that the position is non-zero, ISOLATED in force and flagged. Shaped like
+/// [`quarantine_position`], its mirror: it writes the one flag on the stored position and nothing
+/// else, silently (the handler logs `LiquidationRearmed`).
+///
+/// The flag's only clearer besides [`save_position`]'s end-of-life clear. It runs as its own
+/// top-level admin call, so no caller holds a copy of the position across it — the argument that
+/// makes [`quarantine_position`] safe between sweep candidates — and `save_position`'s assertion
+/// and the settings routes' rule (`position_state_fields`: neither set nor clear it) hold
+/// unchanged. Nothing is judged here: the next sweep that reaches the position probes it as
+/// un-quarantined and applies the normal rules.
+pub(crate) fn rearm_position<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market_id: u64,
+) -> Result<(), PerpError> {
+    let mut p = load_position(context, user, market_id)?;
+    debug_assert!(
+        p.amount != 0
+            && p.liq_quarantined
+            && crate::margin::margin_type::effective_margin_type(&p)
+                != crate::types::MarginType::Crossed,
+        "rearm_position: {user} market {market_id} is flat, CROSSED in force or not quarantined"
+    );
+    p.liq_quarantined = false;
     typed_store_mut(context).set_position(user, market_id, p);
     crate::fault::after_write()
 }

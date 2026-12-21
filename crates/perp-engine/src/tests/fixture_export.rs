@@ -220,7 +220,7 @@ call_table!(
     cancelAllOrdersCall, cancelAllOrdersSignedCall, cancelMarketOrdersCall,
     addPositionMarginSignedCall, removePositionMarginSignedCall, revokeApiKeySignedCall,
     modifyOrdersCall, modifyOrdersSignedCall, registerApiKeyWithPermissionsCall,
-    getApiKeyPermissionsCall,
+    getApiKeyPermissionsCall, rearmLiquidationCall, getLiquidationQuarantineCall,
 );
 
 macro_rules! event_table {
@@ -242,7 +242,8 @@ event_table!(
     WithdrawalLimitUpdated, OrderPlaced, AlgoOrderPlaced, AlgoOrderTriggered,
     AlgoOrderActivated, AlgoOrderCancelled, OrderRested, OrderCancelled, OrderExpired, Trade,
     PositionChanged, PositionMarginAdjusted, LeverageChanged, MarginTypeChanged, Liquidation,
-    CrossLiquidationStarted, CrossLiquidationEnded, SweepItemSkipped, Adl, MarketAdded,
+    CrossLiquidationStarted, CrossLiquidationEnded, SweepItemSkipped, LiquidationRearmed, Adl,
+    MarketAdded,
     MarginTiersUpdated, MarketUpdated, MarkPriceUpdated, FundingSettled, InsuranceFundChanged,
     InsuranceFundDepleted, InsuranceFundWithdrawalProposed, InsuranceFundWithdrawalCancelled,
     InsuranceFundWithdrawalExecuted, MarketManagerUpdated, OracleAddressUpdated, GuardianUpdated,

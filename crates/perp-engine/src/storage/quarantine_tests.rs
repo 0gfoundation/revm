@@ -324,7 +324,7 @@ fn save_position_clears_the_flag_when_the_life_ends() {
 /// (Release builds carry the stored value regardless.)
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "only quarantine_position writes liq_quarantined")]
+#[should_panic(expected = "only quarantine_position / rearm_position write liq_quarantined")]
 fn a_copy_that_disagrees_with_the_stored_flag_is_caught() {
     let mut ctx = make_ctx();
     bob_short_10(&mut ctx, M1);

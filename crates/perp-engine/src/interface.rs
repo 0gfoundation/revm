@@ -1233,7 +1233,8 @@ sol! {
         /// overflow before its result leaves int64 / uint64, while from 20 they overflow on
         /// positions the size bound admits — after the call's writes, as a reverted call that
         /// changed state, or, in the oracle's liquidation sweep, as a skipped and quarantined
-        /// candidate (`SweepItemSkipped`). Both are fixed for the market's lifetime.
+        /// candidate (`SweepItemSkipped`; `getLiquidationQuarantine` / `rearmLiquidation`, v46).
+        /// Both are fixed for the market's lifetime.
         ///
         /// `priceBandBps` — the price band's half-width around the mark, in basis points; `0`
         /// means the default 1_000 (±10%). It is enforced at FILL time, not at placement: no
@@ -2969,11 +2970,12 @@ sol! {
         /// an ISOLATED position with `liquidate: position quarantined`, an account (its CROSSED
         /// positions) with `liquidate: account quarantined` — through any market where the account
         /// holds nothing or a CROSSED position. The quarantine lasts until the position (CROSSED:
-        /// the account's last cross position) closes; meanwhile the position (the account) trades
-        /// reduce-only. A keeper should stop retrying on either string: no view exposes the
-        /// quarantine, so `getPositionRisk` still reports the position below maintenance. A FLAGGED
-        /// account whose position in `marketId` is the quarantined isolated one still has its
-        /// episode run through it.
+        /// the account's last cross position) closes, or until the admin re-arms it after a fixing
+        /// release (`rearmLiquidation`, v46); meanwhile the position (the account) trades
+        /// reduce-only. A keeper should stop retrying on either string: `getPositionRisk` still
+        /// reports the position below maintenance, and `getLiquidationQuarantine` (v46) shows the
+        /// quarantine. A FLAGGED account whose position in `marketId` is the quarantined isolated
+        /// one still has its episode run through it.
         ///
         /// Emergency stop: refused, with no write, when `marketId`'s EFFECTIVE trading status is
         /// halted — `liquidate: market halted`, ahead of every other check after the market lookup,
@@ -2989,6 +2991,40 @@ sol! {
         /// mark is older than 3 price intervals; an ISOLATED position there is liquidated by this
         /// call at the mark in force, as between any two ticks (see "Emergency stop", on resume).
         function liquidate(address user, uint64 marketId) external;
+        /// ⚠️ ABI CHANGE (v46, E): NEW. ADMIN ONLY. Clears a liquidation QUARANTINE — the standard
+        /// procedure after a release that fixes the fault which caused it. `kind` is the
+        /// `SweepItemSkipped.kind` of the `quarantined = true` row: 0 = the ISOLATED position of
+        /// `(user, marketId)` (refused `rearmLiquidation: position not quarantined` unless it is
+        /// non-zero, ISOLATED and quarantined), 1 = the account's CROSS quarantine (refused
+        /// `rearmLiquidation: account not quarantined` unless set; `marketId` must name a market
+        /// and is echoed). A wrong kind is refused, never redirected to the other flag. Other
+        /// refusals, all write-free: `rearmLiquidation: invalid calldata`, `not authorised: …`,
+        /// `rearmLiquidation: unknown market`, `rearmLiquidation: invalid kind` (> 1).
+        /// NOTHING is judged in the call and there is no force-close: the next sweep that reaches
+        /// the candidate (that market's next `updateIndexPrice`, or a `drainDeferredWork`) judges
+        /// it under the normal rules — liquidated if below maintenance, left alone if healthy, and
+        /// QUARANTINED AGAIN if the fault recurs (costing that sweep call one of its 4 fault
+        /// slots).
+        /// From the re-arm on, the candidate is an ADL counterparty and `liquidate()` accepts it
+        /// again, and a kind-0 re-arm lifts the position's own reduce-only rule; `-2023` (and a
+        /// flagged maker's resting orders being cancelled rather than filled) stays while ANY
+        /// account flag remains set — the in-liquidation bit after either kind, the cross
+        /// quarantine after a kind-0 re-arm. Allowed under every trading status (on a halted market
+        /// the judging waits for the resume). Emits `LiquidationRearmed(user, marketId, kind, by)`.
+        /// RUNBOOK: collect the rows; confirm with `getLiquidationQuarantine`; deploy the fix;
+        /// check `getPositionRisk`; re-arm at most 3 per market per push (a kind-1 re-arm counts
+        /// toward every market where the account holds a cross position); watch for a repeat
+        /// `SweepItemSkipped`.
+        function rearmLiquidation(address user, uint64 marketId, uint8 kind) external;
+        /// ⚠️ ABI CHANGE (v46, E): NEW. The liquidation quarantine of `user`: `inLiquidation` (the
+        /// cross episode's flag, `-2023`), `crossQuarantined` (the account's cross quarantine,
+        /// `SweepItemSkipped` kind 1) and `isolatedMarketIds` — the markets, ascending, whose
+        /// ISOLATED position is quarantined (kind 0). There is no global list: find candidates by
+        /// `SweepItemSkipped(quarantined = true)` and confirm here, since a quarantine also ends
+        /// silently (with its position, or the account's last cross position).
+        function getLiquidationQuarantine(address user)
+            external view
+            returns (bool inLiquidation, bool crossQuarantined, uint64[] isolatedMarketIds);
 
         // ── Insurance Fund ────────────────────────────────────────────────
         // The fund is SIGNED (owner decision O15): a deficit it cannot cover takes it below zero
@@ -4534,11 +4570,13 @@ sol! {
         /// kind 1 its ACCOUNT — and no sweep, `liquidate()` or ADL ranking touches it until what it
         /// protects closes (the position, or the account's last CROSSED position), which ends the
         /// quarantine. Until then it is REDUCE-ONLY: the account (kind 1) or the position (kind 0)
-        /// accepts only reduce-only and closePosition orders, like `-2023`. There is no re-arm and
-        /// no admin path; a release fixes the fault. At most 4 quarantining rows per sweep CALL:
-        /// past them the sweep stops trying candidates in that call (the rest are retried by the
-        /// next one). An oracle tick is one call and so is each `drainDeferredWork`, so drains in
-        /// the same block, while `deferredWork` is set for other work, add up to 4 each.
+        /// accepts only reduce-only and closePosition orders, like `-2023`. A release fixes the
+        /// fault; then the admin's `rearmLiquidation(user, marketId, kind)` (v46, `kind` as in this
+        /// row) clears the quarantine and the next sweep judges the candidate under the normal
+        /// rules (`getLiquidationQuarantine` confirms one). At most 4 quarantining rows per sweep
+        /// CALL: past them the sweep stops trying candidates in that call (the rest are retried by
+        /// the next one). An oracle tick is one call and so is each `drainDeferredWork`, so drains
+        /// in the same block, while `deferredWork` is set for other work, add up to 4 each.
         /// A liquidation candidate that faulted BEFORE its checkpoint — its own record, or a shared
         /// one its check reads, does not decode — is skipped with `quarantined = false` and is
         /// reported again on every pass (at most 4 such rows per sweep call).
@@ -4546,6 +4584,16 @@ sol! {
         /// `reason` is the engine error's text, cut at 256 bytes on a UTF-8 boundary. It is
         /// consensus data like every log.
         event SweepItemSkipped(address indexed user, uint64 indexed marketId, bytes32 indexed itemId, uint8 kind, bool quarantined, string reason);
+        // ⚠️ ABI CHANGE (v46, E): NEW. Emitted by `rearmLiquidation`: the admin `by` cleared the
+        // quarantine `kind` (as in `SweepItemSkipped`: 0 the ISOLATED position of `(user,
+        // marketId)`, 1 the account's cross quarantine, `marketId` echoed). Nothing else happened
+        // in the call: the next sweep judges the candidate.
+        event LiquidationRearmed(
+            address indexed user,
+            uint64 indexed marketId,
+            uint8 kind,
+            address indexed by
+        );
 
         // Auto-deleveraging: one per forced trade closing a liquidated position's book-unfillable
         // residual (`liquidatedUser`) against an opposite-side holder (`adlUser`) at `price`: the

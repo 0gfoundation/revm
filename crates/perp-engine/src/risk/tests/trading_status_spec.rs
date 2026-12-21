@@ -66,6 +66,7 @@ use crate::interface::IPerpDex::{
     removePositionMarginCall, removePositionMarginSignedCall, revokeApiKeyCall,
     revokeApiKeySignedCall, setBasisModeCall,
     getApiKeyPermissionsCall, registerApiKeyWithPermissionsCall,
+    getLiquidationQuarantineCall, rearmLiquidationCall,
     setGlobalStatusCall,
     setGuardianAddressCall, setLeverageCall, setLeverageSignedCall, setMarginTiersCall,
     setMarginTypeCall, setMarginTypeSignedCall, setMarketManagerAddressCall, setMarketStatusCall,
@@ -540,6 +541,15 @@ fn spec_table() -> Vec<Row> {
             seed_absorbing_short(ctx, 1);
             let input = liquidateCall { user: VICTIM, marketId: MARKET_ID }.abi_encode();
             act(KEEPER, input).then(|ctx, _| assert_eq!(position(ctx, VICTIM).amount, 0))
+        }),
+        // v46 E (spec §3.6, Q71): the re-arm is allowed under every status — ALICE's isolated
+        // long, quarantined as a fixture, is re-armed by the admin.
+        row("rearmLiquidation", rearmLiquidationCall::SELECTOR, Unaffected, |ctx, _| {
+            storage::quarantine_position(ctx, ALICE, MARKET_ID).unwrap();
+            let input = rearmLiquidationCall { user: ALICE, marketId: MARKET_ID, kind: 0 };
+            act(ADMIN, input.abi_encode()).then(|ctx, _| {
+                assert!(!position(ctx, ALICE).liq_quarantined, "re-armed");
+            })
         }),
         // ── money: only `vaultWithdraw` stops, and only for the pause ──
         row("vaultDeposit", vaultDepositCall::SELECTOR, Unaffected, |ctx, _| {
@@ -1055,6 +1065,9 @@ fn spec_table() -> Vec<Row> {
         }),
         row("getApiKeyPermissions", getApiKeyPermissionsCall::SELECTOR, View, |_, _| {
             query(getApiKeyPermissionsCall { user: ALICE, keyId: 0 }.abi_encode())
+        }),
+        row("getLiquidationQuarantine", getLiquidationQuarantineCall::SELECTOR, View, |_, _| {
+            query(getLiquidationQuarantineCall { user: ALICE }.abi_encode())
         }),
         row("getInsuranceFund", getInsuranceFundCall::SELECTOR, View, |_, _| {
             query(getInsuranceFundCall {}.abi_encode())
@@ -1865,8 +1878,9 @@ fn every_selector_follows_the_spec_rule_table() {
     // twice (plain and reduce-only); then v46 A1's +addPositionMarginSigned
     // +removePositionMarginSigned; then v46 A2's +revokeApiKeySigned; then v46 B's +modifyOrders
     // +modifyOrdersSigned, each twice (ALLOW_FAILURE and STOP_ON_FAILURE); then v46 D's
-    // +registerApiKeyWithPermissions +getApiKeyPermissions.
-    assert_eq!((shell.len(), table.len()), (113, 117));
+    // +registerApiKeyWithPermissions +getApiKeyPermissions; then v46 E's +rearmLiquidation
+    // +getLiquidationQuarantine.
+    assert_eq!((shell.len(), table.len()), (115, 119));
     for r in &table {
         let is_static = selectors_map()[&r.selector].1;
         assert_eq!(matches!(r.rule, Rule::View), is_static, "{}: view iff static", r.name);
@@ -2559,18 +2573,42 @@ fn the_v46_abi_delta_is_pinned() {
             true,
             false,
         ),
+        // v46 E (spec §2.8).
+        (
+            "rearmLiquidation(address,uint64,uint8)",
+            rearmLiquidationCall::SELECTOR,
+            hex!("2bf78c01"),
+            30_000,
+            false,
+            false,
+        ),
+        (
+            "getLiquidationQuarantine(address)",
+            getLiquidationQuarantineCall::SELECTOR,
+            hex!("63009556"),
+            20_000,
+            true,
+            false,
+        ),
     ] {
         assert_eq!(got, want, "{name}");
         assert_eq!(selectors_map()[&got], (gas, is_static), "{name}: gas / static");
         assert_eq!(crate::call::is_signed_selector(got), signed, "{name}: signed");
     }
     // The new events' signatures and topic0s (spec §3.2).
-    use crate::interface::IPerpDex::ApiKeyPermissionsSet;
-    for (name, (sig, got), want) in [(
-        "ApiKeyPermissionsSet(address,uint8,uint8,uint64[])",
-        (ApiKeyPermissionsSet::SIGNATURE, ApiKeyPermissionsSet::SIGNATURE_HASH),
-        primitives::b256!("0afea95d9f8970c666c5ac451a3706453d894ae3cdf0f088ec1df1ae0359f6ec"),
-    )] {
+    use crate::interface::IPerpDex::{ApiKeyPermissionsSet, LiquidationRearmed};
+    for (name, (sig, got), want) in [
+        (
+            "ApiKeyPermissionsSet(address,uint8,uint8,uint64[])",
+            (ApiKeyPermissionsSet::SIGNATURE, ApiKeyPermissionsSet::SIGNATURE_HASH),
+            primitives::b256!("0afea95d9f8970c666c5ac451a3706453d894ae3cdf0f088ec1df1ae0359f6ec"),
+        ),
+        (
+            "LiquidationRearmed(address,uint64,uint8,address)",
+            (LiquidationRearmed::SIGNATURE, LiquidationRearmed::SIGNATURE_HASH),
+            primitives::b256!("49ad5ead3374a6052e0afd290bb2b7510828542e4c3d09da2f3494ebd89ef55d"),
+        ),
+    ] {
         assert_eq!((sig, got), (name, want), "{name}");
     }
     // The D constants (spec §3.3), equal to the engine's own.

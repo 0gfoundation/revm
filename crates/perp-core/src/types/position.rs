@@ -231,16 +231,19 @@ pub struct PerpPosition {
     /// (an engine bug or an overflow, never a market condition), the attempt was rolled back and
     /// the candidate skipped (`SweepItemSkipped`). From then on no sweep and no manual
     /// `liquidate()` touches it, until the position's life ENDS — a full close or a flip, by any
-    /// route — which clears the flag. There is no re-arm and no admin path: such a fault can only be
-    /// a bug, which a release fixes. (A CROSSED candidate's quarantine is its ACCOUNT's
+    /// route — which clears the flag. Such a fault can only be a bug, which a release fixes; after
+    /// it, the admin's `rearmLiquidation(user, marketId, 0)` (v46 E) clears the flag, and the next
+    /// sweep judges the position under the normal rules (re-quarantining it if the fault recurs).
+    /// There is no force-close. (A CROSSED candidate's quarantine is its ACCOUNT's
     /// `UserAccount::liq_flags` bit 1, `LIQ_FLAG_QUARANTINED`, not this field.)
     ///
     /// # Owned by `storage::save_position`, and set by `storage::quarantine_position` alone
     ///
     /// Like `generation`: `save_position` carries the STORED value over whatever its caller's copy
     /// holds, and clears it exactly when the life ends. `quarantine_position` is its only setter —
-    /// a silent write between sweep candidates, after the faulted one's revert — so the flag
-    /// cannot move between a caller's load and its write-back.
+    /// a silent write between sweep candidates, after the faulted one's revert — and
+    /// `storage::rearm_position` (the admin's `rearmLiquidation`, its own top-level call) its only
+    /// other clearer, so the flag cannot move between a caller's load and its write-back.
     ///
     /// # Serialized LAST, and only when set
     ///

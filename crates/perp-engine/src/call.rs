@@ -34,6 +34,7 @@ use crate::{
         depositInsuranceFundCall, getMasterCall, getSubAccountsCall, internalTransferCall,
         getAccountCall, getAccountMarginCall, getAdminCall, getApiKeyCall, getApiKeysCall,
         getApiKeyPermissionsCall, registerApiKeyWithPermissionsCall,
+        getLiquidationQuarantineCall, rearmLiquidationCall,
         cancelAlgoOrderCall, cancelAlgoOrderSignedCall, drainDeferredWorkCall,
         getAlgoOrderCall, getAveragePremiumIndexCall, getBookLevelCall, getBookPricesCall,
         getOpenAlgoOrdersCall, placeAlgoOrderCall, placeAlgoOrderSignedCall,
@@ -82,6 +83,7 @@ use crate::{
         run_get_pending_admin, run_get_pending_admin_transfer, run_get_pending_vault_change,
         run_propose_vault_change,
         run_liquidate, run_remove_position_margin, run_remove_position_margin_signed,
+        run_get_liquidation_quarantine, run_rearm_liquidation,
         run_set_global_status, run_set_guardian_address, run_set_leverage,
         run_set_leverage_signed, run_set_margin_tiers, run_set_market_manager,
         run_set_market_status, run_set_withdrawals_paused,
@@ -593,6 +595,11 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // plus an ADL loop bounded only by `adl_budget` — the same flat-vs-unbounded structure as
         // `placeOrder`, and a zero-load row per fill does not move it.
         m.insert(liquidateCall::SELECTOR, (150_000, false));
+        // v46 E (spec §2.8, placeholders in existing tiers; the chain team decides). The re-arm is
+        // an admin setter writing one flag (a position's or the account's) and one log — the
+        // `setMarketStatus` tier; the view walks the per-user market index — `getAccount`'s tier.
+        m.insert(rearmLiquidationCall::SELECTOR, (30_000, false));
+        m.insert(getLiquidationQuarantineCall::SELECTOR, (20_000, true));
         // API key management
         m.insert(registerApiKeyCall::SELECTOR, (30_000, false));
         m.insert(revokeApiKeyCall::SELECTOR, (20_000, false));
@@ -1201,6 +1208,12 @@ pub(crate) fn dispatch<H: PerpHost>(
         }
         // Liquidation
         s if s == liquidateCall::SELECTOR => run_liquidate(input_bytes, caller, context),
+        s if s == rearmLiquidationCall::SELECTOR => {
+            run_rearm_liquidation(input_bytes, caller, context)
+        }
+        s if s == getLiquidationQuarantineCall::SELECTOR => {
+            run_get_liquidation_quarantine(input_bytes, context)
+        }
         // API key management
         s if s == registerApiKeyCall::SELECTOR => {
             run_register_api_key(input_bytes, caller, context)

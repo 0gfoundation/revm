@@ -33,7 +33,10 @@
 //! A liquidation candidate is judged in two write-free stages BEFORE its checkpoint (the probe of
 //! its kind and quarantine, then the maintenance check) and only applied under its own checkpoint.
 //! A fault in the APPLY stage quarantines the candidate (`PerpPosition::liq_quarantined`, or the
-//! account's `LIQ_FLAG_QUARANTINED`); at most [`MAX_APPLY_FAULTS_PER_SWEEP`] such skips per sweep
+//! account's `LIQ_FLAG_QUARANTINED`) until what it protects closes, or until the admin's
+//! `rearmLiquidation` (v46 E) clears it after a fixing release — then the next sweep judges it
+//! under the normal rules, and a fault that recurs quarantines it again; at most
+//! [`MAX_APPLY_FAULTS_PER_SWEEP`] such skips per sweep
 //! CALL (an oracle tick, or each drain), after which the sweep stops trying candidates in that
 //! call. A fault BEFORE the checkpoint is a skip without a flag, a budget charge or a deferral,
 //! re-reported every pass; at most [`MAX_PRECHECK_SKIP_EVENTS_PER_SWEEP`] of those emit an event
