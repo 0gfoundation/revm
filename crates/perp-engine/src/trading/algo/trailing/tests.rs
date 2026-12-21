@@ -1830,7 +1830,7 @@ fn the_signed_path_places_a_trailing_stop() {
     h.chain_id = 16_602;
     let u = user(ALICE);
     let sk = SigningKey::from_bytes(&[3u8; 32]);
-    storage::save_api_key(&mut h, u, 0, ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 })
+    storage::save_api_key(&mut h, u, 0, ApiKey::legacy(sk.verifying_key().to_bytes(), 0))
         .unwrap();
     let (ts, recv) = (1u64, 60u64);
     let mut m = Vec::new();

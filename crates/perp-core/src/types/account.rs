@@ -741,8 +741,48 @@ impl AccountUpdateReason {
     }
 }
 
+/// [`ApiKey::permissions`] bit 0 (v46 D, `docs/perpdex-v46-spec.md` Q51): the key may sign
+/// `transferToPerpSigned` / `transferFromPerpSigned`. Equal to the ABI's `API_KEY_PERM_TRANSFER`
+/// (pinned by test).
+pub const API_KEY_PERM_TRANSFER: u8 = 1;
+
+/// Every permission bit v46 defines. `registerApiKeyWithPermissions` refuses any other bit, so a
+/// later round can add one additively.
+pub const API_KEY_PERM_ALL: u8 = API_KEY_PERM_TRANSFER;
+
+/// The permission set `registerApiKey` stores (Q53): the v46 set, TRANSFER. NOT "every future
+/// bit": a later round that adds a permission decides, for each new bit, whether a key stored with
+/// this value gets it — and the default is that it does not. A legacy key and a
+/// `registerApiKeyWithPermissions` key stored as `(0x01, [])` are indistinguishable, so that
+/// decision covers both. Equal to the ABI's `API_KEY_PERMISSIONS_LEGACY` (pinned by test).
+pub const API_KEY_PERMISSIONS_LEGACY: u8 = API_KEY_PERM_TRANSFER;
+
+/// The longest market whitelist a key may carry (Q55): Binance's per-key symbol-whitelist maximum.
+/// It bounds the blob every signed call already decodes (≤ 30 × 9 bytes). Equal to the ABI's
+/// `MAX_API_KEY_MARKETS` (pinned by test).
+pub const MAX_API_KEY_MARKETS: usize = 30;
+
 /// Registered ed25519 API key for a user.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+///
+/// # The permission scope (v46 D)
+///
+/// [`Self::permissions`] is a GRANT mask ([`API_KEY_PERM_TRANSFER`] is the only bit) and
+/// [`Self::markets`] a market whitelist, sorted ascending with no duplicate, at most
+/// [`MAX_API_KEY_MARKETS`]; EMPTY means every market, including markets listed later. Both are
+/// written only at registration: `registerApiKey` stores the legacy scope ([`Self::legacy`]),
+/// `registerApiKeyWithPermissions` the one it was given. The scope binds the key's SIGNED calls
+/// only, and every refusal it causes comes after the signature burn (Q57).
+///
+/// # Encoding: the legacy scope is not written
+///
+/// Positional msgpack, like every blob. `P` and `M` are appended after `E` with a serde default,
+/// so a two-element blob decodes as the legacy scope `(0x01, [])`. The custom `Serialize` below
+/// writes them only when the scope is NOT legacy: a legacy key encodes as `fixarray(2)`,
+/// byte-identical to the pre-v46 layout, and a scoped one as `fixarray(4)`. Both fields are
+/// skipped or written TOGETHER, so a reader can never see `M` in `P`'s position (the trap a
+/// per-field `skip_serializing_if` would set, see `PerpPosition::liq_quarantined`). One value
+/// has exactly one encoding, as the commitment requires.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct ApiKey {
     /// Raw 32-byte ed25519 public key. `serde_bytes` → msgpack bin instead of a 32-integer array
     /// (P4/#20). (The `rename` is now inert under positional encoding but kept harmlessly.)
@@ -751,6 +791,65 @@ pub struct ApiKey {
     /// Unix-second expiry timestamp. `0` means the key never expires.
     #[serde(rename = "E")]
     pub expiry: u64,
+    /// `P` — the GRANT mask (v46 D). See the type doc.
+    #[serde(default = "legacy_permissions", rename = "P")]
+    pub permissions: u8,
+    /// `M` — the market whitelist, sorted ascending; empty = every market (v46 D).
+    #[serde(default, rename = "M")]
+    pub markets: Vec<u64>,
+}
+
+/// The serde default of [`ApiKey::permissions`]: a blob written without it is a legacy key.
+fn legacy_permissions() -> u8 {
+    API_KEY_PERMISSIONS_LEGACY
+}
+
+impl Serialize for ApiKey {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        // v46-spec-deviation: spec §4 / Q54 has every `ApiKey` blob grow to fixarray(4). A key with
+        // the LEGACY scope writes neither field (fixarray(2), the pre-v46 bytes), exactly what its
+        // decode defaults restore — the `lq` precedent. Same values, fewer bytes, and every key
+        // `registerApiKey` writes keeps its encoding (so its commitment contribution).
+        let scoped = !self.is_legacy_scope();
+        let mut st = s.serialize_struct("ApiKey", if scoped { 4 } else { 2 })?;
+        st.serialize_field("K", serde_bytes::Bytes::new(&self.pubkey))?;
+        st.serialize_field("E", &self.expiry)?;
+        if scoped {
+            st.serialize_field("P", &self.permissions)?;
+            st.serialize_field("M", &self.markets)?;
+        } else {
+            st.skip_field("P")?;
+            st.skip_field("M")?;
+        }
+        st.end()
+    }
+}
+
+impl ApiKey {
+    /// A key with the LEGACY scope — what `registerApiKey` stores (Q53): TRANSFER, every market.
+    pub fn legacy(pubkey: [u8; 32], expiry: u64) -> Self {
+        Self { pubkey, expiry, permissions: API_KEY_PERMISSIONS_LEGACY, markets: Vec::new() }
+    }
+
+    /// Whether this is the legacy scope `(API_KEY_PERMISSIONS_LEGACY, [])`.
+    #[inline]
+    pub fn is_legacy_scope(&self) -> bool {
+        self.permissions == API_KEY_PERMISSIONS_LEGACY && self.markets.is_empty()
+    }
+
+    /// Whether the key may sign for `market_id`: an empty whitelist admits every market, a
+    /// non-empty one only its members (a binary search over the sorted list, ≤ 30 entries).
+    #[inline]
+    pub fn permits_market(&self, market_id: u64) -> bool {
+        self.markets.is_empty() || self.markets.binary_search(&market_id).is_ok()
+    }
+
+    /// Whether the key may sign the two signed transfers ([`API_KEY_PERM_TRANSFER`]).
+    #[inline]
+    pub fn permits_transfer(&self) -> bool {
+        self.permissions & API_KEY_PERM_TRANSFER != 0
+    }
 }
 
 #[cfg(test)]
@@ -1080,5 +1179,59 @@ mod tests {
         let small = encode(&acct(i128::from(i64::MAX))).unwrap();
         let big = encode(&acct(i128::from(i64::MAX) + 1)).unwrap();
         assert_eq!(big.len(), small.len() + 9);
+    }
+
+    /// v46 D (`docs/perpdex-v46-spec.md` Q54): the LEGACY scope writes neither appended field — its
+    /// bytes are the pre-v46 two-field layout — while a scoped key writes both; a two-element blob
+    /// decodes as the legacy scope; every scope round-trips.
+    #[test]
+    fn the_api_key_scope_is_appended_and_the_legacy_scope_keeps_the_old_bytes() {
+        use crate::codec::{decode, encode};
+        /// The pre-v46 `ApiKey`, field for field.
+        #[derive(Serialize)]
+        struct PreV46 {
+            #[serde(rename = "K", with = "serde_bytes")]
+            pubkey: [u8; 32],
+            #[serde(rename = "E")]
+            expiry: u64,
+        }
+        for expiry in [0, 1, 1_750_000_000, u64::MAX] {
+            let pk = [0xA5; 32];
+            let legacy = ApiKey::legacy(pk, expiry);
+            let bytes = encode(&legacy).unwrap();
+            assert_eq!(bytes, encode(&PreV46 { pubkey: pk, expiry }).unwrap(), "{expiry}");
+            assert_eq!(bytes[0], 0x92, "fixarray(2)");
+            assert_eq!(decode::<ApiKey>(&bytes).unwrap(), legacy);
+            assert_eq!(
+                (legacy.permissions, legacy.markets.as_slice()),
+                (API_KEY_PERMISSIONS_LEGACY, &[][..])
+            );
+            let scopes = [(0u8, vec![]), (1, vec![7]), (0, vec![1, 2, 30]), (1, vec![])];
+            for (perms, markets) in scopes {
+                let k = ApiKey { permissions: perms, markets: markets.clone(), ..legacy.clone() };
+                let bytes = encode(&k).unwrap();
+                let header = if k.is_legacy_scope() { 0x92 } else { 0x94 };
+                assert_eq!(bytes[0], header, "({perms}, {markets:?})");
+                assert_eq!(decode::<ApiKey>(&bytes).unwrap(), k, "({perms}, {markets:?})");
+            }
+        }
+        assert_eq!(API_KEY_PERMISSIONS_LEGACY, 0x01);
+        assert_eq!((API_KEY_PERM_TRANSFER, API_KEY_PERM_ALL, MAX_API_KEY_MARKETS), (1, 1, 30));
+    }
+
+    /// v46 D (Q55, Q59): an empty whitelist admits every market, a non-empty one its members only;
+    /// the TRANSFER bit is bit 0.
+    #[test]
+    fn the_api_key_scope_predicates() {
+        let mut k = ApiKey::legacy([1; 32], 0);
+        assert!(k.permits_transfer() && k.permits_market(0) && k.permits_market(u64::MAX));
+        k.markets = vec![2, 5, 9];
+        for (m, ok) in [(1, false), (2, true), (5, true), (6, false), (9, true), (10, false)] {
+            assert_eq!(k.permits_market(m), ok, "{m}");
+        }
+        k.permissions = 0;
+        assert!(!k.permits_transfer());
+        k.permissions = 0xFE;
+        assert!(!k.permits_transfer(), "only bit 0 is TRANSFER");
     }
 }

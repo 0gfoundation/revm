@@ -419,7 +419,7 @@ fn cancel_conditional(ctx: &mut TestCtx, user: Address, id: [u8; 32]) {
 }
 
 fn register_key(ctx: &mut TestCtx, user: Address, sk: &SigningKey) {
-    storage::save_api_key(ctx, user, 0, ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 })
+    storage::save_api_key(ctx, user, 0, ApiKey::legacy(sk.verifying_key().to_bytes(), 0))
         .unwrap();
 }
 

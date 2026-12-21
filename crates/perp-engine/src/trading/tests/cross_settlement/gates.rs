@@ -916,7 +916,7 @@ fn key() -> SigningKey {
 
 fn register_alice_key(ctx: &mut TestCtx) {
     let pubkey = key().verifying_key().to_bytes();
-    storage::save_api_key(ctx, ALICE, KEY_ID, crate::types::ApiKey { pubkey, expiry: 0 }).unwrap();
+    storage::save_api_key(ctx, ALICE, KEY_ID, crate::types::ApiKey::legacy(pubkey, 0)).unwrap();
 }
 
 fn chain_id(ctx: &TestCtx) -> u64 {

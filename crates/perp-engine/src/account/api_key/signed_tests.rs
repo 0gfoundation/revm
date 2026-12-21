@@ -70,7 +70,7 @@ fn world() -> TestCtx {
 }
 
 fn register(ctx: &mut TestCtx, user: Address, key_id: u8, seed: u8, expiry: u64) {
-    let k = ApiKey { pubkey: key(seed).verifying_key().to_bytes(), expiry };
+    let k = ApiKey::legacy(key(seed).verifying_key().to_bytes(), expiry);
     storage::save_api_key(ctx, user, key_id, k).unwrap();
 }
 

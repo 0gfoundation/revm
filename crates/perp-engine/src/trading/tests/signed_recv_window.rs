@@ -517,7 +517,7 @@ fn world() -> (TestCtx, SigningKey) {
 /// public key re-arms nothing that was submitted: its marker stays (spec §6.3).
 fn register_keys(ctx: &mut TestCtx, sk: &SigningKey) {
     register_key(ctx, ALICE, sk);
-    let key = crate::types::ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 };
+    let key = crate::types::ApiKey::legacy(sk.verifying_key().to_bytes(), 0);
     storage::save_api_key(ctx, ALICE, REVOKE_KEY_ID, key).unwrap();
 }
 

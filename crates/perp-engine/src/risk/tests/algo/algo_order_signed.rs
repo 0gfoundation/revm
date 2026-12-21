@@ -12,7 +12,7 @@ fn register(ctx: &mut TestCtx, user: Address, sk: &SigningKey) {
         ctx,
         user,
         0,
-        ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 },
+        ApiKey::legacy(sk.verifying_key().to_bytes(), 0),
     )
     .unwrap();
 }

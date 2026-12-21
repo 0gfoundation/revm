@@ -294,10 +294,7 @@ fn the_derived_address_guard_refuses_keyed_state_but_tolerates_a_gift() {
         &mut ctx,
         claimed,
         1,
-        ApiKey {
-            pubkey: [9u8; 32],
-            expiry: 0,
-        },
+        ApiKey::legacy([9u8; 32], 0),
     )
     .unwrap();
     rejects(

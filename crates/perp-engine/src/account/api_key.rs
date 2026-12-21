@@ -35,10 +35,7 @@ pub fn run_register_api_key<H: PerpHost>(
         context,
         caller,
         args.keyId,
-        ApiKey {
-            pubkey,
-            expiry: args.expiry,
-        },
+        ApiKey::legacy(pubkey, args.expiry),
     )?;
 
     context.log(Log {

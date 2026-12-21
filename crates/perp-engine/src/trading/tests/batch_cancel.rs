@@ -697,10 +697,7 @@ pub(super) fn register_key(ctx: &mut TestCtx, user: Address, sk: &SigningKey) {
         ctx,
         user,
         0,
-        ApiKey {
-            pubkey: sk.verifying_key().to_bytes(),
-            expiry: 0,
-        },
+        ApiKey::legacy(sk.verifying_key().to_bytes(), 0),
     )
     .unwrap();
 }
@@ -859,10 +856,7 @@ fn signed_batch_requires_key_window_and_expiry() {
         &mut ctx,
         ALICE,
         0,
-        ApiKey {
-            pubkey: sk.verifying_key().to_bytes(),
-            expiry: 1,
-        },
+        ApiKey::legacy(sk.verifying_key().to_bytes(), 1),
     )
     .unwrap();
     let input = signed_calldata(&sk, ALICE, 0, SIGNED_TS, SIGNED_RECV, &ids, None);

@@ -1534,7 +1534,7 @@ fn remaining_signed_selectors_swept(sweeping: Sweeping) -> Stats {
         &mut h,
         ALICE,
         0,
-        crate::types::ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 },
+        crate::types::ApiKey::legacy(sk.verifying_key().to_bytes(), 0),
     )
     .unwrap();
     storage::save_mark_price(&mut h, MARKET_ID, PRICE).unwrap();
@@ -1771,7 +1771,7 @@ fn seen_log_shapes_swept(sweeping: Sweeping) -> Stats {
         &mut h,
         ALICE,
         0,
-        crate::types::ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 },
+        crate::types::ApiKey::legacy(sk.verifying_key().to_bytes(), 0),
     )
     .unwrap();
     h.end_block();
@@ -2327,7 +2327,7 @@ fn v44_cancel_all_selectors_swept(sweeping: Sweeping) -> Stats {
     let sk = SigningKey::from_bytes(&[0x7c; 32]);
     let mut h = world();
     storage::save_mark_price(&mut h, MARKET_ID, PRICE).unwrap();
-    let key = crate::types::ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 };
+    let key = crate::types::ApiKey::legacy(sk.verifying_key().to_bytes(), 0);
     storage::save_api_key(&mut h, ALICE, 0, key).unwrap();
     h.commit_tx();
     h.end_block();

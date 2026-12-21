@@ -817,7 +817,7 @@ fn create_refuses_a_derived_address_that_already_has_keyed_engine_state() {
         ("perp wallet balance", |c| seed(c, SA0, 0, 1)),
         ("nonce", |c| storage::save_user_nonce(c, SA0, 1).unwrap()),
         ("api key", |c| {
-            storage::save_api_key(c, SA0, 0, ApiKey { pubkey: [7u8; 32], expiry: 0 }).unwrap()
+            storage::save_api_key(c, SA0, 0, ApiKey::legacy([7u8; 32], 0)).unwrap()
         }),
         ("open position (market index entry)", |c| {
             seed_position(c, SA0, 1, -10_000_000, 10_000_000, 1)
@@ -1387,7 +1387,7 @@ fn every_whitelisted_action_lands_on_the_sub_and_never_on_the_master() {
     assert_eq!((reg[0].user, reg[0].keyId, reg[0].pubkey.0), (SA0, 3, sk.verifying_key().to_bytes()));
     assert_eq!(
         storage::load_api_key(&mut ctx, SA0, 3).unwrap(),
-        Some(ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 })
+        Some(ApiKey::legacy(sk.verifying_key().to_bytes(), 0))
     );
     assert_eq!(storage::load_api_key(&mut ctx, MA, 3).unwrap(), None);
     wrap(&mut ctx, revokeApiKeyCall { keyId: 3 }.abi_encode());
@@ -1645,7 +1645,7 @@ fn a_sub_s_api_key_signs_for_that_sub_only() {
     assert_eq!((reg.len(), reg[0].user, reg[0].keyId), (1, SA0, 0));
     assert_eq!(
         storage::load_api_key(&mut ctx, SA0, 0).unwrap(),
-        Some(ApiKey { pubkey: k_sa0.verifying_key().to_bytes(), expiry: 0 })
+        Some(ApiKey::legacy(k_sa0.verifying_key().to_bytes(), 0))
     );
     assert_eq!(storage::load_api_key(&mut ctx, MA, 0).unwrap(), None);
     assert_eq!(storage::load_api_key(&mut ctx, SA1, 0).unwrap(), None);

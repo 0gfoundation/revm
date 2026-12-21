@@ -1371,10 +1371,7 @@ fn signed_batch_rejects_tampered_header_fields() {
                     &mut ctx,
                     user,
                     key_id,
-                    ApiKey {
-                        pubkey: sk.verifying_key().to_bytes(),
-                        expiry: 0,
-                    },
+                    ApiKey::legacy(sk.verifying_key().to_bytes(), 0),
                 )
                 .unwrap();
             }

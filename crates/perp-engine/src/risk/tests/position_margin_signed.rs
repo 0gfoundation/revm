@@ -44,7 +44,7 @@ fn world() -> TestCtx {
 }
 
 fn register(ctx: &mut TestCtx, user: Address, key_id: u8, expiry: u64) {
-    let key = ApiKey { pubkey: sk().verifying_key().to_bytes(), expiry };
+    let key = ApiKey::legacy(sk().verifying_key().to_bytes(), expiry);
     storage::save_api_key(ctx, user, key_id, key).unwrap();
 }
 

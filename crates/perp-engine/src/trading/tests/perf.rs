@@ -453,10 +453,7 @@ fn perf_match_single_fill_signed() {
         &mut ctx,
         ALICE,
         0,
-        ApiKey {
-            pubkey: sk.verifying_key().to_bytes(),
-            expiry: 0,
-        },
+        ApiKey::legacy(sk.verifying_key().to_bytes(), 0),
     )
     .unwrap();
 
@@ -951,7 +948,7 @@ fn perf_tx_signed() {
         &mut ctx,
         ALICE,
         0,
-        ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 },
+        ApiKey::legacy(sk.verifying_key().to_bytes(), 0),
     )
     .unwrap();
     ctx.journal_mut().commit_tx();
@@ -1226,7 +1223,7 @@ fn seen_calls_run(k: u64, blocks: u64) {
         &mut ctx,
         ALICE,
         0,
-        ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 },
+        ApiKey::legacy(sk.verifying_key().to_bytes(), 0),
     )
     .unwrap();
     ctx.journal_mut().commit_tx();

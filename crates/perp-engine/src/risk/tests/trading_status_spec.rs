@@ -1075,7 +1075,7 @@ fn fixture() -> (TestCtx, SigningKey) {
     seed_position_account(&mut ctx, ALICE, QTY, -ENTRY_VALUE, ALICE_MARGIN, 3, ALICE_WALLET);
     let sk = SigningKey::from_bytes(&[0x5e; 32]);
     for user in [ALICE, KEEPER] {
-        let key = ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 };
+        let key = ApiKey::legacy(sk.verifying_key().to_bytes(), 0);
         storage::save_api_key(&mut ctx, user, 0, key).unwrap();
     }
     install_test_vault(&mut ctx);

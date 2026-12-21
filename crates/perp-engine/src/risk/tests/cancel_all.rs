@@ -639,7 +639,7 @@ fn sig_hash(input: &[u8]) -> [u8; 32] {
 fn the_signed_twin_verifies_burns_and_cancels() {
     let mut ctx = fixture(10);
     let sk = SigningKey::from_bytes(&[0x6d; 32]);
-    let key = ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 };
+    let key = ApiKey::legacy(sk.verifying_key().to_bytes(), 0);
     storage::save_api_key(&mut ctx, ALICE, 0, key).unwrap();
     let chain = ctx.chain_id();
     let now: u64 = ctx.block.timestamp.to();
@@ -707,7 +707,7 @@ fn the_signed_twin_verifies_burns_and_cancels() {
     let (out, _) = call(&mut ctx, KEEPER, &input);
     assert_eq!(reason(&out), "cancelAllOrdersSigned: duplicate signature (already submitted)");
     // An expired key: refused before the burn.
-    let key = ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: now };
+    let key = ApiKey::legacy(sk.verifying_key().to_bytes(), now);
     storage::save_api_key(&mut ctx, ALICE, 0, key).unwrap();
     refused_clean(
         &mut ctx,

@@ -28,7 +28,7 @@ fn markers(h: &InMemoryHost) -> BTreeSet<B256> {
 fn signed_host(now: u64) -> (InMemoryHost, SigningKey) {
     let sk = SigningKey::from_bytes(&[0x42u8; 32]);
     let mut h = InMemoryHost::new(now);
-    storage::save_api_key(&mut h, ALICE, 0, ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 })
+    storage::save_api_key(&mut h, ALICE, 0, ApiKey::legacy(sk.verifying_key().to_bytes(), 0))
         .unwrap();
     h.end_block();
     (h, sk)

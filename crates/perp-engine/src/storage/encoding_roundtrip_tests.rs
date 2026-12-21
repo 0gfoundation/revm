@@ -76,17 +76,11 @@ fn order_entry_and_api_key_high_byte_arrays() {
     );
     rt(
         "ApiKey",
-        ApiKey {
-            pubkey: id,
-            expiry: u64::MAX,
-        },
+        ApiKey::legacy(id, u64::MAX),
     );
     rt(
         "ApiKey-never-expires",
-        ApiKey {
-            pubkey: [0xFF; 32],
-            expiry: 0,
-        },
+        ApiKey::legacy([0xFF; 32], 0),
     );
 }
 

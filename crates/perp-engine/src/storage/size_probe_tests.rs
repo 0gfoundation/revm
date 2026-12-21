@@ -214,10 +214,7 @@ fn probe_encoded_sizes() {
     println!("Address: {} bytes", encode(&Address::ZERO).unwrap().len());
     println!(
         "ApiKey: {} bytes",
-        encode(&ApiKey {
-            pubkey: [9; 32],
-            expiry: 1_750_000_000
-        })
+        encode(&ApiKey::legacy([9; 32], 1_750_000_000))
         .unwrap()
         .len()
     );
