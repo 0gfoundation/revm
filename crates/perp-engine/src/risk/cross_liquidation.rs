@@ -107,6 +107,12 @@ use crate::{
 /// left. `k` is then left to its own next tick (whose sweep sees the account in its registry) or to
 /// a keeper. The market whose oracle tick is running the sweep is exempt: its mark was written by
 /// this very transaction.
+///
+/// v46 C (spec Q48): ISOLATED liquidation outside a push follows the same rule — the drain passes
+/// such a candidate over and `liquidate()` refuses it — through the one predicate
+/// [`liq_mark_is_stale`]. Deliberately NOT the placement guard's 5 intervals
+/// (`crate::interface::STALE_PRICE_INTERVALS`, Q45f): between 3 and 5 intervals users may still
+/// open on the market while no liquidation closes at its mark outside a push.
 pub(crate) const STALE_MULT: u64 = 3;
 
 /// The step budget a manual `liquidate()` of a CROSSED position runs its episode with (cross

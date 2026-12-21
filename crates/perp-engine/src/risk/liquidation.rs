@@ -559,7 +559,9 @@ pub(crate) fn charge_clearance_fee<H: PerpHost>(
 /// (T4 — the sweep's attempt on it faulted, `SweepItemSkipped`) is refused write-free with
 /// [`LIQUIDATE_POSITION_QUARANTINED_REJECT`]; a CROSSED position whose ACCOUNT is quarantined
 /// with [`LIQUIDATE_ACCOUNT_QUARANTINED_REJECT`]. A quarantine lasts until the position (CROSSED:
-/// the account's last cross position) closes.
+/// the account's last cross position) closes. A liquidatable ISOLATED position whose mark is older
+/// than `STALE_MULT` price intervals is refused write-free with [`LIQUIDATE_MARK_STALE_REJECT`]
+/// (v46 C, spec Q48 — the cross legs' rule; a flagged account takes the episode instead).
 ///
 /// A position CROSSED in force is judged on its ACCOUNT instead (cross P3): the account-level
 /// check, then — below cross maintenance — the liquidation episode starting at `marketId`, with a
@@ -628,6 +630,19 @@ pub fn run_liquidate<H: PerpHost>(
     // rest would wait for the next tick (before Q6 this call ADL'd it at once).
     let mut deferred = false;
     match check_isolated_liquidation(context, args.user, args.marketId, &market, mark_price)? {
+        // v46 C (spec Q48): no ISOLATED position is closed at a mark older than `STALE_MULT`
+        // intervals outside a push — the cross legs' rule (Q10). Decided after the check, so
+        // `no open position`, `above maintenance` and the other outcomes keep their texts and
+        // precedence. A FLAGGED account takes the episode instead, as those outcomes do (the
+        // episode skips stale legs itself); any other is refused, write-free.
+        IsolatedCheck::Liquidatable(_)
+            if cross_liquidation::liq_mark_is_stale(&market, context.timestamp()) =>
+        {
+            if storage::load_account_ref(context, args.user)?.in_liquidation() {
+                return run_liquidate_episode(context, args.user, args.marketId, caller);
+            }
+            Err(perp_err(LIQUIDATE_MARK_STALE_REJECT))
+        }
         IsolatedCheck::Liquidatable(pos) => {
             apply_isolated_liquidation(
                 context,
@@ -671,6 +686,11 @@ pub fn run_liquidate<H: PerpHost>(
         }
     }
 }
+
+/// `liquidate()`'s refusal for a liquidatable ISOLATED position whose market's mark is older than
+/// `STALE_MULT` (3) price intervals (v46 C, spec Q48): nothing written. The next push of that
+/// market re-judges it at a fresh mark (its sweep is exempt from the rule).
+pub(crate) const LIQUIDATE_MARK_STALE_REJECT: &str = "liquidate: mark price is stale";
 
 /// `liquidate()`'s refusal for an ISOLATED position whose valuation at the mark leaves the
 /// representable range (J4 — its notional or its maintenance requirement overflows): nothing
@@ -873,7 +893,8 @@ fn run_liquidation_sweep<H: PerpHost>(
     // that stop (reason 3).
     budget: &mut u32,
     // This market's mark was published by THIS transaction (an oracle tick) — exempt from the
-    // cross episode's stale-mark guard. `false` on a drain.
+    // cross episode's stale-mark guard, and from the isolated one (v46 C, Q48). `false` on a
+    // drain.
     fresh_mark: bool,
 ) -> Result<SweepOutcome, PerpError> {
     use crate::sweep_skip::{
@@ -886,6 +907,12 @@ fn run_liquidation_sweep<H: PerpHost>(
     // NoPosition (skipped), and cascade-created candidates are picked up next update.
     let candidates = storage::load_position_registry(context, market_id)?;
     let len = candidates.len();
+    // v46 C (spec Q48): outside a push (a drain), an ISOLATED candidate is not liquidated at a
+    // mark older than `STALE_MULT` intervals — the cross legs' rule (Q10), decided ONCE here. A
+    // push's sweep is EXEMPT (C14): it judges at the mark this transaction just computed, even one
+    // from an old stamp accepted late.
+    let isolated_stale =
+        !fresh_mark && cross_liquidation::liq_mark_is_stale(market, context.timestamp());
     // One ADL-fill budget shared across every liquidation in this sweep (bounds per-tx
     // ADL work regardless of how many positions liquidate).
     let mut adl_budget = ADL_BUDGET_PER_UPDATE;
@@ -915,6 +942,7 @@ fn run_liquidation_sweep<H: PerpHost>(
             market,
             mark_price,
             fresh_mark,
+            isolated_stale,
             budget,
             &mut adl_budget,
             &mut deferred,
@@ -936,7 +964,8 @@ fn run_liquidation_sweep<H: PerpHost>(
                 // that candidate may well be healthy, so this can report deferral where none
                 // exists — the drain then finds nothing and clears the bit. Reporting a FALSE
                 // NEGATIVE here would be the harmful direction, and the return cannot produce one.
-                // (A quarantined candidate is passed over before this, so it never causes it.)
+                // (A quarantined candidate is passed over before this, so it never causes it, and
+                // so is an isolated one at a stale mark, v46 Q48.)
                 debug_assert!(cp.is_none(), "the cap stops before any checkpoint");
                 // v46 F (Q73): candidate `i` was not examined, nor any after it.
                 return Ok(SweepOutcome {
@@ -1128,6 +1157,9 @@ fn sweep_candidate<H: PerpHost>(
     market: &crate::types::Market,
     mark_price: u64,
     fresh_mark: bool,
+    // v46 C (Q48): this sweep runs outside a push and the mark is older than `STALE_MULT`
+    // intervals — isolated candidates are passed over.
+    isolated_stale: bool,
     budget: &mut u32,
     adl_budget: &mut u32,
     deferred: &mut bool,
@@ -1145,7 +1177,7 @@ fn sweep_candidate<H: PerpHost>(
     // A cross candidate's in-liquidation flag, read with its quarantine bit: the check below
     // reuses it (nothing is written in between) instead of looking the account up again.
     let mut probe_flagged = false;
-    let (k, quarantined) = {
+    let (k, quarantined, has_position) = {
         let pos = storage::load_position_ref(context, user, market_id)?;
         if pos.amount != 0
             && crate::margin::margin_type::effective_margin_type(&pos)
@@ -1156,13 +1188,22 @@ fn sweep_candidate<H: PerpHost>(
             *kind = Some(CandidateKind::Cross);
             let account = storage::load_account_ref(context, user)?;
             probe_flagged = account.in_liquidation();
-            (CandidateKind::Cross, account.liq_quarantined())
+            (CandidateKind::Cross, account.liq_quarantined(), true)
         } else {
             *kind = Some(CandidateKind::Isolated);
-            (CandidateKind::Isolated, pos.liq_quarantined)
+            (CandidateKind::Isolated, pos.liq_quarantined, pos.amount != 0)
         }
     };
     if quarantined {
+        return Ok(Step::Next);
+    }
+    // v46 C (spec Q48, C5): outside a push, an ISOLATED candidate at a mark older than
+    // `STALE_MULT` intervals is passed over — next to the quarantine pass-over and BEFORE the
+    // budget check: no flag, no budget, no deferral. The next push re-judges it at a fresh mark.
+    // Only a candidate with a position is "left unexamined" (`SweepBacklog` bit 5); a registry
+    // entry already flat is nothing.
+    if isolated_stale && k == CandidateKind::Isolated {
+        *stale_passed |= has_position;
         return Ok(Step::Next);
     }
     if *budget == 0 {

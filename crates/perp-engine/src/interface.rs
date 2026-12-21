@@ -1477,6 +1477,15 @@ sol! {
         /// and does nothing — no sweep, no write, no event — whatever the flag says, so a keeper's
         /// loop ends at once and need not know about the halt. The flag stays as it was; the first
         /// drain or tick after the market resumes does the work.
+        ///
+        /// ⚠️ v46 (C): the drain judges at the STORED mark, so it does not liquidate an ISOLATED
+        /// position whose mark is older than 3 × `priceUpdateInterval` (the rule cross legs
+        /// follow): it passes it over — no flag, no budget, no deferral — and the market's next
+        /// push judges it at a fresh mark. A keeper loop on such a market ends after one call.
+        ///
+        /// ⚠️ v46 (F): a drain that runs its sweeps (the flag was set) ends with a `SweepBacklog`
+        /// row: what is still left (`moreRemaining`), or the closing row (`moreRemaining = false`).
+        /// The fast path and a halted market emit none.
         function drainDeferredWork(uint64 marketId) external returns (bool moreRemaining);
 
         // ── Conditional (algo) orders — stop-loss / take-profit ─────────────────────────────────
@@ -3041,8 +3050,14 @@ sol! {
         /// A resumed market's frozen mark is judged by its OWN age — the window it was computed
         /// at, which halted pushes do not advance — so until that market's first push a cross
         /// episode run through ANY market (this call included) skips its leg as stale once the
-        /// mark is older than 3 price intervals; an ISOLATED position there is liquidated by this
-        /// call at the mark in force, as between any two ticks (see "Emergency stop", on resume).
+        /// mark is older than 3 price intervals; so is an ISOLATED position there (below).
+        ///
+        /// ⚠️ v46 (C): an ISOLATED position is not liquidated at a mark older than 3 ×
+        /// `priceUpdateInterval` either — the rule cross legs already followed: a liquidatable one
+        /// is refused, with no write, `liquidate: mark price is stale`, after the checks above (so
+        /// `no open position` and `position is above maintenance margin` keep their precedence).
+        /// A FLAGGED account takes the episode instead. The market's next push liquidates it at a
+        /// fresh mark.
         function liquidate(address user, uint64 marketId) external;
         /// ⚠️ ABI CHANGE (v46, E): NEW. ADMIN ONLY. Clears a liquidation QUARANTINE — the standard
         /// procedure after a release that fixes the fault which caused it. `kind` is the
