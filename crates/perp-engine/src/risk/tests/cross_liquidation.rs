@@ -3522,3 +3522,7 @@ fn a_quarantined_isolated_position_can_only_be_reduced_or_closed() {
     // Free again in M2.
     rest(&mut ctx, ALICE, M2, BUY, px(90), 1);
 }
+
+/// v46 E: the liquidation quarantine's view and the admin's re-arm, on this suite's fixture and
+/// its fault vehicle (`docs/perpdex-v46-spec.md` §7.2 E).
+mod rearm_spec;
