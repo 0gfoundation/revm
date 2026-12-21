@@ -133,9 +133,9 @@ pub(crate) fn put(buf: &mut [u8], cursor: usize, bytes: &[u8]) -> usize {
 ///
 /// `msg` is the selector's canonical message, built by the caller (pure: it does not depend on the
 /// key, so building it before step 1 changes nothing observable). Returns the verified key: every
-/// check the caller runs after this returns — its core's refusals, and (v46 D, spec §5.7) the key's
-/// permission scope, which goes right here, first — comes AFTER the burn, so a refusal that can
-/// lift later still spends the signature (TS-3b).
+/// check the caller runs after this returns — first the key's permission scope (v46 D, spec §5.7:
+/// [`refuse_unless_key_permits_market`] and its siblings), then its core's refusals — comes AFTER
+/// the burn, so a refusal that can lift later still spends the signature (TS-3b).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn authenticate_and_burn<H: PerpHost>(
     context: &mut H,
@@ -169,6 +169,98 @@ pub(crate) fn authenticate_and_burn<H: PerpHost>(
     storage::mark_signature_seen(context, &sig_hash, timestamp)?;
     gc_seen_buckets_best_effort(context)?;
     Ok(api_key)
+}
+
+// ── v46 D: the key's permission scope ─────────────────────────────────────────
+
+/// The scope refusal of a signed call for a market outside its key's whitelist (v46 D,
+/// `docs/perpdex-v46-spec.md` §5.7), after `<sel>: `. The order paths use the `placeOrder` /
+/// `cancelOrder` texts whatever the selector ([`PLACE_KEY_MARKET_REJECT`],
+/// [`CANCEL_KEY_MARKET_REJECT`]), so the batch table maps each to one reason.
+pub(crate) const KEY_MARKET_NOT_PERMITTED: &str = "api key not permitted for this market";
+
+/// The TRANSFER refusal of the two signed transfers (v46 D, spec Q59), after `<sel>: `.
+pub(crate) const KEY_TRANSFER_NOT_PERMITTED: &str = "api key lacks the transfer permission";
+
+/// A signed new order outside its key's whitelist — `placeOrderSigned`, a `batchPlaceOrdersSigned`
+/// item (batch reason 39, `PlaceKeyMarketNotPermitted`), a `modifyOrdersSigned` new order.
+pub(crate) const PLACE_KEY_MARKET_REJECT: &str =
+    "placeOrder: api key not permitted for this market";
+
+/// A signed book cancel whose TARGET is outside its key's whitelist — `cancelOrderSigned`, a
+/// `batchCancelOrdersSigned` item (batch reason 5, `KeyMarketNotPermitted`), a
+/// `modifyOrdersSigned` cancel.
+pub(crate) const CANCEL_KEY_MARKET_REJECT: &str =
+    "cancelOrder: api key not permitted for this market";
+
+/// **The key's market scope** (v46 D, spec Q56–Q57): refuses with `<sel>: api key not permitted
+/// for this market` unless `market_id` is in `key`'s whitelist (an empty whitelist admits every
+/// market). `sel` is `placeOrder` / `cancelOrder` on the order paths (one text per path, mapped by
+/// the batch table), the selector's own name elsewhere.
+///
+/// ⚠️ Called AFTER the signature burn, always (TS-3b): the scope is stored state that
+/// re-registering the same `keyId` can WIDEN, so a refused signature left unspent could be relayed
+/// and executed within its window once the slot was widened. A selector with a `marketId` argument
+/// checks it FIRST after the burn, before its core's own refusals — `cancelAlgoOrderSigned`
+/// included: its argument is authoritative because its core refuses a mismatch (D7). Pure: no read.
+pub(crate) fn refuse_unless_key_permits_market(
+    key: &ApiKey,
+    market_id: u64,
+    sel: &str,
+) -> Result<(), PerpError> {
+    if key.permits_market(market_id) {
+        return Ok(());
+    }
+    Err(perp_err(format!("{sel}: {KEY_MARKET_NOT_PERMITTED}")))
+}
+
+/// **The TRANSFER bit** (v46 D, spec Q59): refuses with `<sel>: api key lacks the transfer
+/// permission` unless `key` holds `API_KEY_PERM_TRANSFER`. The two signed transfers only, after
+/// the burn like every scope refusal. Pure.
+pub(crate) fn refuse_unless_key_permits_transfer(
+    key: &ApiKey,
+    sel: &str,
+) -> Result<(), PerpError> {
+    if key.permits_transfer() {
+        return Ok(());
+    }
+    Err(perp_err(format!("{sel}: {KEY_TRANSFER_NOT_PERMITTED}")))
+}
+
+/// The market a signed BOOK cancel of `order_id` by `account` must be scoped to: `Some` iff the
+/// order exists, is `account`'s and is not an untriggered conditional — the three refusals
+/// `cancelOrder` decides first (`order not found`, `not owner`, `order not cancellable (…)`), which
+/// therefore keep their own texts (reasons 1–3) over the scope's (spec Q57, D7). `None`: the core
+/// refuses it itself. One write-free order read (cache-fill), which the core then re-reads from the
+/// cache. For book cancels only: `cancelAlgoOrderSigned` is scoped by its `marketId` argument.
+pub(crate) fn owned_book_order_market<H: PerpHost>(
+    context: &mut H,
+    account: Address,
+    order_id: &[u8; 32],
+) -> Result<Option<u64>, PerpError> {
+    Ok(storage::load_order(context, order_id)?
+        .filter(|o| o.owner == account.0 .0 && o.trigger_price == 0)
+        .map(|o| o.market_id))
+}
+
+/// **The scope check of a signed book cancel** (spec Q57, §5.7): after the burn, the target's
+/// market ([`owned_book_order_market`]) must be in `key`'s whitelist —
+/// [`CANCEL_KEY_MARKET_REJECT`] (batch reason 5). A target the core refuses anyway (absent,
+/// another account's, an untriggered conditional) passes here and gets the core's text. A key with
+/// no whitelist covers every market, so it reads nothing.
+pub(crate) fn refuse_unless_key_permits_book_cancel<H: PerpHost>(
+    context: &mut H,
+    key: &ApiKey,
+    account: Address,
+    order_id: &[u8; 32],
+) -> Result<(), PerpError> {
+    if key.markets.is_empty() {
+        return Ok(());
+    }
+    match owned_book_order_market(context, account, order_id)? {
+        Some(market_id) => refuse_unless_key_permits_market(key, market_id, "cancelOrder"),
+        None => Ok(()),
+    }
 }
 
 // ── ed25519 helpers ───────────────────────────────────────────────────────────

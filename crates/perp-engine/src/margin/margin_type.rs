@@ -248,6 +248,12 @@ pub fn run_set_margin_type_signed<H: PerpHost>(
     storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
     gc_seen_buckets_best_effort(context)?;
 
+    // v46 D (spec Q57): the key's market scope, first after the burn.
+    crate::account::signing::refuse_unless_key_permits_market(
+        &api_key,
+        args.marketId,
+        "setMarginTypeSigned",
+    )?;
     set_margin_type_core(context, args.account, args.marketId, requested)
 }
 

@@ -859,6 +859,12 @@ pub fn run_place_algo_order_signed<H: PerpHost>(
 
     // Everything after this point either succeeds or is a reject after the (sticky) burn: the
     // shell rolls the rest back, the burn survives, and a resubmission is `duplicate signature`.
+    // v46 D (spec Q57): the key's market scope first, before the market load.
+    crate::account::signing::refuse_unless_key_permits_market(
+        &api_key,
+        a.marketId,
+        "placeAlgoOrderSigned",
+    )?;
     let market = storage::load_market_ref(context, a.marketId)?
         .ok_or_else(|| perp_err("placeAlgoOrderSigned: unknown market"))?;
     // Halted only, as on `placeAlgoOrder` (a reduce-only market admits every conditional).
@@ -937,6 +943,13 @@ pub fn run_cancel_algo_order_signed<H: PerpHost>(
     storage::mark_signature_seen(context, &sig_hash, a.timestamp)?;
     crate::account::signing::gc_seen_buckets_best_effort(context)?;
 
+    // v46 D (spec Q57, D7): scoped by the `marketId` ARGUMENT, with no read — it is authoritative,
+    // because `cancel_core` refuses an order of another market (`marketId mismatch`).
+    crate::account::signing::refuse_unless_key_permits_market(
+        &api_key,
+        a.marketId,
+        "cancelAlgoOrderSigned",
+    )?;
     cancel_core(context, a.account, a.algoId.0, a.marketId)?;
     Ok(Bytes::new())
 }

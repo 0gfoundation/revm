@@ -393,6 +393,14 @@ pub enum PerpBatchReason {
     NotCancellable = 3,
     /// `cancelOrder: unknown market`
     UnknownMarket = 4,
+    /// `cancelOrder: api key not permitted for this market`
+    /// (`account::signing::CANCEL_KEY_MARKET_REJECT`) — a signed cancel item
+    /// (`batchCancelOrdersSigned`, `modifyOrdersSigned`) whose TARGET's market is outside the
+    /// signing key's whitelist (v46 D). Decided after the absent / foreign / conditional checks
+    /// (1–3), which keep their codes.
+    ///
+    /// ⚠️ ABI CHANGE (v46, D): a new reason value a status decoder must learn.
+    KeyMarketNotPermitted = 5,
     /// `placeOrder: unknown market`
     PlaceUnknownMarket = 16,
     /// `placeOrder: market halted` (`trading::MARKET_HALTED_REJECT`) — the market's EFFECTIVE
@@ -466,6 +474,13 @@ pub enum PerpBatchReason {
     ///
     /// ⚠️ ABI CHANGE (v44, V4): a new reason value a status decoder must learn.
     NotionalBelowMinimum = 37,
+    /// `placeOrder: api key not permitted for this market`
+    /// (`account::signing::PLACE_KEY_MARKET_REJECT`) — a signed place item
+    /// (`batchPlaceOrdersSigned`, `modifyOrdersSigned`) on a market outside the signing key's
+    /// whitelist (v46 D). Checked first in the item, before every placement rule.
+    ///
+    /// ⚠️ ABI CHANGE (v46, D): a new reason value a status decoder must learn.
+    PlaceKeyMarketNotPermitted = 39,
     /// An arithmetic overflow: `arithmetic overflow (<site>)` (`perp_core::error::perp_overflow`,
     /// matched by its prefix before any other text test, so a site name can never bleed into another
     /// code). The legacy structural texts (`… overflow` / `… underflow` / `exceeds i64…`) are kept
@@ -511,6 +526,11 @@ pub fn reason_code(err: &PerpError) -> PerpBatchReason {
     // strip_prefix arm returns unconditionally, so the two bands can never bleed into each other.
     if let Some(rest) = msg.strip_prefix("placeOrder: ") {
         return place_reason(rest);
+    }
+    // v46 D: the signed cancel's scope refusal, matched exactly (it contains none of the four
+    // `contains` strings below, and must never be read as one of them).
+    if msg == crate::account::signing::CANCEL_KEY_MARKET_REJECT {
+        return PerpBatchReason::KeyMarketNotPermitted;
     }
     // Cancel path (`cancel_order_core`): all four are pure reads, hence write-clean.
     if msg.contains("order not found") {
@@ -582,6 +602,12 @@ fn place_reason(rest: &str) -> PerpBatchReason {
         }
         r if Some(r) == crate::trading::MIN_NOTIONAL_REJECT.strip_prefix("placeOrder: ") => {
             PerpBatchReason::NotionalBelowMinimum
+        }
+        // v46 D: a signed item on a market outside its key's whitelist.
+        r if Some(r)
+            == crate::account::signing::PLACE_KEY_MARKET_REJECT.strip_prefix("placeOrder: ") =>
+        {
+            PerpBatchReason::PlaceKeyMarketNotPermitted
         }
         other if is_arith_guard(other) => PerpBatchReason::ArithmeticGuard,
         _ => PerpBatchReason::Other,

@@ -124,6 +124,9 @@ pub fn run_batch_cancel_orders_signed<H: PerpHost>(
         ids.len(),
         |k| ids[k].0,
         |ctx, k| {
+            // v46 D (spec Q57): the target's market in the key's scope — a write-clean reject,
+            // reason 5.
+            refuse_unless_key_permits_book_cancel(ctx, &api_key, account, &ids[k].0)?;
             cancel_order_core(account, ids[k].0, ctx).map(|_| (PerpBatchTag::Accepted, ids[k].0))
         },
     )?;
@@ -324,6 +327,9 @@ pub fn run_batch_place_orders_signed<H: PerpHost>(
         // A rejected placement reports zero, as on the direct path.
         |_| [0u8; 32],
         |ctx, k| {
+            // v46 D (spec Q57): the item's market in the key's scope — a write-clean reject,
+            // reason 39.
+            refuse_unless_key_permits_market(&api_key, orders[k].marketId, "placeOrder")?;
             let order_id = signed_batch_order_id(&signature, k as u32);
             let tag = place_batch_item(ctx, account, order_id, &orders[k], &mut touch_left)?;
             Ok((tag, order_id))

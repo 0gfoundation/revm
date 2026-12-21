@@ -447,7 +447,8 @@ fn position_margin_signed_message<const N: usize>(
 /// key (v46 A1).
 ///
 /// The shared signed preamble ([`crate::account::signing::authenticate_and_burn`]: key → recv
-/// window → expiry → verify → duplicate probe, then the sticky burn), then
+/// window → expiry → verify → duplicate probe, then the sticky burn), the key's market scope (v46
+/// D: `addPositionMarginSigned: api key not permitted for this market`), then
 /// [`add_position_margin_core`] verbatim — so every core refusal (amount 0, unknown market,
 /// `-4049`, no position, `-4050`, overflow) comes AFTER the burn, with the core's own
 /// `addPositionMargin: …` text (the `transferFromPerpSigned` precedent).
@@ -467,7 +468,7 @@ pub fn run_add_position_margin_signed<H: PerpHost>(
         args.recvWindow,
         args.keyId,
     );
-    let _api_key = crate::account::signing::authenticate_and_burn(
+    let api_key = crate::account::signing::authenticate_and_burn(
         context,
         "addPositionMarginSigned",
         args.account,
@@ -478,7 +479,13 @@ pub fn run_add_position_margin_signed<H: PerpHost>(
         &args.signature,
     )?;
     // ── the signature is spent: every refusal from here on comes after the burn ──
-    // (v46 D, spec §5.7: the key's market scope is checked here, before the core.)
+    // v46 D (spec §5.1 step 4): the key's market scope, before the core. No permission bit:
+    // margin is trading (owner D1).
+    crate::account::signing::refuse_unless_key_permits_market(
+        &api_key,
+        args.marketId,
+        "addPositionMarginSigned",
+    )?;
     add_position_margin_core(context, args.account, args.marketId, args.amount)
 }
 
@@ -506,7 +513,7 @@ pub fn run_remove_position_margin_signed<H: PerpHost>(
         args.recvWindow,
         args.keyId,
     );
-    let _api_key = crate::account::signing::authenticate_and_burn(
+    let api_key = crate::account::signing::authenticate_and_burn(
         context,
         "removePositionMarginSigned",
         args.account,
@@ -517,7 +524,12 @@ pub fn run_remove_position_margin_signed<H: PerpHost>(
         &args.signature,
     )?;
     // ── the signature is spent: every refusal from here on comes after the burn ──
-    // (v46 D, spec §5.7: the key's market scope is checked here, before the core.)
+    // v46 D (spec §5.7): the key's market scope, before the core (its halted refusal included).
+    crate::account::signing::refuse_unless_key_permits_market(
+        &api_key,
+        args.marketId,
+        "removePositionMarginSigned",
+    )?;
     remove_position_margin_core(context, args.account, args.marketId, args.amount)
 }
 

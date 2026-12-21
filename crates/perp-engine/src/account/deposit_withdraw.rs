@@ -10,7 +10,8 @@ use primitives::{keccak256, Address, Bytes, Log, U256};
 
 use crate::{
     account::signing::{
-        check_api_key_expiry, check_recv_window, gc_seen_buckets_best_effort, verify_ed25519,
+        check_api_key_expiry, check_recv_window, gc_seen_buckets_best_effort,
+        refuse_unless_key_permits_transfer, verify_ed25519,
     },
     errors::{perp_err, perp_overflow},
     interface::IPerpDex::{
@@ -237,6 +238,8 @@ pub fn run_transfer_to_perp_signed<H: PerpHost>(
     storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
     gc_seen_buckets_best_effort(context)?;
 
+    // v46 D (spec Q59): the TRANSFER bit, after the burn.
+    refuse_unless_key_permits_transfer(&api_key, "transferToPerpSigned")?;
     transfer_to_perp_core(context, args.account, args.amount)
 }
 
@@ -284,6 +287,8 @@ pub fn run_transfer_from_perp_signed<H: PerpHost>(
     storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
     gc_seen_buckets_best_effort(context)?;
 
+    // v46 D (spec Q59): the TRANSFER bit, after the burn.
+    refuse_unless_key_permits_transfer(&api_key, "transferFromPerpSigned")?;
     transfer_from_perp_core(context, args.account, args.amount)
 }
 

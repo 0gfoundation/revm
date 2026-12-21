@@ -37,6 +37,7 @@ use super::*;
 use crate::interface::IPerpDex::{
     modifyOrdersCall, modifyOrdersReturn, modifyOrdersSignedCall, modifyOrdersSignedReturn,
 };
+use crate::types::ApiKey;
 
 /// A modify's `mode` (`docs/perpdex-v46-spec.md` Q19). The wire values are
 /// [`crate::interface::MODIFY_MODE_STOP_ON_FAILURE`] (0) and
@@ -104,8 +105,10 @@ pub fn run_modify_orders<H: PerpHost>(
 ///
 /// Every calldata refusal (the lengths, the caps, the mode) comes BEFORE the key; then the shared
 /// signed preamble and the sticky burn ([`crate::account::signing::authenticate_and_burn`]); every
-/// refusal from the `STOP_ON_FAILURE` pre-check on comes after the burn. Order ids are
-/// `keccak256(signature ‖ u32BE(k))`, `k` the index in `newOrders`; the nonce is not touched.
+/// refusal from the `STOP_ON_FAILURE` pre-check on comes after the burn — the key's market scope
+/// over both lists included (v46 D, spec Q58: a pre-check revert under `STOP_ON_FAILURE`, a tag-0
+/// record with reason 5 / 39 under `ALLOW_FAILURE`). Order ids are `keccak256(signature ‖
+/// u32BE(k))`, `k` the index in `newOrders`; the nonce is not touched.
 pub fn run_modify_orders_signed<H: PerpHost>(
     input_bytes: &[u8],
     context: &mut H,
@@ -129,7 +132,7 @@ pub fn run_modify_orders_signed<H: PerpHost>(
         &args.cancelOrderIds,
         &args.newOrders,
     );
-    let _api_key = crate::account::signing::authenticate_and_burn(
+    let api_key = crate::account::signing::authenticate_and_burn(
         context,
         "modifyOrdersSigned",
         args.account,
@@ -146,8 +149,8 @@ pub fn run_modify_orders_signed<H: PerpHost>(
         .as_ref()
         .try_into()
         .map_err(|_| perp_err("modifyOrdersSigned: signature must be 64 bytes"))?;
-    // (v46 D, spec Q58: the key's market scope joins both lists' checks — the pre-check and the
-    // item closures in `modify_core`.)
+    // v46 D (spec Q58): the key's market scope joins both lists' checks — the pre-check and the
+    // item closures in `modify_core`.
     let (cancel_statuses, place_statuses) = modify_core(
         context,
         "modifyOrdersSigned",
@@ -155,7 +158,7 @@ pub fn run_modify_orders_signed<H: PerpHost>(
         mode,
         &args.cancelOrderIds,
         &args.newOrders,
-        Some(&signature),
+        Some(SignedBy { signature: &signature, key: &api_key }),
     )?;
     Ok(Bytes::from(modifyOrdersSignedCall::abi_encode_returns(
         &modifyOrdersSignedReturn {
@@ -172,12 +175,21 @@ fn decode_modify(sel: &str, mode: u8, nc: usize, np: usize) -> Result<ModifyMode
     ModifyMode::from_u8(mode).ok_or_else(|| perp_err(format!("{sel}: invalid mode")))
 }
 
+/// What the signed path hands [`modify_core`]: the spent signature, which derives the new orders'
+/// ids, and the verified key, whose market scope binds both lists (v46 D, spec Q58).
+#[derive(Clone, Copy)]
+struct SignedBy<'a> {
+    signature: &'a [u8; 64],
+    key: &'a ApiKey,
+}
+
 /// Steps 3–9 of spec §5.3, shared by both selectors: the `STOP_ON_FAILURE` pre-check, the one
 /// driver run (cancels, then new orders), the Q25 post-condition, the direct path's nonce commit,
 /// and the deferred mid samples. Returns `(cancelStatuses, placeStatuses)`.
 ///
-/// `signature` is `Some` on the signed path: it derives the new orders' ids, and the nonce is
-/// neither read nor written.
+/// `signed` is `Some` on the signed path: its signature derives the new orders' ids (the nonce is
+/// neither read nor written), and its key's market scope binds every cancel target and every new
+/// order — in the pre-check under `STOP_ON_FAILURE`, and in each item (reasons 5 / 39).
 fn modify_core<H: PerpHost>(
     context: &mut H,
     sel: &str,
@@ -185,16 +197,17 @@ fn modify_core<H: PerpHost>(
     mode: ModifyMode,
     cancel_ids: &[FixedBytes<32>],
     new_orders: &[PlaceItem],
-    signature: Option<&[u8; 64]>,
+    signed: Option<SignedBy<'_>>,
 ) -> Result<(Vec<u8>, Vec<u8>), PerpError> {
+    let key = signed.map(|s| s.key);
     if mode == ModifyMode::StopOnFailure {
-        precheck(context, sel, account, cancel_ids, new_orders)?;
+        precheck(context, sel, account, key, cancel_ids, new_orders)?;
     }
 
     let nc = cancel_ids.len();
     // The direct path's base nonce, read once: nothing in the loop can bump it (see
     // `run_batch_place_orders`). The signed path never touches it.
-    let base_nonce = match signature {
+    let base_nonce = match signed {
         None => storage::load_user_nonce(context, account)?,
         Some(_) => 0,
     };
@@ -213,19 +226,25 @@ fn modify_core<H: PerpHost>(
         |ctx, k| {
             if k < nc {
                 let id = cancel_ids[k].0;
-                // (v46 D: the key's scope over the target's market goes here, signed path only.)
+                // v46 D (spec Q58): the target's market in the key's scope — reason 5.
+                if let Some(key) = key {
+                    refuse_unless_key_permits_book_cancel(ctx, key, account, &id)?;
+                }
                 return cancel_order_core(account, id, ctx).map(|_| (PerpBatchTag::Accepted, id));
             }
             let j = k - nc;
-            // (v46 D: the key's scope over `new_orders[j].marketId` goes here, signed path only.)
-            let order_id = match signature {
+            // v46 D (spec Q58): the new order's market in the key's scope — reason 39.
+            if let Some(key) = key {
+                refuse_unless_key_permits_market(key, new_orders[j].marketId, "placeOrder")?;
+            }
+            let order_id = match signed {
                 None => derive_order_id(
                     account,
                     base_nonce
                         .checked_add(ids_consumed)
                         .ok_or_else(|| perp_overflow("placeOrder: order nonce"))?,
                 ),
-                Some(sig) => signed_batch_order_id(sig, j as u32),
+                Some(s) => signed_batch_order_id(s.signature, j as u32),
             };
             let tag = place_batch_item(ctx, account, order_id, &new_orders[j], &mut touch_left)?;
             // Reached only on acceptance — a reject returned above and consumed no id.
@@ -253,7 +272,7 @@ fn modify_core<H: PerpHost>(
         return Err(perp_invariant_err(format!("{sel}: a pre-checked cancel failed")));
     }
 
-    if signature.is_none() {
+    if signed.is_none() {
         commit_batch_order_nonce(context, account, base_nonce, ids_consumed)?;
     }
     crate::risk::record_deferred_mid_samples(context, &noted)?;
@@ -265,40 +284,57 @@ fn modify_core<H: PerpHost>(
 /// market or the liquidation flag — so it agrees with what the item would meet in the loop.
 ///
 /// In calldata order, cancels before orders, the first failure reverts the call:
-/// * cancel item `k`: [`check_cancellable`] (exists, the account's, not an untriggered conditional,
-///   live, its market known) — `<sel>: cancel item {k}: <cancelOrder text>`; then not an id already
-///   listed — `<sel>: cancel item {k}: duplicate order id` (`k` the later occurrence);
-/// * order item `k`: [`precheck_place_item`] — `<sel>: order item {k}: <placeOrder text>`.
+/// * cancel item `k`: on the signed path the key's scope over the target's market (v46 D, spec
+///   Q57–Q58: after `order not found` / `not owner` / an untriggered conditional, which keep their
+///   texts) — `<sel>: cancel item {k}: cancelOrder: api key not permitted for this market`; then
+///   [`check_cancellable`] (exists, the account's, not an untriggered conditional, live, its market
+///   known) — `<sel>: cancel item {k}: <cancelOrder text>`; then not an id already listed —
+///   `<sel>: cancel item {k}: duplicate order id` (`k` the later occurrence);
+/// * order item `k`: on the signed path the key's scope over its `marketId` — `<sel>: order item
+///   {k}: placeOrder: api key not permitted for this market`; then [`precheck_place_item`] —
+///   `<sel>: order item {k}: <placeOrder text>`.
+///
+/// The key's scope is constant for the call (nothing in it re-registers the key), so a scope miss
+/// is decided here under `STOP_ON_FAILURE`, as Q20's rule wants.
 fn precheck<H: PerpHost>(
     context: &mut H,
     sel: &str,
     account: Address,
+    key: Option<&ApiKey>,
     cancel_ids: &[FixedBytes<32>],
     new_orders: &[PlaceItem],
 ) -> Result<(), PerpError> {
     #[cfg(test)]
     if test_hooks::skip_cancel_precheck() {
-        return precheck_orders(context, sel, account, new_orders);
+        return precheck_orders(context, sel, account, key, new_orders);
     }
     // ≤ 256 ids; a BTreeSet keeps the check deterministic and O(n log n).
     let mut seen = std::collections::BTreeSet::new();
     for (k, id) in cancel_ids.iter().enumerate() {
+        if let Some(key) = key {
+            refuse_unless_key_permits_book_cancel(context, key, account, &id.0)
+                .map_err(|e| item_refusal(sel, "cancel", k, e))?;
+        }
         check_cancellable(context, account, &id.0).map_err(|e| item_refusal(sel, "cancel", k, e))?;
         if !seen.insert(id.0) {
             return Err(perp_err(format!("{sel}: cancel item {k}: duplicate order id")));
         }
     }
-    precheck_orders(context, sel, account, new_orders)
+    precheck_orders(context, sel, account, key, new_orders)
 }
 
 fn precheck_orders<H: PerpHost>(
     context: &mut H,
     sel: &str,
     account: Address,
+    key: Option<&ApiKey>,
     new_orders: &[PlaceItem],
 ) -> Result<(), PerpError> {
     for (k, item) in new_orders.iter().enumerate() {
-        // (v46 D: the key's scope over `item.marketId` joins here, signed path only.)
+        if let Some(key) = key {
+            refuse_unless_key_permits_market(key, item.marketId, "placeOrder")
+                .map_err(|e| item_refusal(sel, "order", k, e))?;
+        }
         precheck_place_item(context, account, item).map_err(|e| item_refusal(sel, "order", k, e))?;
     }
     Ok(())

@@ -136,6 +136,10 @@ pub fn run_place_order_signed<H: PerpHost>(
     storage::mark_signature_seen(context, &order_id, args.timestamp)?;
     gc_seen_buckets_best_effort(context)?;
 
+    // v46 D (spec Q57): the key's market scope, first after the burn — the slot can be
+    // re-registered wider, so a refused signature must not stay live.
+    refuse_unless_key_permits_market(&api_key, args.marketId, "placeOrder")?;
+
     place_order_core(
         args.account,
         order_id,
@@ -223,6 +227,9 @@ pub fn run_cancel_order_signed<H: PerpHost>(
     storage::mark_signature_seen(context, &sig_hash, args.timestamp)?;
     gc_seen_buckets_best_effort(context)?;
 
+    // v46 D (spec Q57): the TARGET's market must be in the key's scope; a target the core refuses
+    // anyway (absent, another account's, a conditional) keeps the core's text.
+    refuse_unless_key_permits_book_cancel(context, &api_key, args.account, &args.orderId.0)?;
     cancel_order_core(args.account, args.orderId.0, context)
 }
 

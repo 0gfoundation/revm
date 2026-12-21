@@ -52,7 +52,8 @@ pub(crate) const TOUCH_CAP_REJECT: &str =
 
 use crate::{
     account::signing::{
-        check_api_key_expiry, check_recv_window, gc_seen_buckets_best_effort, put, verify_ed25519,
+        check_api_key_expiry, check_recv_window, gc_seen_buckets_best_effort, put,
+        refuse_unless_key_permits_book_cancel, refuse_unless_key_permits_market, verify_ed25519,
         write_signed_header,
     },
         batch::{self, PerpBatchTag},
