@@ -16,7 +16,8 @@ use crate::{
         run_get_api_key, run_get_api_keys, run_get_master, run_get_sub_accounts,
         run_get_effective_fee_rates, run_get_max_maker_rebate, run_get_user_fee_rates,
         run_internal_transfer,
-        run_register_api_key, run_revoke_api_key, run_set_max_maker_rebate,
+        run_register_api_key, run_revoke_api_key, run_revoke_api_key_signed,
+        run_set_max_maker_rebate,
         run_set_user_fee_rates, run_transfer_from_perp, run_transfer_from_perp_signed,
         run_transfer_to_perp, run_transfer_to_perp_signed, run_vault_deposit, run_vault_withdraw,
         sub_account::{self, AS_SUB_ACCOUNT_OVERHEAD_GAS},
@@ -46,6 +47,7 @@ use crate::{
         getOpenInterestCall, getWithdrawalLimitCall, setWithdrawalLimitCall,
         initAdminCall, liquidateCall, placeOrderCall, placeOrderSignedCall, registerApiKeyCall,
         removePositionMarginCall, removePositionMarginSignedCall, revokeApiKeyCall,
+        revokeApiKeySignedCall,
         setLeverageCall, setLeverageSignedCall,
         setBasisModeCall, setMarginTiersCall, setMarginTypeCall, setMarginTypeSignedCall,
         setGlobalStatusCall, setGuardianAddressCall, setMarketManagerAddressCall,
@@ -123,10 +125,10 @@ impl PerpOutput {
 
 // ── Signed selectors ──────────────────────────────────────────────────────────
 
-/// The thirteen signed selectors: each authenticates an explicit `account` by an ed25519 signature
+/// The fourteen signed selectors: each authenticates an explicit `account` by an ed25519 signature
 /// and burns that signature with a STICKY write (the replay guard). [`run_perp_dex_call`] admits
 /// them only as a transaction's own call (EOA-direct) — see its caller gate.
-pub const SIGNED_SELECTORS: [[u8; 4]; 13] = [
+pub const SIGNED_SELECTORS: [[u8; 4]; 14] = [
     placeOrderSignedCall::SELECTOR,
     cancelOrderSignedCall::SELECTOR,
     batchPlaceOrdersSignedCall::SELECTOR,
@@ -142,6 +144,8 @@ pub const SIGNED_SELECTORS: [[u8; 4]; 13] = [
     // v46 A1.
     addPositionMarginSignedCall::SELECTOR,
     removePositionMarginSignedCall::SELECTOR,
+    // v46 A2.
+    revokeApiKeySignedCall::SELECTOR,
 ];
 
 /// Whether `selector` is one of the [`SIGNED_SELECTORS`].
@@ -246,7 +250,7 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // strictly more work — one ed25519 `verify_strict` plus the burn (two or three seen-log
         // writes) and the seen log's bounded GC (at most 11 more) — so
         // parity is a standing under-charge across the whole signed surface, not something these two
-        // introduce. Worth revisiting as one decision for all thirteen signed selectors rather than
+        // introduce. Worth revisiting as one decision for all fourteen signed selectors rather than
         // diverging here; the note at `transferToPerp` about `(1)`-sized calls being freely
         // spammable applies to these too.
         m.insert(transferToPerpSignedCall::SELECTOR, (30_000, false));
@@ -583,6 +587,8 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // API key management
         m.insert(registerApiKeyCall::SELECTOR, (30_000, false));
         m.insert(revokeApiKeyCall::SELECTOR, (20_000, false));
+        // v46 A2 (spec §2.8, a placeholder): at parity with `revokeApiKey`.
+        m.insert(revokeApiKeySignedCall::SELECTOR, (20_000, false));
         m.insert(getApiKeyCall::SELECTOR, (5_000, true));
         m.insert(getApiKeysCall::SELECTOR, (10_000, true));
         // Signed order submission (relayer path)
@@ -1179,6 +1185,9 @@ pub(crate) fn dispatch<H: PerpHost>(
             run_register_api_key(input_bytes, caller, context)
         }
         s if s == revokeApiKeyCall::SELECTOR => run_revoke_api_key(input_bytes, caller, context),
+        s if s == revokeApiKeySignedCall::SELECTOR => {
+            run_revoke_api_key_signed(input_bytes, context)
+        }
         s if s == getApiKeyCall::SELECTOR => run_get_api_key(input_bytes, context),
         s if s == getApiKeysCall::SELECTOR => run_get_api_keys(input_bytes, context),
         // Signed order submission (relayer path)

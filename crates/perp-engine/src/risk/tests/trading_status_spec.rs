@@ -61,7 +61,8 @@ use crate::interface::IPerpDex::{
     getSubAccountsCall, getSymbolConfigCall, getTradingStatusCall, getUserFeeRatesCall,
     initAdminCall, internalTransferCall, liquidateCall, placeAlgoOrderCall,
     placeAlgoOrderSignedCall, placeOrderCall, placeOrderSignedCall, registerApiKeyCall,
-    removePositionMarginCall, removePositionMarginSignedCall, revokeApiKeyCall, setBasisModeCall,
+    removePositionMarginCall, removePositionMarginSignedCall, revokeApiKeyCall,
+    revokeApiKeySignedCall, setBasisModeCall,
     setGlobalStatusCall,
     setGuardianAddressCall, setLeverageCall, setLeverageSignedCall, setMarginTiersCall,
     setMarginTypeCall, setMarginTypeSignedCall, setMarketManagerAddressCall, setMarketStatusCall,
@@ -606,6 +607,12 @@ fn spec_table() -> Vec<Row> {
         }),
         row("revokeApiKey", revokeApiKeyCall::SELECTOR, Unaffected, |_, _| {
             act(ALICE, revokeApiKeyCall { keyId: 0 }.abi_encode()).then(|ctx, _| {
+                assert!(storage::load_api_key(ctx, ALICE, 0).unwrap().is_none(), "revoked");
+            })
+        }),
+        // v46 A2: a key revokes itself — never refused.
+        row("revokeApiKeySigned", revokeApiKeySignedCall::SELECTOR, Unaffected, |ctx, sk| {
+            relayed(signed_key_revoke(ctx, sk)).then(|ctx, _| {
                 assert!(storage::load_api_key(ctx, ALICE, 0).unwrap().is_none(), "revoked");
             })
         }),
@@ -1573,6 +1580,21 @@ fn signed_transfer(ctx: &TestCtx, sk: &SigningKey, to_perp: bool) -> Signed {
     signed(input, &signature)
 }
 
+/// ALICE's key 0 revoking itself (v46 A2).
+fn signed_key_revoke(ctx: &TestCtx, sk: &SigningKey) -> Signed {
+    let fields: [&[u8]; 4] = [ALICE.as_slice(), &T.to_be_bytes(), &RECV.to_be_bytes(), &[0]];
+    let signature = sign(ctx, sk, b"perpdex_v1_key_revoke", &fields);
+    let input = revokeApiKeySignedCall {
+        account: ALICE,
+        timestamp: T,
+        recvWindow: RECV,
+        keyId: 0,
+        signature: signature.clone(),
+    }
+    .abi_encode();
+    signed(input, &signature)
+}
+
 /// ALICE's signed `addPositionMargin` (`add`) or `removePositionMargin` of 1 USDC (v46 A1).
 fn signed_position_margin(ctx: &TestCtx, sk: &SigningKey, add: bool) -> Signed {
     let fields: [&[u8]; 6] = [
@@ -1698,8 +1720,8 @@ fn every_selector_follows_the_spec_rule_table() {
     // +getPriceBand +getPendingAdminTransfer +setMarketMinNotional +getMarketMinNotional
     // +cancelAllOrders +cancelAllOrdersSigned +cancelMarketOrders); placeOrder and placeOrderSigned
     // twice (plain and reduce-only); then v46 A1's +addPositionMarginSigned
-    // +removePositionMarginSigned.
-    assert_eq!((shell.len(), table.len()), (108, 110));
+    // +removePositionMarginSigned; then v46 A2's +revokeApiKeySigned.
+    assert_eq!((shell.len(), table.len()), (109, 111));
     for r in &table {
         let is_static = selectors_map()[&r.selector].1;
         assert_eq!(matches!(r.rule, Rule::View), is_static, "{}: view iff static", r.name);
@@ -2320,6 +2342,41 @@ fn the_v44_market_cancel_abi_delta_is_pinned() {
     let want: Vec<u8> = [uint(3), uint(2), uint(1)].iter().flat_map(|w| w.0).collect();
     assert_eq!(ret, want, "cancelMarketOrders");
     assert_eq!(crate::types::CancelReason::MarketCancel as u8, 13);
+}
+
+/// **v46's ABI delta, pinned literally** (`docs/perpdex-v46-spec.md` §3.1, §2.8, §3.6; the
+/// selectors computed OUTSIDE this codebase, ethers v6): each new selector, its gas / static flags
+/// and whether it is signed (a signed selector is EOA-direct only).
+#[test]
+fn the_v46_abi_delta_is_pinned() {
+    use primitives::hex;
+    for (name, got, want, gas, signed) in [
+        (
+            "addPositionMarginSigned(address,uint64,uint64,uint64,uint64,uint8,bytes)",
+            addPositionMarginSignedCall::SELECTOR,
+            hex!("2fd1aaf1"),
+            40_000,
+            true,
+        ),
+        (
+            "removePositionMarginSigned(address,uint64,uint64,uint64,uint64,uint8,bytes)",
+            removePositionMarginSignedCall::SELECTOR,
+            hex!("faa6c047"),
+            40_000,
+            true,
+        ),
+        (
+            "revokeApiKeySigned(address,uint64,uint64,uint8,bytes)",
+            revokeApiKeySignedCall::SELECTOR,
+            hex!("03a33d4a"),
+            20_000,
+            true,
+        ),
+    ] {
+        assert_eq!(got, want, "{name}");
+        assert_eq!(selectors_map()[&got], (gas, false), "{name}: gas / static");
+        assert_eq!(crate::call::is_signed_selector(got), signed, "{name}: signed");
+    }
 }
 
 /// **The vault round's event and getter SHAPES, pinned word by word** — which parameters are

@@ -3308,8 +3308,37 @@ sol! {
         /// Overwrites the slot if already occupied.
         /// NOTE: keyId 255 is reserved for the official frontend UI.
         function registerApiKey(uint8 keyId, bytes32 pubkey, uint64 expiry) external;
-        /// Remove the key in slot `keyId` for the caller.
+        /// Remove the key in slot `keyId` for the caller (by signature, a key removes ITSELF:
+        /// `revokeApiKeySigned`).
         function revokeApiKey(uint8 keyId) external;
+        /// ⚠️ ABI CHANGE (v46, A2): NEW. The API key in slot `keyId` of `account` revokes ITSELF,
+        /// authenticated by its own ed25519 signature — so whoever holds a leaked key can kill it
+        /// without native gas, and a frontend can "log out" its session key. Same effect and event
+        /// as `revokeApiKey` (`ApiKeyRevoked(account, keyId)`).
+        /// Message: "perpdex_v1_key_revoke"(21) || chainId(8) || account(20) || timestamp(8)
+        ///          || recvWindow(8) || keyId(1)
+        /// timestamp: Unix seconds. recvWindow: max age in seconds (capped at 60).
+        /// SELF ONLY: the key revoked is the key that signed, and there is no target argument. A
+        /// key cannot revoke another key of its account (a leaked key could otherwise lock the
+        /// owner out of the others); other keys go through the wallet's `revokeApiKey`, or each
+        /// key's own signature. An EXPIRED key cannot revoke itself (it signs nothing: refused
+        /// `revokeApiKeySigned: api key has expired`, nothing written) — the wallet removes it.
+        /// Every signature of the key not yet submitted is dead once this lands: it is refused at
+        /// the key check (`<sel>: no api key registered for account`), before anything is written.
+        /// ⚠️ Re-registering the SAME public key in the slot within ~65 s re-arms those unsubmitted
+        /// signatures (true of `revokeApiKey` too): after a leak, rotate to a NEW key.
+        /// Spent by submission, as on `placeOrderSigned` (no refusal can follow the checks: the key
+        /// was just loaded). ONE SIGNATURE PER PAYLOAD PER SECOND: no client id; a resubmission is
+        /// refused at the key check once the first has landed. EOA-direct only; refused through
+        /// `asSubAccount` (a sub's key revokes itself with `account` = the sub). No trading status
+        /// or switch refuses it.
+        function revokeApiKeySigned(
+            address account,
+            uint64 timestamp,
+            uint64 recvWindow,
+            uint8 keyId,
+            bytes calldata signature
+        ) external;
         /// Query one key slot for a user. Returns zero pubkey and zero expiry when not set.
         function getApiKey(address user, uint8 keyId) external view returns (bytes32 pubkey, uint64 expiry);
         /// Query all registered key slots for a user.

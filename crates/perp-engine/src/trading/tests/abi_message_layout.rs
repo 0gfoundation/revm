@@ -52,6 +52,8 @@ fn the_documented_widths_sum_to_the_real_message_lengths() {
         // v46 A1.
         ("perpdex_v1_margin_add", 82),
         ("perpdex_v1_margin_remove", 85),
+        // v46 A2.
+        ("perpdex_v1_key_revoke", 66),
     ] {
         assert_eq!(
             declared_width(prefix),

@@ -9,7 +9,7 @@ use crate::{
         errors::perp_err,
     interface::IPerpDex::{
         self, getApiKeyCall, getApiKeyReturn, getApiKeysCall, getApiKeysReturn,
-        registerApiKeyCall, revokeApiKeyCall,
+        registerApiKeyCall, revokeApiKeyCall, revokeApiKeySignedCall,
     },
     storage,
     types::ApiKey,
@@ -88,6 +88,52 @@ pub(crate) fn revoke_api_key_core<H: PerpHost>(
     Ok(Bytes::new())
 }
 
+/// `revokeApiKeySigned(address account, uint64 timestamp, uint64 recvWindow, uint8 keyId,
+/// bytes signature)` — an API key revokes ITSELF (v46 A2, `docs/perpdex-v46-spec.md` Q9–Q15).
+///
+/// The target is the key that signed, `(account, keyId)`: there is no target argument, so no key
+/// can name another (Q11 — a leaked key must not be able to lock the owner out of its OTHER keys;
+/// those go through the wallet's `revokeApiKey`, or each key's own signature). The shared signed
+/// preamble ([`crate::account::signing::authenticate_and_burn`]) runs unchanged — so an EXPIRED key
+/// cannot revoke itself by signature (it signs nothing; the wallet cleans it up) — then
+/// [`revoke_api_key_core`]. There is no refusal after the burn: the key was just loaded. Every
+/// other signature of that key not yet submitted is dead from the next call on: its preamble fails
+/// at the key load, before any write.
+///
+/// Canonical message, fixed length, integers big-endian:
+/// `"perpdex_v1_key_revoke"(21) || chainId(8) || account(20) || timestamp(8) || recvWindow(8)
+///  || keyId(1)` — 66 bytes.
+pub fn run_revoke_api_key_signed<H: PerpHost>(
+    input_bytes: &[u8],
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    use crate::account::signing::{authenticate_and_burn, put, write_signed_header};
+    let args = revokeApiKeySignedCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("revokeApiKeySigned: invalid calldata"))?;
+
+    let mut msg = [0u8; 66];
+    let mut c = write_signed_header(&mut msg, b"perpdex_v1_key_revoke", context.chain_id());
+    c = put(&mut msg, c, args.account.as_slice());
+    c = put(&mut msg, c, &args.timestamp.to_be_bytes());
+    c = put(&mut msg, c, &args.recvWindow.to_be_bytes());
+    c = put(&mut msg, c, &[args.keyId]);
+    debug_assert_eq!(c, msg.len(), "revokeApiKeySigned message layout");
+
+    authenticate_and_burn(
+        context,
+        "revokeApiKeySigned",
+        args.account,
+        args.keyId,
+        args.timestamp,
+        args.recvWindow,
+        &msg,
+        &args.signature,
+    )?;
+    // ── the signature is spent ──
+    // No permission check, ever (v46 D, spec Q56): a key may always revoke itself.
+    revoke_api_key_core(context, args.account, args.keyId)
+}
+
 /// `getApiKey(address user, uint8 keyId) returns (bytes32 pubkey, uint64 expiry)`
 pub fn run_get_api_key<H: PerpHost>(
     input_bytes: &[u8],
@@ -133,3 +179,6 @@ pub fn run_get_api_keys<H: PerpHost>(
         },
     )))
 }
+
+#[cfg(test)]
+mod signed_tests;

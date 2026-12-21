@@ -31,7 +31,7 @@ use crate::interface::IPerpDex::{
     batchCancelOrdersSignedCall, batchPlaceOrdersSignedCall, cancelAlgoOrderSignedCall,
     cancelAllOrdersSignedCall, cancelOrderSignedCall, placeAlgoOrderSignedCall, placeOrderSignedCall, setLeverageSignedCall,
     setMarginTypeSignedCall, transferFromPerpSignedCall, transferToPerpSignedCall, PlaceItem,
-    addPositionMarginSignedCall, removePositionMarginSignedCall,
+    addPositionMarginSignedCall, removePositionMarginSignedCall, revokeApiKeySignedCall,
 };
 use crate::storage::{SEEN_BUCKET_WIDTH_SECS as W, SEEN_RETENTION_BUCKETS as R};
 use alloy_sol_types::SolError;
@@ -411,8 +411,31 @@ fn remove_position_margin(sk: &SigningKey, ts: u64, recv: u64) -> Signed {
     position_margin(sk, false, ts, recv)
 }
 
+/// The slot `revokeApiKeySigned`'s row revokes (v46 A2): [`world`] registers ALICE's key in it as
+/// well as in slot 0, so the revoke kills its own slot and every other row — and the collecting
+/// calls, which sign with slot 0 — keeps a live key.
+const REVOKE_KEY_ID: u8 = 1;
+
+/// `revokeApiKeySigned` (v46 A2): slot [`REVOKE_KEY_ID`] revokes itself.
+fn revoke_api_key(sk: &SigningKey, ts: u64, recv: u64) -> Signed {
+    let signature = sign(
+        sk,
+        b"perpdex_v1_key_revoke",
+        &[ALICE.as_slice(), &ts.to_be_bytes(), &recv.to_be_bytes(), &[REVOKE_KEY_ID]],
+    );
+    let input = revokeApiKeySignedCall {
+        account: ALICE,
+        timestamp: ts,
+        recvWindow: recv,
+        keyId: REVOKE_KEY_ID,
+        signature: signature.clone(),
+    }
+    .abi_encode();
+    signed(input, &signature)
+}
+
 /// Every signed selector.
-const SELECTORS: [Selector; 13] = [
+const SELECTORS: [Selector; 14] = [
     Selector { name: "placeOrderSigned", build: place_order },
     Selector { name: "cancelOrderSigned", build: cancel_order },
     Selector { name: "batchPlaceOrdersSigned", build: batch_place },
@@ -426,6 +449,7 @@ const SELECTORS: [Selector; 13] = [
     Selector { name: "cancelAllOrdersSigned", build: cancel_all_orders },
     Selector { name: "addPositionMarginSigned", build: add_position_margin },
     Selector { name: "removePositionMarginSigned", build: remove_position_margin },
+    Selector { name: "revokeApiKeySigned", build: revoke_api_key },
 ];
 
 /// The table is EVERY signed selector — the shell's own list, `call::SIGNED_SELECTORS` — so a new
@@ -448,9 +472,19 @@ fn world() -> (TestCtx, SigningKey) {
     let mut ctx = make_ctx();
     setup(&mut ctx);
     let sk = SigningKey::from_bytes(&[0x3c; 32]);
-    register_key(&mut ctx, ALICE, &sk);
+    register_keys(&mut ctx, &sk);
     at(&mut ctx, T0);
     (ctx, sk)
+}
+
+/// ALICE's key in slot 0 and in [`REVOKE_KEY_ID`]. Re-run after a first submission so that a
+/// `revokeApiKeySigned` that revoked its slot is judged again by the window and the duplicate
+/// probe, which a missing key would pre-empt (the key check comes first). Re-registering the SAME
+/// public key re-arms nothing that was submitted: its marker stays (spec §6.3).
+fn register_keys(ctx: &mut TestCtx, sk: &SigningKey) {
+    register_key(ctx, ALICE, sk);
+    let key = crate::types::ApiKey { pubkey: sk.verifying_key().to_bytes(), expiry: 0 };
+    storage::save_api_key(ctx, ALICE, REVOKE_KEY_ID, key).unwrap();
 }
 
 fn at(ctx: &mut TestCtx, t: u64) {
@@ -534,6 +568,7 @@ fn every_signed_selector_refuses_a_resend_after_the_gc_collected_its_marker() {
         let (mut ctx, sk) = world();
         let first = (sel.build)(&sk, T0, RECV);
         burned(&mut ctx, sel.name, &first);
+        register_keys(&mut ctx, &sk);
 
         // One bucket short of collection the marker is held…
         at(&mut ctx, collect_at - W);
@@ -557,6 +592,7 @@ fn every_signed_selector_checks_its_window_before_its_duplicate_probe() {
         let (mut ctx, sk) = world();
         let first = (sel.build)(&sk, T0, RECV);
         burned(&mut ctx, sel.name, &first);
+        register_keys(&mut ctx, &sk);
         assert_eq!(
             send(&mut ctx, &first),
             Some(format!("{}: duplicate signature (already submitted)", sel.name)),

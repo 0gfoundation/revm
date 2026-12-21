@@ -53,7 +53,8 @@ use crate::interface::IPerpDex::{
     internalTransferCall, liquidateCall, placeAlgoOrderCall, placeAlgoOrderSignedCall,
     placeOrderCall, placeOrderSignedCall, registerApiKeyCall, removePositionMarginCall,
     removePositionMarginSignedCall,
-    revokeApiKeyCall, setBasisModeCall, setLeverageCall, setLeverageSignedCall, setMarginTypeCall,
+    revokeApiKeyCall, revokeApiKeySignedCall, setBasisModeCall, setLeverageCall,
+    setLeverageSignedCall, setMarginTypeCall,
     setMarginTypeSignedCall,
     setGlobalStatusCall, setGuardianAddressCall, setMarginTiersCall, setMarketManagerAddressCall,
     setMarketStatusCall, setOracleAddressCall, setWithdrawalsPausedCall,
@@ -1073,6 +1074,8 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         // v46 A1 (spec Q6).
         ("addPositionMarginSigned", addPositionMarginSignedCall::SELECTOR, Deny),
         ("removePositionMarginSigned", removePositionMarginSignedCall::SELECTOR, Deny),
+        // v46 A2 (spec Q14).
+        ("revokeApiKeySigned", revokeApiKeySignedCall::SELECTOR, Deny),
         // ── DENY: admin / role / oracle / market-manager / market-config / insurance fund ──
         ("initAdmin", initAdminCall::SELECTOR, Deny),
         ("transferAdmin", transferAdminCall::SELECTOR, Deny),
@@ -1190,8 +1193,9 @@ fn the_as_sub_account_whitelist_matches_the_spec_for_every_selector_in_the_table
     // +getPriceBand, DENY; then v44 V2c: +getPendingAdminTransfer, DENY; then v44 V4:
     // +setMarketMinNotional +getMarketMinNotional, DENY; then v44 V5a: +cancelAllOrders, ALLOW,
     // +cancelAllOrdersSigned, DENY; then v44 V5b: +cancelMarketOrders, DENY; then v46 A1:
-    // +addPositionMarginSigned +removePositionMarginSigned, DENY.
-    assert_eq!(table.len(), 108);
+    // +addPositionMarginSigned +removePositionMarginSigned, DENY; then v46 A2: +revokeApiKeySigned,
+    // DENY.
+    assert_eq!(table.len(), 109);
     assert_eq!(table.iter().filter(|r| matches!(r.2, Wrap::Allow { .. })).count(), 16);
     // `internalTransfer` is not key-signable (spec §5): no signed twin exists.
     assert!(!names.iter().any(|n| n.starts_with("internalTransfer") && n.ends_with("Signed")));
