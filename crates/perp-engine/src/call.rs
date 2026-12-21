@@ -13,11 +13,12 @@ use crate::host::PerpHost;
 use crate::{
     account::{
         run_as_sub_account, run_create_sub_account, run_get_account,
-        run_get_api_key, run_get_api_keys, run_get_master, run_get_sub_accounts,
+        run_get_api_key, run_get_api_key_permissions, run_get_api_keys, run_get_master,
+        run_get_sub_accounts,
         run_get_effective_fee_rates, run_get_max_maker_rebate, run_get_user_fee_rates,
         run_internal_transfer,
-        run_register_api_key, run_revoke_api_key, run_revoke_api_key_signed,
-        run_set_max_maker_rebate,
+        run_register_api_key, run_register_api_key_with_permissions, run_revoke_api_key,
+        run_revoke_api_key_signed, run_set_max_maker_rebate,
         run_set_user_fee_rates, run_transfer_from_perp, run_transfer_from_perp_signed,
         run_transfer_to_perp, run_transfer_to_perp_signed, run_vault_deposit, run_vault_withdraw,
         sub_account::{self, AS_SUB_ACCOUNT_OVERHEAD_GAS},
@@ -32,6 +33,7 @@ use crate::{
         cancelOrderCall, cancelOrderSignedCall, createSubAccountCall,
         depositInsuranceFundCall, getMasterCall, getSubAccountsCall, internalTransferCall,
         getAccountCall, getAccountMarginCall, getAdminCall, getApiKeyCall, getApiKeysCall,
+        getApiKeyPermissionsCall, registerApiKeyWithPermissionsCall,
         cancelAlgoOrderCall, cancelAlgoOrderSignedCall, drainDeferredWorkCall,
         getAlgoOrderCall, getAveragePremiumIndexCall, getBookLevelCall, getBookPricesCall,
         getOpenAlgoOrdersCall, placeAlgoOrderCall, placeAlgoOrderSignedCall,
@@ -598,6 +600,12 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         m.insert(revokeApiKeySignedCall::SELECTOR, (20_000, false));
         m.insert(getApiKeyCall::SELECTOR, (5_000, true));
         m.insert(getApiKeysCall::SELECTOR, (10_000, true));
+        // v46 D (spec §2.8, placeholders in existing tiers; the chain team decides). The scoped
+        // registration loads up to `MAX_API_KEY_MARKETS` = 30 markets to check them, so it sits in
+        // the 50_000 tier of `updateIndexPrice` / `drainDeferredWork`; the view reads one key, in
+        // `getApiKeys`' tier.
+        m.insert(registerApiKeyWithPermissionsCall::SELECTOR, (50_000, false));
+        m.insert(getApiKeyPermissionsCall::SELECTOR, (10_000, true));
         // Signed order submission (relayer path)
         m.insert(placeOrderSignedCall::SELECTOR, (PLACE_ORDER_GAS, false));
         m.insert(cancelOrderSignedCall::SELECTOR, (CANCEL_ORDER_GAS, false));
@@ -1203,6 +1211,12 @@ pub(crate) fn dispatch<H: PerpHost>(
         }
         s if s == getApiKeyCall::SELECTOR => run_get_api_key(input_bytes, context),
         s if s == getApiKeysCall::SELECTOR => run_get_api_keys(input_bytes, context),
+        s if s == registerApiKeyWithPermissionsCall::SELECTOR => {
+            run_register_api_key_with_permissions(input_bytes, caller, context)
+        }
+        s if s == getApiKeyPermissionsCall::SELECTOR => {
+            run_get_api_key_permissions(input_bytes, context)
+        }
         // Signed order submission (relayer path)
         s if s == placeOrderSignedCall::SELECTOR => run_place_order_signed(input_bytes, context),
         s if s == cancelOrderSignedCall::SELECTOR => run_cancel_order_signed(input_bytes, context),

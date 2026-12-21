@@ -1127,8 +1127,9 @@ sol! {
         /// whitelisted direct per-user selectors — placeOrder, cancelOrder, batchPlaceOrders,
         /// batchCancelOrders, modifyOrders (v46), cancelAllOrders (v44), placeAlgoOrder,
         /// cancelAlgoOrder, setLeverage, setMarginType, addPositionMargin, removePositionMargin,
-        /// transferToPerp, transferFromPerp, registerApiKey, revokeApiKey, internalTransfer — which
-        /// then runs exactly as if `subAccount` had called it directly.
+        /// transferToPerp, transferFromPerp, registerApiKey, registerApiKeyWithPermissions (v46),
+        /// revokeApiKey, internalTransfer — which then runs exactly as if `subAccount` had called
+        /// it directly.
         /// Everything else is rejected: the custody calls (`vaultDeposit` / `vaultWithdraw` take the
         /// vault as their caller, never a user; a sub's money leaves through its master via
         /// `internalTransfer`), createSubAccount, asSubAccount, every `*Signed`
@@ -3380,6 +3381,14 @@ sol! {
         /// expiry: Unix-second timestamp after which the key is rejected. 0 = never expires.
         /// Overwrites the slot if already occupied.
         /// NOTE: keyId 255 is reserved for the official frontend UI.
+        /// ⚠️ v46 (D): refuses a key that would be expired on arrival,
+        /// `registerApiKey: expiry must be 0 or in the future` (`expiry != 0 && expiry <= block
+        /// timestamp`). The key gets the LEGACY permission set (`API_KEY_PERMISSIONS_LEGACY` =
+        /// TRANSFER, every market; `getApiKeyPermissions` → `(true, 0x01, [])`): everything a v46
+        /// key can be granted, but NOT a permission a later round adds (that round decides, and
+        /// the default is not granted). Emits `ApiKeyRegistered` only — no `ApiKeyPermissionsSet`
+        /// follows it. ⚠️ Re-registering a slot that holds a RESTRICTED key through this selector
+        /// WIDENS it to the legacy set: rotate scoped keys with `registerApiKeyWithPermissions`.
         function registerApiKey(uint8 keyId, bytes32 pubkey, uint64 expiry) external;
         /// Remove the key in slot `keyId` for the caller (by signature, a key removes ITSELF:
         /// `revokeApiKeySigned`).
@@ -3416,6 +3425,57 @@ sol! {
         function getApiKey(address user, uint8 keyId) external view returns (bytes32 pubkey, uint64 expiry);
         /// Query all registered key slots for a user.
         function getApiKeys(address user) external view returns (uint8[] keyIds, bytes32[] pubkeys, uint64[] expiries);
+        /// ⚠️ ABI CHANGE (v46, D): NEW. `registerApiKey` with a permission scope: register the
+        /// ed25519 `pubkey` in slot `keyId` for the caller (overwriting the slot, as
+        /// `registerApiKey` does), with
+        /// * `permissions`, a GRANT mask: bit 0 = `API_KEY_PERM_TRANSFER`, the two signed
+        ///   transfers (`transferToPerpSigned` / `transferFromPerpSigned`). Any other bit is
+        ///   refused (`unknown permission bits`), so a later round can add one. Adding or removing
+        ///   position margin has no bit: it is trading, scoped by the whitelist;
+        /// * `marketIds`, a market WHITELIST: at most `MAX_API_KEY_MARKETS` (30), no duplicate,
+        ///   each a listed market, in any order (stored ascending). EMPTY = every market, including
+        ///   markets listed later; a non-empty list is closed (a market listed later is not in it).
+        /// The whitelist binds every signed call that touches a market: orders (`placeOrderSigned`,
+        /// `batchPlaceOrdersSigned` items, `modifyOrdersSigned` new orders), cancels (the TARGET
+        /// order's market: `cancelOrderSigned`, `batchCancelOrdersSigned` items,
+        /// `modifyOrdersSigned` cancels), `placeAlgoOrderSigned`, `cancelAlgoOrderSigned` (its
+        /// `marketId` argument), `cancelAllOrdersSigned`, `setLeverageSigned`,
+        /// `setMarginTypeSigned`, `addPositionMarginSigned`, `removePositionMarginSigned`.
+        /// `revokeApiKeySigned` is never restricted, and nothing restricts the wallet's own direct
+        /// calls. Every refusal comes AFTER the signature is spent (a re-registration can widen
+        /// the slot, so a refused signature must not stay replayable): `placeOrder: api key not
+        /// permitted for this market` (batch place reason 39), `cancelOrder: api key not permitted
+        /// for this market` (batch cancel reason 5; a target that is unknown, another account's or
+        /// an untriggered conditional keeps its own text), `<sel>: api key not permitted for this
+        /// market` for the others, and `<sel>: api key lacks the transfer permission` for the two
+        /// transfers. A key re-registered with fewer markets cannot cancel the orders and
+        /// conditionals it left in the dropped ones, and those conditionals still fire: the wallet
+        /// cancels them.
+        /// Checks, all before any write, in this order: the `marketIds` length against the
+        /// calldata BEFORE decoding (a length word the calldata cannot hold, or a non-canonical
+        /// offset: `registerApiKeyWithPermissions: invalid calldata`; a well-formed length over 30:
+        /// `… too many markets (max 30)`), the calldata, `… pubkey cannot be zero`, `… expiry must
+        /// be 0 or in the future`, `… unknown permission bits`, `… too many markets (max 30)`,
+        /// `… duplicate marketId`, `… unknown market`.
+        /// Emits `ApiKeyRegistered(user, keyId, pubkey, expiry)` and, at the NEXT log index,
+        /// `ApiKeyPermissionsSet(user, keyId, permissions, marketIds)`. Allowed through
+        /// `asSubAccount` (a master scopes its sub's key; the key signs with `account` = the sub).
+        /// A key registered here as `(0x01, [])` is the legacy set, indistinguishable from a
+        /// `registerApiKey` key.
+        function registerApiKeyWithPermissions(
+            uint8 keyId,
+            bytes32 pubkey,
+            uint64 expiry,
+            uint8 permissions,
+            uint64[] calldata marketIds
+        ) external;
+        /// ⚠️ ABI CHANGE (v46, D): NEW. The permission scope of slot `keyId` of `user`:
+        /// `registered` false (and `(0, [])`) for an empty slot; a `registerApiKey` key reads
+        /// `(true, 0x01, [])`, the same as a `registerApiKeyWithPermissions` key with TRANSFER and
+        /// no whitelist — the two are equivalent. `marketIds` ascending; empty = every market.
+        /// `getApiKey` / `getApiKeys` are unchanged.
+        function getApiKeyPermissions(address user, uint8 keyId)
+            external view returns (bool registered, uint8 permissions, uint64[] marketIds);
 
         // ── Signed order submission ───────────────────────────────────────
         /// Place an order for `account`, authenticated by ed25519 signature.
@@ -3652,6 +3712,17 @@ sol! {
         event AdminTransferred(address indexed previousAdmin, address indexed newAdmin);
         event ApiKeyRegistered(address indexed user, uint8 keyId, bytes32 pubkey, uint64 expiry);
         event ApiKeyRevoked(address indexed user, uint8 keyId);
+        // ⚠️ ABI CHANGE (v46, D): NEW. Emitted by `registerApiKeyWithPermissions` only, at the log
+        // index right AFTER its `ApiKeyRegistered`: the slot's permission mask and its whitelist
+        // as stored (ascending; empty = every market). INDEXER RULE: an `ApiKeyRegistered` whose
+        // next log (index + 1) is not an `ApiKeyPermissionsSet` for the same `(user, keyId)`
+        // registered a legacy key — permissions 0x01, every market.
+        event ApiKeyPermissionsSet(
+            address indexed user,
+            uint8 keyId,
+            uint8 permissions,
+            uint64[] marketIds
+        );
 
         // Feeds: /income (TRANSFER type), balance history. Emitted by `vaultDeposit`: `user` is
         // the CREDITED account (with the vault's `depositFor` it is not the payer — the payer is
@@ -4788,3 +4859,14 @@ pub const TRADING_STATUS_HALTED: u8 = 2;
 pub const MODIFY_MODE_STOP_ON_FAILURE: u8 = 0;
 /// Modify mode 1: a gone cancel target is a tag-0 record, and the new orders run anyway.
 pub const MODIFY_MODE_ALLOW_FAILURE: u8 = 1;
+
+// API-key permissions (v46 D), plain values for the same reason.
+
+/// `registerApiKeyWithPermissions`' `permissions` bit 0: the key may sign `transferToPerpSigned`
+/// and `transferFromPerpSigned`.
+pub const API_KEY_PERM_TRANSFER: u8 = 1;
+/// The permission set `registerApiKey` stores: the v46 set, TRANSFER. A permission bit a later
+/// round adds is not granted to it unless that round says so.
+pub const API_KEY_PERMISSIONS_LEGACY: u8 = 0x01;
+/// The longest market whitelist `registerApiKeyWithPermissions` accepts.
+pub const MAX_API_KEY_MARKETS: usize = 30;

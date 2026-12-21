@@ -219,7 +219,8 @@ call_table!(
     cancelOrderSignedCall, batchCancelOrdersSignedCall, batchPlaceOrdersSignedCall,
     cancelAllOrdersCall, cancelAllOrdersSignedCall, cancelMarketOrdersCall,
     addPositionMarginSignedCall, removePositionMarginSignedCall, revokeApiKeySignedCall,
-    modifyOrdersCall, modifyOrdersSignedCall,
+    modifyOrdersCall, modifyOrdersSignedCall, registerApiKeyWithPermissionsCall,
+    getApiKeyPermissionsCall,
 );
 
 macro_rules! event_table {
@@ -233,6 +234,7 @@ macro_rules! event_table {
 
 event_table!(
     AdminInitialized, AdminTransferStarted, AdminTransferred, ApiKeyRegistered, ApiKeyRevoked,
+    ApiKeyPermissionsSet,
     Deposit, Withdraw, VaultChanged, VaultChangeProposed, VaultChangeCancelled,
     TransferToPerp, TransferFromPerp, SubAccountCreated, InternalTransfer, AccountBalanceChanged,
     UserFeeRatesUpdated, MaxMakerRebateUpdated, MarketFeeRatesUpdated, MarketMinNotionalUpdated,

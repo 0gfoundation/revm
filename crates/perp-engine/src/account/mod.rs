@@ -6,8 +6,8 @@ pub(crate) mod signing;
 pub mod sub_account;
 
 pub use api_key::{
-    run_get_api_key, run_get_api_keys, run_register_api_key, run_revoke_api_key,
-    run_revoke_api_key_signed,
+    run_get_api_key, run_get_api_key_permissions, run_get_api_keys, run_register_api_key,
+    run_register_api_key_with_permissions, run_revoke_api_key, run_revoke_api_key_signed,
 };
 pub use custody::{run_vault_deposit, run_vault_withdraw};
 pub use deposit_withdraw::{

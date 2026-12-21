@@ -70,6 +70,7 @@ use crate::interface::IPerpDex::{
     setWithdrawalLimitCall, getPriceBandCall, getPendingAdminTransferCall, cancelAllOrdersCall,
     cancelAllOrdersSignedCall, cancelMarketOrdersCall,
     getMarketMinNotionalCall, setMarketMinNotionalCall,
+    getApiKeyPermissionsCall, registerApiKeyWithPermissionsCall,
     AccountBalanceChanged, ApiKeyRegistered, InternalTransfer, Liquidation, OrderPlaced,
     PlaceItem, PositionChanged, SubAccountCreated, Trade, TransferToPerp, UserFeeRatesUpdated,
 };
@@ -1048,6 +1049,13 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         ("transferToPerp", transferToPerpCall::SELECTOR, allow("transferToPerp: invalid calldata", 30_000)),
         ("transferFromPerp", transferFromPerpCall::SELECTOR, allow("transferFromPerp: invalid calldata", 30_000)),
         ("registerApiKey", registerApiKeyCall::SELECTOR, allow("registerApiKey: invalid calldata", 30_000)),
+        // v46 D (spec Q52): a bare selector fails the `marketIds` length pre-check, which reports
+        // the selector's own calldata text.
+        (
+            "registerApiKeyWithPermissions",
+            registerApiKeyWithPermissionsCall::SELECTOR,
+            allow("registerApiKeyWithPermissions: invalid calldata", 50_000),
+        ),
         ("revokeApiKey", revokeApiKeyCall::SELECTOR, allow("revokeApiKey: invalid calldata", 20_000)),
         ("internalTransfer", internalTransferCall::SELECTOR, allow("internalTransfer: invalid calldata", 50_000)),
         // ── DENY: the custody vault's money in / out (decision 4) ──
@@ -1158,6 +1166,7 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         ("getAccountMargin", getAccountMarginCall::SELECTOR, Deny),
         ("getApiKey", getApiKeyCall::SELECTOR, Deny),
         ("getApiKeys", getApiKeysCall::SELECTOR, Deny),
+        ("getApiKeyPermissions", getApiKeyPermissionsCall::SELECTOR, Deny),
         ("getInsuranceFund", getInsuranceFundCall::SELECTOR, Deny),
         ("getAlgoOrder", getAlgoOrderCall::SELECTOR, Deny),
         ("getOpenAlgoOrders", getOpenAlgoOrdersCall::SELECTOR, Deny),
@@ -1198,9 +1207,10 @@ fn the_as_sub_account_whitelist_matches_the_spec_for_every_selector_in_the_table
     // +setMarketMinNotional +getMarketMinNotional, DENY; then v44 V5a: +cancelAllOrders, ALLOW,
     // +cancelAllOrdersSigned, DENY; then v44 V5b: +cancelMarketOrders, DENY; then v46 A1:
     // +addPositionMarginSigned +removePositionMarginSigned, DENY; then v46 A2: +revokeApiKeySigned,
-    // DENY; then v46 B: +modifyOrders, ALLOW, +modifyOrdersSigned, DENY.
-    assert_eq!(table.len(), 111);
-    assert_eq!(table.iter().filter(|r| matches!(r.2, Wrap::Allow { .. })).count(), 17);
+    // DENY; then v46 B: +modifyOrders, ALLOW, +modifyOrdersSigned, DENY; then v46 D:
+    // +registerApiKeyWithPermissions, ALLOW, +getApiKeyPermissions, DENY.
+    assert_eq!(table.len(), 113);
+    assert_eq!(table.iter().filter(|r| matches!(r.2, Wrap::Allow { .. })).count(), 18);
     // `internalTransfer` is not key-signable (spec §5): no signed twin exists.
     assert!(!names.iter().any(|n| n.starts_with("internalTransfer") && n.ends_with("Signed")));
 

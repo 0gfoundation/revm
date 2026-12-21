@@ -65,6 +65,7 @@ use crate::interface::IPerpDex::{
     placeAlgoOrderSignedCall, placeOrderCall, placeOrderSignedCall, registerApiKeyCall,
     removePositionMarginCall, removePositionMarginSignedCall, revokeApiKeyCall,
     revokeApiKeySignedCall, setBasisModeCall,
+    getApiKeyPermissionsCall, registerApiKeyWithPermissionsCall,
     setGlobalStatusCall,
     setGuardianAddressCall, setLeverageCall, setLeverageSignedCall, setMarginTiersCall,
     setMarginTypeCall, setMarginTypeSignedCall, setMarketManagerAddressCall, setMarketStatusCall,
@@ -660,6 +661,26 @@ fn spec_table() -> Vec<Row> {
                 assert_eq!(key.pubkey, [0x11; 32]);
             })
         }),
+        // v46 D (spec §3.6): no trading status or switch refuses a registration.
+        row(
+            "registerApiKeyWithPermissions",
+            registerApiKeyWithPermissionsCall::SELECTOR,
+            Unaffected,
+            |_, _| {
+                let input = registerApiKeyWithPermissionsCall {
+                    keyId: 9,
+                    pubkey: FixedBytes([0x11; 32]),
+                    expiry: 0,
+                    permissions: 0,
+                    marketIds: vec![MARKET_ID],
+                };
+                act(ALICE, input.abi_encode()).then(|ctx, _| {
+                    let key = storage::load_api_key(ctx, ALICE, 9).unwrap().expect("registered");
+                    let got = (key.pubkey, key.permissions, key.markets);
+                    assert_eq!(got, ([0x11; 32], 0, vec![MARKET_ID]));
+                })
+            },
+        ),
         row("revokeApiKey", revokeApiKeyCall::SELECTOR, Unaffected, |_, _| {
             act(ALICE, revokeApiKeyCall { keyId: 0 }.abi_encode()).then(|ctx, _| {
                 assert!(storage::load_api_key(ctx, ALICE, 0).unwrap().is_none(), "revoked");
@@ -1031,6 +1052,9 @@ fn spec_table() -> Vec<Row> {
         }),
         row("getApiKeys", getApiKeysCall::SELECTOR, View, |_, _| {
             query(getApiKeysCall { user: ALICE }.abi_encode())
+        }),
+        row("getApiKeyPermissions", getApiKeyPermissionsCall::SELECTOR, View, |_, _| {
+            query(getApiKeyPermissionsCall { user: ALICE, keyId: 0 }.abi_encode())
         }),
         row("getInsuranceFund", getInsuranceFundCall::SELECTOR, View, |_, _| {
             query(getInsuranceFundCall {}.abi_encode())
@@ -1840,8 +1864,9 @@ fn every_selector_follows_the_spec_rule_table() {
     // +cancelAllOrders +cancelAllOrdersSigned +cancelMarketOrders); placeOrder and placeOrderSigned
     // twice (plain and reduce-only); then v46 A1's +addPositionMarginSigned
     // +removePositionMarginSigned; then v46 A2's +revokeApiKeySigned; then v46 B's +modifyOrders
-    // +modifyOrdersSigned, each twice (ALLOW_FAILURE and STOP_ON_FAILURE).
-    assert_eq!((shell.len(), table.len()), (111, 115));
+    // +modifyOrdersSigned, each twice (ALLOW_FAILURE and STOP_ON_FAILURE); then v46 D's
+    // +registerApiKeyWithPermissions +getApiKeyPermissions.
+    assert_eq!((shell.len(), table.len()), (113, 117));
     for r in &table {
         let is_static = selectors_map()[&r.selector].1;
         assert_eq!(matches!(r.rule, Rule::View), is_static, "{}: view iff static", r.name);
@@ -2472,12 +2497,14 @@ fn the_v44_market_cancel_abi_delta_is_pinned() {
 #[test]
 fn the_v46_abi_delta_is_pinned() {
     use primitives::hex;
-    for (name, got, want, gas, signed) in [
+    // `(signature, selector, its spec value, gas, static, signed)`.
+    for (name, got, want, gas, is_static, signed) in [
         (
             "addPositionMarginSigned(address,uint64,uint64,uint64,uint64,uint8,bytes)",
             addPositionMarginSignedCall::SELECTOR,
             hex!("2fd1aaf1"),
             40_000,
+            false,
             true,
         ),
         (
@@ -2485,6 +2512,7 @@ fn the_v46_abi_delta_is_pinned() {
             removePositionMarginSignedCall::SELECTOR,
             hex!("faa6c047"),
             40_000,
+            false,
             true,
         ),
         (
@@ -2492,6 +2520,7 @@ fn the_v46_abi_delta_is_pinned() {
             revokeApiKeySignedCall::SELECTOR,
             hex!("03a33d4a"),
             20_000,
+            false,
             true,
         ),
         // The table entry is the floor; the charge is `batch::modify_gas` (spec Q27).
@@ -2502,6 +2531,7 @@ fn the_v46_abi_delta_is_pinned() {
             hex!("e7e26ac6"),
             20_000,
             false,
+            false,
         ),
         (
             "modifyOrdersSigned(address,uint8,uint64,uint64,uint8,bytes32[],\
@@ -2509,13 +2539,61 @@ fn the_v46_abi_delta_is_pinned() {
             modifyOrdersSignedCall::SELECTOR,
             hex!("321d89f8"),
             20_000,
+            false,
             true,
+        ),
+        // v46 D (spec §2.8).
+        (
+            "registerApiKeyWithPermissions(uint8,bytes32,uint64,uint8,uint64[])",
+            registerApiKeyWithPermissionsCall::SELECTOR,
+            hex!("e9359fe4"),
+            50_000,
+            false,
+            false,
+        ),
+        (
+            "getApiKeyPermissions(address,uint8)",
+            getApiKeyPermissionsCall::SELECTOR,
+            hex!("5387e463"),
+            10_000,
+            true,
+            false,
         ),
     ] {
         assert_eq!(got, want, "{name}");
-        assert_eq!(selectors_map()[&got], (gas, false), "{name}: gas / static");
+        assert_eq!(selectors_map()[&got], (gas, is_static), "{name}: gas / static");
         assert_eq!(crate::call::is_signed_selector(got), signed, "{name}: signed");
     }
+    // The new events' signatures and topic0s (spec §3.2).
+    use crate::interface::IPerpDex::ApiKeyPermissionsSet;
+    for (name, (sig, got), want) in [(
+        "ApiKeyPermissionsSet(address,uint8,uint8,uint64[])",
+        (ApiKeyPermissionsSet::SIGNATURE, ApiKeyPermissionsSet::SIGNATURE_HASH),
+        primitives::b256!("0afea95d9f8970c666c5ac451a3706453d894ae3cdf0f088ec1df1ae0359f6ec"),
+    )] {
+        assert_eq!((sig, got), (name, want), "{name}");
+    }
+    // The D constants (spec §3.3), equal to the engine's own.
+    assert_eq!(
+        (
+            crate::interface::API_KEY_PERM_TRANSFER,
+            crate::interface::API_KEY_PERMISSIONS_LEGACY,
+            crate::interface::MAX_API_KEY_MARKETS,
+        ),
+        (1, 0x01, 30)
+    );
+    assert_eq!(
+        (
+            crate::types::API_KEY_PERM_TRANSFER,
+            crate::types::API_KEY_PERMISSIONS_LEGACY,
+            crate::types::MAX_API_KEY_MARKETS,
+        ),
+        (
+            crate::interface::API_KEY_PERM_TRANSFER,
+            crate::interface::API_KEY_PERMISSIONS_LEGACY,
+            crate::interface::MAX_API_KEY_MARKETS,
+        )
+    );
     // The modify constants and the two-blob return: two offsets, then each `bytes` (length word,
     // data padded to a word).
     assert_eq!(

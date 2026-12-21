@@ -29,7 +29,8 @@ use crate::{
         batchPlaceOrdersCall, cancelAlgoOrderCall, cancelAllOrdersCall, cancelOrderCall,
         createSubAccountCall, modifyOrdersCall,
         getMasterCall, getSubAccountsCall, internalTransferCall, placeAlgoOrderCall,
-        placeOrderCall, registerApiKeyCall, removePositionMarginCall, revokeApiKeyCall,
+        placeOrderCall, registerApiKeyCall, registerApiKeyWithPermissionsCall,
+        removePositionMarginCall, revokeApiKeyCall,
         setLeverageCall, setMarginTypeCall, transferFromPerpCall, transferToPerpCall,
     },
     math::QUOTE_DECIMALS,
@@ -91,6 +92,7 @@ pub const AS_SUB_ACCOUNT_OVERHEAD_GAS: u64 = 5_000;
 /// | `transferToPerp` | sub's spot → sub's perp wallet |
 /// | `transferFromPerp` | sub's perp wallet → sub's spot, on the sub's own derived-available gate |
 /// | `registerApiKey` | decision 3: keys are PER SUB — this is the ONLY way a sub can get one |
+/// | `registerApiKeyWithPermissions` | (v46 D) the same, with a permission scope: a master scopes its sub's keys |
 /// | `revokeApiKey` | the sub's own key slot |
 /// | `internalTransfer` | `from := sub`; the family / external rules in [`run_internal_transfer`] then decide |
 ///
@@ -134,6 +136,8 @@ pub fn sub_account_selector_allowed(selector: [u8; 4]) -> bool {
         transferToPerpCall::SELECTOR,
         transferFromPerpCall::SELECTOR,
         registerApiKeyCall::SELECTOR,
+        // v46 D (spec Q52).
+        registerApiKeyWithPermissionsCall::SELECTOR,
         revokeApiKeyCall::SELECTOR,
         internalTransferCall::SELECTOR,
     ]
