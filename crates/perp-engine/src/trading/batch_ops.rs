@@ -343,7 +343,9 @@ pub fn run_batch_place_orders_signed<H: PerpHost>(
 /// refusal, a refused GTC rest) writes nothing, but it did load and settle-compute up to 64 live
 /// makers, and the budget bounds that compute. Were a rejected item free, a batch of 64 items that
 /// each walk 64 makers and then reject would walk 4096 — the case the batch total exists to stop.
-fn place_batch_item<H: PerpHost>(
+///
+/// Shared with `modifyOrders(Signed)`'s new orders (`trading::modify`).
+pub(super) fn place_batch_item<H: PerpHost>(
     context: &mut H,
     account: Address,
     order_id: [u8; 32],
@@ -418,7 +420,9 @@ pub(super) fn commit_batch_order_nonce<H: PerpHost>(
 ///
 /// Distinct per index and bound to the one signature. The single-order signed path uses the raw
 /// `keccak256(signature)`, which would give all N items of a batch the SAME id.
-fn signed_batch_order_id(signature: &[u8; 64], k: u32) -> [u8; 32] {
+/// `modifyOrdersSigned` derives its new orders' ids the same way, `k` the index in `newOrders`: a
+/// signature is burned once whatever selector it was sent to, so the two cannot collide.
+pub(super) fn signed_batch_order_id(signature: &[u8; 64], k: u32) -> [u8; 32] {
     let mut buf = [0u8; 68];
     buf[..64].copy_from_slice(signature);
     buf[64..].copy_from_slice(&k.to_be_bytes());
@@ -446,9 +450,7 @@ pub(crate) fn batch_place_message(
 ) -> Vec<u8> {
     const TAG: &[u8; 22] = b"perpdex_v1_batch_order";
     const HEADER: usize = 22 + 8 + 20 + 1 + 8 + 8 + 4; // + chainId(8)
-    /// marketId(8) + side(1) + price(8) + quantity(8) + orderType(1) + tif(1) + clientOrderId(16)
-    /// + flags(1)
-    const ITEM: usize = 44;
+    const ITEM: usize = PLACE_ITEM_MESSAGE_LEN;
     let mut msg = Vec::with_capacity(HEADER + orders.len() * ITEM);
     msg.extend_from_slice(TAG);
     msg.extend_from_slice(&chain_id.to_be_bytes());
@@ -458,15 +460,30 @@ pub(crate) fn batch_place_message(
     msg.extend_from_slice(&recv_window.to_be_bytes());
     msg.extend_from_slice(&(orders.len() as u32).to_be_bytes());
     for o in orders {
-        msg.extend_from_slice(&o.marketId.to_be_bytes());
-        msg.push(o.side);
-        msg.extend_from_slice(&o.price.to_be_bytes());
-        msg.extend_from_slice(&o.quantity.to_be_bytes());
-        msg.push(o.orderType);
-        msg.push(o.tif);
-        msg.extend_from_slice(&o.clientOrderId.0);
-        msg.push(o.flags);
+        put_place_item(&mut msg, o);
     }
     debug_assert_eq!(msg.len(), HEADER + orders.len() * ITEM);
     msg
+}
+
+/// Width of one [`PlaceItem`] in a signed digest: marketId(8) + side(1) + price(8) + quantity(8) +
+/// orderType(1) + tif(1) + clientOrderId(16) + flags(1). Tightly packed — NOT the ABI encoding's
+/// `batch::PLACE_ITEM_ENCODED_LEN`.
+pub(crate) const PLACE_ITEM_MESSAGE_LEN: usize = 44;
+
+/// Appends one [`PlaceItem`] to a signed digest, [`PLACE_ITEM_MESSAGE_LEN`] bytes, integers
+/// big-endian: the ONE item writer of `batchPlaceOrdersSigned` ([`batch_place_message`]) and
+/// `modifyOrdersSigned` (`trading::modify::modify_message`), so the two digests cannot disagree on
+/// what an order is.
+pub(super) fn put_place_item(msg: &mut Vec<u8>, o: &PlaceItem) {
+    let start = msg.len();
+    msg.extend_from_slice(&o.marketId.to_be_bytes());
+    msg.push(o.side);
+    msg.extend_from_slice(&o.price.to_be_bytes());
+    msg.extend_from_slice(&o.quantity.to_be_bytes());
+    msg.push(o.orderType);
+    msg.push(o.tif);
+    msg.extend_from_slice(&o.clientOrderId.0);
+    msg.push(o.flags);
+    debug_assert_eq!(msg.len() - start, PLACE_ITEM_MESSAGE_LEN);
 }

@@ -1507,7 +1507,37 @@ pub(super) fn cancel_order_core<H: PerpHost>(
     order_id: [u8; 32],
     context: &mut H,
 ) -> Result<Bytes, PerpError> {
-    let order = storage::load_order(context, &order_id)?
+    let (order, market) = check_cancellable(context, account, &order_id)?;
+    let market_id = order.market_id;
+    execute_order_cancellation(
+        context,
+        account,
+        market_id,
+        order_id,
+        order,
+        &market,
+        // Explicit cancel: no matching ran in this call, so the BBO cache is live.
+        remove_from_book_after_cancel,
+        CancelReason::User,
+    )?;
+    Ok(Bytes::new())
+}
+
+/// **The refusals of [`cancel_order_core`], as pure reads** — whether `account` may cancel the
+/// book order `order_id` now: it exists (`cancelOrder: order not found`; delete-on-terminal makes
+/// a filled, cancelled or expired order indistinguishable from an unknown one), it is `account`'s
+/// (`not owner`), it is not an untriggered conditional (`order not cancellable (…)`), it is live
+/// (`order not cancellable`), and its market is known (`unknown market`). Returns the order and
+/// its market for the apply.
+///
+/// The cancel's own first half, and `modifyOrders`' `STOP_ON_FAILURE` pre-check (v46 B, Q20), which
+/// runs it for every target before anything is written.
+pub(super) fn check_cancellable<H: PerpHost>(
+    context: &mut H,
+    account: Address,
+    order_id: &[u8; 32],
+) -> Result<(Order, std::sync::Arc<crate::types::Market>), PerpError> {
+    let order = storage::load_order(context, order_id)?
         .ok_or_else(|| perp_err("cancelOrder: order not found"))?;
 
     if order.owner != account.0 .0 {
@@ -1515,12 +1545,12 @@ pub(super) fn cancel_order_core<H: PerpHost>(
     }
     // An UNTRIGGERED conditional order shares this id namespace and says `Open`, but it is in no
     // book level and no per-user entry list — it lives only in a trigger index (or the trailing
-    // structure). The book-cancel path below would lower the live count of whatever REAL level sits
-    // at its (side, price), maybe drop that price from the index, and only then fail on the missing
-    // entry: after writes (kept under commit-only; now rolled back by the undo backstop, still a
-    // validate-then-apply violation), with the record left behind to do it again. Refused here, as
-    // a pure read, the mirror of `cancelAlgoOrder`'s "already triggered" guard. Worded as "not
-    // cancellable" so a batch item reports `NotCancellable`.
+    // structure). The book-cancel apply (`cancel_order_core`) would lower the live count of
+    // whatever REAL level sits at its (side, price), maybe drop that price from the index, and only
+    // then fail on the missing entry: after writes (kept under commit-only; now rolled back by the
+    // undo backstop, still a validate-then-apply violation), with the record left behind to do it
+    // again. Refused here, as a pure read, the mirror of `cancelAlgoOrder`'s "already triggered"
+    // guard. Worded as "not cancellable" so a batch item reports `NotCancellable`.
     if order.trigger_price != 0 {
         return Err(perp_err(
             "cancelOrder: order not cancellable (an untriggered conditional order — use \
@@ -1534,19 +1564,7 @@ pub(super) fn cancel_order_core<H: PerpHost>(
         return Err(perp_err("cancelOrder: order not cancellable"));
     }
 
-    let market_id = order.market_id;
-    let market = storage::load_market_ref(context, market_id)?
+    let market = storage::load_market_ref(context, order.market_id)?
         .ok_or_else(|| perp_err("cancelOrder: unknown market"))?;
-    execute_order_cancellation(
-        context,
-        account,
-        market_id,
-        order_id,
-        order,
-        &market,
-        // Explicit cancel: no matching ran in this call, so the BBO cache is live.
-        remove_from_book_after_cancel,
-        CancelReason::User,
-    )?;
-    Ok(Bytes::new())
+    Ok((order, market))
 }
