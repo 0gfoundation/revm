@@ -3450,8 +3450,31 @@ sol! {
 
         /// Query the latest oracle index price and its timestamp for a market. `lastTimestamp` is
         /// the INDEX's (floored) window — a push on a HALTED market advances it while the mark
-        /// stays frozen ("Emergency stop"), so it is not the mark's age.
+        /// stays frozen ("Emergency stop"), so it is not the mark's age (`getPriceStaleness`).
         function getIndexPrice(uint64 marketId) external view returns (uint64 indexPrice, uint64 lastTimestamp);
+
+        /// ⚠️ ABI CHANGE (v46, C): NEW. The stale-price guard's verdict for a market at the
+        /// current block. `markTimestamp` is the WINDOW of the market's mark: the floored
+        /// `priceUpdateInterval` window of the last accepted push that computed it (0 = never
+        /// pushed; `addMarket`'s `initialMarkPrice` is not a price). `maxAge` is
+        /// `STALE_PRICE_INTERVALS × priceUpdateInterval` (5 × 15 s = 75 s on devnet). `stale` is
+        /// `markTimestamp == 0`, or `block.timestamp − markTimestamp > maxAge` (0 when the window
+        /// is ahead of the block — an oracle stamp may lead it by up to 60 s). Measured from the
+        /// floored window, so at 15 s the guard trips 60–75 s after the push itself.
+        ///
+        /// While a market is stale a non-reduce-only order on it is refused (`placeOrder: market
+        /// price is stale; only reduce-only orders are accepted`, batch reason 38),
+        /// `removePositionMargin` there is refused, and leverage there cannot be raised; and an
+        /// account holding a CROSSED position or book orders on it cannot place a non-reduce-only
+        /// order on ANY market (reason 40) nor move money out of its perp wallet — see
+        /// `placeOrder`. It is not a trading status: it ends with the next accepted push.
+        ///
+        /// A HALTED market reports its frozen mark's age, so a long halt reads stale here even
+        /// though the account-wide checks exempt a halted market; a resumed market is stale until
+        /// its first push. `getPriceStaleness: unknown market` for a market that does not exist.
+        function getPriceStaleness(uint64 marketId)
+            external view
+            returns (bool stale, uint64 markTimestamp, uint64 maxAge);
 
         /// Query the index-price mode for a market: whether the last accepted update came from
         /// the book, the sub-unit-resolution accumulator behind `getIndexPrice`, and the

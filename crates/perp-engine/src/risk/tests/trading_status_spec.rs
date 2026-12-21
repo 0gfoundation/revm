@@ -57,6 +57,7 @@ use crate::interface::IPerpDex::{
     getAccountMarginCall, getAdminCall, getAlgoOrderCall, getApiKeyCall, getApiKeysCall,
     getAveragePremiumIndexCall, getBookLevelCall, getBookPricesCall, getFundingStateCall,
     getGuardianAddressCall, getIndexModeCall, getIndexPriceCall, getInsuranceFundCall,
+    getPriceStalenessCall,
     getMarginTiersCall, getMarkPriceCall, getMarketCall, getMarketFeeTotalCall,
     getMarketManagerAddressCall, getMasterCall, getMaxMakerRebateCall, getOpenAlgoOrdersCall,
     getOpenOrdersCall, getOracleAddressCall, getOrderCall, getPositionCall, getPositionRiskCall,
@@ -1084,6 +1085,9 @@ fn spec_table() -> Vec<Row> {
             push_index(ctx, ENTRY_PRICE, 975);
             query(getIndexPriceCall { marketId: MARKET_ID }.abi_encode())
         }),
+        row("getPriceStaleness", getPriceStalenessCall::SELECTOR, View, |_, _| {
+            query(getPriceStalenessCall { marketId: MARKET_ID }.abi_encode())
+        }),
         row("getIndexMode", getIndexModeCall::SELECTOR, View, |_, _| {
             query(getIndexModeCall { marketId: MARKET_ID }.abi_encode())
         }),
@@ -1879,8 +1883,8 @@ fn every_selector_follows_the_spec_rule_table() {
     // +removePositionMarginSigned; then v46 A2's +revokeApiKeySigned; then v46 B's +modifyOrders
     // +modifyOrdersSigned, each twice (ALLOW_FAILURE and STOP_ON_FAILURE); then v46 D's
     // +registerApiKeyWithPermissions +getApiKeyPermissions; then v46 E's +rearmLiquidation
-    // +getLiquidationQuarantine.
-    assert_eq!((shell.len(), table.len()), (115, 119));
+    // +getLiquidationQuarantine; then v46 C's +getPriceStaleness.
+    assert_eq!((shell.len(), table.len()), (116, 120));
     for r in &table {
         let is_static = selectors_map()[&r.selector].1;
         assert_eq!(matches!(r.rule, Rule::View), is_static, "{}: view iff static", r.name);
@@ -2570,6 +2574,15 @@ fn the_v46_abi_delta_is_pinned() {
             getApiKeyPermissionsCall::SELECTOR,
             hex!("5387e463"),
             10_000,
+            true,
+            false,
+        ),
+        // v46 C (spec §2.8): `getIndexPrice`'s tier.
+        (
+            "getPriceStaleness(uint64)",
+            getPriceStalenessCall::SELECTOR,
+            hex!("b1912d7d"),
+            5_000,
             true,
             false,
         ),

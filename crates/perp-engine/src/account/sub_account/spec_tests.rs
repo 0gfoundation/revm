@@ -44,6 +44,7 @@ use crate::interface::IPerpDex::{
     getAccountCall, getAccountMarginCall, getAdminCall, getAlgoOrderCall, getApiKeyCall,
     getApiKeysCall, getAveragePremiumIndexCall, getBookLevelCall, getBookPricesCall,
     getFundingStateCall, getGuardianAddressCall, getIndexModeCall, getIndexPriceCall,
+    getPriceStalenessCall,
     getInsuranceFundCall, getTradingStatusCall,
     getMarginTiersCall, getMarkPriceCall, getMarketCall, getMarketFeeTotalCall,
     getMarketManagerAddressCall, getMasterCall, getOpenAlgoOrdersCall, getOpenOrdersCall,
@@ -1176,6 +1177,7 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         ("getAlgoOrder", getAlgoOrderCall::SELECTOR, Deny),
         ("getOpenAlgoOrders", getOpenAlgoOrdersCall::SELECTOR, Deny),
         ("getIndexPrice", getIndexPriceCall::SELECTOR, Deny),
+        ("getPriceStaleness", getPriceStalenessCall::SELECTOR, Deny),
         ("getIndexMode", getIndexModeCall::SELECTOR, Deny),
         ("getFundingState", getFundingStateCall::SELECTOR, Deny),
         ("getAveragePremiumIndex", getAveragePremiumIndexCall::SELECTOR, Deny),
@@ -1214,8 +1216,8 @@ fn the_as_sub_account_whitelist_matches_the_spec_for_every_selector_in_the_table
     // +addPositionMarginSigned +removePositionMarginSigned, DENY; then v46 A2: +revokeApiKeySigned,
     // DENY; then v46 B: +modifyOrders, ALLOW, +modifyOrdersSigned, DENY; then v46 D:
     // +registerApiKeyWithPermissions, ALLOW, +getApiKeyPermissions, DENY; then v46 E:
-    // +rearmLiquidation +getLiquidationQuarantine, DENY.
-    assert_eq!(table.len(), 115);
+    // +rearmLiquidation +getLiquidationQuarantine, DENY; then v46 C: +getPriceStaleness, DENY.
+    assert_eq!(table.len(), 116);
     assert_eq!(table.iter().filter(|r| matches!(r.2, Wrap::Allow { .. })).count(), 18);
     // `internalTransfer` is not key-signable (spec §5): no signed twin exists.
     assert!(!names.iter().any(|n| n.starts_with("internalTransfer") && n.ends_with("Signed")));

@@ -871,6 +871,27 @@ pub fn run_get_index_mode<H: PerpHost>(
     )))
 }
 
+/// `getPriceStaleness(uint64 marketId) returns (bool stale, uint64 markTimestamp, uint64 maxAge)`
+/// (v46 C, spec Q39): [`price_is_stale`] at the current block, the mark's window
+/// ([`Market::mark_ts`]) and `STALE_PRICE_INTERVALS × priceUpdateInterval`. A HALTED market is
+/// reported by its mark's age (C15), though the account-wide checks exempt it.
+pub fn run_get_price_staleness<H: PerpHost>(
+    input_bytes: &[u8],
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    let args = getPriceStalenessCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("getPriceStaleness: invalid calldata"))?;
+    let market = storage::load_market_ref(context, args.marketId)?
+        .ok_or_else(|| perp_err("getPriceStaleness: unknown market"))?;
+    Ok(Bytes::from(getPriceStalenessCall::abi_encode_returns(
+        &getPriceStalenessReturn {
+            stale: price_is_stale(&market, context.timestamp()),
+            markTimestamp: market.mark_ts,
+            maxAge: stale_price_max_age(&market),
+        },
+    )))
+}
+
 /// `getIndexPrice(uint64 marketId) returns (uint64 indexPrice, uint64 lastTimestamp)`
 pub fn run_get_index_price<H: PerpHost>(
     input_bytes: &[u8],

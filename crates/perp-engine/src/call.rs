@@ -40,6 +40,7 @@ use crate::{
         getOpenAlgoOrdersCall, placeAlgoOrderCall, placeAlgoOrderSignedCall,
         getFundingStateCall, getGuardianAddressCall,
         getIndexModeCall, getIndexPriceCall, getInsuranceFundCall, getMarginTiersCall,
+        getPriceStalenessCall,
         getMarkPriceCall, getMarketCall, getPriceBandCall,
         getMarketFeeTotalCall, getMarketManagerAddressCall, getOpenOrdersCall,
         getOracleAddressCall, getOrderCall, getPositionCall, getPositionRiskCall,
@@ -74,7 +75,7 @@ use crate::{
         run_deposit_insurance_fund,
         run_drain_deferred_work, run_get_admin,
         run_get_average_premium_index, run_get_funding_state, run_get_guardian_address,
-        run_get_index_mode, run_get_index_price,
+        run_get_index_mode, run_get_index_price, run_get_price_staleness,
         run_get_insurance_fund, run_get_margin_tiers, run_get_mark_price, run_get_market,
         run_get_price_band,
         run_get_market_manager, run_get_oracle_address, run_get_position, run_get_symbol_config,
@@ -706,6 +707,8 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         m.insert(getOpenAlgoOrdersCall::SELECTOR, (5_000, true));
         m.insert(drainDeferredWorkCall::SELECTOR, (50_000, false));
         m.insert(getIndexPriceCall::SELECTOR, (5_000, true));
+        // v46 C (spec §2.8): `getIndexPrice`'s tier — one `Market` read.
+        m.insert(getPriceStalenessCall::SELECTOR, (5_000, true));
         m.insert(getIndexModeCall::SELECTOR, (5_000, true));
         m.insert(getFundingStateCall::SELECTOR, (5_000, true));
         m.insert(getAveragePremiumIndexCall::SELECTOR, (5_000, true));
@@ -1279,6 +1282,7 @@ pub(crate) fn dispatch<H: PerpHost>(
         }
         s if s == drainDeferredWorkCall::SELECTOR => run_drain_deferred_work(input_bytes, context),
         s if s == getIndexPriceCall::SELECTOR => run_get_index_price(input_bytes, context),
+        s if s == getPriceStalenessCall::SELECTOR => run_get_price_staleness(input_bytes, context),
         s if s == getIndexModeCall::SELECTOR => run_get_index_mode(input_bytes, context),
         s if s == setBasisModeCall::SELECTOR => run_set_basis_mode(input_bytes, caller, context),
         s if s == getFundingStateCall::SELECTOR => run_get_funding_state(input_bytes, context),

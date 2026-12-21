@@ -221,6 +221,7 @@ call_table!(
     addPositionMarginSignedCall, removePositionMarginSignedCall, revokeApiKeySignedCall,
     modifyOrdersCall, modifyOrdersSignedCall, registerApiKeyWithPermissionsCall,
     getApiKeyPermissionsCall, rearmLiquidationCall, getLiquidationQuarantineCall,
+    getPriceStalenessCall,
 );
 
 macro_rules! event_table {

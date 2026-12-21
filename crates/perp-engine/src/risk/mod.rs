@@ -21,7 +21,7 @@ use crate::{
         setFeeRecipientCall, setMarketFeeRatesCall, getMarketMinNotionalCall,
         setMarketMinNotionalCall,
         getGuardianAddressCall, getIndexModeCall, getIndexModeReturn, getIndexPriceCall,
-        getIndexPriceReturn, getInsuranceFundCall,
+        getIndexPriceReturn, getInsuranceFundCall, getPriceStalenessCall, getPriceStalenessReturn,
         getMarginTiersCall, getMarginTiersReturn, getMarkPriceCall, getMarketCall,
         getMarketManagerAddressCall, getMarketReturn, getOracleAddressCall, getPositionCall,
         getPositionReturn, getSymbolConfigCall, getSymbolConfigReturn, getTradingStatusCall,
