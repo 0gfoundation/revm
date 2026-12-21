@@ -707,6 +707,17 @@ pub struct TypedPerpStore {
     /// reset), so a reverted call leaves nothing behind; a `BTreeSet` so the order is
     /// deterministic. Not a storage key: no dirty entry, no `write_count`, no commitment.
     deferred_mid_samples: Option<std::collections::BTreeSet<u64>>,
+    /// v46 C (`docs/perpdex-v46-spec.md` Q47, C4): the accounts the stale-price guard's
+    /// account-wide walk (`perp_engine::margin::view::stale_cross_market`) found WITHOUT a stale
+    /// cross market in the CURRENT perp call, each with the block time it was judged at. Only the
+    /// NEGATIVE verdict is kept: within a call no member becomes stale (the block time is fixed and
+    /// no user call writes a mark), and a member added by the call is a market an order just passed
+    /// the own-market check on — fresh. A positive verdict is never cached: an earlier item (a
+    /// close, a modify's cancel) can take the stale member out. CALL-scoped (the same
+    /// [`Self::begin_call`] reset) and cleared by a rollback too (a pure cache, like the
+    /// cross-health memo); a handful of entries (one per account a call places for), searched
+    /// linearly. Not a storage key: no dirty entry, no `write_count`, no commitment.
+    stale_cross_none: Vec<(Address, u64)>,
 }
 
 impl TypedPerpStore {
@@ -2062,6 +2073,22 @@ impl TypedPerpStore {
         self.cross_health_memo.clear();
         self.adl_rankings = 0;
         self.deferred_mid_samples = None;
+        self.stale_cross_none.clear();
+    }
+
+    /// Whether this call already found `user` without a stale cross market at block time `now`
+    /// ([`Self::stale_cross_none`]).
+    #[inline]
+    pub fn stale_cross_none_memo(&self, user: Address, now: u64) -> bool {
+        self.stale_cross_none.contains(&(user, now))
+    }
+
+    /// Records that `user` has no stale cross market at block time `now`, for the rest of the call.
+    #[inline]
+    pub fn memo_stale_cross_none(&mut self, user: Address, now: u64) {
+        if !self.stale_cross_none.contains(&(user, now)) {
+            self.stale_cross_none.push((user, now));
+        }
     }
 
     /// Opens the deferred mid-sample scope ([`Self::deferred_mid_samples`]), empty.
@@ -2257,6 +2284,7 @@ impl TypedPerpStore {
         debug_assert!(self.log.undo.is_empty(), "an undo record was pushed during a rollback");
         self.log.undo = undo;
         self.cross_health_memo.clear();
+        self.stale_cross_none.clear();
         self.market_epoch += 1;
     }
 
