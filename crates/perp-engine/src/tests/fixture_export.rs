@@ -11,9 +11,11 @@
 //!
 //! # Scenarios
 //!
-//! * `isolated_golden` — the actions of `trading::tests::golden` (`commitment_golden_scenario`),
-//!   one block at timestamp 3_600 as there. Its block commitment must equal the pinned
-//!   `GOLDEN_COMMITMENT`, which proves the replay is that scenario write for write.
+//! * `isolated_golden` — the actions of `trading::tests::golden` (`commitment_golden_scenario`).
+//!   That scenario moves its clock (60, then 3_600) inside ONE block; here the move starts a new
+//!   block. The same actions run in one block first and must reproduce the pinned
+//!   `GOLDEN_COMMITMENT`, which proves the replay is that scenario write for write; the split run
+//!   must then end with every getter returning the same bytes.
 //! * `cross_golden` — the actions of `tests::cross_golden`. That scenario moves the block clock
 //!   inside ONE block; here every clock move starts a new block (the chain's shape). The same
 //!   actions run in one block first and must reproduce `CROSS_GOLDEN_COMMITMENT`; the split run
@@ -1163,7 +1165,8 @@ mod isolated_golden {
     const TICK: u64 = 1_000_000_000;
     const PRICE: u64 = 100 * TICK;
     const QTY: u64 = 1_000_000;
-    const SIGNED_TS: u64 = 3_600;
+    /// The golden's early block clock (v46 C, spec §4): every signed call runs in it.
+    const SIGNED_TS: u64 = 60;
     const SIGNED_RECV: u64 = 60;
 
     fn place(side: u8, price: u64, qty: u64, order_type: u8, tif: u8) -> Vec<u8> {
@@ -1269,9 +1272,12 @@ mod isolated_golden {
     }
 
     /// `trading::tests::golden::run_golden_scenario`, call for call, minus its views (an
-    /// `eth_call` is not a transaction). One block at timestamp 3_600, as there.
-    pub(super) fn scenario() -> Recorder {
-        let mut r = Recorder::new(3_600, CHAIN_ID);
+    /// `eth_call` is not a transaction), with the golden's two clocks (v46 C, spec §4): 60 until
+    /// Phase 8's first push, then 3_600 from the 3_615 push on. `split`: the clock move starts a
+    /// new block (the chain's shape), the first one checkpointed; otherwise it moves INSIDE the
+    /// one block, exactly as the golden's does, so the block commitment is the golden's.
+    pub(super) fn scenario(split: bool) -> Recorder {
+        let mut r = Recorder::new(60, CHAIN_ID);
         for (u, label) in [
             (ALICE, "alice"),
             (BOB, "bob"),
@@ -1400,6 +1406,13 @@ mod isolated_golden {
 
         // Phase 8 — funding: a mid-epoch sample, the epoch boundary, a stale update.
         tick(&mut r, PRICE, 30);
+        // The golden's late clock (v46 C): a new block, or inside the same one.
+        if split {
+            r.checkpoint("t=60: roles, the market, money in, leverage, signed and direct trading");
+            r.next_block(3_600);
+        } else {
+            r.h.now = 3_600;
+        }
         tick(&mut r, PRICE, 3_615);
         tick(&mut r, PRICE + TICK, 3_616);
         let remove = removePositionMarginCall { marketId: MARKET_ID, amount: 250_000 };
@@ -1483,19 +1496,32 @@ mod isolated_golden {
 #[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
             fixture_export -- --ignored"]
 pub(super) fn fixture_export_isolated_golden() {
-    let mut r = isolated_golden::scenario();
-    r.checkpoint("end: the golden scenario's end state");
-    assert_eq!(r.blocks.len(), 1, "the golden scenario is one block");
+    // The scenario as pinned: one block, its clock moving inside it (v46 C).
+    let mut pin = isolated_golden::scenario(false);
+    pin.checkpoint("end: the golden scenario's end state");
+    assert_eq!(pin.blocks.len(), 1, "the golden scenario is one block");
     assert_eq!(
-        B256::from(r.commitment.to_be_bytes::<32>()),
+        B256::from(pin.commitment.to_be_bytes::<32>()),
         crate::trading::tests::golden::GOLDEN_COMMITMENT,
         "the replay is not the golden scenario write for write"
     );
+    // The fixture: a block per clock value, ending with every getter byte-identical.
+    let mut r = isolated_golden::scenario(true);
+    r.checkpoint("end: the golden scenario's end state");
+    assert_eq!(r.blocks.len(), 2);
+    let (a, b) = (&pin.checkpoints[0].reads, &r.checkpoints.last().unwrap().reads);
+    assert_eq!(a.len(), b.len());
+    for (x, y) in a.iter().zip(b) {
+        assert_eq!((x.name, &x.input), (y.name, &y.input));
+        assert_eq!(x.ret, y.ret, "{}{}: block boundaries moved the end state", x.name, x.args);
+    }
     emit(
         &r,
         "isolated_golden",
-        "trading::tests::golden (commitment_golden_scenario), call for call, one block at \
-         timestamp 3_600; its block commitment equals the pinned GOLDEN_COMMITMENT. ISOLATED margin: \
+        "trading::tests::golden (commitment_golden_scenario), call for call, a block per clock \
+         value (60, then 3_600 from the 3_615 push on; the golden moves its clock inside one \
+         block, and the one-block run reproduces the pinned GOLDEN_COMMITMENT, the split run \
+         ending with every getter byte-identical). ISOLATED margin: \
          roles, one market (8/9 decimals), fee rates, signed place / cancel / leverage, FOK and \
          PostOnly refusals, market / limit / IOC / PostOnly orders, cancels, isolated margin in \
          and out, a funding epoch, the insurance fund, an auto-liquidation with cancel-all and a \
@@ -1654,11 +1680,13 @@ mod cross_golden {
             "vaultWithdraw: exceeds the global 24h withdrawal limit, try again later"
         );
 
-        // Phase 2 — the first ticks on M1 and M3 (M2's oracle never publishes).
+        // Phase 2 — the first ticks on M1 and M3, and M2's only one (v46 C: its price is fresh
+        // for its leverage, its trades and ERIN's M3 order; never again after).
         let l0 = "t=900: roles, markets, money in, first ticks, margin types, positions, resting \
                   bids";
         tick(r, split, M1, 100, 900, l0);
         tick(r, split, M3, 100, 900, l0);
+        tick(r, split, M2, 100, 900, l0);
 
         // Phase 3 — margin types (the default is CROSSED; only these go ISOLATED) and leverage.
         for m in MARKETS {
@@ -1713,7 +1741,8 @@ mod cross_golden {
         at(r, split, 4_545, l4);
         let plain = order(M2, SELL, px(100), 1, IOC, 0);
         r.refused(DAVE, &plain, "-2023 User in liquidation mode now.");
-        r.ok(MAKER, &order(M2, BUY, px(100), 10, GTC, 0));
+        // M2 is stale (v46 C): MAKER's closing bid carries the reduce-only flag.
+        r.ok(MAKER, &order(M2, BUY, px(100), 10, GTC, 1));
         r.ok(DAVE, &order(M2, SELL, px(100), 10, IOC, 1));
         assert_eq!(count(r, "CrossLiquidationEnded"), 2, "DAVE's episode ended too");
         rec

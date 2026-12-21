@@ -644,8 +644,28 @@ const TESTNET_WITHDRAWAL_LIMIT: u128 = 1_000_000_000_000_000;
 /// `docs/perpdex-v45-flip-fee.md`), landed FIRST, on the v44 engine with the scenario unchanged:
 /// only the version byte moves it. `BusinessSnapshot` UNCHANGED. Prior value
 /// 0x8a908233237c1ccadf60200ce08a98bafd3bf0987170cd05cf3e550ecb21979c (44, V4).
+///
+/// RE-PIN within 45 for v46 C (the stale-price guard, `docs/perpdex-v46-spec.md` §4), before the
+/// round's VERSION 46 bump. Three things move it: `Market` gains `mw` (the mark's window, appended
+/// LAST), written by every push; the scenario is RE-TIMED so the guard does not fire inside it —
+/// Phases 0–7 and Phase 8's first push run at block 60 (the bootstrap's window 15 is 45 s old
+/// there), the clock moves to 3_600 right before the 3_615 push and stays, and `SIGNED_TS` is 60
+/// (the oracle windows are unchanged, so is the funding scenario); and the signed calls' new
+/// timestamps change their signatures, so the signed order ids and the seen-log buckets.
+/// `BusinessSnapshot` moves through the ONE mechanism the spec names (§4, mover 2): which
+/// block-second records a mid sample (only a second's FIRST best-quote change is sampled). With
+/// every call at 3_600, second 3_600's sample was Phase 5's signed resting $95 bid (one-sided);
+/// now Phase 5 runs at second 60, and second 3_600's first change is Phase 9's resting $70 bid
+/// (one-sided). The 3_645 push's price2 then carries the −3% bound of that basis and the mark is
+/// $87, not $90 (`mark_price`), and CAROL's resting ask — priced at the mark branch of its
+/// assuming price — reserves $0.03 less (`carol_account.1`, 3_300_000 → 3_330_000). Nothing else
+/// moves: the positions, the liquidation and its ADL, every fee, the insurance fund, funding and
+/// the withdrawal window (the deposits at block 60 still sit in its 24 h). VERIFIED: re-running
+/// with second 3_600 occupied by the old first change (a one-sided $95 bid sample recorded right
+/// after the clock moves) reproduces the previous `BusinessSnapshot` exactly. Prior value
+/// 0x2bd612ccba77eacd07f55ebb5171aba18e78fb004936b9875567311520e31fae (45).
 pub(crate) const GOLDEN_COMMITMENT: B256 =
-    b256!("0x2bd612ccba77eacd07f55ebb5171aba18e78fb004936b9875567311520e31fae");
+    b256!("0x05908706f93675294c9a1bd294d739626ec9524f22dcbd032ea1b718ac29eed0");
 
 /// Business end-state read back through view calls after the scenario.
 /// Pins semantics independently of the commitment hash construction.
@@ -793,13 +813,14 @@ fn expected_snapshot() -> BusinessSnapshot {
         // its margin is still locked and its PnL still unrealised. Nothing is lost — available
         // is not balance.
         bob_account: (U256::from(500_000_000u64), 500_129_114),
-        // CAROL perp = 5_000_000 funded − 800_000 short opening margin − 900_000 of DERIVED
-        // ooIM for the Phase-9c resting sell. That 900_000 is the sell priced at the ASSUMING
-        // PRICE (the $90 mark, which dominates both its own $81 limit and the
+        // CAROL perp = 5_000_000 funded − 800_000 short opening margin − 870_000 of DERIVED
+        // ooIM for the Phase-9c resting sell. That 870_000 is the sell priced at the ASSUMING
+        // PRICE (the $87 mark, which dominates both its own $81 limit and the
         // ROUND_UP(80·TICK × 1.0015) = $80.12 last-price term); at the limit price it would be
         // 810_000 and this field would read 3_390_000. Nothing is debited — ooIM is subtracted
-        // on read, so her wallet is still 4_200_000.
-        carol_account: (U256::from(5_000_000u64), 3_300_000),
+        // on read, so her wallet is still 4_200_000. (3_300_000 at the $90 mark before v46 C's
+        // re-timing: see the re-pin note on `GOLDEN_COMMITMENT`.)
+        carol_account: (U256::from(5_000_000u64), 3_330_000),
         // 100M funding − 50M IF deposit + 3_461 fees (liquidation close taker fee waived —
         //   fix B). The 1M IF withdrawal is only PROPOSED now (vault spec Q37: it waits
         //   72 hours and the scenario does not skip them), so it no longer lands here
@@ -815,9 +836,12 @@ fn expected_snapshot() -> BusinessSnapshot {
         // ALICE takers 2_015 + BOB maker 806 + 480 + 160 (CAROL's taker fee
         //   is 0 bps; the liquidation close taker fee is waived — fix B).
         market_fee_total: 3_461,
-        // $90: Phase 9c's oracle bump lifts the mark ABOVE the book so the `Mark` branch of the
+        // $87: Phase 9c's oracle bump lifts the mark ABOVE the book so the `Mark` branch of the
         // Assuming Price is reachable (a $1 tick cannot express the 15 bps `Last × 1.0015` gap).
-        mark_price: 90_000_000_000,
+        // The index is $90; price2 carries the −3% bound of the basis Phase 9's one-sided $70 bid
+        // left in second 3_600 ($90 before v46 C's re-timing, when that second's sample was
+        // Phase 5's $95 bid — see the re-pin note on `GOLDEN_COMMITMENT`).
+        mark_price: 87_000_000_000,
         funding: (100, 7_215), // rate = interest-rate clamp; next epoch ts
         // delete-on-terminal (commit-only #23): every terminal order (Filled/Cancelled/Expired)
         // is removed from the map → getOrder reverts → DELETED sentinel. Only the still-resting
@@ -893,11 +917,14 @@ fn golden_ctx() -> TestCtx {
     ] {
         JournalTr::load_account(ctx.journal_mut(), addr).unwrap();
     }
-    // Fixed block timestamp for full determinism (signed-order recvWindow
-    // checks and mid-price samples both read it). 3_600, not 1: the oracle
-    // pushes run to 3_645, and an updateIndexPrice timestamp may lead the
-    // block by at most MAX_ORACLE_FUTURE_SKEW_SECS (60 s, Q2).
-    ctx.block.timestamp = U256::from(3_600);
+    // Fixed block timestamps for full determinism (signed-order recvWindow checks, mid-price
+    // samples and the stale-price guard all read them). TWO clocks (v46 C, spec §4): 60 for
+    // Phases 0–7 and Phase 8's first push (window 30), so every order, leverage raise and signed
+    // call meets a mark at most 45 s old (the bootstrap's window 15) — never a stale one (more
+    // than 5 × 15 s); then 3_600 from the 3_615 push on (`run_golden_scenario_inner`), 15 s
+    // behind the oracle as before. Not 1: an updateIndexPrice timestamp may lead the block by at
+    // most MAX_ORACLE_FUTURE_SKEW_SECS (60 s, Q2), and the pushes run to 3_645.
+    ctx.block.timestamp = U256::from(GOLDEN_EARLY_BLOCK);
     ctx
 }
 
@@ -1024,7 +1051,13 @@ fn order_status(ctx: &mut TestCtx, id: [u8; 32]) -> u8 {
 
 // ── ed25519 signed-call calldata (fixed key seed, fixed timestamps) ────
 
-const SIGNED_TS: u64 = 3_600; // == block timestamp
+/// The block clock of Phases 0–7 and Phase 8's first push (v46 C, spec §4).
+const GOLDEN_EARLY_BLOCK: u64 = 60;
+/// The block clock from the 3_615 push on.
+const GOLDEN_LATE_BLOCK: u64 = 3_600;
+/// Every signed call of the scenario runs in Phases 5–6, at [`GOLDEN_EARLY_BLOCK`], and carries
+/// that block time as its timestamp.
+const SIGNED_TS: u64 = GOLDEN_EARLY_BLOCK;
 const SIGNED_RECV: u64 = 60;
 
 fn signed_place_input(
@@ -1586,6 +1619,10 @@ fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
         }
         .abi_encode(),
     );
+    // The clock jumps to the late block (v46 C, spec §4) right before the 3_615 push, 15 s behind
+    // it, and stays there: every later order, margin call and transfer meets a mark pushed in
+    // this stretch.
+    ctx.block.timestamp = U256::from(GOLDEN_LATE_BLOCK);
     dex_call(
         &mut ctx,
         ORACLE,

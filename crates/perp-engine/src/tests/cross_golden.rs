@@ -256,8 +256,21 @@ const fn px(dollars: u64) -> u64 {
 /// `docs/perpdex-v45-flip-fee.md`), landed FIRST, on the v44 engine with the scenario unchanged:
 /// only the version byte moves it. `CrossSnapshot` UNCHANGED. Prior value
 /// 0x91a56bffa59a1718187f236605ff230ba65e65964d669f6331852435bb4fce7f (44, V5a).
+///
+/// RE-PIN within 45 for v46 C (the stale-price guard, `docs/perpdex-v46-spec.md` §4), before the
+/// round's VERSION 46 bump. `Market` gains `mw` (the mark's window, appended LAST) in each of the
+/// three `mkt` blobs, and the scenario is adjusted so the guard does not fire inside it: (a) M2,
+/// never priced before, is ticked ONCE, at t = 900 at its $100 initial mark (funding off, no trade
+/// yet: the mark it computes is that $100), so its leverage, its Phase-4 trades and ERIN's M3
+/// order (she holds a CROSSED M2 leg) meet a fresh price; it never ticks again, so the 4_515 /
+/// 4_530 episodes still skip DAVE's M2 leg as stale (Q10), as a never-priced M2's. That tick
+/// writes M2's index state, history and mark. (b) MAKER's 4_545 bid, which closes his stale-market
+/// M2 short of 10 exactly, carries the reduce-only flag: the fill, the fees and every position are
+/// the same. (c) DAVE's plain IOC sell of 1 at 4_545 is a closing order (spec Q76): it passes both
+/// stale checks and still meets `-2023`, unchanged. `CrossSnapshot` UNCHANGED (VERIFIED). Prior
+/// value 0x9fb511754956a6588a521156c7547911247469010c3b4819885df390bc80c117 (45).
 pub(crate) const CROSS_GOLDEN_COMMITMENT: B256 =
-    b256!("0x9fb511754956a6588a521156c7547911247469010c3b4819885df390bc80c117");
+    b256!("0x2f750558131163803ae901e9c79abf85897804f9f5fd54c8c5dc48bc2d3e14e0");
 
 /// The business end state, read back through the views (and the liquidation flag, which no view
 /// reports, from the account record). Pins cross margin's semantics independently of the hash.
@@ -530,10 +543,16 @@ fn run_cross_golden_scenario_inner() -> (B256, CrossSnapshot) {
         "vaultWithdraw: exceeds the global 24h withdrawal limit, try again later",
     );
 
-    // Phase 2 — the oracle's first ticks on M1 and M3 (M1's funding epoch starts here). M2's
-    // oracle never publishes: its mark is `addMarket`'s initial one, and from 45 s on it is stale.
+    // Phase 2 — the oracle's first ticks on M1 and M3 (M1's funding epoch starts here), and M2's
+    // ONLY tick (v46 C, spec §4 (a)): at $100, its `addMarket` initial mark — funding is off on M2
+    // and nothing has traded, so the mark it computes is that same $100. It makes M2's price fresh
+    // (the stale-price guard) for its Phase 3–4 leverage and trades and for ERIN's M3 order at 915
+    // (she holds a CROSSED M2 leg by then), and its oracle never publishes again: from 45 s on its
+    // mark is stale for liquidation (Q10), as a never-priced M2's was, and from 75 s on for new
+    // risk.
     tick(ctx, M1, 100, 900);
     tick(ctx, M3, 100, 900);
+    tick(ctx, M2, 100, 900);
 
     // Phase 3 — margin types and leverage. The default is CROSSED; only these choose ISOLATED.
     for m in MARKETS {
@@ -646,11 +665,11 @@ fn run_cross_golden_scenario_inner() -> (B256, CrossSnapshot) {
     // Phase 7 (t = 4530) — M3 spikes to $180: DAVE is BANKRUPT. `E = $699.20 − $800 = −$100.80`
     // (his wallet paid $0.40 of taker fee on each of his two Phase-4 fills, the market's 400 ppm)
     // against `Σ MM = $300 (M3) + $166.67 (M2)`. M3, the trigger, closes first: no ask for the
-    // IOC, so the short is ADL-ed. M2 is stale (its oracle never published), so it is skipped and
-    // the flag stays set — and with a leg unpriced no deficit sets the ADL price (P3 review): the
-    // 10 go at the MARK, $180 (R5's MM-share price would have been $173.57, charging BOB M3's
-    // 300/466.67 share of a deficit measured partly at M2's unpublished mark). BOB's isolated long
-    // in profit ranks ahead of ERIN's cross long at a loss and takes all 10. DAVE's wallet is
+    // IOC, so the short is ADL-ed. M2 is stale (its oracle last published at 900), so it is
+    // skipped and the flag stays set — and with a leg unpriced no deficit sets the ADL price (P3
+    // review): the 10 go at the MARK, $180 (R5's MM-share price would have been $173.57, charging
+    // BOB M3's 300/466.67 share of a deficit measured partly at M2's stale mark). BOB's isolated
+    // long in profit ranks ahead of ERIN's cross long at a loss and takes all 10. DAVE's wallet is
     // −$100.80: the whole deficit waits on the account.
     let logs = tick(ctx, M3, 180, 4_530);
     let started = evs::<CrossLiquidationStarted>(&logs);
@@ -685,9 +704,14 @@ fn run_cross_golden_scenario_inner() -> (B256, CrossSnapshot) {
     // taker fee ($0.40) out of the negative wallet like any fill's (MAKER the market's 100 ppm).
     // That was his LAST position: the end of the call ends the episode and clears the −$101.20
     // from the insurance fund (Q8).
+    //
+    // M2 is stale by now (v46 C). DAVE's plain IOC sell of 1 against his long of 10 is a closing
+    // order (spec Q76), so it passes both stale checks and still meets `-2023`. MAKER's bid closes
+    // his M2 short of 10 exactly, so it carries the reduce-only flag (spec §4 (b)): a plain one
+    // would be refused on the stale market; the fill, the fees and every position are the same.
     at(ctx, 4_545);
     refused(ctx, DAVE, &order(M2, SELL, px(100), 1, IOC, 0), "-2023 User in liquidation mode now.");
-    run(ctx, MAKER, &order(M2, BUY, px(100), 10, GTC, 0));
+    run(ctx, MAKER, &order(M2, BUY, px(100), 10, GTC, REDUCE_ONLY));
     let logs = run(ctx, DAVE, &order(M2, SELL, px(100), 10, IOC, REDUCE_ONLY));
     let trades = evs::<Trade>(&logs);
     assert_eq!(
