@@ -321,6 +321,7 @@ fn stop_on_failure_places_nothing_when_a_target_already_filled() {
         let base = nonce(&mut ctx, ALICE);
         let items = [gtc(0, PRICE - 3 * TICK)];
         let w = writes(&mut ctx);
+        let sticky = JournalTr::perp_sticky_write_count(ctx.journal_mut());
         let (input, sig) = if signed {
             signed_input(STOP, &[b, a], &items)
         } else {
@@ -333,8 +334,12 @@ fn stop_on_failure_places_nothing_when_a_target_already_filled() {
         assert_eq!(gas, BASE_BATCH_GAS + 2 * CANCEL_ORDER_GAS + PLACE_ORDER_GAS, "billed in full");
         assert!(rests(&mut ctx, b), "the other target still rests");
         assert_eq!(nonce(&mut ctx, ALICE), base);
+        // Only the burn: every write the call made is a sticky (replay-guard) one.
+        let burned = JournalTr::perp_sticky_write_count(ctx.journal_mut()) - sticky;
+        assert_eq!(writes(&mut ctx) - w, burned, "nothing but the burn is written");
         if signed {
             assert!(seen(&mut ctx, &sig), "the signature is spent");
+            assert!(burned > 0);
         } else {
             assert_eq!(writes(&mut ctx), w, "nothing written");
         }
@@ -943,8 +948,8 @@ fn at(ctx: &mut TestCtx, t: u64) {
 
 /// The caller is the only quoter. A modify that cancels its bid and its ask, then re-places both,
 /// records exactly ONE sample — the final mid — and none of the one-sided intermediates; a modify
-/// that leaves the book empty records nothing; two separate batches in one second still record the
-/// first intermediate, as before.
+/// that leaves the book empty records nothing; two separate batches in one second (a cancel, then a
+/// place) still record the first intermediate, as before.
 #[test]
 fn a_modify_samples_the_mid_once_from_the_final_book() {
     let mut ctx = world();
@@ -994,4 +999,17 @@ fn a_modify_samples_the_mid_once_from_the_final_book() {
     assert!(!out.reverted);
     let w = basis(&mut ctx);
     assert_eq!((w.last_sample_ts, w.last_mid_price), (104, PRICE + 3 * TICK), "the ask alone");
+    // A batch place restoring the bid in the SAME second records nothing more: the second's
+    // sample is its first best-quote change, the one-sided intermediate (B test 12).
+    let out = run_perp_dex_call(
+        &batchPlaceOrdersCall { orders: vec![gtc(0, PRICE - TICK)] }.abi_encode(),
+        GAS,
+        ALICE,
+        U256::ZERO,
+        false,
+        &mut ctx,
+    )
+    .unwrap();
+    assert!(!out.reverted);
+    assert_eq!(basis(&mut ctx), w, "the first intermediate stands for second 104");
 }

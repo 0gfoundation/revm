@@ -4,8 +4,8 @@
 use super::*;
 use crate::account::signing::{put, write_signed_header};
 use crate::interface::IPerpDex::{
-    cancelAllOrdersSignedCall, createSubAccountCall, getApiKeysCall, revokeApiKeySignedCall,
-    transferToPerpSignedCall, ApiKeyRevoked,
+    cancelAllOrdersSignedCall, createSubAccountCall, getApiKeysCall, placeOrderSignedCall,
+    revokeApiKeySignedCall, transferToPerpSignedCall, ApiKeyRevoked,
 };
 use crate::{run_perp_dex_call, types::Market};
 use alloy_sol_types::SolEvent;
@@ -149,6 +149,44 @@ fn to_perp(ctx: &TestCtx, sk: &SigningKey, key_id: u8) -> Vec<u8> {
     .abi_encode()
 }
 
+/// ALICE's signed GTC bid of 1 at `price` on the market, by slot `key_id`.
+fn place(ctx: &TestCtx, sk: &SigningKey, key_id: u8, price: u64) -> Vec<u8> {
+    let (qty, client) = (1u64, [0u8; 16]);
+    let signature = sign(
+        ctx,
+        sk,
+        b"perpdex_v1_order",
+        &[
+            ALICE.as_slice(),
+            &MARKET_ID.to_be_bytes(),
+            &[0],
+            &price.to_be_bytes(),
+            &qty.to_be_bytes(),
+            &[0, 0],
+            &client,
+            &T.to_be_bytes(),
+            &RECV.to_be_bytes(),
+            &[key_id, 0],
+        ],
+    );
+    placeOrderSignedCall {
+        account: ALICE,
+        marketId: MARKET_ID,
+        side: 0,
+        price,
+        quantity: qty,
+        orderType: 0,
+        tif: 0,
+        clientOrderId: client.into(),
+        timestamp: T,
+        recvWindow: RECV,
+        keyId: key_id,
+        signature,
+        flags: 0,
+    }
+    .abi_encode()
+}
+
 fn sig_hash_of(signature: &[u8]) -> [u8; 32] {
     keccak256(signature).0
 }
@@ -192,12 +230,14 @@ fn refused_clean(ctx: &mut TestCtx, input: &[u8], hash: [u8; 32], want: &str) {
 }
 
 /// **§7.2 A2 test 1.** Key 1 revokes itself, relayed by a stranger: its slot is empty, the id list
-/// keeps only key 2, `ApiKeyRevoked(ALICE, 1)` is the one log. Key 1's other pending signatures (a
-/// cancel-all, a transfer) are then refused write-free at the key check, before anything — their
-/// markers included — is written; key 2 still signs.
+/// keeps only key 2, `ApiKeyRevoked(ALICE, 1)` is the one log. Key 1's other pending signatures (an
+/// order, a cancel-all, a transfer) are then refused write-free at the key check, before anything
+/// — their markers included — is written; key 2 still signs.
 #[test]
 fn a_key_revokes_itself_and_its_pending_signatures_die() {
     let mut ctx = world();
+    let price = storage::load_mark_price(&mut ctx, MARKET_ID).unwrap() / 2;
+    let pending_place = place(&ctx, &key(1), 1, price);
     let pending_cancel_all = cancel_all(&ctx, &key(1), 1);
     let pending_transfer = to_perp(&ctx, &key(1), 1);
     let input = revoke(&ctx, &key(1), ALICE, 1, T);
@@ -212,6 +252,13 @@ fn a_key_revokes_itself_and_its_pending_signatures_die() {
     assert_eq!(key_ids(&mut ctx, ALICE), vec![2]);
     assert!(storage::is_signature_seen(&mut ctx, &revoke_hash(&input)).unwrap(), "spent");
 
+    let h = sig_hash_of(&placeOrderSignedCall::abi_decode(&pending_place).unwrap().signature);
+    refused_clean(
+        &mut ctx,
+        &pending_place,
+        h,
+        "placeOrderSigned: no api key registered for account",
+    );
     let h =
         sig_hash_of(&cancelAllOrdersSignedCall::abi_decode(&pending_cancel_all).unwrap().signature);
     refused_clean(
