@@ -251,9 +251,10 @@ pub struct PerpPosition {
     /// positional array header from the NON-skipped field count: an unquarantined position encodes
     /// byte-identically to the 12-element layout before T4 (fixarray header `0x9c`); a quarantined
     /// one appends a 13th element, `0xc3` (true), under header `0x9d`. A 12-element blob decodes to
-    /// `false`. This is only sound for the LAST field: a field appended after it must come after
-    /// it with the skip removed (and the goldens re-pinned), or a quarantined position's next field
-    /// would shift onto this slot.
+    /// `false`. This is only sound for the LAST field: with a second appended field, only the
+    /// TRAILING RUN of defaults may be omitted (`ApiKey`'s scope does it for two), or a set field
+    /// after an omitted one would shift onto this slot. Do not drop the skip instead: that changes
+    /// the bytes of every unquarantined position already stored.
     #[serde(default, rename = "lq", skip_serializing_if = "is_false")]
     pub liq_quarantined: bool,
 }

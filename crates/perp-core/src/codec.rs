@@ -1,6 +1,26 @@
 //! Canonical blob codec: positional msgpack for struct blobs, plus the raw (non-msgpack)
 //! price-level codec. Every byte produced here feeds the chained block commitment —
 //! field order in [`crate::types`] is layout-significant.
+//!
+//! # Changing a stored format across a fork (hardfork spec §7)
+//!
+//! A fork changes no stored byte by itself: old blobs stay until something rewrites them, so the
+//! reader must take both formats for ever, and before the fork the writer must produce the old
+//! bytes. The typed structs are encoded at block end, where no fork is known, so the old bytes must
+//! follow from the VALUE, not from a version check. In order of preference:
+//!
+//! 1. A NEW KEY for the new data; absent means default.
+//! 2. An APPENDED trailing field with a serde default, omitted while it holds that default. With
+//!    several, omit only the trailing run of defaults, and keep `decode(encode(x)) == x`: a running
+//!    node keeps the decoded struct while a restarted one reads the bytes.
+//! 3. A tag byte that no msgpack value starts with (`0xc1`), when neither fits.
+//!
+//! Never reorder, remove or retype a field, or change what it means (a new unit in the old bytes is
+//! a new format that no test can see). The raw codecs — levels, order-id queues, trailing-stop
+//! pages, the seen log, `CrossLegs`, the position registry — have no room for 2 or 3: use a new key.
+//! A "delete when default" rule must compare the whole struct. A stored sum of a formula is released
+//! under the version it was added under, or rebuilt, when the formula changes. The admin blob
+//! (`admn`) never changes: the node's genesis writes it.
 
 use serde::{Deserialize, Serialize};
 
@@ -12,10 +32,9 @@ use rmp_serde::{Deserializer as RMPDeserializer, Serializer as RMPSerializer};
 pub fn encode<T: Serialize>(val: &T) -> Result<Vec<u8>, PerpError> {
     let mut buf = Vec::new();
     // Positional (array) msgpack: struct field NAMES are NOT serialized (P4/#20) — smaller blobs
-    // and faster decode; the decoder reads fields by position via serde's `visit_seq`. Cross-
-    // version blob compatibility is intentionally dropped (the chain is wiped on any encoding
-    // change anyway, since blob bytes feed the on-trie commitment), so field ORDER in `types/` is
-    // now layout-significant — only append fields, never reorder/insert.
+    // and faster decode; the decoder reads fields by position via serde's `visit_seq`, so field
+    // ORDER in `types/` is layout-significant. While the chain may be wiped an encoding may change
+    // freely; across a fork it follows the rules in this module's docs.
     val.serialize(&mut RMPSerializer::new(&mut buf))
         .map_err(|_| perp_err("msgpack encode error"))?;
     Ok(buf)

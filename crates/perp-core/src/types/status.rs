@@ -375,7 +375,10 @@ impl WithdrawalWindow {
     /// Whether this is the default state (no limit, no bucket) — stored as an absent key.
     #[inline]
     pub fn is_default(&self) -> bool {
-        self.limit == WITHDRAWAL_UNLIMITED && self.buckets.is_empty()
+        // Destructured, so an appended field must be considered here: a default is stored as an
+        // absent key, which would drop it.
+        let Self { limit, buckets } = self;
+        *limit == WITHDRAWAL_UNLIMITED && buckets.is_empty()
     }
 
     /// Drops every bucket older than the window at `now` (`hour < hour(now) − 25`). A bucket NEWER

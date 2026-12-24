@@ -92,6 +92,64 @@ const PFX_SEEN_LOG_META: [u8; 4] = *b"snlm"; // seen log: global meta {head, nex
 const PFX_SEEN_LOG_PAGE: [u8; 4] = *b"snlp"; // seen log: one page of marker suffixes, by number
 // Retired — never reuse: b"snbk", the per-15 s seen-signature bucket the seen log replaced (TS-1).
 
+/// The prefix of every off-trie blob kind (not the on-trie commitment slot, and not `Order`, whose
+/// key is the bare order id). A new kind is added here; the fork baseline then demands that its
+/// scenario stores one.
+pub const STORED_PREFIXES: &[[u8; 4]] = &[
+    PFX_ADMIN,
+    PFX_ACCOUNT,
+    PFX_MARKET_FEE_TOTAL,
+    PFX_TRADE_COUNT,
+    PFX_POSITION,
+    PFX_BUY_ORDERS,
+    PFX_SELL_ORDERS,
+    PFX_MARKET,
+    PFX_MARKET_HOT,
+    PFX_POSITION_REGISTRY,
+    PFX_USER_MARKETS,
+    PFX_CROSS_LEGS,
+    PFX_BID_PRICES,
+    PFX_ASK_PRICES,
+    PFX_BID_LEVEL,
+    PFX_ASK_LEVEL,
+    PFX_ALGO_UP_PRICES,
+    PFX_ALGO_DOWN_PRICES,
+    PFX_ALGO_UP_LEVEL,
+    PFX_ALGO_DOWN_LEVEL,
+    PFX_USER_ALGO_ORDERS,
+    PFX_TRAIL_META,
+    PFX_TRAIL_STACK,
+    PFX_TRAIL_DIR,
+    PFX_TRAIL_BUCKET,
+    PFX_TRAIL_LINK,
+    PFX_TRAIL_PEND_PRICES,
+    PFX_TRAIL_PEND_LEVEL,
+    PFX_API_KEY,
+    PFX_API_KEY_IDS,
+    PFX_ORACLE,
+    PFX_MARKET_MANAGER,
+    PFX_GUARDIAN,
+    PFX_GLOBAL_STATUS,
+    PFX_VAULT,
+    PFX_PENDING_VAULT,
+    PFX_PENDING_ADMIN,
+    PFX_FEE_RECIPIENT,
+    PFX_WITHDRAWAL_LIMIT,
+    PFX_INDEX_PRICE,
+    PFX_INDEX_HISTORY,
+    PFX_INDEX_MODE,
+    PFX_BASIS_WINDOW,
+    PFX_BASIS_EWMA,
+    PFX_FUNDING_STATE,
+    PFX_PREMIUM_ACCUMULATOR,
+    PFX_INSURANCE_FUND,
+    PFX_PENDING_IF_WITHDRAWAL,
+    PFX_MAX_MAKER_REBATE,
+    PFX_SEEN_SIG,
+    PFX_SEEN_LOG_META,
+    PFX_SEEN_LOG_PAGE,
+];
+
 // ── Packing helpers (catalog #12: pack, don't hash) ───────────────────────────
 // All produce `prefix ++ fields ++ zero-pad` in a stack `[u8; 32]` — no hash, no heap alloc.
 // The field layouts are fixed-size + big-endian, so the packed bytes are deterministic across
