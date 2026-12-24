@@ -940,6 +940,16 @@ pub struct MarketHot {
     /// place, the engine's `storage::save_position`.
     #[serde(with = "crate::as_bin::u128_halves")]
     pub open_interest: [u64; 2],
+    /// TEST-ONLY (`PerpFork::TestNext`): trades since the fork. An appended field as a real fork
+    /// adds one — omitted while zero, so the stored bytes stay the launch bytes before the fork.
+    #[cfg(feature = "test-fork")]
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub test_trades: u64,
+}
+
+#[cfg(feature = "test-fork")]
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 impl MarketHot {
@@ -1020,6 +1030,7 @@ mod tests {
         assert_eq!(at(u128::from(u64::MAX) + 1), at(u128::from(u64::MAX)) + 9);
         // The halves: an 8-byte-aligned 40-byte value.
         assert_eq!(core::mem::align_of::<MarketHot>(), 8);
+        #[cfg(not(feature = "test-fork"))] // which appends a field
         assert_eq!(core::mem::size_of::<MarketHot>(), 40);
     }
 

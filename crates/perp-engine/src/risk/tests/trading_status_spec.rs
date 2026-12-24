@@ -1868,7 +1868,7 @@ fn every_selector_follows_the_spec_rule_table() {
     let names: BTreeSet<&str> = table.iter().map(|r| r.name).collect();
     assert_eq!(names.len(), table.len(), "duplicate row name");
     let ours: BTreeSet<[u8; 4]> = table.iter().map(|r| r.selector).collect();
-    let shell: BTreeSet<[u8; 4]> = selectors_map().keys().copied().collect();
+    let shell: BTreeSet<[u8; 4]> = crate::tests::fork_table::latest_selectors().collect();
     assert_eq!(
         ours, shell,
         "the shell's selector table and the spec's rule table differ — classify the new selector \

@@ -18,11 +18,13 @@ use ed25519_dalek::{Signer, SigningKey};
 use primitives::{address, keccak256, Address, FixedBytes, Log, B256, U256};
 
 use super::{
+    fork_table::latest_selectors,
     test_vault::{deploy_test_vault_code, vault_deposit_input, vault_withdraw_input, TEST_VAULT},
     tx_frame::{merge_and_reset, CanonDb, TxCtx},
 };
 use crate::{
     account::signing::{put, write_signed_header},
+    fork::PerpFork,
     interface::IPerpDex::*,
     run_perp_dex_call, storage, PERP_DEX_ADDRESS,
 };
@@ -72,8 +74,9 @@ fn key(i: usize) -> SigningKey {
     SigningKey::from_bytes(&[0x40 + i as u8; 32])
 }
 
-struct Chain {
+pub(super) struct Chain {
     ctx: TxCtx,
+    decoded: Decoded,
     rng: Rng,
     now: u64,
     /// Index price per market, in cents.
@@ -87,6 +90,8 @@ struct Chain {
     ok: BTreeMap<[u8; 4], u64>,
     refused: BTreeMap<[u8; 4], u64>,
     topics: BTreeMap<B256, u64>,
+    /// Every key written with a non-empty value.
+    written: std::collections::BTreeSet<B256>,
     /// Refusal reasons, for the coverage table.
     reasons: BTreeMap<String, u64>,
 }
@@ -107,6 +112,7 @@ impl Chain {
         ctx.block.timestamp = U256::from(GENESIS_TS);
         Self {
             ctx,
+            decoded: Decoded::Alternating,
             rng: Rng(0x5045_5250_4445_5846),
             now: GENESIS_TS,
             index: [10_000, 5_000, 20_000],
@@ -117,6 +123,7 @@ impl Chain {
             ok: BTreeMap::new(),
             refused: BTreeMap::new(),
             topics: BTreeMap::new(),
+            written: Default::default(),
             reasons: BTreeMap::new(),
         }
     }
@@ -193,8 +200,8 @@ impl Chain {
         })
     }
 
-    /// The block executor's boundary: harvest, fold, merge. Every other block drops the decoded
-    /// structs, so the next one cold-decodes the stored BYTES.
+    /// The block executor's boundary: harvest, fold, merge. Where the decoded structs are dropped,
+    /// the next block cold-decodes the stored BYTES.
     fn end_block(&mut self, n: u64) -> String {
         let mut delta = self.ctx.journal_mut().take_perp_delta();
         storage::finalize_block_commitment(&mut self.ctx, &delta).unwrap();
@@ -206,7 +213,14 @@ impl Chain {
             .data;
         self.ctx.journal_mut().commit_tx();
         let keys = delta.len();
-        if n % 2 == 0 {
+        let stored = delta.iter().filter(|(_, e)| !e.bytes.is_empty());
+        self.written.extend(stored.map(|(k, _)| *k));
+        let drop = match self.decoded {
+            Decoded::Kept => false,
+            Decoded::Dropped => true,
+            Decoded::Alternating => n % 2 == 0,
+        };
+        if drop {
             for e in delta.values_mut() {
                 e.decoded = None;
             }
@@ -262,6 +276,9 @@ impl Chain {
             };
             self.must(ORACLE, &first);
         }
+        self.must(ADMIN, &setGuardianAddressCall { guardian: user(8) });
+        self.must(ADMIN, &setMarketManagerAddressCall { manager: user(9) });
+        self.must(ADMIN, &setBasisModeCall { marketId: MARKETS[2], mode: 1 });
         self.must(ADMIN, &setMaxMakerRebateCall { maxMakerRebatePpm: 50 });
         let rebate = setUserFeeRatesCall { user: user(0), makerFeePpm: -20, takerFeePpm: 300 };
         self.must(ADMIN, &rebate);
@@ -634,7 +651,8 @@ impl Chain {
     /// call — so the gas and static flags of the whole table are pinned, not only those the random
     /// actions reach. No arguments: a handler either refuses the calldata or takes none.
     fn sweep_shell(&mut self) {
-        let mut table: Vec<_> = crate::call::selectors_map().iter().map(|(s, e)| (*s, *e)).collect();
+        let map = crate::call::selectors_map();
+        let mut table: Vec<_> = latest_selectors().map(|s| (s, map[&s])).collect();
         table.sort_unstable();
         for (sel, (gas, _)) in table {
             self.call_full(user(7), &sel, gas - 1, false);
@@ -727,11 +745,28 @@ impl Chain {
     }
 }
 
-/// Runs the scenario: one line per block, `n timestamp keys commitment receipts-digest`.
+/// What the committed store serves the next block.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Decoded {
+    /// The decoded structs, as a node that keeps running holds them.
+    Kept,
+    /// The stored bytes, as after a restart.
+    Dropped,
+    /// Dropped after every other block.
+    Alternating,
+}
+
+/// Runs the scenario on the launch rules, whatever this binary's latest fork is.
 fn run() -> (Vec<String>, Chain) {
-    // Pinned to the launch rules, whatever this binary's latest fork is.
-    let _fork = crate::fork::testing::schedule(&[]);
+    run_on(&[], Decoded::Alternating)
+}
+
+/// Runs the scenario under `schedule`: one line per block, `n timestamp keys commitment
+/// receipts-digest`.
+pub(super) fn run_on(schedule: &[(PerpFork, u64)], decoded: Decoded) -> (Vec<String>, Chain) {
+    let _fork = crate::fork::testing::schedule(schedule);
     let mut c = Chain::new();
+    c.decoded = decoded;
     c.setup();
     let mut lines = vec![c.end_block(0)];
     c.advance(1);
@@ -756,6 +791,12 @@ fn run() -> (Vec<String>, Chain) {
         if n % 100 == 50 {
             c.sweep_shell();
         }
+        // The guardian leaves the exchange reduce-only over a few block boundaries.
+        if n % 90 == 60 {
+            c.call(user(8), &setGlobalStatusCall { status: 1 });
+        } else if n % 90 == 63 {
+            c.call(user(8), &setGlobalStatusCall { status: 0 });
+        }
         if n % 80 == 0 {
             c.read_all_views();
         }
@@ -776,6 +817,28 @@ fn run() -> (Vec<String>, Chain) {
         c.advance(if n == TIMELOCK_JUMP { 73 * 3_600 } else { step });
     }
     (lines, c)
+}
+
+impl Chain {
+    /// No call may have met an engine fault: a refusal the state should never produce, or a
+    /// sweep item skipped for one.
+    pub(super) fn assert_healthy(&self) {
+        use alloy_sol_types::SolEvent;
+        let faults: Vec<_> = self
+            .reasons
+            .keys()
+            .filter(|r| {
+                r.contains("[INVARIANT]") || r.contains("overflow") || r.contains("decode error")
+            })
+            .collect();
+        assert!(faults.is_empty(), "engine faults: {faults:?}");
+        assert_eq!(self.topics.get(&SweepItemSkipped::SIGNATURE_HASH), None, "a skipped item");
+    }
+
+    /// How often an event was emitted.
+    pub(super) fn count<E: alloy_sol_types::SolEvent>(&self) -> u64 {
+        self.topics.get(&E::SIGNATURE_HASH).copied().unwrap_or(0)
+    }
 }
 
 fn fixture() -> PathBuf {
@@ -814,10 +877,19 @@ fn assert_coverage(c: &Chain) {
             assert!(short.is_empty(), "baseline coverage too thin:\n{short}\nall:\n{table}");
         }};
     }
-    let table_len = crate::call::selectors_map().len();
-    let seen = c.ok.keys().chain(c.refused.keys()).collect::<std::collections::BTreeSet<_>>();
-    let routed = crate::call::selectors_map().keys().filter(|s| seen.contains(s)).count();
-    assert_eq!(routed, table_len, "every selector is called");
+    let kinds: std::collections::BTreeSet<[u8; 4]> =
+        c.written.iter().map(|k| k[..4].try_into().unwrap()).collect();
+    let missing: Vec<_> = perp_core::keys::STORED_PREFIXES
+        .iter()
+        .filter(|p| !kinds.contains(*p))
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+    assert!(missing.is_empty(), "stored kinds the scenario never writes: {missing:?}");
+    // `Order` has no prefix: its key is the bare id.
+    let order = |id: &B256| c.written.contains(&B256::from(perp_core::keys::order_key(&id.0)));
+    assert!(c.orders.iter().any(|(.., id)| order(id)) && c.algos.iter().any(|(.., id)| order(id)));
+    let called = |s: &[u8; 4]| c.ok.contains_key(s) || c.refused.contains_key(s);
+    assert!(latest_selectors().all(|s| called(&s)), "every selector is called");
     let views = crate::call::selectors_map().iter().filter(|(_, (_, v))| *v);
     let unread: Vec<_> =
         views.filter(|(s, _)| !c.ok.contains_key(*s)).map(|(s, _)| hex_sel(*s)).collect();
@@ -853,6 +925,7 @@ fn assert_coverage(c: &Chain) {
 #[test]
 fn fork_baseline_is_reproduced() {
     let (lines, chain) = run();
+    chain.assert_healthy();
     assert_coverage(&chain);
     let got = lines.join("\n") + "\n";
     let path = fixture();

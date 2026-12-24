@@ -320,7 +320,7 @@ fn the_global_blob_holds_both_switches_and_returns_to_absent() {
     ok(&mut ctx, ADMIN, &global_status(2));
     assert_eq!(
         storage::load_global_trading_state(&mut ctx).unwrap(),
-        GlobalTradingState { global_status: 2, withdrawals_paused: true }
+        GlobalTradingState { global_status: 2, withdrawals_paused: true, ..Default::default() }
     );
     assert_eq!(trading_status(&mut ctx, MARKET_ID), (0, 2, 2, true));
     ok(&mut ctx, ADMIN, &withdrawals_paused(false));

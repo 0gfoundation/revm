@@ -134,6 +134,9 @@ mod op_revm_tests;
 mod revm_tests;
 
 #[cfg(test)]
+mod perp_fork_tests;
+
+#[cfg(test)]
 mod perp_undo_tests;
 
 #[cfg(test)]

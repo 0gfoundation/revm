@@ -120,7 +120,10 @@ impl TakerSettlement {
             taker_fee_ppm: if waive_taker_fee {
                 0
             } else {
-                market.effective_taker_fee_ppm(rates.taker_fee_ppm)
+                let ppm = market.effective_taker_fee_ppm(rates.taker_fee_ppm);
+                #[cfg(feature = "test-fork")]
+                let ppm = crate::fork::test_rules::taker_fee_ppm(context.fork(), ppm);
+                ppm
             },
             fee_notional: 0,
         })

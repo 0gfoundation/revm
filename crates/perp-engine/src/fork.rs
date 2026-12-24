@@ -47,3 +47,56 @@ pub mod testing {
         }
     }
 }
+
+/// The rules of [`PerpFork::TestNext`]: one of each kind a real fork brings — a changed formula
+/// that feeds stored sums, a new selector writing a new key, and appended fields on a typed struct
+/// (`MarketHot::test_trades`) and on a byte-tier one (`GlobalTradingState::test_note`).
+#[cfg(feature = "test-fork")]
+#[allow(missing_docs)]
+pub mod test_rules {
+    use alloy_sol_types::{sol, SolCall};
+    use perp_core::{
+        codec::encode,
+        error::{perp_err, PerpError},
+    };
+    use primitives::{Bytes, B256};
+
+    use super::PerpFork;
+    use crate::{host::PerpHost, storage};
+
+    sol! {
+        function testForkNote(uint8 note) external;
+    }
+
+    /// The key `testForkNote` writes.
+    pub const NOTE_KEY: B256 = {
+        let mut k = [0u8; 32];
+        [k[0], k[1], k[2], k[3]] = *b"tfrk";
+        B256::new(k)
+    };
+
+    /// What the fork adds to every taker rate, in ppm.
+    pub const TAKER_SURCHARGE_PPM: u64 = 150;
+
+    pub(crate) fn taker_fee_ppm(fork: PerpFork, launch: u64) -> u64 {
+        if fork.is_active(PerpFork::TestNext) {
+            launch + TAKER_SURCHARGE_PPM
+        } else {
+            launch
+        }
+    }
+
+    pub(crate) fn run_test_fork_note<H: PerpHost>(
+        input: &[u8],
+        context: &mut H,
+    ) -> Result<Bytes, PerpError> {
+        let note = testForkNoteCall::abi_decode_validate(input)
+            .map_err(|_| perp_err("testForkNote: invalid calldata"))?
+            .note;
+        let mut state = storage::load_global_trading_state(context)?;
+        state.test_note = note;
+        storage::save_global_trading_state(context, &state)?;
+        storage::store_blob(context, NOTE_KEY, &encode(&note)?)?;
+        Ok(Bytes::new())
+    }
+}

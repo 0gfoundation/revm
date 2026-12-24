@@ -166,7 +166,10 @@ pub fn is_signed_selector(selector: [u8; 4]) -> bool {
 
 /// The selectors a fork introduced, with that fork; a selector not named here exists since
 /// [`PerpFork::Launch`].
-const FORK_SELECTORS: &[([u8; 4], PerpFork)] = &[];
+const FORK_SELECTORS: &[([u8; 4], PerpFork)] = &[
+    #[cfg(feature = "test-fork")]
+    (crate::fork::test_rules::testForkNoteCall::SELECTOR, PerpFork::TestNext),
+];
 
 /// Whether `selector` exists under the rules of `fork`. (Says nothing about an unknown selector.)
 pub(crate) fn selector_active(selector: [u8; 4], fork: PerpFork) -> bool {
@@ -196,6 +199,8 @@ static SELECTORS: OnceLock<HashMap<[u8; 4], (u64, bool)>> = OnceLock::new();
 pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
     SELECTORS.get_or_init(|| {
         let mut m = HashMap::new();
+        #[cfg(feature = "test-fork")]
+        m.insert(crate::fork::test_rules::testForkNoteCall::SELECTOR, (30_000, false));
         // Admin
         m.insert(initAdminCall::SELECTOR, (30_000, false));
         m.insert(transferAdminCall::SELECTOR, (30_000, false));
@@ -1303,6 +1308,10 @@ pub(crate) fn dispatch<H: PerpHost>(
             crate::trading::algo::run_cancel_algo_order_signed(input_bytes, context)
         }
         s if s == drainDeferredWorkCall::SELECTOR => run_drain_deferred_work(input_bytes, context),
+        #[cfg(feature = "test-fork")]
+        s if s == crate::fork::test_rules::testForkNoteCall::SELECTOR => {
+            crate::fork::test_rules::run_test_fork_note(input_bytes, context)
+        }
         s if s == getIndexPriceCall::SELECTOR => run_get_index_price(input_bytes, context),
         s if s == getPriceStalenessCall::SELECTOR => run_get_price_staleness(input_bytes, context),
         s if s == getIndexModeCall::SELECTOR => run_get_index_mode(input_bytes, context),

@@ -92,6 +92,15 @@ pub struct GlobalTradingState {
     pub global_status: u8,
     /// `vaultWithdraw` is refused while this is set. Independent of the trading status.
     pub withdrawals_paused: bool,
+    /// TEST-ONLY (`PerpFork::TestNext`): the last `testForkNote`, an appended byte-tier field.
+    #[cfg(feature = "test-fork")]
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub test_note: u8,
+}
+
+#[cfg(feature = "test-fork")]
+fn is_zero(v: &u8) -> bool {
+    *v == 0
 }
 
 impl GlobalTradingState {
@@ -540,9 +549,10 @@ mod tests {
         assert!(d.is_default());
         assert_eq!((d.global_status, d.withdrawals_paused), (TRADING_STATUS_NORMAL, false));
         for s in [
-            GlobalTradingState { global_status: 2, withdrawals_paused: false },
-            GlobalTradingState { global_status: 0, withdrawals_paused: true },
-            GlobalTradingState { global_status: 1, withdrawals_paused: true },
+            GlobalTradingState { global_status: 2, ..Default::default() },
+            GlobalTradingState { withdrawals_paused: true, ..Default::default() },
+            #[allow(clippy::needless_update)] // a field more under `test-fork`
+            GlobalTradingState { global_status: 1, withdrawals_paused: true, ..Default::default() },
         ] {
             assert!(!s.is_default());
             let bytes = crate::codec::encode(&s).unwrap();

@@ -30,7 +30,12 @@ mod fork_baseline;
 /// The launch selector table, frozen as text, and the rule that production code reads it only
 /// through the fork gate.
 #[cfg(test)]
-mod fork_table;
+pub(crate) mod fork_table;
+
+/// Chains that cross a fork: the whole baseline scenario switched to the test fork at many times,
+/// and the inactive selector against an unknown one.
+#[cfg(all(test, feature = "test-fork"))]
+mod fork_cross;
 
 /// Real-engine event fixtures for the perpdex-perf harness: scenarios driven through the call
 /// entry point on an `InMemoryHost`, recorded as receipts plus getter reads (`#[ignore]`d tool).

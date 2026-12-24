@@ -11,10 +11,16 @@ use std::{fmt::Write as _, path::PathBuf};
 use crate::{
     account::sub_account::{sub_account_selector_allowed, AS_SUB_ACCOUNT_OVERHEAD_GAS},
     batch::{batch_gas, modify_gas, MAX_BATCH_CANCEL, MAX_BATCH_PLACE},
-    call::{is_signed_selector, selector_entry, selectors_map},
+    call::{is_signed_selector, selector_active, selector_entry, selectors_map},
     fork::PerpFork,
     CANCEL_ORDER_GAS, PLACE_ORDER_GAS,
 };
+
+/// The selectors in force at [`PerpFork::LATEST`], for the tests that classify every one of them
+/// (the table itself also holds the test fork's under `test-fork`).
+pub(crate) fn latest_selectors() -> impl Iterator<Item = [u8; 4]> {
+    selectors_map().keys().copied().filter(|s| selector_active(*s, PerpFork::LATEST))
+}
 
 fn render() -> String {
     let fork = PerpFork::Launch;

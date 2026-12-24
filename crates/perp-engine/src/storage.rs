@@ -3841,7 +3841,15 @@ pub fn save_last_traded_price<H: PerpHost>(
     market_id: u64,
     price: u64,
 ) -> Result<(), PerpError> {
-    mutate_market_hot(context, market_id, |h| h.last_traded = price)
+    #[cfg(feature = "test-fork")]
+    let counts = context.fork().is_active(crate::fork::PerpFork::TestNext);
+    mutate_market_hot(context, market_id, |h| {
+        h.last_traded = price;
+        #[cfg(feature = "test-fork")]
+        if counts {
+            h.test_trades += 1;
+        }
+    })
 }
 
 // ── Funding state ─────────────────────────────────────────────────────────────

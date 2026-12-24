@@ -148,6 +148,8 @@ pub fn sub_account_selector_allowed(selector: [u8; 4], fork: PerpFork) -> bool {
         registerApiKeyWithPermissionsCall::SELECTOR,
         revokeApiKeyCall::SELECTOR,
         internalTransferCall::SELECTOR,
+        #[cfg(feature = "test-fork")]
+        crate::fork::test_rules::testForkNoteCall::SELECTOR,
     ]
     .contains(&selector);
     listed && crate::call::selector_active(selector, fork)

@@ -1194,7 +1194,7 @@ fn the_as_sub_account_whitelist_matches_the_spec_for_every_selector_in_the_table
     assert_eq!(names.len(), table.len(), "duplicate name in the spec table");
     let ours: BTreeSet<[u8; 4]> = table.iter().map(|r| r.1).collect();
     assert_eq!(ours.len(), table.len(), "duplicate selector in the spec table");
-    let shell: BTreeSet<[u8; 4]> = selectors_map().keys().copied().collect();
+    let shell: BTreeSet<[u8; 4]> = crate::tests::fork_table::latest_selectors().collect();
     assert_eq!(
         ours, shell,
         "the shell's selector table and the spec classification differ — classify the new \
