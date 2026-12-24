@@ -632,7 +632,7 @@ fn gas_math_saturates_instead_of_wrapping() {
         BASE_BATCH_GAS + 3 * CANCEL_ORDER_GAS
     );
     // A length word that would wrap `len * 32` is rejected outright by the pre-decode read.
-    assert!(batch::batch_dynamic_gas(batchCancelOrdersCall::SELECTOR, &[0u8; 8]).is_none());
+    assert!(batch::batch_dynamic_gas(batchCancelOrdersCall::SELECTOR, crate::fork::PerpFork::LATEST, &[0u8; 8]).is_none());
 }
 
 /// An over-cap batch reverts in `check_batch_len` having done ZERO work, so it must be billed the
@@ -642,7 +642,7 @@ fn gas_math_saturates_instead_of_wrapping() {
 fn over_cap_batch_is_billed_only_the_envelope_floor() {
     let over = direct_calldata(&vec![[0x11u8; 32]; MAX_BATCH_CANCEL + 1]);
     assert_eq!(
-        batch::batch_dynamic_gas(batchCancelOrdersCall::SELECTOR, &over),
+        batch::batch_dynamic_gas(batchCancelOrdersCall::SELECTOR, crate::fork::PerpFork::LATEST, &over),
         None,
         "an over-cap declared length must not be billed per item"
     );
@@ -657,7 +657,7 @@ fn over_cap_batch_is_billed_only_the_envelope_floor() {
     // N == MAX is billed in full, so the clamp cannot silently under-bill a legal batch.
     let at_cap = direct_calldata(&vec![[0x11u8; 32]; MAX_BATCH_CANCEL]);
     assert_eq!(
-        batch::batch_dynamic_gas(batchCancelOrdersCall::SELECTOR, &at_cap),
+        batch::batch_dynamic_gas(batchCancelOrdersCall::SELECTOR, crate::fork::PerpFork::LATEST, &at_cap),
         Some(BASE_BATCH_GAS + MAX_BATCH_CANCEL as u64 * CANCEL_ORDER_GAS)
     );
 }

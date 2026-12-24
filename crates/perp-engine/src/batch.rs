@@ -32,7 +32,7 @@
 //! `Fatal`: a write-clean invariant is a per-item `Rejected` (reason 254), a post-write one a
 //! whole revert.
 
-use crate::host::PerpHost;
+use crate::{fork::PerpFork, host::PerpHost};
 use primitives::Address;
 
 use crate::{
@@ -280,7 +280,11 @@ pub fn modify_gas(nc: usize, np: usize) -> u64 {
 ///
 /// The per-item unit is taken straight from the single-order selector's cost (`CANCEL_ORDER_GAS`,
 /// `PLACE_ORDER_GAS`) — never a re-invented number.
-pub fn batch_dynamic_gas(selector: [u8; 4], input: &[u8]) -> Option<u64> {
+///
+/// `_fork`: no fork has repriced a batch yet. A fork that changes a per-item price must change it
+/// here as well as in the selector table, or a batch keeps the old price; the wrapped path
+/// (`asSubAccount`) then follows, since it asks this function.
+pub fn batch_dynamic_gas(selector: [u8; 4], _fork: PerpFork, input: &[u8]) -> Option<u64> {
     // v46 B: the modify selectors bill both lists (spec Q27), under the same rules — the floor
     // only when either length word is untrustworthy or over its cap.
     let modify = if selector == modifyOrdersCall::SELECTOR {

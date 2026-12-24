@@ -27,6 +27,11 @@ mod cross_golden;
 #[cfg(test)]
 mod fork_baseline;
 
+/// The launch selector table, frozen as text, and the rule that production code reads it only
+/// through the fork gate.
+#[cfg(test)]
+mod fork_table;
+
 /// Real-engine event fixtures for the perpdex-perf harness: scenarios driven through the call
 /// entry point on an `InMemoryHost`, recorded as receipts plus getter reads (`#[ignore]`d tool).
 #[cfg(test)]

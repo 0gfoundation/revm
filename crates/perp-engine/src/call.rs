@@ -9,7 +9,7 @@ use primitives::{Address, Bytes, U256};
 
 use perp_core::PerpError;
 
-use crate::host::PerpHost;
+use crate::{fork::PerpFork, host::PerpHost};
 use crate::{
     account::{
         run_as_sub_account, run_create_sub_account, run_get_account,
@@ -163,6 +163,27 @@ pub fn is_signed_selector(selector: [u8; 4]) -> bool {
 }
 
 // ── Selector table ────────────────────────────────────────────────────────────
+
+/// The selectors a fork introduced, with that fork; a selector not named here exists since
+/// [`PerpFork::Launch`].
+const FORK_SELECTORS: &[([u8; 4], PerpFork)] = &[];
+
+/// Whether `selector` exists under the rules of `fork`. (Says nothing about an unknown selector.)
+pub(crate) fn selector_active(selector: [u8; 4], fork: PerpFork) -> bool {
+    FORK_SELECTORS
+        .iter()
+        .find(|(s, _)| *s == selector)
+        .is_none_or(|(_, since)| fork.is_active(*since))
+}
+
+/// The table entry of `selector` under the rules of `fork`: `None` for an unknown selector AND for
+/// one a later fork introduces, so before its activation a call to it is, to the last unit of gas,
+/// the call to an unknown selector that an older binary sees. The only production reader of
+/// [`selectors_map`]; a fork that changes a flat gas cost changes it here.
+pub(crate) fn selector_entry(selector: [u8; 4], fork: PerpFork) -> Option<(u64, bool)> {
+    let &entry = selectors_map().get(&selector)?;
+    selector_active(selector, fork).then_some(entry)
+}
 
 /// `(gas_cost, can_be_called_in_static_context)`
 ///
@@ -764,8 +785,9 @@ pub fn run_perp_dex_call<H: PerpHost>(
         .and_then(|s| s.try_into().ok())
         .ok_or(PerpError::StatefulInvalidInput)?;
 
-    let base_gas_used = match selectors_map().get(&selector) {
-        Some(&(gas_cost, can_be_static)) => {
+    let fork = context.fork();
+    let base_gas_used = match selector_entry(selector, fork) {
+        Some((gas_cost, can_be_static)) => {
             if gas_cost > gas_limit {
                 return Err(PerpError::OutOfGas);
             }
@@ -789,8 +811,8 @@ pub fn run_perp_dex_call<H: PerpHost>(
     // so an under-funded wrapper is the same clean pre-write `OutOfGas`. See
     // `sub_account::as_sub_account_dynamic_gas`.
     let mut charged_gas = base_gas_used;
-    if let Some(cost) = batch::batch_dynamic_gas(selector, input_bytes)
-        .or_else(|| sub_account::as_sub_account_dynamic_gas(selector, input_bytes))
+    if let Some(cost) = batch::batch_dynamic_gas(selector, fork, input_bytes)
+        .or_else(|| sub_account::as_sub_account_dynamic_gas(selector, fork, input_bytes))
     {
         if cost > gas_limit {
             return Err(PerpError::OutOfGas);

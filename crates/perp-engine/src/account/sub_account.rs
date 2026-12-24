@@ -22,6 +22,7 @@ use alloy_sol_types::SolCall;
 use primitives::{Address, Bytes, Log, U256};
 
 use crate::{
+    fork::PerpFork,
     errors::perp_err,
     host::PerpHost,
     interface::IPerpDex::{
@@ -123,8 +124,10 @@ pub(crate) const INTERNAL_TRANSFER_STALE_REJECT: &str =
 /// * `liquidate`, `drainDeferredWork`, `updateIndexPriceFromBook` — permissionless or role-gated
 ///   protocol work that is not per-user; the master can call the permissionless ones directly.
 /// * every view — pointless: views take the account as an argument and work on a sub unchanged.
-pub fn sub_account_selector_allowed(selector: [u8; 4]) -> bool {
-    [
+///
+/// A selector that `fork` does not know yet is refused with the same text as any other.
+pub fn sub_account_selector_allowed(selector: [u8; 4], fork: PerpFork) -> bool {
+    let listed = [
         placeOrderCall::SELECTOR,
         cancelOrderCall::SELECTOR,
         batchPlaceOrdersCall::SELECTOR,
@@ -146,7 +149,8 @@ pub fn sub_account_selector_allowed(selector: [u8; 4]) -> bool {
         revokeApiKeyCall::SELECTOR,
         internalTransferCall::SELECTOR,
     ]
-    .contains(&selector)
+    .contains(&selector);
+    listed && crate::call::selector_active(selector, fork)
 }
 
 /// The up-front gas of an `asSubAccount` call: [`AS_SUB_ACCOUNT_OVERHEAD_GAS`] + the INNER
@@ -169,17 +173,21 @@ pub fn sub_account_selector_allowed(selector: [u8; 4]) -> bool {
 /// — is billed the full inner charge + overhead, then reverts. Only the caller pays, so it is not
 /// exploitable; a read-only `master(sub) == caller` probe here could bill such a call the floor
 /// instead (deterministic and write-free), at the cost of making the charge state-dependent.
-pub fn as_sub_account_dynamic_gas(selector: [u8; 4], input: &[u8]) -> Option<u64> {
+pub fn as_sub_account_dynamic_gas(
+    selector: [u8; 4],
+    fork: PerpFork,
+    input: &[u8],
+) -> Option<u64> {
     if selector != asSubAccountCall::SELECTOR {
         return None;
     }
     let args = asSubAccountCall::abi_decode_validate(input).ok()?;
     let inner: [u8; 4] = args.data.get(..4)?.try_into().ok()?;
-    if !sub_account_selector_allowed(inner) {
+    if !sub_account_selector_allowed(inner, fork) {
         return None;
     }
-    let &(inner_table_gas, _) = crate::call::selectors_map().get(&inner)?;
-    let inner_gas = crate::batch::batch_dynamic_gas(inner, &args.data).unwrap_or(inner_table_gas);
+    let (inner_table_gas, _) = crate::call::selector_entry(inner, fork)?;
+    let inner_gas = crate::batch::batch_dynamic_gas(inner, fork, &args.data).unwrap_or(inner_table_gas);
     Some(AS_SUB_ACCOUNT_OVERHEAD_GAS.saturating_add(inner_gas))
 }
 
@@ -330,7 +338,7 @@ pub fn run_as_sub_account<H: PerpHost>(
         .get(..4)
         .and_then(|s| s.try_into().ok())
         .ok_or_else(|| perp_err("asSubAccount: inner call has no selector"))?;
-    if !sub_account_selector_allowed(inner) {
+    if !sub_account_selector_allowed(inner, context.fork()) {
         return Err(perp_err(
             "asSubAccount: inner selector is not allowed for a sub-account",
         ));

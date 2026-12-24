@@ -773,7 +773,7 @@ fn hostile_length_word_reverts_without_allocating() {
         "the pre-decode read must accept the canonical encoding"
     );
     assert_eq!(
-        batch::batch_dynamic_gas(batchPlaceOrdersCall::SELECTOR, &good),
+        batch::batch_dynamic_gas(batchPlaceOrdersCall::SELECTOR, crate::fork::PerpFork::LATEST, &good),
         Some(BASE_BATCH_GAS + PLACE_ORDER_GAS)
     );
 }
@@ -785,7 +785,7 @@ fn gas_math_saturates_instead_of_wrapping() {
         batch::batch_gas(MAX_BATCH_PLACE, PLACE_ORDER_GAS),
         BASE_BATCH_GAS + MAX_BATCH_PLACE as u64 * PLACE_ORDER_GAS
     );
-    assert!(batch::batch_dynamic_gas(batchPlaceOrdersCall::SELECTOR, &[0u8; 8]).is_none());
+    assert!(batch::batch_dynamic_gas(batchPlaceOrdersCall::SELECTOR, crate::fork::PerpFork::LATEST, &[0u8; 8]).is_none());
 }
 
 // ── 7. signed batch ────────────────────────────────────────────────────
@@ -1306,7 +1306,7 @@ fn nonce_overflow_is_rejected_rather_than_clamped() {
 fn over_cap_batch_is_billed_only_the_envelope_floor() {
     let over = direct_calldata(&vec![gtc(0, PRICE - TICK, QTY); MAX_BATCH_PLACE + 1]);
     assert_eq!(
-        batch::batch_dynamic_gas(batchPlaceOrdersCall::SELECTOR, &over),
+        batch::batch_dynamic_gas(batchPlaceOrdersCall::SELECTOR, crate::fork::PerpFork::LATEST, &over),
         None,
         "an over-cap declared length must not be billed per item"
     );
@@ -1321,7 +1321,7 @@ fn over_cap_batch_is_billed_only_the_envelope_floor() {
     // N == MAX is billed in full, so the clamp cannot silently under-bill a legal batch.
     let at_cap = direct_calldata(&vec![gtc(0, PRICE - TICK, QTY); MAX_BATCH_PLACE]);
     assert_eq!(
-        batch::batch_dynamic_gas(batchPlaceOrdersCall::SELECTOR, &at_cap),
+        batch::batch_dynamic_gas(batchPlaceOrdersCall::SELECTOR, crate::fork::PerpFork::LATEST, &at_cap),
         Some(BASE_BATCH_GAS + MAX_BATCH_PLACE as u64 * PLACE_ORDER_GAS)
     );
 }

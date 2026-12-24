@@ -407,14 +407,14 @@ fn as_sub_account_authorization_and_whitelist() {
     let allowed: Vec<_> = table
         .keys()
         .copied()
-        .filter(|s| sub_account_selector_allowed(*s))
+        .filter(|s| sub_account_selector_allowed(*s, PerpFork::LATEST))
         .collect();
     assert_eq!(allowed.len(), 18);
 
     // Every other selector in the table is refused — whatever its arguments, since the refusal
     // precedes the inner decode.
     let mut denied = 0;
-    for &sel in table.keys().filter(|s| !sub_account_selector_allowed(**s)) {
+    for &sel in table.keys().filter(|s| !sub_account_selector_allowed(**s, PerpFork::LATEST)) {
         let mut inner = sel.to_vec();
         inner.extend_from_slice(&[0u8; 32 * 4]);
         // The custody calls too (they take the vault as caller, never a user): the generic text.
@@ -422,8 +422,8 @@ fn as_sub_account_authorization_and_whitelist() {
         denied += 1;
     }
     assert_eq!(denied, table.len() - 18);
-    assert!(!sub_account_selector_allowed(asSubAccountCall::SELECTOR), "no recursion");
-    assert!(!sub_account_selector_allowed(createSubAccountCall::SELECTOR), "no nesting");
+    assert!(!sub_account_selector_allowed(asSubAccountCall::SELECTOR, PerpFork::LATEST), "no recursion");
+    assert!(!sub_account_selector_allowed(createSubAccountCall::SELECTOR, PerpFork::LATEST), "no nesting");
 
     // Recursion, spelled out.
     rejects(
