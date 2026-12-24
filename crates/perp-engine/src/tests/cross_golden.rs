@@ -474,6 +474,8 @@ fn run_cross_golden_scenario() -> (B256, CrossSnapshot) {
 }
 
 fn run_cross_golden_scenario_inner() -> (B256, CrossSnapshot) {
+    // Pinned to the launch rules, whatever this binary's latest fork is.
+    let _fork = crate::fork::testing::schedule(&[]);
     let mut ctx = fresh_chain();
     let ctx = &mut ctx;
 

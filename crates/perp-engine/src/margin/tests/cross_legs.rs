@@ -569,7 +569,7 @@ fn a_multi_loser_adl_tick_is_the_same_with_and_without_the_memo() {
         memo_stats::bypass(false);
         let stats = memo_stats::take();
         let logs = std::mem::take(&mut h.logs);
-        let commitment = perp_core::compute_block_commitment(U256::ZERO, &h.end_block());
+        let commitment = perp_core::compute_block_commitment(U256::ZERO, perp_core::PerpFork::LATEST, &h.end_block());
         (logs, commitment, stats)
     };
     let (logs, commitment, (hits, misses)) = outcome(false);

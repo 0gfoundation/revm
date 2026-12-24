@@ -381,7 +381,7 @@ fn perf_block_bbo_churn() {
         let elapsed = t0.elapsed();
         bc::disable();
         bc::set_force_percall(false);
-        let commit = storage::compute_block_commitment(U256::ZERO, &delta);
+        let commit = storage::compute_block_commitment(U256::ZERO, perp_core::PerpFork::LATEST, &delta);
         (elapsed, bc::snapshot(), commit)
     };
 
@@ -1154,7 +1154,7 @@ fn seen_storage_run(k: u64, buckets: u64, spread: bool) {
         let delta = h.end_block();
         let (gb, gk, gd) = seen_guard_share(&delta);
         let t = Instant::now();
-        c = storage::compute_block_commitment(c, &delta);
+        c = storage::compute_block_commitment(c, perp_core::PerpFork::LATEST, &delta);
         let f = t.elapsed().as_nanos() as u64;
         bytes[0].push(gb);
         fold[0].push(f);
@@ -1304,7 +1304,7 @@ fn seen_calls_run(k: u64, blocks: u64) {
         take[s].push(t.elapsed().as_nanos() as u64);
         let (gb, _, _) = seen_guard_share(&delta);
         let t = Instant::now();
-        c_prev = storage::compute_block_commitment(c_prev, &delta);
+        c_prev = storage::compute_block_commitment(c_prev, perp_core::PerpFork::LATEST, &delta);
         fold[s].push(t.elapsed().as_nanos() as u64);
         bytes[s].push(gb);
         txf::merge_and_reset(&mut ctx, delta);

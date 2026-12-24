@@ -1102,7 +1102,7 @@ fn simulate_block_boundary(ctx: &mut CanonCtx, prev_c: &mut U256) -> BlockStat {
     let delta = ctx.journal_mut().take_perp_delta();
     let take_ns = t0.elapsed().as_nanos() as u64;
     let t1 = Instant::now();
-    let c = crate::perp_dex::storage::compute_block_commitment(*prev_c, &delta);
+    let c = crate::perp_dex::storage::compute_block_commitment(*prev_c, perp_core::PerpFork::LATEST, &delta);
     let fold_ns = t1.elapsed().as_nanos() as u64;
     *prev_c = c;
     let keys = delta.len();

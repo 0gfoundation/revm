@@ -5,7 +5,10 @@
 use context_interface::journaled_state::PerpDelta;
 use primitives::{B256, U256};
 
-/// Version byte mixed into the per-block commitment hash (catalog #16d). Bumped to 3 at the
+use crate::fork::PerpFork;
+
+/// [`PerpFork::Launch`]'s version byte, mixed into the per-block commitment hash (catalog #16d); a
+/// later fork takes its own ([`PerpFork::commitment_version`]). Bumped to 3 at the
 /// switch from the per-call chained v2 (retired) to the per-block net-delta fold; bumped to 4
 /// at the switch from keccak-derived storage keys to direct-packed keys (catalog #12), so the
 /// two key framings never alias across the consensus transition (a devnet wipe accompanies the
@@ -879,23 +882,23 @@ use primitives::{B256, U256};
 // scenario holds a scoped key or calls a v46 selector, so this byte alone moves them to the 46
 // pins; BusinessSnapshot and CrossSnapshot UNCHANGED by it.
 // CHAIN change: a coordinated wipe on deploy.
-pub const BLOCK_COMMITMENT_VERSION: u8 = 46;
+pub(crate) const LAUNCH_COMMITMENT_VERSION: u8 = 46;
 
 /// Computes the per-BLOCK off-trie commitment over the block's NET delta (catalog #16d).
 ///
-/// `C_block = blake3(C_prev ‖ BLOCK_COMMITMENT_VERSION ‖ Σ_sorted(key(32) ‖ len(u32 BE) ‖ value))`,
+/// `C_block = blake3(C_prev ‖ fork.commitment_version() ‖ Σ_sorted(key(32) ‖ len(u32 BE) ‖ value))`,
 /// keys ascending. `delta` is the net block writes from [`JournalTr::take_perp_delta`] (already one
 /// value per key, post-revert), so no coalescing is needed — only deterministic key-sorting (keys
 /// are a total order; the HashMap is never iterated for the hash). An empty value is a deleted key,
 /// framed with len 0 (same convention as the per-call path). Pure: the caller reads `C_prev` and
 /// sstores the result. This commits the block's net STATE CHANGE; chained onto the previous block's
 /// `C` it forms a block-granular running commitment, the off-trie analogue of the state root.
-pub fn compute_block_commitment(prev: U256, delta: &PerpDelta) -> U256 {
+pub fn compute_block_commitment(prev: U256, fork: PerpFork, delta: &PerpDelta) -> U256 {
     let mut keys: Vec<&B256> = delta.keys().collect();
     keys.sort_unstable();
     let mut hasher = blake3::Hasher::new();
     hasher.update(&prev.to_be_bytes::<32>());
-    hasher.update(&[BLOCK_COMMITMENT_VERSION]);
+    hasher.update(&[fork.commitment_version()]);
     for key in keys {
         // Fold the canonical BYTES only — `decoded` never feeds the commitment (选项A), so the
         // byte-stream (and the on-trie anchor) is identical to the pre-Arc pipeline.

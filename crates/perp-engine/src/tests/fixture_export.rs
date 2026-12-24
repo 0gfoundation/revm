@@ -613,7 +613,7 @@ impl Recorder {
         }
         let delta = self.h.end_block();
         if !delta.is_empty() {
-            self.commitment = perp_core::compute_block_commitment(self.commitment, &delta);
+            self.commitment = perp_core::compute_block_commitment(self.commitment, perp_core::PerpFork::LATEST, &delta);
         }
         self.blocks.push(BlockRec {
             number: self.block,
@@ -869,7 +869,7 @@ fn to_json(r: &Recorder, scenario: &str, description: &str, seed: Option<u64>) -
         js(&commit),
         js(file!()),
         js(&format!("fixture_export_{scenario}")),
-        perp_core::BLOCK_COMMITMENT_VERSION,
+        perp_core::PerpFork::LATEST.commitment_version(),
     );
     let _ = writeln!(
         o,

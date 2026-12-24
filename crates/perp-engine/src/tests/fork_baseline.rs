@@ -729,6 +729,8 @@ impl Chain {
 
 /// Runs the scenario: one line per block, `n timestamp keys commitment receipts-digest`.
 fn run() -> (Vec<String>, Chain) {
+    // Pinned to the launch rules, whatever this binary's latest fork is.
+    let _fork = crate::fork::testing::schedule(&[]);
     let mut c = Chain::new();
     c.setup();
     let mut lines = vec![c.end_block(0)];

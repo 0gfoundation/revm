@@ -9,6 +9,7 @@
 //! - [`codec`] — canonical positional-msgpack blob codec + the raw price-level codec
 //! - [`typed_store`] — the strongly-typed per-execution off-trie store (`TypedPerpStore`)
 //! - [`commitment`] — the per-block chained off-trie commitment fold
+//! - [`fork`] — the engine's rule versions and when each chain activates them
 //!
 //! The journal seam types ([`PerpStore`](context_interface::journaled_state::PerpStore),
 //! `PerpDelta`, `PerpBlob`) stay in `revm-context-interface` — this crate depends on that
@@ -22,14 +23,16 @@ pub mod as_bin;
 pub mod codec;
 pub mod commitment;
 pub mod error;
+pub mod fork;
 pub mod keys;
 pub mod math;
 pub mod typed_store;
 pub mod types;
 
-pub use commitment::{compute_block_commitment, BLOCK_COMMITMENT_VERSION};
+pub use commitment::compute_block_commitment;
 pub use error::{
     perp_err, perp_fatal_invariant_err, perp_invariant_err, perp_overflow, PerpError,
     OVERFLOW_REJECT_PREFIX,
 };
+pub use fork::PerpFork;
 pub use typed_store::TypedPerpStore;

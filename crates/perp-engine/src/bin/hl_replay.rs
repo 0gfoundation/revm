@@ -473,7 +473,7 @@ fn main() {
         let delta = r.host.end_block();
         let end_ms = t0.elapsed().as_millis();
         let t1 = Instant::now();
-        prev_c = compute_block_commitment(prev_c, &delta);
+        prev_c = compute_block_commitment(prev_c, perp_core::PerpFork::LATEST, &delta);
         println!(
             "warmup-end boundary: {} keys, end_block {} ms, fold {:.1} ms",
             delta.len(), end_ms, t1.elapsed().as_nanos() as f64 / 1e6
@@ -500,7 +500,7 @@ fn main() {
         let delta = r.host.end_block();
         let end_ns = t0.elapsed().as_nanos() as u64;
         let t1 = Instant::now();
-        *prev_c = compute_block_commitment(*prev_c, &delta);
+        *prev_c = compute_block_commitment(*prev_c, perp_core::PerpFork::LATEST, &delta);
         let fold_ns = t1.elapsed().as_nanos() as u64;
         blocks.push(BlockStat { keys: delta.len(), end_ns, fold_ns });
     };

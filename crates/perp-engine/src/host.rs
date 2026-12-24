@@ -25,7 +25,7 @@ use context_interface::{
     journaled_state::{JournalCheckpoint, PerpBlob, PerpByteOverlay, PerpDelta},
     Block, Cfg, ContextTr, JournalTr,
 };
-use perp_core::{error::PerpError, typed_store::TypedPerpStore};
+use perp_core::{error::PerpError, fork::PerpFork, typed_store::TypedPerpStore};
 use primitives::{Address, Log, B256};
 
 /// What an address holds as code, as [`PerpHost::code_kind`] reports it — the custody vault's
@@ -139,10 +139,19 @@ pub trait PerpHost {
 
     /// The EVM chain id of THIS deployment.
     ///
-    /// Read for exactly one purpose: it goes into every signed-call message so a signature is
-    /// bound to the chain it was signed for. Without it a payload valid on one deployment is
+    /// Read for two purposes: it selects the fork schedule ([`Self::fork`]), and it goes into every
+    /// signed-call message so a signature is bound to the chain it was signed for. Without it a payload valid on one deployment is
     /// byte-identically valid on every other — see `trading::signed_message_header`.
     fn chain_id(&self) -> u64;
+
+    /// The version of the rules in force in this block. Every call of a block and its block-end
+    /// commitment see one timestamp, hence one version.
+    ///
+    /// Gate a change of result with `if context.fork().is_active(PerpFork::X) { new } else { old }`.
+    #[inline]
+    fn fork(&self) -> PerpFork {
+        crate::fork::active(self.chain_id(), self.timestamp())
+    }
 
     /// The kind of code `addr` holds (spec Q3): read for exactly one purpose, the check of
     /// `initVault` / `proposeVaultChange` that the (new) vault is a contract, not an

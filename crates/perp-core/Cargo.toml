@@ -25,6 +25,8 @@ blake3 = { workspace = true, features = ["std"] }
 [features]
 default = ["std"]
 std = ["primitives/std", "serde/std", "context-interface/std"]
+# TEST-ONLY, never in a node build: the extra rule version `PerpFork::TestNext`.
+test-fork = ["std"]
 
 [dev-dependencies]
 # The journal-seam integration test installs TypedPerpStore into a real Journal.

@@ -46,7 +46,7 @@ pub use perp_core::codec::{
     decode, encode, encode_compact_i128, encode_compact_u128, pack_level, unpack_level,
     unpack_order_ids, LevelBlob,
 };
-pub use perp_core::commitment::{compute_block_commitment, BLOCK_COMMITMENT_VERSION};
+pub use perp_core::commitment::compute_block_commitment;
 
 /// Test-only instrumentation wrapped around the single off-trie blob read/write choke
 /// (`load_blob`/`store_blob`). Quantifies the ser/deser VOLUME of a run and the redundancy that a
@@ -273,7 +273,7 @@ pub fn finalize_block_commitment<CTX: context_interface::ContextTr>(
         .sload(PERP_DEX_ADDRESS, commitment_slot().into())
         .map_err(crate::host::db_err)?
         .data;
-    let c_new = compute_block_commitment(c_prev, delta);
+    let c_new = compute_block_commitment(c_prev, crate::host::PerpHost::fork(context), delta);
     context
         .journal_mut()
         .sstore(PERP_DEX_ADDRESS, commitment_slot().into(), c_new)

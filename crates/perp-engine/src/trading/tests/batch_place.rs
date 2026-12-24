@@ -1495,7 +1495,7 @@ fn user_state(
 /// last). Equal commitments ⇒ byte-identical net write-set ⇒ golden-neutral.
 fn perp_commitment(ctx: &mut TestCtx) -> U256 {
     let delta = ctx.journal_mut().take_perp_delta();
-    storage::compute_block_commitment(U256::ZERO, &delta)
+    storage::compute_block_commitment(U256::ZERO, perp_core::PerpFork::LATEST, &delta)
 }
 
 /// Runs `items` as ONE batch and as separate single-order txs on twin contexts, asserts the

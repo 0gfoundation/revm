@@ -20,6 +20,7 @@
 use alloy_primitives::{hex, keccak256};
 use alloy_sol_types::{sol, SolCall, SolError, SolEvent};
 use perp_engine::{
+    fork::PerpFork,
     interface::IPerpDex::{
         executeVaultChangeCall, getAccountCall, getPendingVaultChangeCall, getVaultAddressCall,
         getWithdrawalLimitCall, initAdminCall, initVaultCall, proposeVaultChangeCall,
@@ -328,7 +329,7 @@ fn raw_balance(evm: &PerpEvm, token: Address, holder: Address) -> U256 {
 /// The block commitment the block's perp delta would fold to, from a zero `C_prev`.
 fn commitment(evm: &PerpEvm) -> U256 {
     let mut ctx = evm.ctx.clone();
-    compute_block_commitment(U256::ZERO, &ctx.journal_mut().take_perp_delta())
+    compute_block_commitment(U256::ZERO, PerpFork::LATEST, &ctx.journal_mut().take_perp_delta())
 }
 
 /// The logs of `r` that `emitter` published as event `E`, decoded.

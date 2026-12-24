@@ -43,6 +43,9 @@ replay-bench = ["std"]
 # other crates' tests enable it through a dev-dependency (which cargo then unifies into every crate
 # of that build — harmless, an un-armed failpoint never fires).
 fault-inject = ["std"]
+# TEST-ONLY, never in a node build: the rule version `PerpFork::TestNext` with its test rules, and
+# the per-thread schedule override (`fork::testing`), which the crate's own tests always have.
+test-fork = ["std", "perp-core/test-fork"]
 
 [[bin]]
 name = "hl_replay"

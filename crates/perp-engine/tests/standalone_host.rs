@@ -102,7 +102,7 @@ fn place_match_cancel_and_block_commitment() {
     // into the committed store (cold reads keep working next block).
     let delta = host.end_block();
     assert!(!delta.is_empty());
-    let c1 = compute_block_commitment(U256::ZERO, &delta);
+    let c1 = compute_block_commitment(U256::ZERO, perp_core::PerpFork::LATEST, &delta);
     assert_ne!(c1, U256::ZERO);
 
     // Next block: cold read through the committed store still sees the market.
@@ -119,7 +119,7 @@ fn place_match_cancel_and_block_commitment() {
     let bid2 = place(&mut h2, ALICE, 0, 50_000, 3);
     let cancel2 = cancelOrderCall { orderId: FixedBytes(bid2), marketId: MARKET_ID }.abi_encode();
     run_perp_dex_call(&cancel2, u64::MAX, ALICE, U256::ZERO, false, &mut h2).unwrap();
-    let c2 = compute_block_commitment(U256::ZERO, &h2.end_block());
+    let c2 = compute_block_commitment(U256::ZERO, perp_core::PerpFork::LATEST, &h2.end_block());
     assert_eq!(c1, c2, "same op stream → same chained commitment");
 }
 

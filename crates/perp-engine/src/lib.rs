@@ -25,6 +25,7 @@ pub mod call;
 mod events;
 /// Test-only failpoint after every perp write (the `fault-inject` feature; a no-op without it).
 pub mod fault;
+pub mod fork;
 pub mod host;
 pub mod interface;
 pub mod margin;

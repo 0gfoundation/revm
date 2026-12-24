@@ -146,7 +146,7 @@ impl Print {
 /// A host the sweep can copy, frame and fingerprint.
 pub(crate) trait SweepHost: PerpHost + Sized {
     /// A copy of the host at a fresh transaction boundary.
-    fn fork(&self) -> Self;
+    fn cloned(&self) -> Self;
     /// Transaction boundary (`commit_tx`).
     fn tx_commit(&mut self);
     /// Discards the current transaction (the handler's `discard_tx`).
@@ -158,7 +158,7 @@ pub(crate) trait SweepHost: PerpHost + Sized {
 }
 
 impl SweepHost for TestCtx {
-    fn fork(&self) -> Self {
+    fn cloned(&self) -> Self {
         let mut c = self.clone();
         c.journal_mut().commit_tx();
         c
@@ -185,7 +185,7 @@ impl SweepHost for TestCtx {
 }
 
 impl SweepHost for InMemoryHost {
-    fn fork(&self) -> Self {
+    fn cloned(&self) -> Self {
         let mut c = self.clone();
         c.commit_tx();
         c
@@ -496,10 +496,10 @@ fn sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64, stat
     let sel = effective_selector(input);
     let (batch, signed) = (is_batch(sel), is_signed(sel));
 
-    let base = h.fork();
+    let base = h.cloned();
     let pre = base.print();
     // The un-armed reference.
-    let mut reference = base.fork();
+    let mut reference = base.cloned();
     let (ref_out, ref_logs, ref_print) = tx(&mut reference, caller, input, gas);
     drop(reference);
 
@@ -513,7 +513,7 @@ fn sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64, stat
     for kind in [FaultKind::Reject, FaultKind::Fatal] {
         for k in 1u64.. {
             assert!(k < 100_000, "{what_call}: runaway sweep");
-            let mut trial = base.fork();
+            let mut trial = base.cloned();
             let (res, tripped, hits, in_batch, in_item, skips) = {
                 let _armed = fault::arm(k, kind);
                 let res = catch_unwind(AssertUnwindSafe(|| {
@@ -684,9 +684,9 @@ fn read_sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64,
     let sel = effective_selector(input);
     let signed = is_signed(sel);
 
-    let base = h.fork();
+    let base = h.cloned();
     let pre = base.print();
-    let mut reference = base.fork();
+    let mut reference = base.cloned();
     let (ref_out, ref_logs, ref_print) = tx(&mut reference, caller, input, gas);
     drop(reference);
 
@@ -699,7 +699,7 @@ fn read_sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64,
 
     for k in 1u64.. {
         assert!(k < 100_000, "{what_call}: runaway read sweep");
-        let mut trial = base.fork();
+        let mut trial = base.cloned();
         let (res, tripped, hits, skips) = {
             let _armed = fault::arm_read(k);
             let res = catch_unwind(AssertUnwindSafe(|| {
@@ -765,7 +765,7 @@ fn assert_skip_exact<H: SweepHost>(
     use alloy_sol_types::SolEvent;
     use crate::sweep_skip::SkipKind;
 
-    let mut reference = base.fork();
+    let mut reference = base.cloned();
     let (out, logs, print, log) = {
         let _forced = fault::force_skip(rec);
         let (out, logs, print) = tx(&mut reference, caller, input, gas);
@@ -805,7 +805,7 @@ fn assert_skip_exact<H: SweepHost>(
         SkipKind::IsolatedLiquidation | SkipKind::CrossLiquidation => {
             assert!(rec.quarantined, "{what}: an apply-stage liquidation skip must quarantine");
             let quarantined = |h: &H| {
-                let mut h = h.fork();
+                let mut h = h.cloned();
                 if rec.kind == SkipKind::CrossLiquidation {
                     crate::storage::load_account_ref(&mut h, rec.user).unwrap().liq_quarantined()
                 } else {
@@ -839,7 +839,7 @@ fn assert_skip_exact<H: SweepHost>(
                 ),
                 "{what}: the faulted fire's cancel"
             );
-            let mut h = reference.fork();
+            let mut h = reference.cloned();
             assert!(
                 crate::storage::load_order(&mut h, &rec.item_id).unwrap().is_none(),
                 "{what}: the faulted fire's trigger is not spent"
@@ -872,7 +872,7 @@ fn assert_skip_exact<H: SweepHost>(
                 );
             }
             if cancels.is_empty() {
-                let mut h = reference.fork();
+                let mut h = reference.cloned();
                 assert!(
                     crate::storage::load_order(&mut h, &rec.item_id).unwrap().is_some(),
                     "{what}: the skipped order no longer rests"

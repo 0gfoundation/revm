@@ -49,14 +49,14 @@ fn block_commitment_over_net_delta() {
     sorted.insert(k3, b3);
     let mut p = Vec::new();
     p.extend_from_slice(&U256::ZERO.to_be_bytes::<32>());
-    p.push(BLOCK_COMMITMENT_VERSION);
+    p.push(perp_core::PerpFork::LATEST.commitment_version());
     for (k, v) in &sorted {
         p.extend_from_slice(k.as_slice());
         p.extend_from_slice(&(v.len() as u32).to_be_bytes());
         p.extend_from_slice(v);
     }
     let expected = U256::from_be_bytes(*blake3::hash(&p).as_bytes());
-    assert_eq!(compute_block_commitment(U256::ZERO, &delta), expected);
+    assert_eq!(compute_block_commitment(U256::ZERO, perp_core::PerpFork::LATEST, &delta), expected);
 
     // finalize_block_commitment writes it to the on-trie slot.
     let mut ctx = new_test_ctx();
@@ -76,7 +76,7 @@ fn reference_block_commitment(prev: U256, entries: &[(B256, Vec<u8>)]) -> U256 {
     let sorted: std::collections::BTreeMap<B256, Vec<u8>> = entries.iter().cloned().collect();
     let mut p = Vec::new();
     p.extend_from_slice(&prev.to_be_bytes::<32>());
-    p.push(BLOCK_COMMITMENT_VERSION);
+    p.push(perp_core::PerpFork::LATEST.commitment_version());
     for (k, v) in &sorted {
         p.extend_from_slice(k.as_slice());
         p.extend_from_slice(&(v.len() as u32).to_be_bytes());
@@ -115,12 +115,12 @@ fn block_commitment_binds_a_nonzero_prev() {
     let prev = U256::from_be_bytes(prev_bytes);
 
     assert_eq!(
-        compute_block_commitment(prev, &delta),
+        compute_block_commitment(prev, perp_core::PerpFork::LATEST, &delta),
         reference_block_commitment(prev, &entries)
     );
     assert_ne!(
-        compute_block_commitment(prev, &delta),
-        compute_block_commitment(U256::ZERO, &delta),
+        compute_block_commitment(prev, perp_core::PerpFork::LATEST, &delta),
+        compute_block_commitment(U256::ZERO, perp_core::PerpFork::LATEST, &delta),
         "the same delta on a different history must commit differently"
     );
 }
@@ -167,7 +167,7 @@ fn block_commitment_from_overlay_writes() {
     );
 
     let delta = ctx.journal_mut().take_perp_delta();
-    let expected = compute_block_commitment(U256::ZERO, &delta);
+    let expected = compute_block_commitment(U256::ZERO, perp_core::PerpFork::LATEST, &delta);
     finalize_block_commitment(&mut ctx, &delta).unwrap();
     assert_eq!(read_commitment(&mut ctx), expected);
     assert_ne!(expected, U256::ZERO);

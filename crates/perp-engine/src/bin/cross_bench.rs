@@ -311,7 +311,7 @@ fn shot(h: &mut InMemoryHost, caller: Address, input: &[u8]) -> Shot {
     let logs = std::mem::take(&mut h.logs);
     let t = Instant::now();
     let delta = h.end_block();
-    let c = compute_block_commitment(U256::ZERO, &delta);
+    let c = compute_block_commitment(U256::ZERO, perp_core::PerpFork::LATEST, &delta);
     let blk_us = t.elapsed().as_nanos() as f64 / 1e3;
     std::hint::black_box(c);
     Shot { us, blk_us, logs }
@@ -1075,7 +1075,7 @@ impl Blocks {
         }
         let t = Instant::now();
         let delta = h.end_block();
-        let c = compute_block_commitment(U256::ZERO, &delta);
+        let c = compute_block_commitment(U256::ZERO, perp_core::PerpFork::LATEST, &delta);
         self.ns.entry(slot).or_default().1 += t.elapsed().as_nanos() as u64;
         std::hint::black_box(c);
         if self.every == 1 {

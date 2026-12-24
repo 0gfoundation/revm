@@ -1188,6 +1188,8 @@ fn run_golden_scenario() -> (B256, BusinessSnapshot) {
 }
 
 fn run_golden_scenario_inner() -> (B256, BusinessSnapshot) {
+    // Pinned to the launch rules, whatever this binary's latest fork is.
+    let _fork = crate::fork::testing::schedule(&[]);
     // Pin the consensus-visible slot LOCATIONS against the production
     // derivations: if either derivation ever changes, fail loudly here
     // rather than tautologically reading/writing a silently moved slot.
