@@ -22,6 +22,11 @@ pub(crate) mod oi_check;
 #[cfg(test)]
 mod cross_golden;
 
+/// The hardfork baseline: a long seeded scenario pinned block by block (commitment and receipts),
+/// recorded from the engine whose rules a later fork must keep reproducing.
+#[cfg(test)]
+mod fork_baseline;
+
 /// Real-engine event fixtures for the perpdex-perf harness: scenarios driven through the call
 /// entry point on an `InMemoryHost`, recorded as receipts plus getter reads (`#[ignore]`d tool).
 #[cfg(test)]
