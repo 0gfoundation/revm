@@ -17,8 +17,8 @@ use interpreter::{
     gas,
     interpreter::{EthInterpreter, ExtBytecode},
     interpreter_types::ReturnData,
-    CallInput, CallInputs, CallOutcome, CallValue, CreateInputs, CreateOutcome, CreateScheme,
-    FrameInput, Gas, InputsImpl, InstructionResult, Interpreter, InterpreterAction,
+    CallInput, CallInputs, CallOutcome, CallScheme, CallValue, CreateInputs, CreateOutcome,
+    CreateScheme, FrameInput, Gas, InputsImpl, InstructionResult, Interpreter, InterpreterAction,
     InterpreterResult, InterpreterTypes, SharedMemory,
 };
 use primitives::{
@@ -192,13 +192,20 @@ impl EthFrame<EthInterpreter> {
         };
         let is_static = inputs.is_static;
         let gas_limit = inputs.gas_limit;
+        // DELEGATECALL and CALLCODE must not modify the state of the called account, but stateful
+        // precompiles always operate on their own storage. Run them as read-only in that case.
+        let is_precompile_static = is_static
+            || matches!(
+                inputs.scheme,
+                CallScheme::DelegateCall | CallScheme::CallCode
+            );
 
         if let Some(result) = precompiles
             .run(
                 ctx,
                 &inputs.bytecode_address,
                 &interpreter_input,
-                is_static,
+                is_precompile_static,
                 gas_limit,
             )
             .map_err(ERROR::from_string)?
@@ -606,4 +613,89 @@ pub fn return_create<JOURNAL: JournalTr>(
     journal.set_code(address, bytecode);
 
     interpreter_result.result = InstructionResult::Return;
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{precompile_provider::PrecompileProvider, ExecuteEvm, MainBuilder, MainContext};
+    use bytecode::{opcode, Bytecode};
+    use context::{Cfg, Context, ContextTr, TxEnv};
+    use database::{BenchmarkDB, BENCH_CALLER, BENCH_TARGET};
+    use interpreter::{Gas, InputsImpl, InstructionResult, InterpreterResult};
+    use primitives::{address, Address, Bytes, TxKind};
+    use std::{boxed::Box, string::String, vec, vec::Vec};
+
+    const PRECOMPILE: Address = address!("0000000000000000000000000000000000001000");
+
+    /// Records the `is_static` flag of every call it receives.
+    #[derive(Default)]
+    struct RecordStatic(Vec<bool>);
+
+    impl<CTX: ContextTr> PrecompileProvider<CTX> for RecordStatic {
+        type Output = InterpreterResult;
+
+        fn set_spec(&mut self, _spec: <CTX::Cfg as Cfg>::Spec) -> bool {
+            false
+        }
+
+        fn run(
+            &mut self,
+            _context: &mut CTX,
+            address: &Address,
+            _inputs: &InputsImpl,
+            is_static: bool,
+            gas_limit: u64,
+        ) -> Result<Option<InterpreterResult>, String> {
+            if *address != PRECOMPILE {
+                return Ok(None);
+            }
+            self.0.push(is_static);
+            Ok(Some(InterpreterResult::new(
+                InstructionResult::Return,
+                Bytes::new(),
+                Gas::new(gas_limit),
+            )))
+        }
+
+        fn warm_addresses(&self) -> Box<impl Iterator<Item = Address>> {
+            Box::new(core::iter::once(PRECOMPILE))
+        }
+
+        fn contains(&self, address: &Address) -> bool {
+            *address == PRECOMPILE
+        }
+    }
+
+    #[test]
+    fn precompiles_are_static_in_delegated_calls() {
+        for (op, has_value, expected) in [
+            (opcode::CALL, true, false),
+            (opcode::CALLCODE, true, true),
+            (opcode::DELEGATECALL, false, true),
+            (opcode::STATICCALL, false, true),
+        ] {
+            // return data, input data and value are all zero
+            let mut code = vec![opcode::PUSH0; if has_value { 5 } else { 4 }];
+            code.extend([opcode::PUSH2, 0x10, 0x00, opcode::GAS, op, opcode::STOP]);
+
+            let mut evm = Context::mainnet()
+                .with_db(BenchmarkDB::new_bytecode(Bytecode::new_legacy(code.into())))
+                .build_mainnet()
+                .with_precompiles(RecordStatic::default());
+            let result = evm
+                .transact(
+                    TxEnv::builder()
+                        .gas_limit(100_000)
+                        .caller(BENCH_CALLER)
+                        .kind(TxKind::Call(BENCH_TARGET))
+                        .build()
+                        .unwrap(),
+                )
+                .unwrap()
+                .result;
+
+            assert!(result.is_success());
+            assert_eq!(evm.precompiles.0, [expected], "opcode {op:#x}");
+        }
+    }
 }

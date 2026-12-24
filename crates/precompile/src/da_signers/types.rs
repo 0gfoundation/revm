@@ -1,5 +1,5 @@
 use ark_bn254::{Fq, Fq2, G1Affine, G2Affine};
-use ark_ff::PrimeField;
+use ark_ff::{PrimeField, Zero};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -99,25 +99,31 @@ impl From<IDASignersSignerDetail> for SignerDetail {
 
 impl From<G1Point> for G1Affine {
     fn from(value: G1Point) -> Self {
-        G1Affine::new_unchecked(
-            Fq::from_be_bytes_mod_order(&value.X.to_be_bytes_vec()),
-            Fq::from_be_bytes_mod_order(&value.Y.to_be_bytes_vec()),
-        )
+        let x = Fq::from_be_bytes_mod_order(&value.X.to_be_bytes_vec());
+        let y = Fq::from_be_bytes_mod_order(&value.Y.to_be_bytes_vec());
+        // (0, 0) encodes the point at infinity
+        if x.is_zero() && y.is_zero() {
+            return G1Affine::identity();
+        }
+        G1Affine::new_unchecked(x, y)
     }
 }
 
 impl From<G2Point> for G2Affine {
     fn from(value: G2Point) -> Self {
-        G2Affine::new_unchecked(
-            Fq2::new(
-                Fq::from_be_bytes_mod_order(&value.X[0].to_be_bytes_vec()),
-                Fq::from_be_bytes_mod_order(&value.X[1].to_be_bytes_vec()),
-            ),
-            Fq2::new(
-                Fq::from_be_bytes_mod_order(&value.Y[0].to_be_bytes_vec()),
-                Fq::from_be_bytes_mod_order(&value.Y[1].to_be_bytes_vec()),
-            ),
-        )
+        let x = Fq2::new(
+            Fq::from_be_bytes_mod_order(&value.X[0].to_be_bytes_vec()),
+            Fq::from_be_bytes_mod_order(&value.X[1].to_be_bytes_vec()),
+        );
+        let y = Fq2::new(
+            Fq::from_be_bytes_mod_order(&value.Y[0].to_be_bytes_vec()),
+            Fq::from_be_bytes_mod_order(&value.Y[1].to_be_bytes_vec()),
+        );
+        // (0, 0) encodes the point at infinity
+        if x.is_zero() && y.is_zero() {
+            return G2Affine::identity();
+        }
+        G2Affine::new_unchecked(x, y)
     }
 }
 
