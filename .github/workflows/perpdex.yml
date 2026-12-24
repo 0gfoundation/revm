@@ -5,7 +5,6 @@
 # Each step is separate so the GitHub UI shows exactly which one failed.
 #
 # Intentionally NOT run here (yet):
-#   - revm-precompile `--features bench-util`: bench_util.rs does not compile today.
 #   - clippy -Dwarnings: the perp crates still emit ~120 rustc warnings, so it would
 #     fail today. Add it as its own step once they are cleaned up.
 #   - cargo fmt --check: not adopted on this branch yet.
@@ -60,13 +59,25 @@ jobs:
       # anything built on them (revm, handler, inspector, op-revm, revme, examples).
       - name: Check whole workspace
         run: cargo check --workspace --all-targets --locked
+      # bench_util and the HL-window replay bin call the engine's storage API directly.
+      - name: Check revm-precompile bench-util
+        run: cargo check -p revm-precompile --all-targets --features bench-util --locked
+      # `test-fork` is the test-only rule version `PerpFork::TestNext`; `fault-inject` the test-only
+      # failpoints. A node links the engine through revm-precompile's normal dependencies.
+      - name: The node build has no test features
+        run: |
+          tree=$(cargo tree -p revm-precompile -e normal,features --all-features --locked)
+          grep -q 'perp-engine feature' <<<"$tree"
+          ! grep -E 'feature "(test-fork|fault-inject)"' <<<"$tree"
       - name: Test perp-core
         run: cargo test -p perp-core --locked
+      - name: Test perp-core with the test fork
+        run: cargo test -p perp-core --features test-fork --locked
       # `--features fault-inject`: the test-only failpoint after every perp write, which the undo
       # backstop's fault sweeps (`fault_sweep`) arm. Never on in a node build; the perp-engine
       # check above and every perf binary build without it.
       - name: Test perp-engine (unit tests, incl. golden commitment and the fault sweeps)
-        run: cargo test -p perp-engine --lib --features fault-inject --locked
+        run: cargo test -p perp-engine --lib --features fault-inject,test-fork --locked
       - name: Test perp-engine standalone_host
         run: cargo test -p perp-engine --test standalone_host --locked
       # Upstream revm crates this fork modified (PerpState journal, perp_storage seam,
@@ -114,7 +125,7 @@ jobs:
         run: cargo test --release -p perp-core --locked
       - name: Test perp-engine unit tests (release, production profile, incl. golden commitment and the fault sweeps)
         if: ${{ !cancelled() }}
-        run: cargo test --release -p perp-engine --lib --features fault-inject --locked
+        run: cargo test --release -p perp-engine --lib --features fault-inject,test-fork --locked
       # The fault sweeps' full mode: EVERY call of every fixture scenario (the default run above
       # sweeps every 7th of the random and scene fixtures, plus each scenario's key calls), under
       # BOTH failpoints: the write sweeps (`fault_sweep::full::*`) and the read sweeps
