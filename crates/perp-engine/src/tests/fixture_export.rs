@@ -613,7 +613,8 @@ impl Recorder {
         }
         let delta = self.h.end_block();
         if !delta.is_empty() {
-            self.commitment = perp_core::compute_block_commitment(self.commitment, perp_core::PerpFork::LATEST, &delta);
+            let fork = crate::PerpHost::fork(&self.h);
+            self.commitment = perp_core::compute_block_commitment(self.commitment, fork, &delta);
         }
         self.blocks.push(BlockRec {
             number: self.block,
@@ -869,7 +870,7 @@ fn to_json(r: &Recorder, scenario: &str, description: &str, seed: Option<u64>) -
         js(&commit),
         js(file!()),
         js(&format!("fixture_export_{scenario}")),
-        perp_core::PerpFork::LATEST.commitment_version(),
+        crate::PerpHost::fork(&r.h).commitment_version(),
     );
     let _ = writeln!(
         o,
@@ -1508,6 +1509,8 @@ mod isolated_golden {
 #[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
             fixture_export -- --ignored"]
 pub(super) fn fixture_export_isolated_golden() {
+    // The golden's rules, whatever this binary's latest fork is.
+    let _fork = crate::fork::testing::schedule(&[]);
     // The scenario as pinned: one block, its clock moving inside it (v46 C).
     let mut pin = isolated_golden::scenario(false);
     pin.checkpoint("end: the golden scenario's end state");
@@ -1765,6 +1768,8 @@ mod cross_golden {
 #[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
             fixture_export -- --ignored"]
 pub(super) fn fixture_export_cross_golden() {
+    // The golden's rules, whatever this binary's latest fork is.
+    let _fork = crate::fork::testing::schedule(&[]);
     // The scenario as pinned: one block, the clock moving inside it.
     let mut pin = cross_golden::scenario(false);
     pin.end_block();

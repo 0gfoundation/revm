@@ -22,6 +22,11 @@ pub(crate) fn latest_selectors() -> impl Iterator<Item = [u8; 4]> {
     selectors_map().keys().copied().filter(|s| selector_active(*s, PerpFork::LATEST))
 }
 
+/// The selectors of [`PerpFork::Launch`], for the tests pinned to those rules.
+pub(crate) fn launch_selectors() -> impl Iterator<Item = [u8; 4]> {
+    selectors_map().keys().copied().filter(|s| selector_active(*s, PerpFork::Launch))
+}
+
 fn render() -> String {
     let fork = PerpFork::Launch;
     let mut sels: Vec<_> = selectors_map().keys().copied().collect();

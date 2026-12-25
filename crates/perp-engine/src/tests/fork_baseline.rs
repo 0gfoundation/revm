@@ -18,7 +18,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use primitives::{address, keccak256, Address, FixedBytes, Log, B256, U256};
 
 use super::{
-    fork_table::latest_selectors,
+    fork_table::launch_selectors,
     test_vault::{deploy_test_vault_code, vault_deposit_input, vault_withdraw_input, TEST_VAULT},
     tx_frame::{merge_and_reset, CanonDb, TxCtx},
 };
@@ -652,7 +652,7 @@ impl Chain {
     /// actions reach. No arguments: a handler either refuses the calldata or takes none.
     fn sweep_shell(&mut self) {
         let map = crate::call::selectors_map();
-        let mut table: Vec<_> = latest_selectors().map(|s| (s, map[&s])).collect();
+        let mut table: Vec<_> = launch_selectors().map(|s| (s, map[&s])).collect();
         table.sort_unstable();
         for (sel, (gas, _)) in table {
             self.call_full(user(7), &sel, gas - 1, false);
@@ -669,11 +669,8 @@ impl Chain {
             out[32 - w.len()..].copy_from_slice(w);
             out
         };
-        let mut views: Vec<_> = crate::call::selectors_map()
-            .iter()
-            .filter(|(_, (_, is_static))| *is_static)
-            .map(|(s, _)| *s)
-            .collect();
+        let map = crate::call::selectors_map();
+        let mut views: Vec<_> = launch_selectors().filter(|s| map[s].1).collect();
         views.sort_unstable();
         let subjects = (0..USERS).map(user).chain(self.subs.iter().map(|s| s.1));
         let mut shapes: Vec<Vec<[u8; 32]>> = vec![vec![]];
@@ -889,10 +886,9 @@ fn assert_coverage(c: &Chain) {
     let order = |id: &B256| c.written.contains(&B256::from(perp_core::keys::order_key(&id.0)));
     assert!(c.orders.iter().any(|(.., id)| order(id)) && c.algos.iter().any(|(.., id)| order(id)));
     let called = |s: &[u8; 4]| c.ok.contains_key(s) || c.refused.contains_key(s);
-    assert!(latest_selectors().all(|s| called(&s)), "every selector is called");
-    let views = crate::call::selectors_map().iter().filter(|(_, (_, v))| *v);
-    let unread: Vec<_> =
-        views.filter(|(s, _)| !c.ok.contains_key(*s)).map(|(s, _)| hex_sel(*s)).collect();
+    assert!(launch_selectors().all(|s| called(&s)), "every selector is called");
+    let views = launch_selectors().filter(|s| crate::call::selectors_map()[s].1);
+    let unread: Vec<_> = views.filter(|s| !c.ok.contains_key(s)).map(hex_sel).collect();
     assert!(unread.is_empty(), "views never read successfully: {unread:?}");
     events!(
         Trade >= 300,
