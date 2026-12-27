@@ -882,7 +882,30 @@ use crate::fork::PerpFork;
 // scenario holds a scoped key or calls a v46 selector, so this byte alone moves them to the 46
 // pins; BusinessSnapshot and CrossSnapshot UNCHANGED by it.
 // CHAIN change: a coordinated wipe on deploy.
-pub(crate) const LAUNCH_COMMITMENT_VERSION: u8 = 46;
+// ── 47 ───────────────────────────────────────────────────────────────────────────────────
+// The v47 round (`docs/perpdex-v47-attached-tpsl-spec.md`, owner decision 2026-12-27):
+// take-profit / stop-loss attached to an entry order, the OKX way. ONE bump, landed LAST like 46.
+//   * LAYOUT: the trigger levels `aupl` / `adnl` are raw concatenated 32-byte ids (they were
+//     msgpack lists), and a level left without ids is deleted (the ordinary removal used to leave
+//     one byte for ever).
+//   * LAYOUT: `Order` gains a LAST element "at", `AttachedTpsl { tp, sl, opened }`, and
+//     `OrderEntry` a LAST `u8` "al" (which legs), each written only when it is not the default. An
+//     order without TP/SL keeps its v46 bytes. No new key.
+//   * EXECUTION, new selectors: `placeOrderWithTpsl(+Signed)` and `getOrderTpsl`. An entry with
+//     TP/SL that ends — filled, cancelled or expired, in anybody's call — becomes one reduce-only
+//     market conditional per trigger, for what it opened and that is still open; cancel-all (user,
+//     liquidation, ADL) and `cancelMarketOrders` drop the triggers instead.
+//   * EXECUTION, those conditionals: what one closes, the other is cut by, or cancelled (reason 14);
+//     the match that ends a position cancels the account's legs of it (reason 11), examining at
+//     most 128 conditional orders.
+//   * EXECUTION, existing calls of an account with such an entry only: both open-order caps count
+//     its triggers, and an isolated taker flip takes no wallet headroom (v44's fee split).
+//   WRITE SET of a chain that uses none of it: the v46 keys and bytes, but for the trigger levels.
+// The goldens hold no entry with TP/SL. The isolated one has one armed conditional, so its level
+// was re-pinned within 46; from there this byte alone moves both. BusinessSnapshot and
+// CrossSnapshot UNCHANGED.
+// CHAIN change: a coordinated wipe on deploy.
+pub(crate) const LAUNCH_COMMITMENT_VERSION: u8 = 47;
 
 /// Computes the per-BLOCK off-trie commitment over the block's NET delta (catalog #16d).
 ///

@@ -99,8 +99,8 @@ the conditional orders' trigger levels, `aupl` / `adnl`, are raw concatenated id
 is deleted (their rows, and the ones of the price lists `aupp` / `adnp`, are new here); the order
 record and the `bord` / `sord` entries each gain one trailing element that is written only for an
 order with TP/SL. The rows of those three were stale (they gave 9 and 4 elements) and are rewritten;
-they name functions, not line numbers. Both goldens' business snapshots are unchanged. The round's
-VERSION bump to 47 lands with its later stage. Still without a row: `ualg`, the trailing-stop family
+they name functions, not line numbers. Both goldens' business snapshots are unchanged. The
+VERSION is 47. Still without a row: `ualg`, the trailing-stop family
 (`trl*`, `tpn*`), `umkt`, `xleg`, `idxm`, `bsew`, `mrbt`.
 
 **Purpose:** the typed store's `take_delta` must reproduce each namespace's canonical bytes AND

@@ -274,8 +274,14 @@ const fn px(dollars: u64) -> u64 {
 /// landed LAST, on the round's finished engine with the scenario unchanged: only the version byte
 /// moves it. `CrossSnapshot` UNCHANGED. Prior value
 /// 0x2f750558131163803ae901e9c79abf85897804f9f5fd54c8c5dc48bc2d3e14e0 (45, v46 C).
+///
+/// RE-PIN for `BLOCK_COMMITMENT_VERSION` 46→47 (the v47 round,
+/// `docs/perpdex-v47-attached-tpsl-spec.md`), landed LAST, on the round's finished engine with the
+/// scenario unchanged: only the version byte moves it (it holds no conditional order and no entry
+/// with TP/SL). `CrossSnapshot` UNCHANGED. Prior value
+/// 0xf4b3b33f5ecb16822b4be3630d30b92a7c572200ff50b46ebffba7bce1b2fa58 (46).
 pub(crate) const CROSS_GOLDEN_COMMITMENT: B256 =
-    b256!("0xf4b3b33f5ecb16822b4be3630d30b92a7c572200ff50b46ebffba7bce1b2fa58");
+    b256!("0x7c01d49ea8432fbcf6a14efd5d4b1187f8b35374192cbf4b75521e6305e0393d");
 
 /// The business end state, read back through the views (and the liquidation flag, which no view
 /// reports, from the account record). Pins cross margin's semantics independently of the hash.

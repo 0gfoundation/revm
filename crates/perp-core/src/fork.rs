@@ -132,8 +132,8 @@ mod tests {
 
     /// The byte the running devnet hashes; moving it needs a wipe or a fork.
     #[test]
-    fn launch_commits_with_byte_46() {
-        assert_eq!(PerpFork::Launch.commitment_version(), 46);
+    fn launch_commits_with_byte_47() {
+        assert_eq!(PerpFork::Launch.commitment_version(), 47);
     }
 
     #[cfg(feature = "test-fork")]
