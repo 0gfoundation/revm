@@ -2721,7 +2721,8 @@ fn ensure_ask_prices_resident<H: PerpHost>(
 // Deliberately NOT routed through the typed store, unlike the book's `bid_prices`. That cache
 // exists for the per-order hot path; this index is touched once per oracle tick (one scan) plus
 // once per place/cancel, so plain blob access costs nothing measurable and keeps the typed store
-// out of this change entirely.
+// out of this change entirely. What arms or retires many orders in one call goes through
+// `algo_index_insert_many` / `algo_index_remove_many`, which write each blob once.
 //
 // Sort orders are load-bearing — see `perp_core::keys`. Both lists are walked from the FRONT and
 // the walk stops at the first price that does not fire, so the scan is proportional to how far the
@@ -2838,6 +2839,21 @@ pub fn load_algo_level<H: PerpHost>(
     unpack_order_ids(&load_blob(context, algo_level_key(market_id, trigger_up, trigger_price))?)
 }
 
+/// One conditional order's place in the fixed trigger index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlgoIndexSlot {
+    pub trigger_up: bool,
+    pub trigger_price: u64,
+    pub order_id: [u8; 32],
+}
+
+/// The slots of one direction, sorted by price; at one price they keep the order given.
+fn algo_slots_by_price(slots: &[AlgoIndexSlot], trigger_up: bool) -> Vec<&AlgoIndexSlot> {
+    let mut of_direction: Vec<_> = slots.iter().filter(|s| s.trigger_up == trigger_up).collect();
+    of_direction.sort_by_key(|s| s.trigger_price);
+    of_direction
+}
+
 /// Insert an algo order into the trigger index: its level FIFO, and its trigger price into the
 /// direction's sorted list if this is the first order at that price.
 pub fn algo_index_insert<H: PerpHost>(
@@ -2847,15 +2863,49 @@ pub fn algo_index_insert<H: PerpHost>(
     trigger_price: u64,
     order_id: [u8; 32],
 ) -> Result<(), PerpError> {
-    let key = algo_level_key(market_id, trigger_up, trigger_price);
-    let mut level = load_algo_level_packed(context, key)?;
-    let first_at_price = level.is_empty();
-    level.extend_from_slice(&order_id);
-    store_blob_owned(context, key, level)?;
-    if first_at_price {
+    algo_index_insert_many(
+        context,
+        market_id,
+        &[AlgoIndexSlot { trigger_up, trigger_price, order_id }],
+    )
+}
+
+/// [`algo_index_insert`] for several orders at once: the same index as inserting them one by one in
+/// the order given, with ONE write per level and at most one price-list write per direction. One
+/// match can arm many conditionals, often at the same round-number trigger, and each single insert
+/// rewrites its whole level (and, for a new price, the direction's whole list).
+pub fn algo_index_insert_many<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+    slots: &[AlgoIndexSlot],
+) -> Result<(), PerpError> {
+    for trigger_up in [true, false] {
+        let slots = algo_slots_by_price(slots, trigger_up);
+        let mut new_prices = Vec::new();
+        for level_slots in slots.chunk_by(|a, b| a.trigger_price == b.trigger_price) {
+            let price = level_slots[0].trigger_price;
+            let key = algo_level_key(market_id, trigger_up, price);
+            let mut level = load_algo_level_packed(context, key)?;
+            if level.is_empty() {
+                new_prices.push(price);
+            }
+            level.reserve(level_slots.len() * 32);
+            for slot in level_slots {
+                level.extend_from_slice(&slot.order_id);
+            }
+            store_blob_owned(context, key, level)?;
+        }
+        if new_prices.is_empty() {
+            continue;
+        }
         let mut prices = load_algo_prices(context, market_id, trigger_up)?;
-        if let Err(i) = algo_price_slot(&prices, trigger_up, trigger_price) {
-            prices.insert(i, trigger_price);
+        let held = prices.len();
+        for price in new_prices {
+            if let Err(i) = algo_price_slot(&prices, trigger_up, price) {
+                prices.insert(i, price);
+            }
+        }
+        if prices.len() != held {
             save_algo_prices(context, market_id, trigger_up, &prices)?;
         }
     }
@@ -2872,17 +2922,51 @@ pub fn algo_index_remove<H: PerpHost>(
     trigger_price: u64,
     order_id: &[u8; 32],
 ) -> Result<(), PerpError> {
-    let key = algo_level_key(market_id, trigger_up, trigger_price);
-    let mut level = load_algo_level_packed(context, key)?;
-    if !drop_packed_ids(&mut level, |id| id == order_id) {
-        return Ok(()); // not indexed (already removed) — idempotent
-    }
-    let now_empty = level.is_empty();
-    store_blob_owned(context, key, level)?;
-    if now_empty {
+    algo_index_remove_many(
+        context,
+        market_id,
+        &[AlgoIndexSlot { trigger_up, trigger_price, order_id: *order_id }],
+    )
+}
+
+/// [`algo_index_remove`] for several orders at once: the same index as removing them one by one, in
+/// any order, with at most ONE write per level and one price-list write per direction. Idempotent
+/// like the single one: a slot that is not indexed is passed over, and a level that holds none of
+/// its slots is not written.
+pub fn algo_index_remove_many<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+    slots: &[AlgoIndexSlot],
+) -> Result<(), PerpError> {
+    for trigger_up in [true, false] {
+        let slots = algo_slots_by_price(slots, trigger_up);
+        let mut emptied = Vec::new();
+        for level_slots in slots.chunk_by(|a, b| a.trigger_price == b.trigger_price) {
+            let price = level_slots[0].trigger_price;
+            let key = algo_level_key(market_id, trigger_up, price);
+            let mut level = load_algo_level_packed(context, key)?;
+            // Sorted, so that a crowded level costs a binary search per id it holds, not a scan.
+            let mut gone: Vec<&[u8]> = level_slots.iter().map(|s| &s.order_id[..]).collect();
+            gone.sort_unstable();
+            if !drop_packed_ids(&mut level, |id| gone.binary_search(&id).is_ok()) {
+                continue; // none of them is indexed here (already removed)
+            }
+            if level.is_empty() {
+                emptied.push(price);
+            }
+            store_blob_owned(context, key, level)?;
+        }
+        if emptied.is_empty() {
+            continue;
+        }
         let mut prices = load_algo_prices(context, market_id, trigger_up)?;
-        if let Ok(i) = algo_price_slot(&prices, trigger_up, trigger_price) {
-            prices.remove(i);
+        let held = prices.len();
+        for price in emptied {
+            if let Ok(i) = algo_price_slot(&prices, trigger_up, price) {
+                prices.remove(i);
+            }
+        }
+        if prices.len() != held {
             save_algo_prices(context, market_id, trigger_up, &prices)?;
         }
     }
