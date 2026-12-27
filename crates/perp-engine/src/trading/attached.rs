@@ -65,7 +65,7 @@ pub(super) fn leg_ids_or_zero(
 
 /// The refusals of the triggers themselves, in this order: neither is set; the order is
 /// reduce-only; each one's tick and `maxPrice`; each one's side of the prices it is compared with.
-/// Pure reads, before anything else of the placement that depends on the book or the account.
+/// Pure: at most one read, of the best quotes.
 ///
 /// The direction tests are strict. Both triggers are compared with a limit order's own price, and
 /// with the MARK because that is what fires them (`algo::trigger_fires`, inclusive): a stop-loss
@@ -240,7 +240,7 @@ pub(crate) fn resolve_attached<H: PerpHost>(
 }
 
 /// [`resolve_attached`], except that the new legs' places in the trigger index are left in `slots`:
-/// one match can end up to 128 entries, often with a stop at the same round price, and every insert
+/// one match can end many entries, often with a stop at the same round price, and every insert
 /// rewrites its whole level. The caller inserts them all in one go, before anything reads the index.
 pub(super) fn resolve_attached_deferring_index<H: PerpHost>(
     context: &mut H,

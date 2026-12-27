@@ -2536,8 +2536,7 @@ sol! {
         /// There is no change of an open entry's TP/SL: cancel it and place it again.
         ///
         /// Checked before anything is written. After the size, price and minimum-notional checks
-        /// and `-2023`, and before the stale cross market, the market cap and everything that
-        /// depends on the book:
+        /// and `-2023`, and before the stale cross market, the market cap and the match:
         ///   1. `placeOrderWithTpsl: a take-profit or stop-loss trigger is required`;
         ///   2. `placeOrderWithTpsl: a reduce-only order cannot carry TP/SL`;
         ///   3. for each trigger sent, the take-profit first: `placeOrderWithTpsl: tpTriggerPrice
