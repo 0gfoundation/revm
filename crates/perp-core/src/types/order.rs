@@ -518,6 +518,14 @@ pub enum CancelReason {
     /// `MarketOrdersCancelled` per call. Protocol-initiated, so `≠ 0`; DISTINCT from a liquidation
     /// (3) or a band expiry (4), which say something about the owner or the order.
     MarketCancel = 13,
+    /// The other leg of the pair filled ([`Order::is_attached_leg`], v47): an entry's take-profit
+    /// and stop-loss protect one quantity, one of them closed all of it, and this one has nothing
+    /// left to close (one cancels the other). Carried by `AlgoOrderCancelled` alone, and nothing is
+    /// left for the user to do.
+    ///
+    /// DISTINCT from [`Self::PositionClosed`] (11), which says the position ended: 14 appears when
+    /// other quantity is still open.
+    OcoSiblingFilled = 14,
 }
 
 // ── Structs ───────────────────────────────────────────────────────────────
@@ -1005,6 +1013,7 @@ mod stp_mode_tests {
         assert_eq!(CancelReason::PositionClosed as u8, 11);
         assert_eq!(CancelReason::TriggerFaulted as u8, 12);
         assert_eq!(CancelReason::MarketCancel as u8, 13);
+        assert_eq!(CancelReason::OcoSiblingFilled as u8, 14);
         assert_eq!(ExpiryReason::Tif as u8, 0);
         assert_eq!(ExpiryReason::SelfTradePrevention as u8, 9);
         assert_eq!(
