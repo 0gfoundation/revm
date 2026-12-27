@@ -5983,6 +5983,12 @@ mod stp_matching;
 #[cfg(test)]
 mod stp_spec;
 
+/// v47: take-profit / stop-loss attached to an entry — placement, every end of an entry, the
+/// quantity the legs are for, one-cancels-the-other and the position's end — through the shell,
+/// with the state invariants checked after every call.
+#[cfg(test)]
+mod attached_tpsl;
+
 /// Trading-fee accounting (taker fee attribution) through the full call shell.
 #[cfg(test)]
 mod fee_spec;

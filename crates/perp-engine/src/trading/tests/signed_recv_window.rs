@@ -32,7 +32,7 @@ use crate::interface::IPerpDex::{
     cancelAllOrdersSignedCall, cancelOrderSignedCall, placeAlgoOrderSignedCall, placeOrderSignedCall, setLeverageSignedCall,
     setMarginTypeSignedCall, transferFromPerpSignedCall, transferToPerpSignedCall, PlaceItem,
     addPositionMarginSignedCall, modifyOrdersSignedCall, removePositionMarginSignedCall,
-    revokeApiKeySignedCall,
+    placeOrderWithTpslSignedCall, revokeApiKeySignedCall,
 };
 use crate::storage::{SEEN_BUCKET_WIDTH_SECS as W, SEEN_RETENTION_BUCKETS as R};
 use alloy_sol_types::SolError;
@@ -101,6 +101,49 @@ fn place_order(sk: &SigningKey, ts: u64, recv: u64) -> Signed {
         orderType: 0,
         tif: 0,
         clientOrderId: FixedBytes::default(),
+        timestamp: ts,
+        recvWindow: recv,
+        keyId: 0,
+        flags: 0,
+        signature: signature.clone(),
+    }
+    .abi_encode();
+    signed(input, &signature)
+}
+
+/// v47: [`place_order`] with a take-profit and a stop-loss.
+fn place_order_with_tpsl(sk: &SigningKey, ts: u64, recv: u64) -> Signed {
+    let (price, qty) = (PRICE - TICK, QTY);
+    let (tp, sl) = (PRICE + 10 * TICK, PRICE - 10 * TICK);
+    let signature = sign(
+        sk,
+        b"perpdex_v1_tpsl_order",
+        &[
+            ALICE.as_slice(),
+            &MARKET_ID.to_be_bytes(),
+            &[0],
+            &price.to_be_bytes(),
+            &qty.to_be_bytes(),
+            &[0, 0],
+            &[0u8; 16],
+            &tp.to_be_bytes(),
+            &sl.to_be_bytes(),
+            &ts.to_be_bytes(),
+            &recv.to_be_bytes(),
+            &[0, 0],
+        ],
+    );
+    let input = placeOrderWithTpslSignedCall {
+        account: ALICE,
+        marketId: MARKET_ID,
+        side: 0,
+        price,
+        quantity: qty,
+        orderType: 0,
+        tif: 0,
+        clientOrderId: FixedBytes::default(),
+        tpTriggerPrice: tp,
+        slTriggerPrice: sl,
         timestamp: ts,
         recvWindow: recv,
         keyId: 0,
@@ -468,7 +511,7 @@ fn modify(sk: &SigningKey, ts: u64, recv: u64) -> Signed {
 }
 
 /// Every signed selector.
-const SELECTORS: [Selector; 15] = [
+const SELECTORS: [Selector; 16] = [
     Selector { name: "placeOrderSigned", build: place_order },
     Selector { name: "cancelOrderSigned", build: cancel_order },
     Selector { name: "batchPlaceOrdersSigned", build: batch_place },
@@ -484,6 +527,7 @@ const SELECTORS: [Selector; 15] = [
     Selector { name: "removePositionMarginSigned", build: remove_position_margin },
     Selector { name: "revokeApiKeySigned", build: revoke_api_key },
     Selector { name: "modifyOrdersSigned", build: modify },
+    Selector { name: "placeOrderWithTpslSigned", build: place_order_with_tpsl },
 ];
 
 /// The table is EVERY signed selector — the shell's own list, `call::SIGNED_SELECTORS` — so a new

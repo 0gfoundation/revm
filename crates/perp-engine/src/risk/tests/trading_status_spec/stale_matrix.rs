@@ -82,9 +82,11 @@ enum StaleRule {
 fn stale_rule(name: &str) -> StaleRule {
     use StaleRule::*;
     match name {
-        "placeOrder (plain)" | "placeOrderSigned (plain)" | "asSubAccount (placeOrder)" => {
-            StaleRefusesUnlessClosing
-        }
+        "placeOrder (plain)"
+        | "placeOrderSigned (plain)"
+        | "placeOrderWithTpsl"
+        | "placeOrderWithTpslSigned"
+        | "asSubAccount (placeOrder)" => StaleRefusesUnlessClosing,
         "batchPlaceOrders"
         | "batchPlaceOrdersSigned"
         | "modifyOrders (ALLOW_FAILURE)"
@@ -101,9 +103,11 @@ fn stale_rule(name: &str) -> StaleRule {
 
 /// The names [`stale_rule`] lists (kept in step with it by hand; the test below checks both
 /// directions).
-const LISTED: [&str; 18] = [
+const LISTED: [&str; 20] = [
     "placeOrder (plain)",
     "placeOrderSigned (plain)",
+    "placeOrderWithTpsl",
+    "placeOrderWithTpslSigned",
     "asSubAccount (placeOrder)",
     "batchPlaceOrders",
     "batchPlaceOrdersSigned",

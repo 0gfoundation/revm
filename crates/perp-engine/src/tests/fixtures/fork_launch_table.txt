@@ -64,6 +64,7 @@ selector gas static signed sub_account
 781f26b2 5000 yes - -
 78fcc0a5 50000 - - -
 7bdc6513 20000 - - yes
+7c9f23e1 600000 - - yes
 7cf501b4 40000 - - -
 7d9f2186 30000 - - yes
 7da38a5f 200000 - yes -
@@ -99,6 +100,7 @@ bbe7662f 30000 - - -
 bce7834c 20000 - yes -
 be538ea9 30000 - - -
 beb7aa71 200000 - - yes
+c37e1243 600000 - yes -
 d0468156 5000 yes - -
 d7490d71 50000 - - yes
 dbe0090c 30000 - - -
@@ -110,6 +112,7 @@ e9830dd5 50000 - - -
 e9b5db18 10000 yes - -
 eb197946 5000 yes - -
 f25e9ed2 5000 yes - -
+f2ca5d6d 5000 yes - -
 f513a48f 80000 - - yes
 f6094deb 50000 - - -
 f6338594 30000 - yes -

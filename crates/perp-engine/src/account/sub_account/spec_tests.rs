@@ -52,7 +52,8 @@ use crate::interface::IPerpDex::{
     getMaxMakerRebateCall, getSubAccountsCall, getSymbolConfigCall, getUserFeeRatesCall,
     initAdminCall, setMaxMakerRebateCall,
     internalTransferCall, liquidateCall, placeAlgoOrderCall, placeAlgoOrderSignedCall,
-    placeOrderCall, placeOrderSignedCall, registerApiKeyCall, removePositionMarginCall,
+    getOrderTpslCall, placeOrderCall, placeOrderSignedCall, placeOrderWithTpslCall,
+    placeOrderWithTpslSignedCall, registerApiKeyCall, removePositionMarginCall,
     removePositionMarginSignedCall,
     revokeApiKeyCall, revokeApiKeySignedCall, setBasisModeCall, setLeverageCall,
     setLeverageSignedCall, setMarginTypeCall,
@@ -1034,6 +1035,12 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
     vec![
         // ── ALLOW — spec §3, verbatim ──
         ("placeOrder", placeOrderCall::SELECTOR, allow("placeOrder: invalid calldata", 200_000)),
+        // v47: `placeOrder`'s rule; its conditional orders are the caller's too.
+        (
+            "placeOrderWithTpsl",
+            placeOrderWithTpslCall::SELECTOR,
+            allow("placeOrderWithTpsl: invalid calldata", 600_000),
+        ),
         ("cancelOrder", cancelOrderCall::SELECTOR, allow("cancelOrder: invalid calldata", 80_000)),
         // A bare selector has no length word, so the batch bills only its 20_000 floor.
         ("batchPlaceOrders", batchPlaceOrdersCall::SELECTOR, allow("batch: truncated calldata (array head)", 20_000)),
@@ -1074,6 +1081,9 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         ("asSubAccount", asSubAccountCall::SELECTOR, Deny),
         // ── DENY: every *Signed selector (they authenticate `account`, not the caller) ──
         ("placeOrderSigned", placeOrderSignedCall::SELECTOR, Deny),
+        // v47.
+        ("placeOrderWithTpslSigned", placeOrderWithTpslSignedCall::SELECTOR, Deny),
+        ("getOrderTpsl", getOrderTpslCall::SELECTOR, Deny),
         ("cancelOrderSigned", cancelOrderSignedCall::SELECTOR, Deny),
         ("batchPlaceOrdersSigned", batchPlaceOrdersSignedCall::SELECTOR, Deny),
         ("batchCancelOrdersSigned", batchCancelOrdersSignedCall::SELECTOR, Deny),
@@ -1216,9 +1226,10 @@ fn the_as_sub_account_whitelist_matches_the_spec_for_every_selector_in_the_table
     // +addPositionMarginSigned +removePositionMarginSigned, DENY; then v46 A2: +revokeApiKeySigned,
     // DENY; then v46 B: +modifyOrders, ALLOW, +modifyOrdersSigned, DENY; then v46 D:
     // +registerApiKeyWithPermissions, ALLOW, +getApiKeyPermissions, DENY; then v46 E:
-    // +rearmLiquidation +getLiquidationQuarantine, DENY; then v46 C: +getPriceStaleness, DENY.
-    assert_eq!(table.len(), 116);
-    assert_eq!(table.iter().filter(|r| matches!(r.2, Wrap::Allow { .. })).count(), 18);
+    // +rearmLiquidation +getLiquidationQuarantine, DENY; then v46 C: +getPriceStaleness, DENY; then
+    // v47: +placeOrderWithTpsl, ALLOW, +placeOrderWithTpslSigned +getOrderTpsl, DENY.
+    assert_eq!(table.len(), 119);
+    assert_eq!(table.iter().filter(|r| matches!(r.2, Wrap::Allow { .. })).count(), 19);
     // `internalTransfer` is not key-signable (spec §5): no signed twin exists.
     assert!(!names.iter().any(|n| n.starts_with("internalTransfer") && n.ends_with("Signed")));
 

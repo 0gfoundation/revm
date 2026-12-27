@@ -60,10 +60,12 @@ use crate::interface::IPerpDex::{
     getPriceStalenessCall,
     getMarginTiersCall, getMarkPriceCall, getMarketCall, getMarketFeeTotalCall,
     getMarketManagerAddressCall, getMasterCall, getMaxMakerRebateCall, getOpenAlgoOrdersCall,
-    getOpenOrdersCall, getOracleAddressCall, getOrderCall, getPositionCall, getPositionRiskCall,
+    getOpenOrdersCall, getOracleAddressCall, getOrderCall, getOrderTpslCall, getPositionCall,
+    getPositionRiskCall,
     getSubAccountsCall, getSymbolConfigCall, getTradingStatusCall, getUserFeeRatesCall,
     initAdminCall, internalTransferCall, liquidateCall, placeAlgoOrderCall,
-    placeAlgoOrderSignedCall, placeOrderCall, placeOrderSignedCall, registerApiKeyCall,
+    placeAlgoOrderSignedCall, placeOrderCall, placeOrderSignedCall, placeOrderWithTpslCall,
+    placeOrderWithTpslSignedCall, registerApiKeyCall,
     removePositionMarginCall, removePositionMarginSignedCall, revokeApiKeyCall,
     revokeApiKeySignedCall, setBasisModeCall,
     getApiKeyPermissionsCall, registerApiKeyWithPermissionsCall,
@@ -337,6 +339,18 @@ fn spec_table() -> Vec<Row> {
             |ctx, sk| {
                 relayed(signed_order(ctx, sk, SELL, ASK, RO))
                     .then(|ctx, d| assert_rests(ctx, d.ret, true))
+            },
+        ),
+        // v47: an entry with TP/SL is never reduce-only, so each has the one row.
+        row("placeOrderWithTpsl", placeOrderWithTpslCall::SELECTOR, PlainOrder, |_, _| {
+            act(ALICE, tpsl_input()).then(|ctx, d| assert_rests_with_tpsl(ctx, d.ret))
+        }),
+        row(
+            "placeOrderWithTpslSigned",
+            placeOrderWithTpslSignedCall::SELECTOR,
+            PlainOrder,
+            |ctx, sk| {
+                relayed(signed_tpsl(ctx, sk)).then(|ctx, d| assert_rests_with_tpsl(ctx, d.ret))
             },
         ),
         row("batchPlaceOrders", batchPlaceOrdersCall::SELECTOR, BatchPlace, |_, _| {
@@ -1037,6 +1051,10 @@ fn spec_table() -> Vec<Row> {
             let id = rest_bid(ctx);
             query(getOrderCall { orderId: FixedBytes(id), marketId: MARKET_ID }.abi_encode())
         }),
+        row("getOrderTpsl", getOrderTpslCall::SELECTOR, View, |ctx, _| {
+            let id: [u8; 32] = ok(ctx, ALICE, &tpsl_input())[..32].try_into().unwrap();
+            query(getOrderTpslCall { orderId: FixedBytes(id) }.abi_encode())
+        }),
         row("getOpenOrders", getOpenOrdersCall::SELECTOR, View, |ctx, _| {
             rest_bid(ctx);
             query(getOpenOrdersCall { user: ALICE, marketId: MARKET_ID }.abi_encode())
@@ -1315,6 +1333,14 @@ fn assert_rests(ctx: &mut TestCtx, ret: &Bytes, reduce_only: bool) {
     assert_eq!(order.reduce_only, reduce_only, "its reduce-only flag");
 }
 
+/// [`assert_rests`] for `tpsl_input` / `signed_tpsl`: the triggers are on the order.
+fn assert_rests_with_tpsl(ctx: &mut TestCtx, ret: &Bytes) {
+    assert_rests(ctx, ret, false);
+    let id: [u8; 32] = ret[..32].try_into().unwrap();
+    let attached = storage::load_order(ctx, &id).unwrap().unwrap().attached;
+    assert_eq!((attached.tp, attached.sl), (TP, SL));
+}
+
 fn assert_gone(ctx: &mut TestCtx, id: [u8; 32]) {
     assert!(storage::load_order(ctx, &id).unwrap().is_none(), "the cancelled order is gone");
 }
@@ -1489,6 +1515,70 @@ fn signed_order(ctx: &TestCtx, sk: &SigningKey, side: u8, price: u64, flags: u8)
         recvWindow: RECV,
         keyId: 0,
         flags,
+        signature: signature.clone(),
+    }
+    .abi_encode();
+    signed(input, &signature)
+}
+
+/// The take-profit and the stop-loss of an entry at [`BID`] (v47).
+const TP: u64 = 10_500;
+const SL: u64 = 9_000;
+
+/// ALICE's GTC buy of 1 at [`BID`] with TP/SL (v47).
+fn tpsl_input() -> Vec<u8> {
+    placeOrderWithTpslCall {
+        marketId: MARKET_ID,
+        side: BUY,
+        price: BID,
+        quantity: 1,
+        orderType: 0,
+        tif: 0,
+        clientOrderId: FixedBytes::default(),
+        flags: 0,
+        tpTriggerPrice: TP,
+        slTriggerPrice: SL,
+    }
+    .abi_encode()
+}
+
+/// [`tpsl_input`], signed.
+fn signed_tpsl(ctx: &TestCtx, sk: &SigningKey) -> Signed {
+    let client = [0x0c; 16];
+    let signature = sign(
+        ctx,
+        sk,
+        b"perpdex_v1_tpsl_order",
+        &[
+            ALICE.as_slice(),
+            &MARKET_ID.to_be_bytes(),
+            &[BUY],
+            &BID.to_be_bytes(),
+            &1u64.to_be_bytes(),
+            &[0, 0],
+            &client,
+            &TP.to_be_bytes(),
+            &SL.to_be_bytes(),
+            &T.to_be_bytes(),
+            &RECV.to_be_bytes(),
+            &[0, 0],
+        ],
+    );
+    let input = placeOrderWithTpslSignedCall {
+        account: ALICE,
+        marketId: MARKET_ID,
+        side: BUY,
+        price: BID,
+        quantity: 1,
+        orderType: 0,
+        tif: 0,
+        clientOrderId: FixedBytes(client),
+        tpTriggerPrice: TP,
+        slTriggerPrice: SL,
+        timestamp: T,
+        recvWindow: RECV,
+        keyId: 0,
+        flags: 0,
         signature: signature.clone(),
     }
     .abi_encode();
@@ -1887,8 +1977,9 @@ fn every_selector_follows_the_spec_rule_table() {
     // +removePositionMarginSigned; then v46 A2's +revokeApiKeySigned; then v46 B's +modifyOrders
     // +modifyOrdersSigned, each twice (ALLOW_FAILURE and STOP_ON_FAILURE); then v46 D's
     // +registerApiKeyWithPermissions +getApiKeyPermissions; then v46 E's +rearmLiquidation
-    // +getLiquidationQuarantine; then v46 C's +getPriceStaleness.
-    assert_eq!((shell.len(), table.len()), (116, 120));
+    // +getLiquidationQuarantine; then v46 C's +getPriceStaleness; then v47's +placeOrderWithTpsl
+    // +placeOrderWithTpslSigned +getOrderTpsl.
+    assert_eq!((shell.len(), table.len()), (119, 123));
     for r in &table {
         let is_static = selectors_map()[&r.selector].1;
         assert_eq!(matches!(r.rule, Rule::View), is_static, "{}: view iff static", r.name);
@@ -2511,6 +2602,103 @@ fn the_v44_market_cancel_abi_delta_is_pinned() {
     let want: Vec<u8> = [uint(3), uint(2), uint(1)].iter().flat_map(|w| w.0).collect();
     assert_eq!(ret, want, "cancelMarketOrders");
     assert_eq!(crate::types::CancelReason::MarketCancel as u8, 13);
+}
+
+/// **v47's ABI delta, pinned literally** (`docs/perpdex-v47-attached-tpsl-spec.md` §2; selectors
+/// and topic0s computed OUTSIDE this codebase, a stand-alone keccak256 in python): the three
+/// selectors with their gas / static / signed flags, the view's four return words, the three
+/// events' topics and data words, and the codes.
+#[test]
+fn the_v47_abi_delta_is_pinned() {
+    use crate::interface::IPerpDex::{
+        getOrderTpslReturn, AlgoOrderReduced, OrderTpslAttached, OrderTpslResolved,
+    };
+    use alloy_primitives::IntoLogData;
+    use primitives::{b256, hex, B256};
+    for (name, got, want, gas, is_static, signed) in [
+        (
+            "placeOrderWithTpsl(uint64,uint8,uint64,uint64,uint8,uint8,bytes16,uint8,uint64,\
+             uint64)",
+            placeOrderWithTpslCall::SELECTOR,
+            hex!("7c9f23e1"),
+            600_000,
+            false,
+            false,
+        ),
+        (
+            "placeOrderWithTpslSigned(address,uint64,uint8,uint64,uint64,uint8,uint8,bytes16,\
+             uint64,uint64,uint64,uint64,uint8,uint8,bytes)",
+            placeOrderWithTpslSignedCall::SELECTOR,
+            hex!("c37e1243"),
+            600_000,
+            false,
+            true,
+        ),
+        (
+            "getOrderTpsl(bytes32)",
+            getOrderTpslCall::SELECTOR,
+            hex!("f2ca5d6d"),
+            5_000,
+            true,
+            false,
+        ),
+    ] {
+        assert_eq!(got, want, "{name}");
+        assert_eq!(selectors_map()[&got], (gas, is_static), "{name}: gas / static");
+        assert_eq!(crate::call::is_signed_selector(got), signed, "{name}: signed");
+    }
+
+    let uint = |v: u64| B256::from(U256::from(v));
+    let words = |w: &[B256]| -> Vec<u8> { w.iter().flat_map(|w| w.0).collect() };
+    let (id, tp_id, sl_id) = (B256::repeat_byte(1), B256::repeat_byte(2), B256::repeat_byte(3));
+    let ret = getOrderTpslReturn {
+        tpTriggerPrice: 11,
+        slTriggerPrice: 9,
+        tpAlgoId: tp_id,
+        slAlgoId: sl_id,
+    };
+    assert_eq!(
+        getOrderTpslCall::abi_encode_returns(&ret),
+        words(&[uint(11), uint(9), tp_id, sl_id]),
+        "getOrderTpsl"
+    );
+
+    let subject = [B256::left_padding_from(ALICE.as_slice()), uint(7), id];
+    for (name, log, topic0, data) in [
+        (
+            "OrderTpslAttached(address,uint64,bytes32,uint64,uint64,bytes32,bytes32)",
+            OrderTpslAttached {
+                user: ALICE,
+                marketId: 7,
+                orderId: id,
+                tpTriggerPrice: 11,
+                slTriggerPrice: 9,
+                tpAlgoId: tp_id,
+                slAlgoId: sl_id,
+            }
+            .to_log_data(),
+            b256!("7ad167efd219ff8884d939db0d5f865c5c13e33a75c6bcdd932ee5ad2f46bd4d"),
+            words(&[uint(11), uint(9), tp_id, sl_id]),
+        ),
+        (
+            "OrderTpslResolved(address,uint64,bytes32,uint64,uint8)",
+            OrderTpslResolved { user: ALICE, marketId: 7, orderId: id, quantity: 5, outcome: 2 }
+                .to_log_data(),
+            b256!("1c61840b9c7168c8e4a1c9cfa28796b6b3edf427695171c4687a6b9b8427fd83"),
+            words(&[uint(5), uint(2)]),
+        ),
+        (
+            "AlgoOrderReduced(address,uint64,bytes32,uint64)",
+            AlgoOrderReduced { user: ALICE, marketId: 7, algoId: id, quantity: 5 }.to_log_data(),
+            b256!("42bcaadcdab283ad1dd606adef9f3801d54a6cb94d449d984d892fa0de917dbc"),
+            words(&[uint(5)]),
+        ),
+    ] {
+        assert_eq!(log.topics()[0], topic0, "{name}");
+        assert_eq!(log.topics()[1..], subject, "{name}: user, marketId and the id are indexed");
+        assert_eq!(log.data.as_ref(), data.as_slice(), "{name}: data");
+    }
+    assert_eq!(crate::types::CancelReason::OcoSiblingFilled as u8, 14);
 }
 
 /// **v46's ABI delta, pinned literally** (`docs/perpdex-v46-spec.md` §3.1, §2.8, §3.6; the

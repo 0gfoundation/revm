@@ -785,6 +785,69 @@ fn a_taker_flip_with_an_armed_stop_on_its_own_market_takes_v44s_split() {
     assert_eq!(wallet(&mut ctx, ALICE), i128::from(REVIEW_SHARE));
 }
 
+/// TP/SL on an entry count like an armed conditional (v47): any later fill of the entry can arm it.
+/// ALICE's flip takes v44's split when the flip order itself carries TP/SL, when a resting entry
+/// of hers does on the flipped market, and when one does on another market. The same resting
+/// orders without TP/SL leave headroom, so it is the flag that decides.
+#[test]
+fn a_taker_flip_next_to_an_entry_with_tpsl_takes_v44s_split() {
+    use crate::interface::IPerpDex::placeOrderWithTpslCall;
+    const M10: u64 = 10;
+    let entry = |market_id: u64, side: u8, price: u64, quantity: u64, tif: u8, tp: u64, sl: u64| {
+        placeOrderWithTpslCall {
+            marketId: market_id,
+            side,
+            price,
+            quantity,
+            orderType: LIMIT,
+            tif,
+            clientOrderId: FixedBytes::default(),
+            flags: 0,
+            tpTriggerPrice: tp,
+            slTriggerPrice: sl,
+        }
+        .abi_encode()
+    };
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Where {
+        ThisMarket,
+        OtherMarket,
+        TheFlip,
+    }
+    for at in [Where::ThisMarket, Where::OtherMarket, Where::TheFlip] {
+        for tpsl in [false, true] {
+            let mut ctx = fresh(false);
+            add_m8_like(&mut ctx, M10);
+            ok(&mut ctx, ALICE, &setLeverageCall { marketId: M10, leverage: 2 }.abi_encode());
+            trade(&mut ctx, ALICE, LP, BUY, CLOSE); // fee-free
+            rates(&mut ctx, ALICE, 0, RATE);
+            let resting = match (at, tpsl) {
+                (Where::ThisMarket, false) => Some(order_at(M8, SELL, 860, 1, GTC)),
+                (Where::ThisMarket, true) => Some(entry(M8, SELL, 860, 1, GTC, 700, 0)),
+                (Where::OtherMarket, false) => Some(order_at(M10, BUY, 780, 1, GTC)),
+                (Where::OtherMarket, true) => Some(entry(M10, BUY, 780, 1, GTC, 0, 700)),
+                (Where::TheFlip, _) => None,
+            };
+            if let Some(input) = resting {
+                assert!(evs::<Trade>(&ok(&mut ctx, ALICE, &input)).is_empty());
+            }
+            set_wallet(&mut ctx, ALICE, 10 * i128::from(REVIEW_SHARE));
+            if at == Where::TheFlip && tpsl {
+                ok(&mut ctx, BOB, &order(BUY, REVIEW_QTY, GTC));
+                let flip = entry(M8, SELL, PX, REVIEW_QTY, IOC, 700, 900);
+                assert_eq!(evs::<Trade>(&ok(&mut ctx, ALICE, &flip)).len(), 1);
+            } else {
+                trade(&mut ctx, ALICE, BOB, SELL, REVIEW_QTY);
+            }
+            let p = position(&mut ctx, ALICE);
+            assert_eq!(p.amount, -(CLOSE as i64));
+            // With headroom to spare the wallet pays its whole share.
+            let v45_silo = (REVIEW_SILO - (REVIEW_FEE - REVIEW_SHARE)) as i64;
+            assert_eq!(p.margin, if tpsl { V44_SILO } else { v45_silo }, "{at:?}, TP/SL {tpsl}");
+        }
+    }
+}
+
 /// `R`'s margin term is over the SUM of both sides, `⌈(Bid + Ask) / L⌉`, not the larger side (fifth
 /// review, nit): the sum is what falls on every fill, either side, which the reserve's proof
 /// needs. ALICE rests a BID of 1 @ 0.0780 and an ASK of 1 @ 0.0830 on another market (flat

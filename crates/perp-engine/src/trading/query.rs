@@ -76,6 +76,31 @@ pub fn run_get_open_orders<H: PerpHost>(
     )))
 }
 
+/// `getOrderTpsl(bytes32 orderId) returns (uint64 tpTriggerPrice, uint64 slTriggerPrice, bytes32
+/// tpAlgoId, bytes32 slAlgoId)` — the TP/SL of an open entry (v47). Zeros for any other id, a leg's
+/// included: its record holds the same triggers, but the legs are not its own.
+pub fn run_get_order_tpsl<H: PerpHost>(
+    input_bytes: &[u8],
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    let args = getOrderTpslCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("getOrderTpsl: invalid calldata"))?;
+    let order_id = args.orderId.0;
+    let attached = storage::load_order_ref(context, &order_id)?
+        .filter(|o| o.is_entry_with_tpsl())
+        .map(|o| o.attached)
+        .unwrap_or_default();
+    let (tp_id, sl_id) = leg_ids_or_zero(&order_id, &attached);
+    Ok(Bytes::from(getOrderTpslCall::abi_encode_returns(
+        &getOrderTpslReturn {
+            tpTriggerPrice: attached.tp,
+            slTriggerPrice: attached.sl,
+            tpAlgoId: tp_id,
+            slAlgoId: sl_id,
+        },
+    )))
+}
+
 /// `getMarketFeeTotal(uint64 marketId) returns (uint128 totalFee)`
 pub fn run_get_market_fee_total<H: PerpHost>(
     input_bytes: &[u8],

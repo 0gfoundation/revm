@@ -30,7 +30,8 @@ use crate::{
         batchPlaceOrdersCall, cancelAlgoOrderCall, cancelAllOrdersCall, cancelOrderCall,
         createSubAccountCall, modifyOrdersCall,
         getMasterCall, getSubAccountsCall, internalTransferCall, placeAlgoOrderCall,
-        placeOrderCall, registerApiKeyCall, registerApiKeyWithPermissionsCall,
+        placeOrderCall, placeOrderWithTpslCall, registerApiKeyCall,
+        registerApiKeyWithPermissionsCall,
         removePositionMarginCall, revokeApiKeyCall,
         setLeverageCall, setMarginTypeCall, transferFromPerpCall, transferToPerpCall,
     },
@@ -84,6 +85,7 @@ pub(crate) const INTERNAL_TRANSFER_STALE_REJECT: &str =
 /// | allowed | why it is safe to run as the sub |
 /// |---|---|
 /// | `placeOrder` | order, nonce, position and margin are all keyed by `caller`; the order id is `keccak(sub ‖ sub's nonce)`, so two family members can never collide |
+/// | `placeOrderWithTpsl` | (v47) `placeOrder`; the conditional orders it becomes are the sub's, with ids derived from the order's |
 /// | `cancelOrder` | ownership is checked against `caller`, so only the sub's own orders can be cancelled |
 /// | `batchPlaceOrders` | the batch driver's single owner is `caller`; gas includes its per-item cost |
 /// | `batchCancelOrders` | same owner rule as `cancelOrder`, per item |
@@ -129,6 +131,8 @@ pub(crate) const INTERNAL_TRANSFER_STALE_REJECT: &str =
 pub fn sub_account_selector_allowed(selector: [u8; 4], fork: PerpFork) -> bool {
     let listed = [
         placeOrderCall::SELECTOR,
+        // v47.
+        placeOrderWithTpslCall::SELECTOR,
         cancelOrderCall::SELECTOR,
         batchPlaceOrdersCall::SELECTOR,
         batchCancelOrdersCall::SELECTOR,

@@ -112,7 +112,7 @@ pub(crate) fn put(buf: &mut [u8], cursor: usize, bytes: &[u8]) -> usize {
 
 // ── The signed preamble ───────────────────────────────────────────────────────
 
-/// **The signed preamble of every signed selector** — all fifteen run it, in this order and with
+/// **The signed preamble of every signed selector** — all sixteen run it, in this order and with
 /// these texts (`docs/perpdex-v46-spec.md` Q3; the eleven older selectors spelled it out inline
 /// until it was shared):
 ///

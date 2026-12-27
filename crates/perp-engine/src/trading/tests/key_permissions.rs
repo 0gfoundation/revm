@@ -13,7 +13,8 @@ use crate::interface::IPerpDex::{
     batchCancelOrdersSignedCall, batchPlaceOrdersSignedCall, cancelAlgoOrderSignedCall,
     cancelAllOrdersSignedCall, cancelOrderSignedCall, createSubAccountCall, drainDeferredWorkCall,
     getApiKeyPermissionsCall, getApiKeysCall, modifyOrdersSignedCall, placeAlgoOrderCall,
-    placeAlgoOrderSignedCall, placeOrderSignedCall, registerApiKeyCall,
+    placeAlgoOrderSignedCall, placeOrderSignedCall, placeOrderWithTpslSignedCall,
+    registerApiKeyCall,
     registerApiKeyWithPermissionsCall, removePositionMarginSignedCall, revokeApiKeySignedCall,
     setLeverageSignedCall, setMarginTypeSignedCall, transferFromPerpSignedCall,
     transferToPerpSignedCall, AlgoOrderTriggered, ApiKeyPermissionsSet, ApiKeyRegistered,
@@ -223,6 +224,49 @@ fn place_order(_: &mut TestCtx, a: Args) -> Signed {
         orderType: 0,
         tif: 0,
         clientOrderId: FixedBytes::default(),
+        timestamp: T,
+        recvWindow: a.recv,
+        keyId: a.key,
+        flags: 0,
+        signature: signature.clone(),
+    }
+    .abi_encode();
+    signed(input, &signature)
+}
+
+/// v47: [`place_order`] with a take-profit and a stop-loss.
+fn place_order_with_tpsl(_: &mut TestCtx, a: Args) -> Signed {
+    let price = PRICE - TICK;
+    let (tp, sl) = (PRICE + 10 * TICK, PRICE - 10 * TICK);
+    let signature = sign(
+        a.key,
+        b"perpdex_v1_tpsl_order",
+        &[
+            ALICE.as_slice(),
+            &a.market.to_be_bytes(),
+            &[0],
+            &price.to_be_bytes(),
+            &QTY.to_be_bytes(),
+            &[0, 0],
+            &[0u8; 16],
+            &tp.to_be_bytes(),
+            &sl.to_be_bytes(),
+            &T.to_be_bytes(),
+            &a.recv.to_be_bytes(),
+            &[a.key, 0],
+        ],
+    );
+    let input = placeOrderWithTpslSignedCall {
+        account: ALICE,
+        marketId: a.market,
+        side: 0,
+        price,
+        quantity: QTY,
+        orderType: 0,
+        tif: 0,
+        clientOrderId: FixedBytes::default(),
+        tpTriggerPrice: tp,
+        slTriggerPrice: sl,
         timestamp: T,
         recvWindow: a.recv,
         keyId: a.key,
@@ -682,6 +726,7 @@ fn rows() -> Vec<Row> {
     vec![
         // The order paths share the `placeOrder:` / `cancelOrder:` texts.
         row("placeOrderSigned", place_order, Refused("placeOrder")),
+        row("placeOrderWithTpslSigned", place_order_with_tpsl, Refused("placeOrder")),
         row("cancelOrderSigned", cancel_order, Refused("cancelOrder")),
         row("batchPlaceOrdersSigned", batch_place, Records(&[(REJ, R39)])),
         row("batchCancelOrdersSigned", batch_cancel, Records(&[(REJ, R5)])),

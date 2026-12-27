@@ -43,14 +43,16 @@ use crate::{
         getPriceStalenessCall,
         getMarkPriceCall, getMarketCall, getPriceBandCall,
         getMarketFeeTotalCall, getMarketManagerAddressCall, getOpenOrdersCall,
-        getOracleAddressCall, getOrderCall, getPositionCall, getPositionRiskCall,
+        getOracleAddressCall, getOrderCall, getOrderTpslCall, getPositionCall,
+        getPositionRiskCall,
         getSymbolConfigCall, getTradingStatusCall,
         getMaxMakerRebateCall, getUserFeeRatesCall,
         getEffectiveFeeRatesCall, getFeeRecipientCall, getMarketFeeRatesCall,
         setFeeRecipientCall, setMarketFeeRatesCall, getMarketMinNotionalCall,
         setMarketMinNotionalCall,
         getOpenInterestCall, getWithdrawalLimitCall, setWithdrawalLimitCall,
-        initAdminCall, liquidateCall, placeOrderCall, placeOrderSignedCall, registerApiKeyCall,
+        initAdminCall, liquidateCall, placeOrderCall, placeOrderSignedCall,
+        placeOrderWithTpslCall, placeOrderWithTpslSignedCall, registerApiKeyCall,
         removePositionMarginCall, removePositionMarginSignedCall, revokeApiKeyCall,
         revokeApiKeySignedCall,
         setLeverageCall, setLeverageSignedCall,
@@ -101,10 +103,11 @@ use crate::{
         run_batch_place_orders_signed, run_cancel_all_orders, run_cancel_all_orders_signed,
         run_cancel_order, run_cancel_order_signed,
         run_get_book_level, run_get_book_prices, run_get_market_fee_total, run_get_open_interest,
-        run_get_open_orders, run_get_order, run_modify_orders, run_modify_orders_signed,
-        run_place_order, run_place_order_signed,
+        run_get_open_orders, run_get_order, run_get_order_tpsl, run_modify_orders,
+        run_modify_orders_signed, run_place_order, run_place_order_signed,
+        run_place_order_with_tpsl, run_place_order_with_tpsl_signed,
     },
-    CANCEL_ORDER_GAS, PLACE_ORDER_GAS,
+    CANCEL_ORDER_GAS, PLACE_ORDER_GAS, PLACE_ORDER_WITH_TPSL_GAS,
 };
 
 /// Output of one perp call through the shell — the engine-side mirror of revm's
@@ -132,10 +135,10 @@ impl PerpOutput {
 
 // ── Signed selectors ──────────────────────────────────────────────────────────
 
-/// The fifteen signed selectors: each authenticates an explicit `account` by an ed25519 signature
+/// The sixteen signed selectors: each authenticates an explicit `account` by an ed25519 signature
 /// and burns that signature with a STICKY write (the replay guard). [`run_perp_dex_call`] admits
 /// them only as a transaction's own call (EOA-direct) — see its caller gate.
-pub const SIGNED_SELECTORS: [[u8; 4]; 15] = [
+pub const SIGNED_SELECTORS: [[u8; 4]; 16] = [
     placeOrderSignedCall::SELECTOR,
     cancelOrderSignedCall::SELECTOR,
     batchPlaceOrdersSignedCall::SELECTOR,
@@ -155,6 +158,8 @@ pub const SIGNED_SELECTORS: [[u8; 4]; 15] = [
     revokeApiKeySignedCall::SELECTOR,
     // v46 B.
     modifyOrdersSignedCall::SELECTOR,
+    // v47.
+    placeOrderWithTpslSignedCall::SELECTOR,
 ];
 
 /// Whether `selector` is one of the [`SIGNED_SELECTORS`].
@@ -285,7 +290,7 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // strictly more work — one ed25519 `verify_strict` plus the burn (two or three seen-log
         // writes) and the seen log's bounded GC (at most 11 more) — so
         // parity is a standing under-charge across the whole signed surface, not something these two
-        // introduce. Worth revisiting as one decision for all fifteen signed selectors rather than
+        // introduce. Worth revisiting as one decision for all sixteen signed selectors rather than
         // diverging here; the note at `transferToPerp` about `(1)`-sized calls being freely
         // spammable applies to these too.
         m.insert(transferToPerpSignedCall::SELECTOR, (30_000, false));
@@ -548,6 +553,13 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         //   account writes): the fold is a constant factor on a term this price already under-models.
         //   If the flat-vs-N mismatch is to be priced, it should be priced as such, not here.
         m.insert(placeOrderCall::SELECTOR, (PLACE_ORDER_GAS, false));
+        // v47 (spec §2; the chain team decides): the entry and the two conditional orders it can
+        // become, each at the price of placing one. Paid here, up front, because the legs are
+        // created wherever the entry ends, usually in a call its owner does not pay for. For the
+        // taker who ends other users' entries they are one more constant factor on the makers'
+        // work this table does not price (above): at most two order writes and one list write per
+        // entry, plus one trigger-level write per distinct trigger price.
+        m.insert(placeOrderWithTpslCall::SELECTOR, (PLACE_ORDER_WITH_TPSL_GAS, false));
         m.insert(cancelOrderCall::SELECTOR, (CANCEL_ORDER_GAS, false));
         // v44 V5a (spec §2.9 — a placeholder in an existing tier; the chain team decides). FLAT,
         // anchored on `liquidate` (150_000), which runs the same `cancel_all_orders_for_market`
@@ -575,6 +587,8 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // pre-decode lengths (spec Q27).
         m.insert(modifyOrdersCall::SELECTOR, (batch::BASE_BATCH_GAS, false));
         m.insert(getOrderCall::SELECTOR, (5_000, true));
+        // v47: one order read, as `getOrder`.
+        m.insert(getOrderTpslCall::SELECTOR, (5_000, true));
         m.insert(getOpenOrdersCall::SELECTOR, (20_000, true));
         m.insert(getBookPricesCall::SELECTOR, (20_000, true));
         m.insert(getBookLevelCall::SELECTOR, (20_000, true));
@@ -642,6 +656,8 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         m.insert(getApiKeyPermissionsCall::SELECTOR, (10_000, true));
         // Signed order submission (relayer path)
         m.insert(placeOrderSignedCall::SELECTOR, (PLACE_ORDER_GAS, false));
+        // v47: at parity with `placeOrderWithTpsl`, the signed-parity convention.
+        m.insert(placeOrderWithTpslSignedCall::SELECTOR, (PLACE_ORDER_WITH_TPSL_GAS, false));
         m.insert(cancelOrderSignedCall::SELECTOR, (CANCEL_ORDER_GAS, false));
         // v44 V5a: at parity with `cancelAllOrders` (the signed-parity convention above; see the
         // `cancelAllOrders` entry for why 200_000 is flat).
@@ -1196,6 +1212,9 @@ pub(crate) fn dispatch<H: PerpHost>(
         }
         // Trading
         s if s == placeOrderCall::SELECTOR => run_place_order(input_bytes, caller, context),
+        s if s == placeOrderWithTpslCall::SELECTOR => {
+            run_place_order_with_tpsl(input_bytes, caller, context)
+        }
         s if s == cancelOrderCall::SELECTOR => run_cancel_order(input_bytes, caller, context),
         s if s == cancelAllOrdersCall::SELECTOR => {
             run_cancel_all_orders(input_bytes, caller, context)
@@ -1217,6 +1236,7 @@ pub(crate) fn dispatch<H: PerpHost>(
             run_modify_orders_signed(input_bytes, context)
         }
         s if s == getOrderCall::SELECTOR => run_get_order(input_bytes, context),
+        s if s == getOrderTpslCall::SELECTOR => run_get_order_tpsl(input_bytes, context),
         s if s == getOpenOrdersCall::SELECTOR => run_get_open_orders(input_bytes, context),
         s if s == getBookPricesCall::SELECTOR => run_get_book_prices(input_bytes, context),
         s if s == getBookLevelCall::SELECTOR => run_get_book_level(input_bytes, context),
@@ -1262,6 +1282,9 @@ pub(crate) fn dispatch<H: PerpHost>(
         }
         // Signed order submission (relayer path)
         s if s == placeOrderSignedCall::SELECTOR => run_place_order_signed(input_bytes, context),
+        s if s == placeOrderWithTpslSignedCall::SELECTOR => {
+            run_place_order_with_tpsl_signed(input_bytes, context)
+        }
         s if s == cancelOrderSignedCall::SELECTOR => run_cancel_order_signed(input_bytes, context),
         s if s == cancelAllOrdersSignedCall::SELECTOR => {
             run_cancel_all_orders_signed(input_bytes, context)

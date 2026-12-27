@@ -1242,11 +1242,12 @@ sol! {
         /// Execute one inner call AS `subAccount`. Caller must be `subAccount`'s master.
         ///
         /// `data` is a complete inner calldata (4-byte selector + ABI args) for one of the
-        /// whitelisted direct per-user selectors — placeOrder, cancelOrder, batchPlaceOrders,
-        /// batchCancelOrders, modifyOrders (v46), cancelAllOrders (v44), placeAlgoOrder,
-        /// cancelAlgoOrder, setLeverage, setMarginType, addPositionMargin, removePositionMargin,
-        /// transferToPerp, transferFromPerp, registerApiKey, registerApiKeyWithPermissions (v46),
-        /// revokeApiKey, internalTransfer — which then runs exactly as if `subAccount` had called
+        /// whitelisted direct per-user selectors — placeOrder, placeOrderWithTpsl (v47),
+        /// cancelOrder, batchPlaceOrders, batchCancelOrders, modifyOrders (v46), cancelAllOrders
+        /// (v44), placeAlgoOrder, cancelAlgoOrder, setLeverage, setMarginType, addPositionMargin,
+        /// removePositionMargin, transferToPerp, transferFromPerp, registerApiKey,
+        /// registerApiKeyWithPermissions (v46), revokeApiKey, internalTransfer — which then runs
+        /// exactly as if `subAccount` had called
         /// it directly.
         /// Everything else is rejected: the custody calls (`vaultDeposit` / `vaultWithdraw` take the
         /// vault as their caller, never a user; a sub's money leaves through its master via
@@ -2448,6 +2449,69 @@ sol! {
         /// are untouched and can still be filled. It is not a status: the next accepted push lifts
         /// it.
         function placeOrder(uint64 marketId, uint8 side, uint64 price, uint64 quantity, uint8 orderType, uint8 tif, bytes16 clientOrderId, uint8 flags) external returns (bytes32 orderId);
+        /// ⚠️ ABI CHANGE (v47): NEW. `placeOrder` for an entry that carries a take-profit trigger, a
+        /// stop-loss trigger or both, the OKX way. The first eight arguments, the returned id and
+        /// every rule and refusal are `placeOrder`'s.
+        ///
+        /// tpTriggerPrice / slTriggerPrice: MARK prices; 0 = that one is absent. The accepted order
+        ///   emits `OrderPlaced`, then `OrderTpslAttached`.
+        ///
+        /// While the entry is open, its TP/SL are only data on it (`getOrderTpsl`): no conditional
+        /// order exists, not even for a part already filled. When it ends — filled, cancelled or
+        /// expired, in this call or in anybody's later one — one `OrderTpslResolved` says what
+        /// became of them. If something the entry opened is still open, the engine creates one
+        /// conditional order, a LEG, per trigger: reduce-only, the closing side,
+        /// TAKE_PROFIT_MARKET / STOP_MARKET, the entry's self-trade-prevention mode, for
+        /// `min(what the entry opened, |position|)`. A fill that only closes an opposite position
+        /// opens nothing, and what an entry opened into a position that has ended since does not
+        /// count. Legs are created whatever the market's status and even if the mark already
+        /// satisfies the trigger: the next sweep fires those.
+        ///
+        /// Leg ids are `h = keccak256(orderId(32) || 0x01)` with the top bit of byte 0 cleared (the
+        /// take-profit) or set (the stop-loss), so they are known as soon as the order's id is.
+        ///
+        /// A leg behaves like a conditional placed with `placeAlgoOrder`, plus:
+        ///   * one cancels the other: what one leg closes, the other no longer protects. It is cut
+        ///     to the rest (`AlgoOrderReduced`), or cancelled when nothing is left
+        ///     (`AlgoOrderCancelled` reason 14). Cancelling one leg by hand leaves the other;
+        ///   * a leg ends with the position: the match that closes or flips it cancels both legs
+        ///     (reason 11). A match looks at a bounded number of conditional orders for this; a leg
+        ///     it did not reach closes nothing any more and goes when the account's next position
+        ///     there ends, or with reason 11 when its trigger fires.
+        ///
+        /// `cancelAllOrders`, a liquidation, ADL and `cancelMarketOrders` drop the TP/SL of the
+        /// entries they remove and create no legs: they cancel the conditional orders as well.
+        /// There is no change of an open entry's TP/SL: cancel it and place it again.
+        ///
+        /// Checked before anything is written. After the size, price and minimum-notional checks
+        /// and `-2023`, and before the stale cross market, the market cap and everything that
+        /// depends on the book:
+        ///   1. `placeOrderWithTpsl: a take-profit or stop-loss trigger is required`;
+        ///   2. `placeOrderWithTpsl: a reduce-only order cannot carry TP/SL`;
+        ///   3. for each trigger sent, the take-profit first: `placeOrderWithTpsl: tpTriggerPrice
+        ///      must be a multiple of tickSize`, `placeOrderWithTpsl: tpTriggerPrice exceeds
+        ///      maxPrice` (`slTriggerPrice` for the stop-loss);
+        ///   4. the side, strictly. For a BUY: `placeOrderWithTpsl: take-profit trigger must be
+        ///      above the order price` (limit orders), `placeOrderWithTpsl: take-profit trigger
+        ///      must be above the mark price` (only an order that can fill at once: a market order,
+        ///      or a limit order other than PostOnly that reaches the best ask),
+        ///      `placeOrderWithTpsl: stop-loss trigger must be below the order price` (limit
+        ///      orders), `placeOrderWithTpsl: stop-loss trigger must be below the mark price`
+        ///      (always). A SELL is the mirror image, `above` and `below` exchanged. A resting
+        ///      order's take-profit may lie between its price and the mark; if the mark is still
+        ///      past it when the entry ends, the next sweep fires it.
+        /// In the place of the open-order cap, for EVERY order kind:
+        ///   5. `placeOrderWithTpsl: too many open conditional orders in this market` (32, the
+        ///      triggers of all open entries included), then `placeOrder: max open orders reached`
+        ///      (200, this order and its triggers included). Legs are created where nothing can be
+        ///      refused, so their room is taken here: at most 16 open entries with both triggers
+        ///      per account and market.
+        /// The TP/SL cost no margin and no fee. Allowed through `asSubAccount`. Batch and modify
+        /// items carry no TP/SL.
+        function placeOrderWithTpsl(
+            uint64 marketId, uint8 side, uint64 price, uint64 quantity, uint8 orderType, uint8 tif,
+            bytes16 clientOrderId, uint8 flags, uint64 tpTriggerPrice, uint64 slTriggerPrice
+        ) external returns (bytes32 orderId);
         /// Cancel an open order (caller must be the owner).
         /// marketId is accepted for ABI compatibility but ignored — orders are looked up globally by orderId.
         /// The id of an UNTRIGGERED conditional order is refused (`order not cancellable`, also in
@@ -2686,6 +2750,13 @@ sol! {
             /// `/fapi/v1/openOrders`'s `reduceOnly` / `selfTradePreventionMode`. Read off the entry
             /// list, never by loading each order.
             uint8[]   flags
+        );
+        /// ⚠️ ABI CHANGE (v47): NEW. The TP/SL of an open entry (`placeOrderWithTpsl`): its two
+        /// trigger prices and the ids its legs will have, each 0 for an absent one.
+        /// Zeros when the id is not a live entry with TP/SL: unknown, ended, without TP/SL, or a
+        /// conditional order, a leg included (`getAlgoOrder` reads those). Never reverts.
+        function getOrderTpsl(bytes32 orderId) external view returns (
+            uint64 tpTriggerPrice, uint64 slTriggerPrice, bytes32 tpAlgoId, bytes32 slAlgoId
         );
         /// Query one side's active price levels in matching priority order.
         /// side: 0 = Buy returns bid prices descending; 1 = Sell returns ask prices ascending.
@@ -3322,7 +3393,8 @@ sol! {
         //
         // What each status allows — "the market" is the one a call names, and its status is the
         // EFFECTIVE one:
-        //   * new orders (`placeOrder`, `placeOrderSigned`, both batch selectors item by item, and
+        //   * new orders (`placeOrder`, `placeOrderSigned`, `placeOrderWithTpsl(+Signed)` — never
+        //     reduce-only, so refused under both statuses —, both batch selectors item by item, and
         //     `modifyOrders(+Signed)`'s new orders — under STOP_ON_FAILURE such a refusal reverts
         //     the whole modify, `modifyOrders: order item {k}: <text>`):
         //     reduce-only accepts only an order carrying the reduce-only flag (`placeOrder: market
@@ -3400,7 +3472,8 @@ sol! {
         //
         // Every status refusal (reason strings are not ABI, but a backend maps them):
         //   `placeOrder: market halted`              placeOrder, placeOrderSigned (after the burn),
-        //                                            asSubAccount; batch and modify items:
+        //                                            placeOrderWithTpsl(+Signed), asSubAccount;
+        //                                            batch and modify items:
         //                                            reason 17 (`MarketHalted`); a STOP_ON_FAILURE
         //                                            modify: `<sel>: order item {k}: <that text>`
         //   `placeOrder: market is reduce-only; only reduce-only orders are accepted`
@@ -3813,6 +3886,36 @@ sol! {
             uint8 orderType,
             uint8 tif,
             bytes16 clientOrderId,
+            uint64 timestamp,
+            uint64 recvWindow,
+            uint8 keyId,
+            uint8 flags,
+            bytes calldata signature
+        ) external returns (bytes32 orderId);
+
+        /// ⚠️ ABI CHANGE (v47): NEW. `placeOrderWithTpsl` for `account`, authenticated by ed25519
+        /// signature.
+        /// Message: "perpdex_v1_tpsl_order"(21) || chainId(8) || account(20) || marketId(8)
+        ///          || side(1) || price(8) || quantity(8) || orderType(1) || tif(1)
+        ///          || clientOrderId(16) || tpTriggerPrice(8) || slTriggerPrice(8)
+        ///          || timestamp(8) || recvWindow(8) || keyId(1) || flags(1)
+        /// Everything else is `placeOrderSigned`'s: orderId = keccak256(signature), one signature
+        /// per payload per second, spent by SUBMISSION, and the order of the checks — the calldata,
+        /// the key, recvWindow, the expiry, the signature, the duplicate, then the burn, then the
+        /// key's market scope (`placeOrder: api key not permitted for this market`), then every
+        /// refusal of `placeOrderWithTpsl` with that selector's texts, the triggers included.
+        /// Both triggers are signed: a relayer can neither change nor drop them.
+        function placeOrderWithTpslSigned(
+            address account,
+            uint64 marketId,
+            uint8 side,
+            uint64 price,
+            uint64 quantity,
+            uint8 orderType,
+            uint8 tif,
+            bytes16 clientOrderId,
+            uint64 tpTriggerPrice,
+            uint64 slTriggerPrice,
             uint64 timestamp,
             uint64 recvWindow,
             uint8 keyId,

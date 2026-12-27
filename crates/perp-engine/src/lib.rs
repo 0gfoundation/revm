@@ -69,3 +69,7 @@ pub const CANCEL_ORDER_GAS: u64 = 80_000;
 
 /// Flat gas of a single `placeOrder` / `placeOrderSigned` (also the batch per-item unit).
 pub const PLACE_ORDER_GAS: u64 = 200_000;
+
+/// Flat gas of `placeOrderWithTpsl` / `placeOrderWithTpslSigned`: the entry and the two conditional
+/// orders it can become (v47).
+pub const PLACE_ORDER_WITH_TPSL_GAS: u64 = 3 * PLACE_ORDER_GAS;
