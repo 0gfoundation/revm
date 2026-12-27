@@ -1059,10 +1059,11 @@ impl TriggerBudgets {
 /// the exposure is only to the gap between oracle ticks with nobody draining.
 ///
 /// A leg of an entry's TP/SL (v47) that is already due when it is armed is the exception. Armed by a
-/// fire of this walk, it fires in this call only if the walk has not read that far yet; armed later
-/// in the call, or by an ordinary call between ticks, it does not. None of these sets the
-/// deferred-work bit, so no drain is called for: the leg waits for the next sweep and fires if its
-/// trigger still holds then.
+/// fire of this walk, it fires in this call only if the walk still comes to it: each direction's
+/// price list is copied before its walk, so the leg's price must have been listed by then and its
+/// level not read yet. Armed later in the call, or by an ordinary call between ticks, it does not.
+/// None of these sets the deferred-work bit, so no drain is called for: the leg waits for the next
+/// sweep and fires if its trigger still holds then.
 ///
 /// # Walk order
 ///
@@ -1598,9 +1599,9 @@ fn rearm<H: PerpHost>(
     storage::save_order(context, algo_id, &rec)?;
     storage::algo_index_insert(context, market_id, rec.trigger_up, rec.trigger_price, *algo_id)?;
     let mut live = storage::load_user_algo_orders(context, owner, market_id)?;
-    // `fire` removed it from this list, so this takes back the place it had. The child's own match
-    // may have added legs since (v47), but those were counted from their entry's placement on, so
-    // the list stays within the conditional cap.
+    // `fire` removed it from this list, so this only takes its slot back, at the end of the list.
+    // The child's own match may have added legs since (v47), but those were counted from their
+    // entry's placement on, so the list stays within the conditional cap.
     live.push(*algo_id);
     storage::save_user_algo_orders(context, owner, market_id, &live)
 }

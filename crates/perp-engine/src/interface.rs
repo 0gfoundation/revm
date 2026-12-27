@@ -25,7 +25,7 @@ sol! {
         //     `cancelAlgoOrder`), with two rules. One cancels the other: when a leg closes quantity,
         //     the other is cut to what the first left open (`AlgoOrderReduced`) and cancelled
         //     (`AlgoOrderCancelled` reason 14) when that is nothing. And both end with the position:
-        //     the match that closes or flips it cancels them (reason 11).
+        //     the match that closes or flips it cancels them (reason 11), within a per-match limit.
         //   * Events. `OrderTpslAttached` directly after the entry's `OrderPlaced`;
         //     `OrderTpslResolved(quantity, outcome)`, exactly one per `OrderTpslAttached`, in the
         //     call that ends the entry — which can be another user's; `AlgoOrderReduced`. A leg's
@@ -49,7 +49,8 @@ sol! {
         //     calldata`, `placeOrderWithTpslSigned: invalid calldata`, `getOrderTpsl: invalid
         //     calldata`, and the signed preamble's `placeOrderWithTpslSigned: …`.
         //   * State (no new key): an order and its book entry gain the TP/SL, stored only when
-        //     there is any; the lists of ids per trigger price are now raw 32-byte ids.
+        //     there is any; the lists of ids per trigger price are now raw 32-byte ids, and the
+        //     lists of trigger prices raw 8-byte prices.
         //
         // ⚠️ ABI CHANGE (v46 round, `docs/perpdex-v46-spec.md`; ONE `BLOCK_COMMITMENT_VERSION` 46
         // wipe). Additions, and new refusals on existing selectors:
@@ -2530,12 +2531,12 @@ sol! {
         ///     (reason 11). A match looks at a bounded number of conditional orders for this. A leg
         ///     it did not reach closes nothing any more, but still lists in `getOpenAlgoOrders` and
         ///     still counts toward the caps until it is cancelled, its trigger fires (reason 11), or
-        ///     a later match ends the account's position there.
+        ///     a later match that ends the account's position there reaches it.
         ///
-        /// `cancelAllOrders`, the cancel-all of a liquidation or of ADL, and `cancelMarketOrders`
-        /// drop the TP/SL of the entries they remove and create no legs: they cancel the conditional
-        /// orders as well. (An entry of an account in liquidation that a taker meets in the book is
-        /// cancelled with the same reason 3, but its legs are created.)
+        /// `cancelAllOrders(+Signed)`, the cancel-all of a liquidation or of ADL, and
+        /// `cancelMarketOrders` drop the TP/SL of the entries they remove and create no legs: they
+        /// cancel the conditional orders as well. (An entry of an account in liquidation that a taker
+        /// meets in the book is cancelled with the same reason 3, but its legs are created.)
         /// There is no change of an open entry's TP/SL: cancel it and place it again.
         ///
         /// Checked before anything is written. After `placeOrder`'s checks of the market status, the
@@ -2574,8 +2575,8 @@ sol! {
         /// with `cancelAlgoOrder`. Once it has triggered, its id names an ordinary order and this
         /// cancels it.
         /// v47: cancelling an entry with TP/SL creates its legs for what it opened, as every end of
-        /// it does (`placeOrderWithTpsl`), on every cancel selector but `cancelAllOrders` and
-        /// `cancelMarketOrders`.
+        /// it does (`placeOrderWithTpsl`), on every cancel selector but `cancelAllOrders(+Signed)`
+        /// and `cancelMarketOrders`.
         function cancelOrder(bytes32 orderId, uint64 marketId) external;
         /// Cancel up to MAX_BATCH_CANCEL (256) open orders in one call (caller must be the owner of each).
         ///
