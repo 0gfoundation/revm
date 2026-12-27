@@ -798,6 +798,50 @@ fn a_market_cancel_rolls_back_from_every_host_fault() {
     );
 }
 
+/// **v47: a fault anywhere in a match that settles other people's TP/SL rolls the whole call
+/// back.** ALICE is long 2 with a pair of legs, and rests a SELL entry of 5 with TP/SL. BOB's buy
+/// fills it: ALICE flips, so his call cancels her old legs, says what became of the entry and
+/// creates the new ones. Every host access of it is failed in turn.
+#[test]
+fn a_match_that_settles_attached_tpsl_rolls_back_from_every_host_fault() {
+    use crate::interface::IPerpDex::placeOrderWithTpslCall;
+    let entry = |side: u8, price: u64, qty: u64, tp: u64, sl: u64| {
+        placeOrderWithTpslCall {
+            marketId: MARKET_ID,
+            side,
+            price,
+            quantity: qty,
+            orderType: 0,
+            tif: 0,
+            clientOrderId: FixedBytes::default(),
+            flags: 0,
+            tpTriggerPrice: tp,
+            slTriggerPrice: sl,
+        }
+        .abi_encode()
+    };
+    let mut base = world();
+    storage::save_mark_price(&mut base, MARKET_ID, PRICE).unwrap();
+    base.commit_tx();
+    let (tp, sl) = (PRICE + 1_000, PRICE - 1_000);
+    for input in [entry(0, PRICE, 2, tp, sl), entry(1, PRICE - 50, 5, sl, tp)] {
+        let (o, _) = tx(&mut base, ALICE, &input);
+        assert!(!o.reverted);
+    }
+    base.end_block();
+    let before = storage::load_user_algo_orders(&mut base.clone(), ALICE, MARKET_ID).unwrap();
+    let input = place_input(0, PRICE - 50, 5);
+    let mut reference = base.clone();
+    let (o, _) = tx(&mut reference, BOB, &input);
+    assert!(!o.reverted);
+    let after = storage::load_user_algo_orders(&mut reference, ALICE, MARKET_ID).unwrap();
+    assert_eq!((before.len(), after.len()), (2, 2));
+    assert!(before.iter().all(|id| !after.contains(id)), "the old pair for a new one");
+    let s = swept(|| sweep(&base, BOB, &input, false));
+    println!("a match with TP/SL {s:?}");
+    assert!(s.after_writes > 0, "no fault after a write: {s:?}");
+}
+
 #[test]
 fn a_crossing_placement_rolls_back_from_every_host_fault() {
     let base = world();

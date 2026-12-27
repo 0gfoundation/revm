@@ -454,7 +454,7 @@ fn is_batch(sel: [u8; 4]) -> bool {
     .contains(&sel)
 }
 
-/// A signed selector — the shell's own list (`call::SIGNED_SELECTORS`, fifteen since v46), so a new
+/// A signed selector — the shell's own list (`call::SIGNED_SELECTORS`, sixteen since v47), so a new
 /// one is swept as signed without being listed here too.
 fn is_signed(sel: [u8; 4]) -> bool {
     crate::call::is_signed_selector(sel)
@@ -1397,6 +1397,17 @@ mod reads {
         report("reads v44 cancel-all selectors", &s);
         assert_read_covered("v44 cancel-all selectors", &s);
         assert_eq!((s.calls, s.swept), (V44_CANCEL_ALL_CALLS, V44_CANCEL_ALL_CALLS));
+    }
+
+    /// v47's TP/SL on an entry ([`super::v47_tpsl_selectors`]) — the entry lists behind the caps,
+    /// the owners' conditional lists and records a match reads when a position ends, the trigger
+    /// levels a leg joins and leaves — every read of every call failed in turn.
+    #[test]
+    fn v47_tpsl_selectors() {
+        let s = super::v47_tpsl_selectors_swept(Sweeping::start_reads(1));
+        report("reads v47 TP/SL selectors", &s);
+        assert_read_covered("v47 TP/SL selectors", &s);
+        assert_eq!((s.calls, s.swept), (V47_TPSL_CALLS, V47_TPSL_CALLS));
     }
 
     /// v44 V5b's market-wide cancel ([`super::v44_market_cancel_selectors`]) — the market and
@@ -2454,6 +2465,181 @@ fn v44_cancel_all_selectors_swept(sweeping: Sweeping) -> Stats {
     }
     assert!(storage::load_bid_prices(&mut h, MARKET_ID).unwrap().is_empty());
     assert!(storage::load_ask_prices(&mut h, MARKET_ID).unwrap().is_empty());
+    s
+}
+
+// ── v47: TP/SL attached to an entry ────────────────────────────────────────────────────────────
+
+/// Calls in [`v47_tpsl_selectors_swept`].
+const V47_TPSL_CALLS: u64 = 14;
+
+/// Every write TP/SL adds, swept in full on the standalone host: legs armed by the entry's own
+/// call, by its cancel and inside another user's match; a partial maker fill's one order save; the
+/// signed placement, accepted and refused after its burn; a drain whose fires cancel two siblings
+/// and cut a third; the close that cancels a leg; and the cancel-all that drops an entry's
+/// triggers. A `Reject` after any write must revert the whole call exactly, or, inside a fire, skip
+/// that fire with its sibling as it was; a `Fatal` discards exactly.
+#[test]
+fn v47_tpsl_selectors() {
+    let s = v47_tpsl_selectors_swept(Sweeping::start(1));
+    report("v47 TP/SL selectors", &s);
+    assert_covered("v47 TP/SL selectors", &s);
+    assert_eq!((s.calls, s.swept), (V47_TPSL_CALLS, V47_TPSL_CALLS));
+    assert!(s.kept_burn > 0, "no signed placement kept its burn through a rollback: {s:?}");
+    assert!(s.absorbed.fire_skip > 0, "no fault landed inside a leg's fire: {s:?}");
+}
+
+/// The scenario of [`v47_tpsl_selectors`] under `sweeping` (the write or the READ failpoint);
+/// returns its totals. The world is [`super::undo_backstop::world`]'s (BOB's ask of 3 at `PRICE`
+/// and bid of 2 at `PRICE − 100` resting), with the mark set to `PRICE` and an API key for ALICE.
+fn v47_tpsl_selectors_swept(sweeping: Sweeping) -> Stats {
+    use super::undo_backstop::{world, ALICE, BOB, GAS, MARKET_ID, PRICE};
+    use crate::account::signing::{put, write_signed_header};
+    use crate::storage;
+    use ed25519_dalek::{Signer, SigningKey};
+    use primitives::FixedBytes;
+    use IPerpDex::*;
+
+    const TP: u64 = PRICE + 1_000;
+    const SL: u64 = PRICE - 1_000;
+    /// Under the stop-loss, so that a fired stop meets it last.
+    const LOW: u64 = PRICE - 10_000;
+    let sk = SigningKey::from_bytes(&[0x7e; 32]);
+    let mut h = world();
+    storage::save_mark_price(&mut h, MARKET_ID, PRICE).unwrap();
+    let key = crate::types::ApiKey::legacy(sk.verifying_key().to_bytes(), 0);
+    storage::save_api_key(&mut h, ALICE, 0, key).unwrap();
+    h.commit_tx();
+    h.end_block();
+    let (chain, now) = (h.chain_id, h.now);
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    let mut calls = 0;
+    // One transaction (swept on copies first), its own block; returns its output.
+    let mut send = |h: &mut InMemoryHost, caller: Address, input: &[u8], expect: Option<&str>| {
+        calls += 1;
+        maybe_sweep(h, caller, input, GAS);
+        let out = run_perp_dex_call(input, GAS, caller, U256::ZERO, false, h)
+            .unwrap_or_else(|e| panic!("hard failure {e:?}"));
+        match expect {
+            None => assert!(!out.reverted, "reverted: {}", revert_reason(&out)),
+            Some(want) => assert_eq!(revert_reason(&out), want),
+        }
+        h.commit_tx();
+        h.end_block();
+        out
+    };
+    // `price == 0` is a market order.
+    let entry = |side: u8, price: u64, quantity: u64, tp: u64, sl: u64| {
+        placeOrderWithTpslCall {
+            marketId: MARKET_ID,
+            side,
+            price,
+            quantity,
+            orderType: u8::from(price == 0),
+            tif: 0,
+            clientOrderId: FixedBytes::default(),
+            flags: 0,
+            tpTriggerPrice: tp,
+            slTriggerPrice: sl,
+        }
+        .abi_encode()
+    };
+    let plain = |side: u8, price: u64, quantity: u64| {
+        placeOrderCall {
+            marketId: MARKET_ID,
+            side,
+            price,
+            quantity,
+            orderType: u8::from(price == 0),
+            tif: 0,
+            clientOrderId: FixedBytes::default(),
+            flags: 0,
+        }
+        .abi_encode()
+    };
+    let signed = |sl: u64, recv: u64| {
+        let mut msg = [0u8; 126];
+        let mut c = write_signed_header(&mut msg, b"perpdex_v1_tpsl_order", chain);
+        c = put(&mut msg, c, ALICE.as_slice());
+        c = put(&mut msg, c, &MARKET_ID.to_be_bytes());
+        c = put(&mut msg, c, &[0]);
+        c = put(&mut msg, c, &LOW.to_be_bytes());
+        c = put(&mut msg, c, &3u64.to_be_bytes());
+        c = put(&mut msg, c, &[0, 0]);
+        c = put(&mut msg, c, &[0; 16]);
+        c = put(&mut msg, c, &TP.to_be_bytes());
+        c = put(&mut msg, c, &sl.to_be_bytes());
+        c = put(&mut msg, c, &now.to_be_bytes());
+        c = put(&mut msg, c, &recv.to_be_bytes());
+        c = put(&mut msg, c, &[0, 0]);
+        assert_eq!(c, msg.len());
+        placeOrderWithTpslSignedCall {
+            account: ALICE,
+            marketId: MARKET_ID,
+            side: 0,
+            price: LOW,
+            quantity: 3,
+            orderType: 0,
+            tif: 0,
+            clientOrderId: FixedBytes::default(),
+            tpTriggerPrice: TP,
+            slTriggerPrice: sl,
+            timestamp: now,
+            recvWindow: recv,
+            keyId: 0,
+            flags: 0,
+            signature: sk.sign(&msg).to_bytes().to_vec().into(),
+        }
+        .abi_encode()
+    };
+    // ALICE's conditional orders as `(trigger, quantity)`, in list order.
+    let legs = |h: &mut InMemoryHost| -> Vec<(u64, u64)> {
+        let ids = storage::load_user_algo_orders(h, ALICE, MARKET_ID).unwrap();
+        ids.iter()
+            .map(|id| storage::load_order(h, id).unwrap().unwrap())
+            .map(|o| (o.trigger_price, o.quantity))
+            .collect()
+    };
+
+    // Armed by the entry's own fill, then by a cancel of what rests after a partial one.
+    send(&mut h, ALICE, &entry(0, 0, 2, TP, SL), None);
+    let out = send(&mut h, ALICE, &entry(0, PRICE, 5, TP, SL), None);
+    let id = placeOrderWithTpslCall::abi_decode_returns(&out.bytes).unwrap();
+    let cancel = cancelOrderCall { orderId: id, marketId: MARKET_ID }.abi_encode();
+    send(&mut h, ALICE, &cancel, None);
+    assert_eq!(legs(&mut h), [(TP, 2), (SL, 2), (TP, 1), (SL, 1)]);
+    // Armed inside BOB's match, one partial fill before.
+    send(&mut h, ALICE, &entry(0, PRICE - 50, 2, TP, SL), None);
+    send(&mut h, BOB, &plain(1, 0, 1), None);
+    send(&mut h, BOB, &plain(1, 0, 1), None);
+    assert_eq!(legs(&mut h)[4..], [(TP, 2), (SL, 2)]);
+    // Signed, relayed by BOB: accepted, and refused after the burn.
+    send(&mut h, BOB, &signed(LOW - 1_000, 60), None);
+    let wrong = Some("placeOrderWithTpsl: stop-loss trigger must be below the order price");
+    send(&mut h, BOB, &signed(LOW, 59), wrong);
+    // BOB bids for four of the five. The three stops fire: the first two close all they protect,
+    // the third one of two, and then meets ALICE's signed entry (self-trade prevention).
+    send(&mut h, BOB, &plain(0, SL, 2), None);
+    storage::save_mark_price(&mut h, MARKET_ID, SL).unwrap();
+    storage::save_deferred_work(&mut h, MARKET_ID, true).unwrap();
+    h.commit_tx();
+    h.end_block();
+    let drain = drainDeferredWorkCall { marketId: MARKET_ID }.abi_encode();
+    send(&mut h, BOB, &drain, None);
+    assert_eq!(legs(&mut h), [(TP, 1)]);
+    // A resting entry; the position's last contract closed; the cancel-all.
+    send(&mut h, ALICE, &entry(0, LOW, 1, TP, 0), None);
+    send(&mut h, BOB, &plain(0, SL, 1), None);
+    send(&mut h, ALICE, &plain(1, 0, 1), None);
+    assert_eq!(legs(&mut h), []);
+    let all = cancelAllOrdersCall { marketId: MARKET_ID }.abi_encode();
+    send(&mut h, ALICE, &all, None);
+    let s = sweeping.finish();
+    assert_eq!(calls, V47_TPSL_CALLS);
+    assert_eq!(storage::load_position(&mut h, ALICE, MARKET_ID).unwrap().amount, 0);
+    assert!(!storage::has_open_orders(&mut h, ALICE, MARKET_ID).unwrap());
+    assert!(storage::load_algo_up_prices(&mut h, MARKET_ID).unwrap().is_empty());
+    assert!(storage::load_algo_down_prices(&mut h, MARKET_ID).unwrap().is_empty());
     s
 }
 
