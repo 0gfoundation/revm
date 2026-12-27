@@ -69,9 +69,9 @@ type Log = primitives::Log;
 
 /// An order or conditional id. Its own type for a readable `Debug`: the first four bytes.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Id([u8; 32]);
+pub(super) struct Id(pub(super) [u8; 32]);
 
-const NO_ID: Id = Id([0; 32]);
+pub(super) const NO_ID: Id = Id([0; 32]);
 
 impl std::fmt::Debug for Id {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -90,19 +90,19 @@ impl From<Id> for FixedBytes<32> {
 // ═════════════════════════════════════════════════════════════════════════════════════════════
 
 /// The owner of the entry under test.
-const ALICE: Address = address!("1111111111111111111111111111111111111111");
+pub(super) const ALICE: Address = address!("1111111111111111111111111111111111111111");
 /// Counterparties.
-const BOB: Address = address!("2222222222222222222222222222222222222222");
-const CAROL: Address = address!("3333333333333333333333333333333333333333");
-const DAVE: Address = address!("4444444444444444444444444444444444444444");
+pub(super) const BOB: Address = address!("2222222222222222222222222222222222222222");
+pub(super) const CAROL: Address = address!("3333333333333333333333333333333333333333");
+pub(super) const DAVE: Address = address!("4444444444444444444444444444444444444444");
 /// Admin and oracle.
-const ADMIN: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+pub(super) const ADMIN: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
 
-const M: u64 = 1;
+pub(super) const M: u64 = 1;
 /// $100.00 at `price_decimals` 2. The default ±10 % fill band around it is 9_000 ..= 11_000.
-const MARK: u64 = 10_000;
+pub(super) const MARK: u64 = 10_000;
 const TICK: u64 = 10;
-const MAX_PRICE: u64 = 1_000_000;
+pub(super) const MAX_PRICE: u64 = 1_000_000;
 /// One contract at price `p` is worth `p · UNIT` quote units (base decimals 0, quote decimals 6).
 const UNIT: i64 = 10_000;
 /// $1e9: margin interferes only where a test sets the wallet itself.
@@ -110,17 +110,17 @@ const WALLET: i64 = 1_000_000_000_000_000;
 const GAS: u64 = 30_000_000;
 const INTERVAL: u64 = 15;
 
-const BUY: u8 = 0;
-const SELL: u8 = 1;
-const LIMIT: u8 = 0;
+pub(super) const BUY: u8 = 0;
+pub(super) const SELL: u8 = 1;
+pub(super) const LIMIT: u8 = 0;
 const MKT: u8 = 1;
-const GTC: u8 = 0;
-const IOC: u8 = 1;
-const FOK: u8 = 2;
-const PO: u8 = 3;
+pub(super) const GTC: u8 = 0;
+pub(super) const IOC: u8 = 1;
+pub(super) const FOK: u8 = 2;
+pub(super) const PO: u8 = 3;
 
 /// `flags`: reduce-only, and the STP modes in bits 3:2.
-const RO: u8 = 0b0001;
+pub(super) const RO: u8 = 0b0001;
 const EXPIRE_TAKER: u8 = 0b0100;
 const EXPIRE_BOTH: u8 = 0b1000;
 
@@ -130,30 +130,30 @@ const TAKE_PROFIT_MARKET: u8 = 3;
 const TRAILING: u8 = 4;
 
 /// `CancelReason`.
-const R_USER: u8 = 0;
+pub(super) const R_USER: u8 = 0;
 const R_COVER: u8 = 1;
 const R_INSOLVENT: u8 = 2;
-const R_LIQUIDATION: u8 = 3;
+pub(super) const R_LIQUIDATION: u8 = 3;
 const R_BAND: u8 = 4;
-const R_ADL: u8 = 8;
+pub(super) const R_ADL: u8 = 8;
 const R_STP: u8 = 9;
 const R_REJECTED: u8 = 10;
-const R_POSITION_CLOSED: u8 = 11;
+pub(super) const R_POSITION_CLOSED: u8 = 11;
 const R_FAULTED: u8 = 12;
-const R_MARKET: u8 = 13;
-const R_SIBLING: u8 = 14;
+pub(super) const R_MARKET: u8 = 13;
+pub(super) const R_SIBLING: u8 = 14;
 
 /// `OrderTpslResolved.outcome`.
-const ARMED: u8 = 0;
-const NOT_FILLED: u8 = 1;
-const NOTHING_OPEN: u8 = 2;
-const CLEARED: u8 = 3;
+pub(super) const ARMED: u8 = 0;
+pub(super) const NOT_FILLED: u8 = 1;
+pub(super) const NOTHING_OPEN: u8 = 2;
+pub(super) const CLEARED: u8 = 3;
 
 /// The two caps of §4.
 const ALGO_CAP: usize = 32;
 const OPEN_CAP: usize = 200;
 /// §7: conditional ids examined per match.
-const DEAD_LEG_SCANS: usize = 128;
+pub(super) const DEAD_LEG_SCANS: usize = 128;
 
 const E_REQUIRED: &str = "placeOrderWithTpsl: a take-profit or stop-loss trigger is required";
 const E_RO: &str = "placeOrderWithTpsl: a reduce-only order cannot carry TP/SL";
@@ -169,8 +169,8 @@ const E_PLACE_ALGO_CAP: &str =
 const E_PLACE_ALGO_OPEN_CAP: &str = "placeAlgoOrder: max open orders reached";
 const E_PO_CROSS: &str = "placeOrder: PostOnly order would match";
 const E_FOK: &str = "placeOrder: FOK order cannot be fully filled";
-const E_2023: &str = "placeOrder: -2023 User in liquidation mode now. Only reduce-only and \
-                      closePosition orders are accepted";
+pub(super) const E_2023: &str = "placeOrder: -2023 User in liquidation mode now. Only reduce-only \
+                                 and closePosition orders are accepted";
 const E_DUP: &str = "placeOrderWithTpslSigned: duplicate signature (already submitted)";
 const E_KEY_SCOPE: &str = "placeOrder: api key not permitted for this market";
 
@@ -180,20 +180,20 @@ const E_KEY_SCOPE: &str = "placeOrder: api key not permitted for this market";
 
 /// The entry's side. Everything else is mirrored from it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Dir(u8);
+pub(super) struct Dir(pub(super) u8);
 
-const DIRS: [Dir; 2] = [Dir(BUY), Dir(SELL)];
+pub(super) const DIRS: [Dir; 2] = [Dir(BUY), Dir(SELL)];
 
 impl Dir {
     /// The entry's side.
-    fn open(self) -> u8 {
+    pub(super) fn open(self) -> u8 {
         self.0
     }
     /// The side that closes what the entry opened: its legs', and that of whoever fills it.
-    fn close(self) -> u8 {
+    pub(super) fn close(self) -> u8 {
         1 - self.0
     }
-    fn sign(self) -> i64 {
+    pub(super) fn sign(self) -> i64 {
         if self.0 == BUY {
             1
         } else {
@@ -201,7 +201,7 @@ impl Dir {
         }
     }
     /// The price `k` away from the mark in the entry's FAVOUR (up for a BUY, down for a SELL).
-    fn p(self, k: i64) -> u64 {
+    pub(super) fn p(self, k: i64) -> u64 {
         (MARK as i64 + self.sign() * k) as u64
     }
     /// The four direction refusals of §3 rule 4.
@@ -231,48 +231,51 @@ impl Dir {
 
 /// The arguments of a `placeOrderWithTpsl`.
 #[derive(Clone, Copy, Debug)]
-struct Entry {
-    side: u8,
-    price: u64,
-    qty: u64,
-    kind: u8,
-    tif: u8,
-    flags: u8,
-    tp: u64,
-    sl: u64,
+pub(super) struct Entry {
+    pub(super) side: u8,
+    pub(super) price: u64,
+    pub(super) qty: u64,
+    pub(super) kind: u8,
+    pub(super) tif: u8,
+    pub(super) flags: u8,
+    pub(super) tp: u64,
+    pub(super) sl: u64,
 }
 
 /// The default entry: a GTC limit at the mark, the triggers 5 % away on either side.
-fn entry(d: Dir, qty: u64) -> Entry {
+pub(super) fn entry(d: Dir, qty: u64) -> Entry {
     let (tp, sl) = (d.p(500), d.p(-500));
     Entry { side: d.0, price: MARK, qty, kind: LIMIT, tif: GTC, flags: 0, tp, sl }
 }
 
 impl Entry {
-    fn at(self, price: u64) -> Self {
+    pub(super) fn at(self, price: u64) -> Self {
         Entry { price, ..self }
     }
-    fn tif(self, tif: u8) -> Self {
+    pub(super) fn tif(self, tif: u8) -> Self {
         Entry { tif, ..self }
     }
-    fn market(self) -> Self {
+    pub(super) fn market(self) -> Self {
         Entry { kind: MKT, price: 0, tif: IOC, ..self }
     }
     fn flags(self, flags: u8) -> Self {
         Entry { flags, ..self }
     }
-    fn tp(self, tp: u64) -> Self {
+    pub(super) fn tp(self, tp: u64) -> Self {
         Entry { tp, ..self }
     }
-    fn sl(self, sl: u64) -> Self {
+    pub(super) fn sl(self, sl: u64) -> Self {
         Entry { sl, ..self }
     }
     fn legs(self) -> usize {
         usize::from(self.tp != 0) + usize::from(self.sl != 0)
     }
-    fn call(self) -> Vec<u8> {
+    pub(super) fn call(self) -> Vec<u8> {
+        self.call_in(M)
+    }
+    pub(super) fn call_in(self, market: u64) -> Vec<u8> {
         placeOrderWithTpslCall {
-            marketId: M,
+            marketId: market,
             side: self.side,
             price: self.price,
             quantity: self.qty,
@@ -289,7 +292,7 @@ impl Entry {
 
 /// The leg ids of the entry `id`, from §2: `h = keccak256(id(32) ‖ 0x01)`, the take-profit's with
 /// the top bit of byte 0 cleared, the stop-loss's with it set.
-fn leg_ids(id: Id) -> (Id, Id) {
+pub(super) fn leg_ids(id: Id) -> (Id, Id) {
     let mut pre = id.0.to_vec();
     pre.push(0x01);
     let h = keccak256(&pre).0;
@@ -316,9 +319,21 @@ fn oid(user: Address, nonce: u64) -> Id {
 // Other calldata
 // ═════════════════════════════════════════════════════════════════════════════════════════════
 
-fn plain(side: u8, price: u64, qty: u64, kind: u8, tif: u8, flags: u8) -> Vec<u8> {
+pub(super) fn plain(side: u8, price: u64, qty: u64, kind: u8, tif: u8, flags: u8) -> Vec<u8> {
+    plain_in(M, side, price, qty, kind, tif, flags)
+}
+
+pub(super) fn plain_in(
+    market: u64,
+    side: u8,
+    price: u64,
+    qty: u64,
+    kind: u8,
+    tif: u8,
+    flags: u8,
+) -> Vec<u8> {
     placeOrderCall {
-        marketId: M,
+        marketId: market,
         side,
         price,
         quantity: qty,
@@ -330,7 +345,7 @@ fn plain(side: u8, price: u64, qty: u64, kind: u8, tif: u8, flags: u8) -> Vec<u8
     .abi_encode()
 }
 
-fn item(side: u8, price: u64, qty: u64, tif: u8) -> PlaceItem {
+pub(super) fn item(side: u8, price: u64, qty: u64, tif: u8) -> PlaceItem {
     PlaceItem {
         marketId: M,
         side,
@@ -360,7 +375,7 @@ fn algo(kind: u8, side: u8, trigger: u64, price: u64, qty: u64, flags: u8) -> Ve
     .abi_encode()
 }
 
-fn cancel(id: Id) -> Vec<u8> {
+pub(super) fn cancel(id: Id) -> Vec<u8> {
     cancelOrderCall { orderId: id.into(), marketId: M }.abi_encode()
 }
 
@@ -368,7 +383,7 @@ fn cancel_algo(id: Id) -> Vec<u8> {
     cancelAlgoOrderCall { algoId: id.into(), marketId: M }.abi_encode()
 }
 
-fn cancel_all() -> Vec<u8> {
+pub(super) fn cancel_all() -> Vec<u8> {
     cancelAllOrdersCall { marketId: M }.abi_encode()
 }
 
@@ -377,20 +392,24 @@ fn batch_cancel(ids: &[Id]) -> Vec<u8> {
 }
 
 fn modify(ids: &[Id], items: Vec<PlaceItem>) -> Vec<u8> {
+    modify_in_mode(1, ids, items) // ALLOW_FAILURE
+}
+
+pub(super) fn modify_in_mode(mode: u8, ids: &[Id], items: Vec<PlaceItem>) -> Vec<u8> {
     modifyOrdersCall {
-        mode: 1, // ALLOW_FAILURE
+        mode,
         cancelOrderIds: ids.iter().map(|&i| i.into()).collect(),
         newOrders: items,
     }
     .abi_encode()
 }
 
-fn status_call(status: u8) -> Vec<u8> {
+pub(super) fn status_call(status: u8) -> Vec<u8> {
     setMarketStatusCall { marketId: M, status }.abi_encode()
 }
 
 /// `updateMarket` with the fixture's values except these three.
-fn update_market(max_quantity: u64, max_price: u64, band_bps: u32) -> Vec<u8> {
+pub(super) fn update_market(max_quantity: u64, max_price: u64, band_bps: u32) -> Vec<u8> {
     updateMarketCall {
         marketId: M,
         tickSize: TICK,
@@ -409,11 +428,11 @@ fn update_market(max_quantity: u64, max_price: u64, band_bps: u32) -> Vec<u8> {
 
 // ── The signed twin (the message rebuilt from the ABI doc) ───────────────────────────────────
 
-fn key() -> SigningKey {
+pub(super) fn key() -> SigningKey {
     SigningKey::from_bytes(&[7u8; 32])
 }
 
-const SIGNED_TS: u64 = 1; // the default test block's timestamp
+pub(super) const SIGNED_TS: u64 = 1; // the default test block's timestamp
 const SIGNED_RECV: u64 = 60;
 
 /// The 126-byte message of `placeOrderWithTpslSigned` for ALICE's key slot `key_id`.
@@ -475,7 +494,7 @@ fn signed(s: &Sim, e: Entry, salt: u8) -> (Vec<u8>, [u8; 64]) {
 
 /// One decoded log, reduced to what the spec speaks about.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Ev {
+pub(super) enum Ev {
     Placed { user: Address, id: Id, side: u8, price: u64, qty: u64, kind: u8, tif: u8, flags: u8 },
     Attached { user: Address, id: Id, tp: u64, sl: u64, tp_id: Id, sl_id: Id },
     Rested { user: Address, id: Id, price: u64, qty: u64 },
@@ -507,20 +526,20 @@ enum Ev {
     Other(B256),
 }
 
-fn decode(log: &Log) -> Ev {
+/// The event and the market it names, 0 for one that names none or is unknown here.
+fn decode(log: &Log) -> (u64, Ev) {
     let (t, d) = (log.data.topics(), &log.data.data);
     let h = t[0];
     macro_rules! on {
         ($($e:ident as $x:ident => $ev:expr),* $(,)?) => {
             $(if h == $e::SIGNATURE_HASH {
                 let $x = $e::decode_raw_log(t, d).unwrap();
-                assert_eq!($x.marketId, M, concat!(stringify!($e), " of another market"));
-                return $ev;
+                return ($x.marketId, $ev);
             })*
         };
     }
     if h == AccountBalanceChanged::SIGNATURE_HASH {
-        return Ev::Balance(AccountBalanceChanged::decode_raw_log(t, d).unwrap().user);
+        return (0, Ev::Balance(AccountBalanceChanged::decode_raw_log(t, d).unwrap().user));
     }
     on!(
         OrderPlaced as e => Ev::Placed {
@@ -568,7 +587,7 @@ fn decode(log: &Log) -> Ev {
         Liquidation as e => Ev::Liquidated { user: e.user, amount: e.amount },
         Adl as e => Ev::Adl { loser: e.liquidatedUser, winner: e.adlUser, qty: e.qty },
     );
-    Ev::Other(h)
+    (0, Ev::Other(h))
 }
 
 /// The `AlgoOrderPlaced` of an attached leg (§4 "Leg shape").
@@ -588,7 +607,7 @@ fn leg_placed(user: Address, id: Id, side: u8, kind: u8, trigger: u64, qty: u64,
 }
 
 /// `OrderTpslResolved` and, when armed, both legs of `e`, in order.
-fn resolved(user: Address, e: Entry, id: Id, qty: u64, outcome: u8) -> Vec<Ev> {
+pub(super) fn resolved(user: Address, e: Entry, id: Id, qty: u64, outcome: u8) -> Vec<Ev> {
     let mut v = vec![Ev::Resolved { user, id, qty, outcome }];
     if outcome == ARMED {
         let (tp_id, sl_id) = leg_ids(id);
@@ -604,7 +623,7 @@ fn resolved(user: Address, e: Entry, id: Id, qty: u64, outcome: u8) -> Vec<Ev> {
 }
 
 /// The `OrderPlaced` and `OrderTpslAttached` of an accepted entry.
-fn announced(user: Address, e: Entry, id: Id) -> Vec<Ev> {
+pub(super) fn announced(user: Address, e: Entry, id: Id) -> Vec<Ev> {
     let (tp_id, sl_id) = leg_ids(id);
     vec![
         Ev::Placed {
@@ -634,18 +653,20 @@ fn moved(user: Address, amount: i64, closed: u64) -> Vec<Ev> {
 }
 
 /// One successful call: what it returned, charged and logged.
-struct Call {
-    ret: Bytes,
+pub(super) struct Call {
+    pub(super) ret: Bytes,
     gas: u64,
-    evs: Vec<Ev>,
+    pub(super) evs: Vec<Ev>,
+    /// The market each of `evs` names, 0 for none.
+    pub(super) markets: Vec<u64>,
 }
 
 impl Call {
-    fn id(&self) -> Id {
+    pub(super) fn id(&self) -> Id {
         Id(self.ret[..32].try_into().unwrap())
     }
     /// `(orderId, quantity, outcome)` of every `OrderTpslResolved`.
-    fn resolutions(&self) -> Vec<(Id, u64, u8)> {
+    pub(super) fn resolutions(&self) -> Vec<(Id, u64, u8)> {
         self.evs
             .iter()
             .filter_map(|e| match *e {
@@ -655,7 +676,7 @@ impl Call {
             .collect()
     }
     /// `(algoId, reason)` of every `AlgoOrderCancelled`.
-    fn algo_cancels(&self) -> Vec<(Id, u8)> {
+    pub(super) fn algo_cancels(&self) -> Vec<(Id, u8)> {
         self.evs
             .iter()
             .filter_map(|e| match *e {
@@ -674,7 +695,7 @@ impl Call {
             })
             .collect()
     }
-    fn triggered(&self) -> Vec<Id> {
+    pub(super) fn triggered(&self) -> Vec<Id> {
         self.evs
             .iter()
             .filter_map(|e| match *e {
@@ -684,7 +705,7 @@ impl Call {
             .collect()
     }
     /// `(orderId, reason)` of every book `OrderCancelled`.
-    fn cancels(&self) -> Vec<(Id, u8)> {
+    pub(super) fn cancels(&self) -> Vec<(Id, u8)> {
         self.evs
             .iter()
             .filter_map(|e| match *e {
@@ -694,7 +715,7 @@ impl Call {
             .collect()
     }
     /// The quantity `taker_id` filled.
-    fn filled(&self, taker: Id) -> u64 {
+    pub(super) fn filled(&self, taker: Id) -> u64 {
         self.evs
             .iter()
             .filter_map(|e| match *e {
@@ -704,7 +725,7 @@ impl Call {
             .sum()
     }
     /// The position of the first event equal to `e`.
-    fn at(&self, e: Ev) -> usize {
+    pub(super) fn at(&self, e: Ev) -> usize {
         self.evs
             .iter()
             .position(|x| *x == e)
@@ -718,24 +739,28 @@ impl Call {
 
 /// What an `OrderTpslAttached` announced.
 #[derive(Clone, Copy, Debug)]
-struct Announced {
-    user: Address,
+pub(super) struct Announced {
+    market: u64,
+    pub(super) user: Address,
     side: u8,
     tp: u64,
     sl: u64,
     flags: u8,
 }
 
-struct Sim {
-    ctx: TestCtx,
+pub(super) struct Sim {
+    pub(super) ctx: TestCtx,
+    /// The markets the checks cover, and the one of them the helpers speak about.
+    pub(super) markets: Vec<u64>,
+    pub(super) m: u64,
     /// Every account that can hold anything here.
-    users: Vec<Address>,
+    pub(super) users: Vec<Address>,
     /// Every order and conditional id the log stream ever named, and the leg ids of every entry.
-    ids: BTreeSet<Id>,
+    pub(super) ids: BTreeSet<Id>,
     /// Every trigger price any conditional or entry was ever placed with.
     triggers: BTreeSet<u64>,
     /// Entries whose `OrderTpslAttached` has no `OrderTpslResolved` yet.
-    open: BTreeMap<Id, Announced>,
+    pub(super) open: BTreeMap<Id, Announced>,
 }
 
 fn take_logs(ctx: &mut TestCtx) -> Vec<Log> {
@@ -755,7 +780,7 @@ fn enc<T: serde::Serialize>(v: &T) -> Vec<u8> {
 impl Sim {
     /// Market 1 at a $100 mark: tick 10, step 1, no fees, no funding, the default ±10 % band and
     /// margin tier. ALICE, BOB, CAROL and DAVE hold $1e9 each; every position is isolated at 1x.
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         crate::margin::margin_type::test_gate::isolated_by_default();
         let mut ctx: TestCtx = Context::new(InMemoryDB::default(), SpecId::CANCUN);
         for a in [PERP_DEX_ADDRESS, ADMIN] {
@@ -795,6 +820,8 @@ impl Sim {
         storage::save_mark_price(&mut ctx, M, MARK).unwrap();
         let mut s = Sim {
             ctx,
+            markets: vec![M],
+            m: M,
             users: vec![ADMIN],
             ids: BTreeSet::new(),
             triggers: BTreeSet::new(),
@@ -807,13 +834,13 @@ impl Sim {
     }
 
     /// Funds `u` with $1e9 and adds it to the checks.
-    fn enroll(&mut self, u: Address) {
+    pub(super) fn enroll(&mut self, u: Address) {
         JournalTr::load_account(self.ctx.journal_mut(), u).unwrap();
         self.users.push(u);
         self.set_wallet(u, WALLET);
     }
 
-    fn set_wallet(&mut self, u: Address, perp: i64) {
+    pub(super) fn set_wallet(&mut self, u: Address, perp: i64) {
         let mut a = storage::load_account(&mut self.ctx, u).unwrap();
         a.perp_wallet_balance = i128::from(perp);
         storage::save_account(&mut self.ctx, u, a, AccountUpdateReason::Adjustment).unwrap();
@@ -826,7 +853,7 @@ impl Sim {
         storage::save_position(
             &mut self.ctx,
             u,
-            M,
+            self.m,
             &PerpPosition {
                 amount,
                 v_quote_balance: -amount * mark * UNIT,
@@ -841,26 +868,30 @@ impl Sim {
     }
 
     fn set_mark(&mut self, price: u64) {
-        storage::save_mark_price(&mut self.ctx, M, price).unwrap();
+        storage::save_mark_price(&mut self.ctx, self.m, price).unwrap();
     }
 
     // ── Calls ────────────────────────────────────────────────────────────────────────────────
 
-    fn raw(&mut self, caller: Address, input: &[u8]) -> PerpOutput {
+    pub(super) fn raw(&mut self, caller: Address, input: &[u8]) -> PerpOutput {
         take_logs(&mut self.ctx);
         run_perp_dex_call(input, GAS, caller, U256::ZERO, false, &mut self.ctx).unwrap()
     }
 
     /// Books one finished successful call: decodes its logs and runs every global check.
     fn finish(&mut self, out: PerpOutput) -> Call {
-        let evs: Vec<Ev> = take_logs(&mut self.ctx).iter().map(decode).collect();
-        self.check_stream(&evs);
+        let (markets, evs): (Vec<u64>, Vec<Ev>) =
+            take_logs(&mut self.ctx).iter().map(decode).unzip();
+        for (m, e) in markets.iter().zip(&evs) {
+            assert!(*m == 0 || self.markets.contains(m), "{e:?} of another market ({m})");
+        }
+        self.check_stream(&evs, &markets);
         self.check_state();
-        Call { ret: out.bytes, gas: out.gas_used, evs }
+        Call { ret: out.bytes, gas: out.gas_used, evs, markets }
     }
 
     /// A call that must succeed.
-    fn ok(&mut self, caller: Address, input: &[u8]) -> Call {
+    pub(super) fn ok(&mut self, caller: Address, input: &[u8]) -> Call {
         let before = self.value();
         let out = self.raw(caller, input);
         assert!(!out.reverted, "unexpected revert: {}", revert_reason(&out));
@@ -869,7 +900,7 @@ impl Sim {
     }
 
     /// A call that must be refused with exactly `text`: no write, no log, the same world.
-    fn refused(&mut self, caller: Address, input: &[u8], text: &str) {
+    pub(super) fn refused(&mut self, caller: Address, input: &[u8], text: &str) {
         self.refusal(caller, input, text, false);
     }
 
@@ -880,7 +911,7 @@ impl Sim {
         self.refusal(DAVE, input, E_DUP, false);
     }
 
-    fn refusal(&mut self, caller: Address, input: &[u8], text: &str, burns: bool) {
+    pub(super) fn refusal(&mut self, caller: Address, input: &[u8], text: &str, burns: bool) {
         let before = self.world();
         let (writes, sticky) =
             (self.ctx.perp_write_count(), self.ctx.perp_sticky_write_count());
@@ -902,13 +933,13 @@ impl Sim {
     // ── Placement shortcuts ──────────────────────────────────────────────────────────────────
 
     /// Places the entry `e` for `user`.
-    fn enter(&mut self, user: Address, e: Entry) -> (Id, Call) {
-        let c = self.ok(user, &e.call());
+    pub(super) fn enter(&mut self, user: Address, e: Entry) -> (Id, Call) {
+        let c = self.ok(user, &e.call_in(self.m));
         (c.id(), c)
     }
 
     /// Places `e`, which must rest untouched.
-    fn rest_entry(&mut self, user: Address, e: Entry) -> Id {
+    pub(super) fn rest_entry(&mut self, user: Address, e: Entry) -> Id {
         let (id, c) = self.enter(user, e);
         let mut want = announced(user, e, id);
         want.push(Ev::Rested { user, id, price: e.price, qty: e.qty });
@@ -917,8 +948,8 @@ impl Sim {
     }
 
     /// A plain GTC limit order that must rest untouched.
-    fn rest(&mut self, user: Address, side: u8, price: u64, qty: u64) -> Id {
-        let c = self.ok(user, &plain(side, price, qty, LIMIT, GTC, 0));
+    pub(super) fn rest(&mut self, user: Address, side: u8, price: u64, qty: u64) -> Id {
+        let c = self.ok(user, &plain_in(self.m, side, price, qty, LIMIT, GTC, 0));
         assert!(
             matches!(c.evs[..], [Ev::Placed { .. }, Ev::Rested { .. }]),
             "a plain order did not simply rest: {:?}",
@@ -928,13 +959,13 @@ impl Sim {
     }
 
     /// `user` takes `qty` at `price` or better (IOC).
-    fn take(&mut self, user: Address, side: u8, price: u64, qty: u64) -> Call {
-        self.ok(user, &plain(side, price, qty, LIMIT, IOC, 0))
+    pub(super) fn take(&mut self, user: Address, side: u8, price: u64, qty: u64) -> Call {
+        self.ok(user, &plain_in(self.m, side, price, qty, LIMIT, IOC, 0))
     }
 
     /// `user` trades `qty` with DAVE, one tick from the mark on the favourable side of `d`: past
     /// every entry of direction `d` resting at the mark, whichever side `user` is on.
-    fn trade(&mut self, d: Dir, user: Address, side: u8, qty: u64) -> Call {
+    pub(super) fn trade(&mut self, d: Dir, user: Address, side: u8, qty: u64) -> Call {
         let price = d.p(TICK as i64);
         self.rest(DAVE, 1 - side, price, qty);
         let c = self.take(user, side, price, qty);
@@ -942,42 +973,41 @@ impl Sim {
         c
     }
 
-    fn stop(&mut self, user: Address, side: u8, trigger: u64, qty: u64) -> Id {
+    pub(super) fn stop(&mut self, user: Address, side: u8, trigger: u64, qty: u64) -> Id {
         self.ok(user, &algo(STOP_MARKET, side, trigger, 0, qty, RO)).id()
     }
 
     /// The oracle publishes `index`, one interval after the last push. The fixture has no funding
     /// and no last trade at that moment, so the mark is exactly the index.
-    fn tick(&mut self, index: u64) -> Call {
-        storage::save_last_traded_price(&mut self.ctx, M, 0).unwrap();
-        let ts = storage::load_index_price_state(&mut self.ctx, M).unwrap().timestamp + INTERVAL;
+    pub(super) fn tick(&mut self, index: u64) -> Call {
+        storage::save_last_traded_price(&mut self.ctx, self.m, 0).unwrap();
+        let last = storage::load_index_price_state(&mut self.ctx, self.m).unwrap().timestamp;
+        let ts = last + INTERVAL;
         if U256::from(ts) > self.ctx.block.timestamp {
             self.ctx.block.timestamp = U256::from(ts);
         }
-        let c = self.ok(
-            ADMIN,
-            &updateIndexPriceCall { marketId: M, indexPrice: index, timestamp: ts }.abi_encode(),
-        );
+        let push = updateIndexPriceCall { marketId: self.m, indexPrice: index, timestamp: ts };
+        let c = self.ok(ADMIN, &push.abi_encode());
         assert_eq!(self.mark(), index, "fixture: mark != index");
         c
     }
 
-    fn drain(&mut self) -> (bool, Call) {
-        let c = self.ok(DAVE, &drainDeferredWorkCall { marketId: M }.abi_encode());
+    pub(super) fn drain(&mut self) -> (bool, Call) {
+        let c = self.ok(DAVE, &drainDeferredWorkCall { marketId: self.m }.abi_encode());
         (drainDeferredWorkCall::abi_decode_returns(&c.ret).unwrap(), c)
     }
 
     // ── Reads ────────────────────────────────────────────────────────────────────────────────
 
     fn mark(&mut self) -> u64 {
-        storage::load_mark_price(&mut self.ctx, M).unwrap()
+        storage::load_mark_price(&mut self.ctx, self.m).unwrap()
     }
 
-    fn pos(&mut self, u: Address) -> PerpPosition {
-        storage::load_position(&mut self.ctx, u, M).unwrap()
+    pub(super) fn pos(&mut self, u: Address) -> PerpPosition {
+        storage::load_position(&mut self.ctx, u, self.m).unwrap()
     }
 
-    fn amount(&mut self, u: Address) -> i64 {
+    pub(super) fn amount(&mut self, u: Address) -> i64 {
         self.pos(u).amount
     }
 
@@ -985,7 +1015,7 @@ impl Sim {
         storage::load_user_nonce(&mut self.ctx, u).unwrap()
     }
 
-    fn record(&mut self, id: Id) -> Option<Order> {
+    pub(super) fn record(&mut self, id: Id) -> Option<Order> {
         storage::load_order(&mut self.ctx, &id.0).unwrap()
     }
 
@@ -998,7 +1028,7 @@ impl Sim {
     }
 
     /// `getAlgoOrder(id)`, `None` when it reverts (not a live conditional).
-    fn algo(&mut self, id: Id) -> Option<getAlgoOrderReturn> {
+    pub(super) fn algo(&mut self, id: Id) -> Option<getAlgoOrderReturn> {
         let out = self.view(&getAlgoOrderCall { algoId: id.into() }.abi_encode());
         if out.reverted {
             return None;
@@ -1006,29 +1036,29 @@ impl Sim {
         Some(getAlgoOrderCall::abi_decode_returns(&out.bytes).unwrap())
     }
 
-    fn algo_qty(&mut self, id: Id) -> Option<u64> {
+    pub(super) fn algo_qty(&mut self, id: Id) -> Option<u64> {
         self.algo(id).map(|a| a.quantity)
     }
 
     /// `getOpenAlgoOrders(user)`.
-    fn algos(&mut self, user: Address) -> Vec<Id> {
-        let out = self.view(&getOpenAlgoOrdersCall { user, marketId: M }.abi_encode());
+    pub(super) fn algos(&mut self, user: Address) -> Vec<Id> {
+        let out = self.view(&getOpenAlgoOrdersCall { user, marketId: self.m }.abi_encode());
         assert!(!out.reverted);
         let ids = getOpenAlgoOrdersCall::abi_decode_returns(&out.bytes).unwrap();
         ids.iter().map(|b| Id(b.0)).collect()
     }
 
-    fn book_gone(&mut self, id: Id) -> bool {
-        self.view(&getOrderCall { orderId: id.into(), marketId: M }.abi_encode()).reverted
+    pub(super) fn book_gone(&mut self, id: Id) -> bool {
+        self.view(&getOrderCall { orderId: id.into(), marketId: self.m }.abi_encode()).reverted
     }
 
     /// `(book orders, live conditionals, triggers attached to open entries)` of `user`.
-    fn load(&mut self, user: Address) -> (usize, usize, usize) {
-        let buys = storage::load_buy_orders(&mut self.ctx, user, M).unwrap();
-        let sells = storage::load_sell_orders(&mut self.ctx, user, M).unwrap();
-        let live = storage::load_user_algo_orders(&mut self.ctx, user, M).unwrap().len();
+    pub(super) fn load(&mut self, user: Address) -> (usize, usize, usize) {
+        let buys = storage::load_buy_orders(&mut self.ctx, user, self.m).unwrap();
+        let sells = storage::load_sell_orders(&mut self.ctx, user, self.m).unwrap();
+        let live = storage::load_user_algo_orders(&mut self.ctx, user, self.m).unwrap().len();
         let mut reserved = 0;
-        for a in self.open.values().filter(|a| a.user == user) {
+        for a in self.open.values().filter(|a| a.user == user && a.market == self.m) {
             reserved += usize::from(a.tp != 0) + usize::from(a.sl != 0);
         }
         (buys.len() + sells.len(), live, reserved)
@@ -1038,8 +1068,11 @@ impl Sim {
         let mut v = storage::load_insurance_fund(&mut self.ctx).unwrap();
         for u in self.users.clone() {
             let a = storage::load_account(&mut self.ctx, u).unwrap();
-            let p = self.pos(u);
-            v += a.perp_wallet_balance + i128::from(p.margin) + i128::from(p.v_quote_balance);
+            v += a.perp_wallet_balance;
+            for m in self.markets.clone() {
+                let p = storage::load_position(&mut self.ctx, u, m).unwrap();
+                v += i128::from(p.margin) + i128::from(p.v_quote_balance);
+            }
         }
         v
     }
@@ -1049,23 +1082,27 @@ impl Sim {
         let mut w = Vec::new();
         for u in self.users.clone() {
             w.push(enc(&storage::load_account(&mut self.ctx, u).unwrap()));
-            w.push(enc(&self.pos(u)));
-            w.push(enc(&storage::load_buy_orders(&mut self.ctx, u, M).unwrap()));
-            w.push(enc(&storage::load_sell_orders(&mut self.ctx, u, M).unwrap()));
-            w.push(enc(&storage::load_user_algo_orders(&mut self.ctx, u, M).unwrap()));
         }
-        w.push(enc(&storage::load_bid_prices(&mut self.ctx, M).unwrap()));
-        w.push(enc(&storage::load_ask_prices(&mut self.ctx, M).unwrap()));
-        w.push(enc(&storage::load_algo_up_prices(&mut self.ctx, M).unwrap()));
-        w.push(enc(&storage::load_algo_down_prices(&mut self.ctx, M).unwrap()));
-        w.push(enc(&storage::load_market_hot(&mut self.ctx, M).unwrap()));
+        for m in self.markets.clone() {
+            for u in self.users.clone() {
+                w.push(enc(&storage::load_position(&mut self.ctx, u, m).unwrap()));
+                w.push(enc(&storage::load_buy_orders(&mut self.ctx, u, m).unwrap()));
+                w.push(enc(&storage::load_sell_orders(&mut self.ctx, u, m).unwrap()));
+                w.push(enc(&storage::load_user_algo_orders(&mut self.ctx, u, m).unwrap()));
+            }
+            w.push(enc(&storage::load_bid_prices(&mut self.ctx, m).unwrap()));
+            w.push(enc(&storage::load_ask_prices(&mut self.ctx, m).unwrap()));
+            w.push(enc(&storage::load_algo_up_prices(&mut self.ctx, m).unwrap()));
+            w.push(enc(&storage::load_algo_down_prices(&mut self.ctx, m).unwrap()));
+            w.push(enc(&storage::load_market_hot(&mut self.ctx, m).unwrap()));
+        }
         w
     }
 
     // ── The checks every successful call passes ──────────────────────────────────────────────
 
-    /// The event rules of §2 and §5, over one call's logs.
-    fn check_stream(&mut self, evs: &[Ev]) {
+    /// The event rules of §2 and §5, over one call's logs; `markets` is each one's market.
+    fn check_stream(&mut self, evs: &[Ev], markets: &[u64]) {
         for (i, e) in evs.iter().enumerate() {
             match *e {
                 Ev::Placed { id, .. } => {
@@ -1090,14 +1127,16 @@ impl Sim {
                     );
                     self.ids.extend([t, s]);
                     self.triggers.extend([tp, sl].into_iter().filter(|&p| p != 0));
-                    let old = self.open.insert(id, Announced { user, side, tp, sl, flags });
+                    let market = markets[i];
+                    let of = Announced { market, user, side, tp, sl, flags };
+                    let old = self.open.insert(id, of);
                     assert!(old.is_none(), "two OrderTpslAttached for one order");
                 }
                 Ev::Resolved { user, id, qty, outcome } => {
                     let a = self.open.remove(&id).unwrap_or_else(|| {
                         panic!("OrderTpslResolved without a pending OrderTpslAttached: {evs:#?}")
                     });
-                    assert_eq!(a.user, user);
+                    assert_eq!((a.user, a.market), (user, markets[i]));
                     assert_eq!(qty > 0, outcome == ARMED, "outcome {outcome}, quantity {qty}");
                     let e = Entry {
                         side: a.side,
@@ -1112,6 +1151,7 @@ impl Sim {
                     let want = resolved(user, e, id, qty, outcome);
                     let got = &evs[i..evs.len().min(i + want.len())];
                     assert_eq!(got, &want[..], "the rows of a resolved entry");
+                    assert!(markets[i..i + want.len()].iter().all(|&m| m == a.market));
                 }
                 Ev::Position { user, .. } => {
                     let prev = i.checked_sub(1).map(|j| evs[j]);
@@ -1129,31 +1169,43 @@ impl Sim {
         }
     }
 
-    /// The state rules: records, lists, trigger levels, caps, and the view.
+    /// The state rules in every market.
     fn check_state(&mut self) {
+        let at = self.m;
+        for m in self.markets.clone() {
+            self.m = m;
+            self.check_market();
+        }
+        self.m = at;
+    }
+
+    /// The state rules in the current market: records, lists, trigger levels, caps, and the view.
+    fn check_market(&mut self) {
         let users = self.users.clone();
         // Lists → records.
         let (mut listed_book, mut listed_algo) = (BTreeSet::new(), BTreeSet::new());
         for &u in &users {
-            let buys = storage::load_buy_orders(&mut self.ctx, u, M).unwrap();
-            let sells = storage::load_sell_orders(&mut self.ctx, u, M).unwrap();
+            let buys = storage::load_buy_orders(&mut self.ctx, u, self.m).unwrap();
+            let sells = storage::load_sell_orders(&mut self.ctx, u, self.m).unwrap();
             for (side, e) in
                 buys.iter().map(|e| (BUY, e)).chain(sells.iter().map(|e| (SELL, e)))
             {
                 let id = Id(e.order_id);
                 let r = self.record(id).expect("a book entry without a record");
                 assert_eq!((r.owner, r.side as u8, r.trigger_price), (u.into_array(), side, 0));
+                assert_eq!(r.market_id, self.m, "a book entry of another market");
                 assert_eq!(e.amount, r.quantity - r.filled, "remaining quantity");
                 let a = self.open.get(&id);
                 let legs = a.map_or(0, |a| u8::from(a.tp != 0) | (u8::from(a.sl != 0) << 1));
                 assert_eq!(e.attached_legs, legs, "the entry's reserved legs");
                 assert!(listed_book.insert(id), "listed twice");
             }
-            let algos = storage::load_user_algo_orders(&mut self.ctx, u, M).unwrap();
+            let algos = storage::load_user_algo_orders(&mut self.ctx, u, self.m).unwrap();
             for id in algos.iter().map(|&i| Id(i)) {
                 let r = self.record(id).expect("a listed conditional without a record");
                 assert_eq!(r.owner, u.into_array());
                 assert_ne!(r.trigger_price, 0, "an ordinary order in the conditional list");
+                assert_eq!(r.market_id, self.m, "a conditional of another market");
                 assert!(listed_algo.insert(id), "listed twice");
             }
             let (book, live, reserved) = self.load(u);
@@ -1164,7 +1216,7 @@ impl Sim {
             );
             // The market is in the account's index exactly while it holds anything there.
             let active = self.amount(u) != 0 || book > 0 || live > 0;
-            let member = storage::load_user_markets(&mut self.ctx, u).unwrap().contains(&M);
+            let member = storage::load_user_markets(&mut self.ctx, u).unwrap().contains(&self.m);
             assert_eq!(member, active, "{u}: the per-user market index");
         }
         // Records → lists, and the trigger level of each fixed conditional.
@@ -1174,6 +1226,9 @@ impl Sim {
                 assert!(!self.open.contains_key(&id), "an entry ended without OrderTpslResolved");
                 continue;
             };
+            if r.market_id != self.m {
+                continue; // judged with its own market
+            }
             if r.trigger_price == 0 {
                 assert!(listed_book.contains(&id), "a book order outside its owner's list");
                 assert_eq!(
@@ -1192,8 +1247,8 @@ impl Sim {
             assert!(self.ids.contains(id), "a stored order no event ever named");
         }
         // The trigger index: exactly those levels, sorted, none empty.
-        let up = storage::load_algo_up_prices(&mut self.ctx, M).unwrap();
-        let down = storage::load_algo_down_prices(&mut self.ctx, M).unwrap();
+        let up = storage::load_algo_up_prices(&mut self.ctx, self.m).unwrap();
+        let down = storage::load_algo_down_prices(&mut self.ctx, self.m).unwrap();
         let want = |dir: bool| -> Vec<u64> {
             levels.keys().filter(|k| k.0 == dir).map(|k| k.1).collect()
         };
@@ -1203,7 +1258,7 @@ impl Sim {
         assert_eq!(down, d, "the down prices, descending");
         for price in self.triggers.clone() {
             for dir in [true, false] {
-                let ids = storage::load_algo_level(&mut self.ctx, M, dir, price).unwrap();
+                let ids = storage::load_algo_level(&mut self.ctx, self.m, dir, price).unwrap();
                 let set: BTreeSet<Id> = ids.iter().map(|&i| Id(i)).collect();
                 assert_eq!(set.len(), ids.len(), "an id twice in one level");
                 assert_eq!(
@@ -1212,14 +1267,16 @@ impl Sim {
                     "level {price} (up: {dir})"
                 );
                 // Raw concatenated ids, so an emptied level is an empty value: no row.
-                let key =
-                    if dir { algo_up_level_key(M, price) } else { algo_down_level_key(M, price) };
+                let key = if dir { algo_up_level_key } else { algo_down_level_key }(self.m, price);
                 let blob = self.ctx.perp_load(key).unwrap();
                 assert_eq!(blob, ids.concat(), "the stored level {price} (up: {dir})");
             }
         }
         // The view answers for the open entries.
         for (id, a) in self.open.clone() {
+            if a.market != self.m {
+                continue;
+            }
             let (t, s) = leg_ids(id);
             let want = (
                 a.tp,
@@ -1244,7 +1301,7 @@ impl Sim {
         stp: u8,
     ) {
         let a = self.algo(id).expect("the leg is a live conditional order");
-        assert_eq!((a.owner, a.marketId, a.side, a.orderType), (user, M, side, kind));
+        assert_eq!((a.owner, a.marketId, a.side, a.orderType), (user, self.m, side, kind));
         assert_eq!((a.triggerPrice, a.price, a.quantity, a.tif), (trigger, 0, qty, 0));
         assert_eq!((a.status, a.reduceOnly, a.closePosition), (0, true, false));
         assert_eq!(a.selfTradePreventionMode, stp);
@@ -1253,7 +1310,7 @@ impl Sim {
     }
 
     /// Both legs of `e` for `qty`.
-    fn assert_legs(&mut self, user: Address, e: Entry, id: Id, qty: u64) {
+    pub(super) fn assert_legs(&mut self, user: Address, e: Entry, id: Id, qty: u64) {
         let (tp_id, sl_id) = leg_ids(id);
         let (side, stp) = (1 - e.side, e.flags >> 2);
         if e.tp != 0 {
@@ -1268,7 +1325,7 @@ impl Sim {
 
 const NO_TPSL: (u64, u64, Id, Id) = (0, 0, NO_ID, NO_ID);
 
-fn extra(k: u64) -> Address {
+pub(super) fn extra(k: u64) -> Address {
     let mut b = [0u8; 20];
     b[0] = 0x5e;
     b[12..].copy_from_slice(&k.to_be_bytes());
@@ -1281,7 +1338,7 @@ fn extra(k: u64) -> Address {
 
 impl Sim {
     /// [`Sim::new`] with `key()` registered in ALICE's slot 1.
-    fn with_key() -> Self {
+    pub(super) fn with_key() -> Self {
         let mut s = Sim::new();
         s.ok(
             ALICE,
@@ -1317,6 +1374,8 @@ impl Sim {
     fn fork(&mut self) -> Sim {
         Sim {
             ctx: self.ctx.clone(),
+            markets: self.markets.clone(),
+            m: self.m,
             users: self.users.clone(),
             ids: self.ids.clone(),
             triggers: self.triggers.clone(),
@@ -2010,8 +2069,8 @@ fn end_by(d: Dir, end: End, filled: u64) -> (Sim, Entry, Id, Id, Call) {
 }
 
 impl Sim {
-    fn leverage(&mut self, u: Address, leverage: u64) {
-        self.ok(u, &setLeverageCall { marketId: M, leverage }.abi_encode());
+    pub(super) fn leverage(&mut self, u: Address, leverage: u64) {
+        self.ok(u, &setLeverageCall { marketId: self.m, leverage }.abi_encode());
     }
 
     /// [`Sim::seed`] for an account that already has resting orders: its book aggregates stay.
@@ -2023,7 +2082,8 @@ impl Sim {
         p.total_buy_notional = old.total_buy_notional;
         p.total_sell_qty = old.total_sell_qty;
         p.total_sell_notional = old.total_sell_notional;
-        storage::save_position(&mut self.ctx, u, M, &p, AccountUpdateReason::Adjustment).unwrap();
+        let why = AccountUpdateReason::Adjustment;
+        storage::save_position(&mut self.ctx, u, self.m, &p, why).unwrap();
         take_logs(&mut self.ctx);
     }
 }
@@ -3520,7 +3580,7 @@ fn the_takers_legs_go_first_then_the_makers_in_walk_order() {
 /// Accounts `0..lists.len()`, each short 1 against DAVE through an entry whose pair is armed, each
 /// with `lists[k] − 2` plain stops besides, and each bidding for 1 to close, in this order. Returns
 /// their addresses and entry ids. (Everything is mirrored by `d`, the makers' closing side.)
-fn crowd(s: &mut Sim, d: Dir, lists: &[usize]) -> Vec<(Address, Id)> {
+pub(super) fn crowd(s: &mut Sim, d: Dir, lists: &[usize]) -> Vec<(Address, Id)> {
     let short = Dir(d.close());
     let mut out = Vec::new();
     for (k, &n) in lists.iter().enumerate() {

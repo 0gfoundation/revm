@@ -51,7 +51,7 @@ struct Signed {
 }
 
 /// The message `prefix || chainId || fields…`, signed by `sk`.
-fn sign(sk: &SigningKey, prefix: &[u8], fields: &[&[u8]]) -> Bytes {
+pub(super) fn sign(sk: &SigningKey, prefix: &[u8], fields: &[&[u8]]) -> Bytes {
     let len = prefix.len() + 8 + fields.iter().map(|f| f.len()).sum::<usize>();
     let mut msg = vec![0u8; len];
     let mut c = write_signed_header(&mut msg, prefix, TEST_CHAIN_ID);
