@@ -2527,16 +2527,20 @@ sol! {
         ///     to the rest (`AlgoOrderReduced`), or cancelled when nothing is left
         ///     (`AlgoOrderCancelled` reason 14). Cancelling one leg by hand leaves the other;
         ///   * a leg ends with the position: the match that closes or flips it cancels both legs
-        ///     (reason 11). A match looks at a bounded number of conditional orders for this; a leg
-        ///     it did not reach closes nothing any more and goes when the account's next position
-        ///     there ends, or with reason 11 when its trigger fires.
+        ///     (reason 11). A match looks at a bounded number of conditional orders for this. A leg
+        ///     it did not reach closes nothing any more, but still lists in `getOpenAlgoOrders` and
+        ///     still counts toward the caps until it is cancelled, its trigger fires (reason 11), or
+        ///     a later match ends the account's position there.
         ///
-        /// `cancelAllOrders`, a liquidation, ADL and `cancelMarketOrders` drop the TP/SL of the
-        /// entries they remove and create no legs: they cancel the conditional orders as well.
+        /// `cancelAllOrders`, the cancel-all of a liquidation or of ADL, and `cancelMarketOrders`
+        /// drop the TP/SL of the entries they remove and create no legs: they cancel the conditional
+        /// orders as well. (An entry of an account in liquidation that a taker meets in the book is
+        /// cancelled with the same reason 3, but its legs are created.)
         /// There is no change of an open entry's TP/SL: cancel it and place it again.
         ///
-        /// Checked before anything is written. After the size, price and minimum-notional checks
-        /// and `-2023`, and before the stale cross market, the market cap and the match:
+        /// Checked before anything is written. After `placeOrder`'s checks of the market status, the
+        /// market's stale price, the size, the price and the minimum notional, and `-2023`; before
+        /// the stale cross market, the market cap and the match:
         ///   1. `placeOrderWithTpsl: a take-profit or stop-loss trigger is required`;
         ///   2. `placeOrderWithTpsl: a reduce-only order cannot carry TP/SL`;
         ///   3. for each trigger sent, the take-profit first: `placeOrderWithTpsl: tpTriggerPrice
@@ -2570,7 +2574,8 @@ sol! {
         /// with `cancelAlgoOrder`. Once it has triggered, its id names an ordinary order and this
         /// cancels it.
         /// v47: cancelling an entry with TP/SL creates its legs for what it opened, as every end of
-        /// it does (`placeOrderWithTpsl`), on every cancel selector but `cancelAllOrders`.
+        /// it does (`placeOrderWithTpsl`), on every cancel selector but `cancelAllOrders` and
+        /// `cancelMarketOrders`.
         function cancelOrder(bytes32 orderId, uint64 marketId) external;
         /// Cancel up to MAX_BATCH_CANCEL (256) open orders in one call (caller must be the owner of each).
         ///
@@ -2812,7 +2817,7 @@ sol! {
         /// ⚠️ ABI CHANGE (v47): NEW. The TP/SL of an open entry (`placeOrderWithTpsl`): its two
         /// trigger prices and the ids its legs will have, each 0 for an absent one.
         /// Zeros when the id is not a live entry with TP/SL: unknown, ended, without TP/SL, or a
-        /// conditional order, a leg included (`getAlgoOrder` reads those). Never reverts.
+        /// conditional order, a leg included (`getAlgoOrder` reads those). Never reverts for any id.
         function getOrderTpsl(bytes32 orderId) external view returns (
             uint64 tpTriggerPrice, uint64 slTriggerPrice, bytes32 tpAlgoId, bytes32 slAlgoId
         );
@@ -3590,7 +3595,9 @@ sol! {
         /// pending / activated / re-armed trailing) — at most 256 per call, for an emergency or
         /// ahead of a settlement. Admin, or the guardian when one is set (the market manager may
         /// not). Only while the market's EFFECTIVE status is halted (its own halt or the global
-        /// one): nothing can be placed then, so the set only shrinks and the drain converges. The
+        /// one): nothing can be placed then, so the drain converges. (v47: an owner's own cancel of a
+        /// part-filled entry with TP/SL still creates its legs, at most two per entry and only once.
+        /// A repeated call clears them too, and after `done` no entry is left to create one.) The
         /// operator sequence is halt → `cancelMarketOrders` until `done` → resume / reduce-only /
         /// settle.
         ///
@@ -4521,14 +4528,19 @@ sol! {
         /// that price is reached: then no `AlgoOrderTriggered` precedes it, since it never
         /// triggered (nor activated).
         /// v47: 11 also appears with no `AlgoOrderTriggered` before it for a LEG of an entry's TP/SL
-        /// (`placeOrderWithTpsl`): the match that ends its position cancels it at once, also inside
-        /// another user's transaction. The leg never triggered; there is nothing to do.
+        /// (`placeOrderWithTpsl`): the match that ends its position cancels it, also inside another
+        /// user's transaction. There is nothing to do. A match looks at a bounded number of
+        /// conditional orders for this; `placeOrderWithTpsl` says what becomes of a leg it did not
+        /// reach.
         /// 13 (`MarketCancel`, v44) — the admin or the guardian cleared the HALTED market with
         /// `cancelMarketOrders` (an untriggered conditional of any kind; the call's
         /// `MarketOrdersCancelled` follows its cancels).
         /// 14 (`OcoSiblingFilled`, v47) — the other leg of the same entry's TP/SL closed all of the
-        /// quantity the two protected, and the position holds other quantity (else it is 11). This
-        /// leg never triggered; there is nothing to do.
+        /// quantity the two protected, and the position holds other quantity (else it is 11). There
+        /// is nothing to do.
+        /// Order in the stream: what a match cancels because it moved a position (11 for a leg, a
+        /// reduce-only eviction on `OrderCancelled`) comes before the `PositionChanged` of its
+        /// TAKER, but after that of a maker.
         event AlgoOrderCancelled(address indexed user, uint64 indexed marketId, bytes32 indexed algoId, uint8 reason);
 
         // ── TP/SL attached to an entry (v47) ────────────────────────────────────────────────────
@@ -4547,9 +4559,11 @@ sol! {
         ///     first, each for `quantity`;
         ///   1 `NotFilled` — nothing of the entry had filled;
         ///   2 `NothingOpen` — it filled, but nothing it opened is still open;
-        ///   3 `Cleared` — it was removed by `cancelAllOrders(+Signed)`, a liquidation, ADL
-        ///     or `cancelMarketOrders`, which remove the conditional orders too, whatever had
-        ///     filled.
+        ///   3 `Cleared` — it was removed by `cancelAllOrders(+Signed)`, the cancel-all of a
+        ///     liquidation or of ADL, or `cancelMarketOrders`, which remove the conditional orders
+        ///     too, whatever had filled. Read it here, not from the cancel reason: an entry of an
+        ///     account in liquidation that a taker meets in the book is cancelled with the same
+        ///     reason 3 and resolves as 0, 1 or 2.
         /// `quantity` is 0 for 1 to 3.
         /// Position: after the entry's `OrderCancelled` or `OrderExpired`. An entry that filled in
         /// full has no such event: a taker's row comes after its own `PositionChanged`, a maker's
@@ -4558,7 +4572,9 @@ sol! {
 
         /// ⚠️ ABI CHANGE (v47): NEW. The other leg of the same TP/SL fired and closed part of what
         /// the two protect: `algoId` is now for `quantity`, its new remaining quantity. It stays
-        /// armed at its trigger.
+        /// armed at its trigger. `quantity` is the leg's own: after a manual reduction it can be more
+        /// than the open position. The fired leg may itself be re-armed for the same quantity, with
+        /// no event of its own (`placeAlgoOrder`); read `getAlgoOrder`.
         event AlgoOrderReduced(address indexed user, uint64 indexed marketId, bytes32 indexed algoId, uint64 quantity);
 
         // Emitted when a limit order rests in the book (after any immediate fills).

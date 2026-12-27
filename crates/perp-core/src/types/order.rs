@@ -734,7 +734,9 @@ pub enum TpslOutcome {
     /// or the position they opened has ended since.
     NothingOpen = 2,
     /// The entry was removed by something that removes the account's conditional orders in the
-    /// market as well (cancel-all, a liquidation, ADL, `cancelMarketOrders`), whatever had filled.
+    /// market as well (the cancel-all of a user, a liquidation or ADL, `cancelMarketOrders`),
+    /// whatever had filled. An entry of an account in liquidation that a taker meets in the book is
+    /// cancelled with the same `CancelReason::Liquidation` but resolves as 0, 1 or 2.
     Cleared = 3,
 }
 
