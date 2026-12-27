@@ -1150,6 +1150,7 @@ fn t13_the_accept_boundary_is_the_get_position_risk_cap_on_random_states() {
                     assuming_price: price,
                     reduce_only: false,
                     stp: Default::default(),
+                    attached_legs: 0,
                 });
             }
         }

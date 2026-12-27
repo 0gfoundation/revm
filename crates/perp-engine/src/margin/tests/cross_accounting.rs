@@ -431,6 +431,7 @@ fn plant_leg(ctx: &mut TestCtx, user: Address, leg: &Leg) {
             assuming_price: assuming,
             reduce_only: false,
             stp: Default::default(),
+            attached_legs: 0,
         }
     };
     let buys: std::collections::VecDeque<_> =

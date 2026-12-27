@@ -3042,6 +3042,7 @@ mod tests {
             assuming_price: price,
             reduce_only: false,
             stp: Default::default(),
+            attached_legs: 0,
         }
     }
 

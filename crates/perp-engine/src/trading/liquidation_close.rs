@@ -86,6 +86,7 @@ pub(crate) fn execute_liquidation_market_order<H: PerpHost>(
         // Not a conditional order, so bound to no position.
         position_generation: 0,
         trail_bps: 0,
+        attached: Default::default(),
     };
     // validate-then-apply (#23): the close order is persisted ONCE after matching (below); the
     // OrderPlaced log keeps its original position.

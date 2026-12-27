@@ -507,6 +507,7 @@ fn place_core<H: PerpHost>(
         // Set below, for a position-bound order only.
         position_generation: 0,
         trail_bps: v.trail_bps,
+        attached: Default::default(),
     };
 
     // ── Position binding (Binance `GTE_GTC`) ─────────────────────────────────────────────────────

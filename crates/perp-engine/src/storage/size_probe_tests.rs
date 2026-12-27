@@ -23,6 +23,7 @@ fn probe_encoded_sizes() {
                 stp: Default::default(),
                 position_generation: 0,
                 trail_bps: 0,
+                attached: Default::default(),
     };
     let buf = encode(&order).unwrap();
     println!(
@@ -39,6 +40,7 @@ fn probe_encoded_sizes() {
         assuming_price: 6_550_000,
                 reduce_only: false,
                 stp: Default::default(),
+                attached_legs: 0,
     };
     println!(
         "OrderEntry x1 (in vec): {} bytes",

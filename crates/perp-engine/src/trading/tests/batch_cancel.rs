@@ -124,6 +124,7 @@ fn orphan_order(
                         stp: Default::default(),
                         position_generation: 0,
                         trail_bps: 0,
+                        attached: Default::default(),
         },
     )
     .unwrap();

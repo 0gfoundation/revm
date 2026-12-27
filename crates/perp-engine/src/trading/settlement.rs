@@ -4739,6 +4739,7 @@ mod maker_fault_tests {
             assuming_price,
             reduce_only: false,
             stp: Default::default(),
+            attached_legs: 0,
         }
     }
 

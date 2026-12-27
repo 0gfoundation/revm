@@ -6,7 +6,7 @@
 use super::*;
 use crate::codec::encode;
 use crate::types::{
-    CrossLegState, MarginTiers, OrderStatus, OrderType, StpMode, TimeInForce,
+    AttachedTpsl, CrossLegState, MarginTiers, OrderStatus, OrderType, StpMode, TimeInForce,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -75,6 +75,7 @@ fn entry(price: u64, tag: u8) -> OrderEntry {
         assuming_price: price,
         reduce_only: false,
         stp: StpMode::default(),
+        attached_legs: 0,
     }
 }
 
@@ -96,6 +97,7 @@ fn order(quantity: u64) -> Order {
         stp: StpMode::default(),
         position_generation: 0,
         trail_bps: 0,
+        attached: AttachedTpsl::default(),
     }
 }
 

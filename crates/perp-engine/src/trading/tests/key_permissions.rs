@@ -140,6 +140,7 @@ fn conditional(ctx: &mut TestCtx, id: [u8; 32], owner: Address, market: u64) {
         stp: Default::default(),
         position_generation: 0,
         trail_bps: 0,
+        attached: Default::default(),
     };
     storage::save_order(ctx, &id, &order).unwrap();
 }

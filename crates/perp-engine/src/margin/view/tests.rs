@@ -183,6 +183,7 @@ fn entry(order_id: u8, price: u64, amount: u64) -> OrderEntry {
         assuming_price: price,
             reduce_only: false,
             stp: Default::default(),
+            attached_legs: 0,
     }
 }
 

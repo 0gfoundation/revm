@@ -58,6 +58,7 @@ fn an_initial_margin_past_u64_is_reported_exactly() {
         assuming_price: price,
         reduce_only: false,
         stp: Default::default(),
+        attached_legs: 0,
     };
     storage::save_buy_orders(&mut ctx, ALICE, MARKET_ID, &[entry].into()).unwrap();
     let mut p = position(&mut ctx, ALICE);

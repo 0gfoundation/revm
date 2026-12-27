@@ -460,6 +460,7 @@ mod cancel_invariant_tests {
             assuming_price: u64::MAX,
             reduce_only: false,
             stp: Default::default(),
+            attached_legs: 0,
         };
         let mut pos = PerpPosition {
             total_buy_qty: 1_000_000_000,

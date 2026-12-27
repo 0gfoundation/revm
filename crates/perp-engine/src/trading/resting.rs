@@ -402,6 +402,7 @@ pub(super) fn rest_in_book<H: PerpHost>(
         assuming_price,
         reduce_only: flags.reduce_only,
         stp: flags.stp,
+        attached_legs: 0,
     };
     // `Bid`/`Ask` grow by this order's notional at its FROZEN Assuming Price — the same
     // per-order-floored `calc_value` term the raw-list fold would contribute, so the aggregates stay

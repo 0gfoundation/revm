@@ -237,6 +237,7 @@ pub fn make_order_entries(n: u64) -> Vec<OrderEntry> {
             assuming_price: BASE + i * TICK,
             reduce_only: false,
             stp: Default::default(),
+            attached_legs: 0,
         })
         .collect()
 }

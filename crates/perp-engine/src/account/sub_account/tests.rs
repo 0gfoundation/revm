@@ -775,6 +775,7 @@ mod mutation_killers {
                     assuming_price: 0,
                     reduce_only: false,
                     stp: Default::default(),
+                    attached_legs: 0,
                 }]
                 .into_iter()
                 .collect();

@@ -1,5 +1,5 @@
 use super::*;
-use crate::types::{MarginTiers, OrderStatus, OrderType, Side, TimeInForce};
+use crate::types::{AttachedTpsl, MarginTiers, OrderStatus, OrderType, Side, TimeInForce};
 
 fn rt<T>(label: &str, v: T)
 where
@@ -51,6 +51,11 @@ fn order_every_enum_combo_and_high_byte_owner() {
                                                         stp: Default::default(),
                                                         position_generation: u64::MAX,
                                                         trail_bps: u16::MAX,
+                                                        attached: AttachedTpsl {
+                                                            tp: 0,
+                                                            sl: u64::MAX,
+                                                            opened: u64::MAX,
+                                                        },
                         },
                     );
                 }
@@ -72,6 +77,7 @@ fn order_entry_and_api_key_high_byte_arrays() {
             assuming_price: u64::MAX,
                         reduce_only: false,
                         stp: Default::default(),
+                        attached_legs: u8::MAX,
         },
     );
     rt(

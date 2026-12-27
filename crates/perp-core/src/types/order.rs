@@ -1,4 +1,5 @@
 //! Order types for the PerpDEX precompile.
+use primitives::keccak256;
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 
@@ -589,9 +590,12 @@ pub struct Order {
     /// Read only when [`Self::is_position_bound`]: at trigger, a value that differs from the
     /// position's current generation means the position this order was placed against has ended
     /// (gone flat or flipped), and the order is spent with
-    /// [`CancelReason::PositionClosed`] instead of closing whatever is open now. 0 on every other
-    /// order, where it means nothing — 0 is also a legitimate generation, so binding is read off
-    /// the order's kind, never off this value.
+    /// [`CancelReason::PositionClosed`] instead of closing whatever is open now. 0 is also a
+    /// legitimate generation, so binding is read off the order's kind, never off this value.
+    ///
+    /// On an entry with TP/SL ([`Self::is_entry_with_tpsl`]) it is the position life that
+    /// [`AttachedTpsl::opened`] counts, and the one its legs are bound to. 0 on every other order,
+    /// where it means nothing.
     #[serde(default, rename = "pg")]
     pub position_generation: u64,
     /// Trailing callback rate in basis points — APPENDED LAST, positional msgpack. **`0` means "not
@@ -606,17 +610,48 @@ pub struct Order {
     /// per-market trailing structure, which is what keeps a new extreme from rewriting every order.
     #[serde(default, rename = "tb")]
     pub trail_bps: u16,
+    /// Take-profit / stop-loss attached to an entry (v47) — APPENDED LAST, positional msgpack, and
+    /// written only when it is not the default: an order without TP/SL encodes byte-identically to
+    /// the 16-element layout before it, and a 16-element blob decodes to none.
+    ///
+    /// Two kinds of order carry it, told apart by `trigger_price` — never read it alone:
+    /// * an ENTRY ([`Self::is_entry_with_tpsl`]): the triggers its legs will get when it ends, and
+    ///   the quantity they will be for;
+    /// * a LEG ([`Self::is_attached_leg`]): the same two triggers, `opened` = 0. It marks the
+    ///   record as one of a pair; the other leg exists only if both triggers are set, and may
+    ///   already have ended.
+    ///
+    /// ONE nested element, not a field per trigger: only the trailing run of defaults may be
+    /// omitted, so a skipped take-profit would shift the stop-loss onto its slot. For the same
+    /// reason a field appended after this one may be skipped only together with it.
+    #[serde(default, rename = "at", skip_serializing_if = "AttachedTpsl::is_default")]
+    pub attached: AttachedTpsl,
 }
+
+// Every copy of an order pays for its size, and the match walk makes one per maker it touches.
+const _: () = assert!(core::mem::size_of::<Order>() <= 104);
 
 impl Order {
     /// Is this conditional order BOUND TO THE POSITION it was placed against? Such an order can be
     /// placed only on the closing side of an open position, and it expires — lazily, at trigger
     /// (or, for a trailing stop, at activation) — once that position goes flat or flips (Binance's
-    /// `GTE_GTC`). A `closePosition` order and a trailing stop; the one place to extend when
-    /// another kind binds.
+    /// `GTE_GTC`). A `closePosition` order, a trailing stop and an attached TP/SL leg; the one
+    /// place to extend when another kind binds.
     #[inline]
     pub fn is_position_bound(&self) -> bool {
-        self.close_position || self.is_trailing()
+        self.close_position || self.is_trailing() || self.is_attached_leg()
+    }
+
+    /// Is this a conditional order the engine created from an entry's TP/SL?
+    #[inline]
+    pub fn is_attached_leg(&self) -> bool {
+        self.trigger_price != 0 && self.attached.is_set()
+    }
+
+    /// Is this an ordinary order whose TP/SL become conditional orders when it ends?
+    #[inline]
+    pub fn is_entry_with_tpsl(&self) -> bool {
+        self.trigger_price == 0 && self.attached.is_set()
     }
 
     /// Is this a `TRAILING_STOP_MARKET` order? Read off [`Self::trail_bps`], the single marker.
@@ -624,6 +659,84 @@ impl Order {
     pub fn is_trailing(&self) -> bool {
         self.trail_bps != 0
     }
+}
+
+/// The take-profit and stop-loss an entry order carries, and what they will protect (v47). See
+/// [`Order::attached`] for the two kinds of order that hold one.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttachedTpsl {
+    /// Take-profit trigger, in the market's `price_decimals`. 0 = no take-profit (a real trigger
+    /// price is always ≥ 1, as for [`Order::trigger_price`]).
+    pub tp: u64,
+    /// Stop-loss trigger. 0 = no stop-loss.
+    pub sl: u64,
+    /// The quantity this entry has opened in the position life [`Order::position_generation`]
+    /// names, whether or not it is still open. Less than `filled` when a fill closed an opposite
+    /// position first, or when an earlier life it opened into has ended.
+    pub opened: u64,
+}
+
+/// [`AttachedTpsl::legs`] / [`OrderEntry::attached_legs`]: a take-profit.
+pub const ATTACHED_LEG_TP: u8 = 1 << 0;
+/// [`AttachedTpsl::legs`] / [`OrderEntry::attached_legs`]: a stop-loss.
+pub const ATTACHED_LEG_SL: u8 = 1 << 1;
+
+impl AttachedTpsl {
+    /// Is there a take-profit, a stop-loss or both?
+    #[inline]
+    pub fn is_set(&self) -> bool {
+        self.tp != 0 || self.sl != 0
+    }
+
+    /// Which legs there are, as [`ATTACHED_LEG_TP`] | [`ATTACHED_LEG_SL`]; its `count_ones` is how
+    /// many conditional orders they make.
+    #[inline]
+    pub fn legs(&self) -> u8 {
+        let tp = if self.tp != 0 { ATTACHED_LEG_TP } else { 0 };
+        let sl = if self.sl != 0 { ATTACHED_LEG_SL } else { 0 };
+        tp | sl
+    }
+
+    /// `skip_serializing_if` predicate of [`Order::attached`]. The WHOLE struct, not
+    /// [`Self::is_set`]: a skipped element decodes to the default, so only the default is skipped.
+    #[inline]
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The bit of byte 0 that tells the two legs of one entry apart: clear = take-profit.
+const ATTACHED_LEG_ID_BIT: u8 = 0x80;
+
+/// The ids of the `(take-profit, stop-loss)` legs of the entry `entry_id`, whether or not it has
+/// both:
+///
+/// ```text
+/// h  = keccak256( entry_id(32) ‖ 0x01 )
+/// tp = h with the top bit of byte 0 cleared,   sl = h with it set
+/// ```
+///
+/// A pure function of the entry's id, so a client knows them at once and no owner's nonce moves
+/// when legs are created inside another user's call. No other id hashes 33 bytes, which keeps them
+/// apart from every order's. The bit is in byte 0 because some storage keys hold only the first 28
+/// bytes of an id.
+pub fn attached_leg_ids(entry_id: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+    let mut preimage = [0u8; 33];
+    preimage[..32].copy_from_slice(entry_id);
+    preimage[32] = 0x01;
+    let mut tp = keccak256(preimage).0;
+    tp[0] &= !ATTACHED_LEG_ID_BIT;
+    (tp, attached_leg_sibling(&tp))
+}
+
+/// The id of the other leg of the pair `leg_id` belongs to: the stop-loss's for a take-profit and
+/// the reverse. Meaningful only for an attached leg, and the pair may have only this one (see
+/// [`Order::attached`]).
+#[inline]
+pub fn attached_leg_sibling(leg_id: &[u8; 32]) -> [u8; 32] {
+    let mut id = *leg_id;
+    id[0] ^= ATTACHED_LEG_ID_BIT;
+    id
 }
 
 /// Lightweight per-user per-market order entry used for margin-reserve calculation.
@@ -698,6 +811,23 @@ pub struct OrderEntry {
     /// a `load_order` per entry. Never read by matching (a resting order's mode is not consulted).
     #[serde(default, rename = "stp")]
     pub stp: StpMode,
+    /// Mirror of [`AttachedTpsl::legs`] of the order's TP/SL ([`ATTACHED_LEG_TP`] |
+    /// [`ATTACHED_LEG_SL`], v47): the conditional orders this entry may still become. Carried on
+    /// the entry because the open-order caps count them on every placement, and cancel-all deletes
+    /// orders it never loads.
+    ///
+    /// APPENDED LAST and written only when it is not 0, like [`Order::attached`].
+    #[serde(default, rename = "al", skip_serializing_if = "is_zero")]
+    pub attached_legs: u8,
+}
+
+// The lists hold up to 200 of these and are cloned whole when a maker joins a match.
+const _: () = assert!(core::mem::size_of::<OrderEntry>() <= 72);
+
+/// `skip_serializing_if` predicate of [`OrderEntry::attached_legs`].
+#[inline]
+fn is_zero(v: &u8) -> bool {
+    *v == 0
 }
 
 impl OrderEntry {
@@ -906,6 +1036,7 @@ mod stp_mode_tests {
             stp: StpMode::ExpireBoth,
             position_generation: 3,
             trail_bps: 0,
+            attached: AttachedTpsl::default(),
         };
         let back: Order = crate::codec::decode(&crate::codec::encode(&order).unwrap()).unwrap();
         assert_eq!(back, order);
@@ -917,6 +1048,7 @@ mod stp_mode_tests {
             assuming_price: 101,
             reduce_only: false,
             stp: StpMode::ExpireTaker,
+            attached_legs: 0,
         };
         let back: OrderEntry =
             crate::codec::decode(&crate::codec::encode(&entry).unwrap()).unwrap();
@@ -926,5 +1058,156 @@ mod stp_mode_tests {
         let default_mode = OrderEntry { stp: StpMode::ExpireMaker, ..entry };
         let enc = crate::codec::encode(&default_mode).unwrap();
         assert_eq!(*enc.last().unwrap(), 0x00, "the mode is the trailing positional element");
+    }
+}
+
+#[cfg(test)]
+mod attached_tpsl_tests {
+    use super::*;
+    use crate::codec::{decode, encode};
+    use primitives::hex;
+
+    /// An order with every older field set, some to a value that takes more than one byte.
+    fn order(trigger_price: u64, attached: AttachedTpsl) -> Order {
+        Order {
+            owner: [7u8; 20],
+            market_id: 3,
+            side: Side::Sell,
+            price: 6_543_210,
+            quantity: 150_000_000,
+            filled: 50_000_000,
+            order_type: OrderType::Limit,
+            tif: TimeInForce::PostOnly,
+            status: OrderStatus::PartiallyFilled,
+            reduce_only: false,
+            trigger_price,
+            trigger_up: trigger_price != 0,
+            close_position: false,
+            stp: StpMode::ExpireBoth,
+            position_generation: 300,
+            trail_bps: 0,
+            attached,
+        }
+    }
+
+    fn entry(attached_legs: u8) -> OrderEntry {
+        OrderEntry {
+            order_id: [9u8; 32],
+            price: 6_543_210,
+            amount: 100_000_000,
+            maker_fee_ppm: -200,
+            assuming_price: 6_550_000,
+            reduce_only: true,
+            stp: StpMode::ExpireTaker,
+            attached_legs,
+        }
+    }
+
+    const TPSL: AttachedTpsl = AttachedTpsl { tp: 7_000_000, sl: 300, opened: 5 };
+
+    /// The encodings of `order(0, none)`, `order(7_000_000, none)` and `entry(0)` printed by the
+    /// v46 code (umi 14696b82), before either field existed: 16 and 7 positional elements.
+    const ORDER_V46: &str = "dc0010c4140707070707070707070707070707070707070707\
+                             0301ce0063d76ace08f0d180ce02faf080000301c200c2c202cd012c00";
+    const CONDITIONAL_V46: &str = "dc0010c4140707070707070707070707070707070707070707\
+                                   0301ce0063d76ace08f0d180ce02faf080000301c2ce006acfc0c3c2\
+                                   02cd012c00";
+    const ENTRY_V46: &str = "97c4200909090909090909090909090909090909090909090909090909090909\
+                             090909ce0063d76ace05f5e100d1ff38ce0063f1f0c301";
+
+    /// Without TP/SL nothing is written: both records keep their v46 bytes, and those bytes decode
+    /// to none.
+    #[test]
+    fn a_record_without_tpsl_keeps_the_v46_bytes() {
+        let none = AttachedTpsl::default();
+        for (trigger, pinned) in [(0, ORDER_V46), (7_000_000, CONDITIONAL_V46)] {
+            let bytes = encode(&order(trigger, none)).unwrap();
+            assert_eq!(hex::encode(&bytes), pinned);
+            assert_eq!(decode::<Order>(&bytes).unwrap(), order(trigger, none));
+        }
+        let bytes = encode(&entry(0)).unwrap();
+        assert_eq!(hex::encode(&bytes), ENTRY_V46);
+        assert_eq!(decode::<OrderEntry>(&bytes).unwrap(), entry(0));
+    }
+
+    /// With TP/SL an order gains ONE element, LAST: `[tp, sl, opened]`, a 0 written as a 0, so a
+    /// stop-loss alone stays in its own place. Everything that is not the default is written.
+    #[test]
+    fn an_order_with_tpsl_appends_one_nested_element() {
+        let max = AttachedTpsl { tp: u64::MAX, sl: u64::MAX, opened: u64::MAX };
+        for (attached, element) in [
+            (TPSL, "93ce006acfc0cd012c05"),
+            (AttachedTpsl { sl: 0, opened: 0, ..TPSL }, "93ce006acfc00000"),
+            (AttachedTpsl { tp: 0, opened: 0, ..TPSL }, "9300cd012c00"),
+            (max, "93cfffffffffffffffffcfffffffffffffffffcfffffffffffffffff"),
+            // No order holds this; the bytes must still give back what was stored.
+            (AttachedTpsl { tp: 0, sl: 0, opened: 5 }, "93000005"),
+        ] {
+            for (trigger, v46) in [(0, ORDER_V46), (7_000_000, CONDITIONAL_V46)] {
+                let bytes = encode(&order(trigger, attached)).unwrap();
+                let want = format!("dc0011{}{element}", &v46["dc0010".len()..]);
+                assert_eq!(hex::encode(&bytes), want, "{attached:?}");
+                assert_eq!(decode::<Order>(&bytes).unwrap(), order(trigger, attached));
+            }
+        }
+    }
+
+    /// An entry with TP/SL gains one byte, LAST: the legs mask.
+    #[test]
+    fn an_order_entry_with_tpsl_appends_its_legs() {
+        for legs in 1..=(ATTACHED_LEG_TP | ATTACHED_LEG_SL) {
+            let bytes = encode(&entry(legs)).unwrap();
+            assert_eq!(hex::encode(&bytes), format!("98{}{legs:02x}", &ENTRY_V46[2..]));
+            assert_eq!(decode::<OrderEntry>(&bytes).unwrap(), entry(legs));
+        }
+        // An owner's list holds both forms side by side.
+        let list = vec![entry(0), entry(ATTACHED_LEG_SL), entry(0)];
+        assert_eq!(decode::<Vec<OrderEntry>>(&encode(&list).unwrap()).unwrap(), list);
+    }
+
+    /// Which legs there are, and which of the two kinds of record carries them. `opened` alone sets
+    /// nothing, and an attached leg is bound to its position.
+    #[test]
+    fn the_legs_and_the_kind_of_record() {
+        let none = AttachedTpsl { tp: 0, sl: 0, opened: 5 };
+        let tp = AttachedTpsl { sl: 0, ..TPSL };
+        let sl = AttachedTpsl { tp: 0, ..TPSL };
+        assert_eq!([none, tp, sl, TPSL].map(|a| a.legs()), [0b00, 0b01, 0b10, 0b11]);
+        assert_eq!([none, tp, sl, TPSL].map(|a| a.is_set()), [false, true, true, true]);
+        for a in [none, tp, sl, TPSL] {
+            let (placed, armed) = (order(0, a), order(1, a));
+            assert_eq!(placed.is_entry_with_tpsl(), a.is_set());
+            assert_eq!(armed.is_attached_leg(), a.is_set());
+            assert_eq!(armed.is_position_bound(), a.is_set());
+            assert!(!placed.is_attached_leg() && !placed.is_position_bound());
+            assert!(!armed.is_entry_with_tpsl());
+        }
+        let plain = order(1, AttachedTpsl::default());
+        assert!(!plain.is_position_bound());
+        assert!(Order { close_position: true, ..plain.clone() }.is_position_bound());
+        assert!(Order { trail_bps: 100, ..plain }.is_position_bound());
+    }
+
+    /// The leg ids, against `cast keccak <entry id ‖ 01>`: one digest with the top bit set, one
+    /// with it clear. Clients derive the same ids.
+    #[test]
+    fn the_leg_ids_are_pinned() {
+        for (entry_id, tp, sl) in [
+            (
+                [0x5a; 32],
+                "61fb8616e5dc4fecb18d916399167f4830355da1e28395160e25668c0720028c",
+                "e1fb8616e5dc4fecb18d916399167f4830355da1e28395160e25668c0720028c",
+            ),
+            (
+                [0x11; 32],
+                "5e5fbb0202ce2fe377f6cbe704e21d3767fc8838a4b270e59b9093b355c852a9",
+                "de5fbb0202ce2fe377f6cbe704e21d3767fc8838a4b270e59b9093b355c852a9",
+            ),
+        ] {
+            let (tp_id, sl_id) = attached_leg_ids(&entry_id);
+            assert_eq!((hex::encode(tp_id).as_str(), hex::encode(sl_id).as_str()), (tp, sl));
+            assert_eq!(attached_leg_sibling(&tp_id), sl_id);
+            assert_eq!(attached_leg_sibling(&sl_id), tp_id);
+        }
     }
 }
