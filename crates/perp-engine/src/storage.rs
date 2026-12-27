@@ -2774,27 +2774,37 @@ fn ensure_ask_prices_resident<H: PerpHost>(
     Ok(())
 }
 
-/// Active bid price levels (best = max).
 // ── Conditional (algo) order trigger index ────────────────────────────────────────────────────
 //
-// Deliberately NOT routed through the typed store, unlike the book's `bid_prices`. That cache
-// exists for the per-order hot path; this index is touched once per oracle tick (one scan) plus
-// once per place/cancel, so plain blob access costs nothing measurable and keeps the typed store
-// out of this change entirely. What arms or retires many orders in one call goes through
-// `algo_index_insert_many` / `algo_index_remove_many`, which write each blob once.
+// Deliberately NOT routed through the typed store, unlike the book's `bid_prices`: every edit reads
+// and writes its blobs whole. An ordinary taker pays for that too, not only a tick or a placement
+// (v47: filling an entry with TP/SL arms its legs, ending a position removes them), and both the
+// price lists and the levels grow with the orders of every user. So both are raw bytes, and what
+// arms or retires many orders in one call goes through `algo_index_insert_many` /
+// `algo_index_remove_many`, which write each blob once.
 //
 // Sort orders are load-bearing — see `perp_core::keys`. Both lists are walked from the FRONT and
 // the walk stops at the first price that does not fire, so the scan is proportional to how far the
 // mark moved, not to how many algo orders exist.
+//
+// A price list is stored RAW, `price0(8 BE) ++ price1(8 BE) ++ …`, as the trailing stops' pending
+// activation prices are; only the two loads and `save_algo_prices` below know that. A list without
+// prices is the empty blob, which deletes the key.
+
+/// The prices of a list's blob, refused when they are not whole 8-byte records.
+fn unpack_algo_prices(buf: &[u8]) -> Result<Vec<u64>, PerpError> {
+    if !buf.len().is_multiple_of(8) {
+        return Err(perp_err("corrupt trigger-price list blob"));
+    }
+    Ok(buf.chunks_exact(8).map(|p| u64::from_be_bytes(p.try_into().unwrap())).collect())
+}
 
 /// Trigger prices (ASC) of algo orders firing on `mark >= trigger`.
 pub fn load_algo_up_prices<H: PerpHost>(
     context: &mut H,
     market_id: u64,
 ) -> Result<Vec<u64>, PerpError> {
-    Ok(cold_load::<_, Vec<u64>>(context, algo_up_prices_key(market_id))?
-        .map(|v| (*v).clone())
-        .unwrap_or_default())
+    unpack_algo_prices(&load_blob(context, algo_up_prices_key(market_id))?)
 }
 
 /// Trigger prices (DESC) of algo orders firing on `mark <= trigger`.
@@ -2802,9 +2812,7 @@ pub fn load_algo_down_prices<H: PerpHost>(
     context: &mut H,
     market_id: u64,
 ) -> Result<Vec<u64>, PerpError> {
-    Ok(cold_load::<_, Vec<u64>>(context, algo_down_prices_key(market_id))?
-        .map(|v| (*v).clone())
-        .unwrap_or_default())
+    unpack_algo_prices(&load_blob(context, algo_down_prices_key(market_id))?)
 }
 
 fn load_algo_prices<H: PerpHost>(
@@ -2830,7 +2838,11 @@ fn save_algo_prices<H: PerpHost>(
     } else {
         algo_down_prices_key(market_id)
     };
-    store_blob(context, key, &encode(&prices.to_vec())?)
+    let mut buf = Vec::with_capacity(prices.len() * 8);
+    for price in prices {
+        buf.extend_from_slice(&price.to_be_bytes());
+    }
+    store_blob_owned(context, key, buf)
 }
 
 /// Where `price` sits in the direction's sorted list, or where it would go. ASC for the up list,
@@ -3105,6 +3117,7 @@ pub fn save_user_algo_orders<H: PerpHost>(
     sync_user_market_membership(context, user, market_id, was_active, !ids.is_empty())
 }
 
+/// Active bid price levels (best = max).
 pub fn load_bid_prices<H: PerpHost>(
     context: &mut H,
     market_id: u64,

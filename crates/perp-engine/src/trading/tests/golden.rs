@@ -681,8 +681,13 @@ const TESTNET_WITHDRAWAL_LIMIT: u128 = 1_000_000_000_000_000;
 /// finished engine with the scenario unchanged (it places no entry with TP/SL): only the version
 /// byte moves it. `BusinessSnapshot` UNCHANGED. Prior value
 /// 0xa8049c3ffe3157bd3ec85207e1afc51806f0f33dd3dc78e5ddea410f1a21fdf6 (46, the trigger levels).
+///
+/// RE-PIN within 47, before its first deploy, for the trigger PRICE LISTS: `aupp` holds the one
+/// price of CAROL's stop as 8 raw big-endian bytes instead of a msgpack list. The key set is the
+/// same. `BusinessSnapshot` UNCHANGED. Prior value
+/// 0x643346929f6e494b54601b42f6cec675b44c9271a2e6556e152ddaa8f02abdda (47).
 pub(crate) const GOLDEN_COMMITMENT: B256 =
-    b256!("0x643346929f6e494b54601b42f6cec675b44c9271a2e6556e152ddaa8f02abdda");
+    b256!("0xf8b6a060f0bcf32916464d37243d9aabf3d838fc91b68a05e74de686f1104013");
 
 /// Business end-state read back through view calls after the scenario.
 /// Pins semantics independently of the commitment hash construction.

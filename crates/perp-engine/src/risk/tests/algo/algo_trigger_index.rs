@@ -111,9 +111,82 @@ fn a_level_is_stored_as_raw_concatenated_ids() {
     }
 }
 
+fn prices_key(trigger_up: bool) -> primitives::B256 {
+    if trigger_up {
+        storage::keys::algo_up_prices_key(MARKET_ID)
+    } else {
+        storage::keys::algo_down_prices_key(MARKET_ID)
+    }
+}
+
+/// The stored bytes of the up (`true`) or down price list.
+fn prices_blob(ctx: &mut TestCtx, trigger_up: bool) -> Vec<u8> {
+    storage::load_blob(ctx, prices_key(trigger_up)).unwrap()
+}
+
+/// A price list is 8 big-endian bytes per price, in walk order, and nothing else (v47).
+#[test]
+fn a_price_list_is_stored_as_raw_big_endian_prices() {
+    let mut ctx = make_ctx();
+    for (trigger_up, prices) in [(true, [100, 0x1234, 1 << 40]), (false, [1 << 40, 0x1234, 100])] {
+        for (n, p) in [(1u8, 0x1234u64), (2, 1 << 40), (3, 100)] {
+            storage::algo_index_insert(&mut ctx, MARKET_ID, trigger_up, p, id(n)).unwrap();
+        }
+        let bytes = |prices: &[u64]| prices.iter().map(|p| p.to_be_bytes()).collect::<Vec<_>>().concat();
+        assert_eq!(prices_blob(&mut ctx, trigger_up), bytes(&prices), "up {trigger_up}");
+        storage::algo_index_remove(&mut ctx, MARKET_ID, trigger_up, 0x1234, &id(1)).unwrap();
+        assert_eq!(prices_blob(&mut ctx, trigger_up), bytes(&[prices[0], prices[2]]));
+    }
+    assert_eq!(
+        prices_blob(&mut ctx, true),
+        [0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 1, 0, 0, 0, 0, 0],
+        "big-endian, as the other packed blobs"
+    );
+}
+
+/// A price list that is not whole 8-byte prices is refused by its reader and by every edit that
+/// has to change it, and is not written over. An edit that leaves the prices as they are does not
+/// read it.
+#[test]
+fn a_misaligned_price_list_is_refused_and_left_alone() {
+    for bad_len in [1usize, 7, 9, 15] {
+        let bad = vec![0xab; bad_len];
+        for trigger_up in [true, false] {
+            let mut ctx = make_ctx();
+            storage::algo_index_insert(&mut ctx, MARKET_ID, trigger_up, 100, id(1)).unwrap();
+            storage::store_blob(&mut ctx, prices_key(trigger_up), &bad).unwrap();
+            storage::algo_index_insert(&mut ctx, MARKET_ID, trigger_up, 100, id(2)).unwrap();
+            storage::algo_index_remove(&mut ctx, MARKET_ID, trigger_up, 100, &id(2)).unwrap();
+            let load = if trigger_up {
+                storage::load_algo_up_prices(&mut ctx, MARKET_ID)
+            } else {
+                storage::load_algo_down_prices(&mut ctx, MARKET_ID)
+            };
+            // Each edit under a checkpoint of its own, as in a call: the level goes back with it.
+            let mut edit = |f: &dyn Fn(&mut TestCtx) -> Result<(), PerpError>| {
+                let cp = JournalTr::checkpoint(ctx.journal_mut());
+                let r = f(&mut ctx);
+                JournalTr::checkpoint_revert(ctx.journal_mut(), cp);
+                r
+            };
+            let results = [
+                load.map(|_| ()),
+                edit(&|c| storage::algo_index_insert(c, MARKET_ID, trigger_up, 200, id(3))),
+                edit(&|c| storage::algo_index_remove(c, MARKET_ID, trigger_up, 100, &id(1))),
+                edit(&|c| storage::algo_index_remove_front(c, MARKET_ID, trigger_up, 100, 1)),
+            ];
+            for r in results {
+                let e = format!("{:?}", r.unwrap_err());
+                assert!(e.contains("corrupt trigger-price list blob"), "{bad_len}: {e}");
+            }
+            assert_eq!(prices_blob(&mut ctx, trigger_up), bad);
+        }
+    }
+}
+
 /// Every removal that takes a level's last id deletes the key (an empty value) and drops the price,
 /// by one id or from the front: a market walks through many trigger prices, and each would leave a
-/// row behind for ever otherwise.
+/// row behind for ever otherwise. With the last price goes the price list's key.
 #[test]
 fn an_emptied_level_is_deleted_by_either_removal() {
     let mut ctx = make_ctx();
@@ -127,6 +200,7 @@ fn an_emptied_level_is_deleted_by_either_removal() {
                 storage::algo_index_remove(&mut ctx, MARKET_ID, trigger_up, 100, &id(1)).unwrap();
             }
             assert!(level_blob(&mut ctx, trigger_up, 100).is_empty(), "the key is deleted");
+            assert!(prices_blob(&mut ctx, trigger_up).is_empty(), "the price list's too");
         }
     }
     assert!(storage::load_algo_up_prices(&mut ctx, MARKET_ID).unwrap().is_empty());

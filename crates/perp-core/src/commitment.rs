@@ -887,7 +887,8 @@ use crate::fork::PerpFork;
 // take-profit / stop-loss attached to an entry order, the OKX way. ONE bump, landed LAST like 46.
 //   * LAYOUT: the trigger levels `aupl` / `adnl` are raw concatenated 32-byte ids (they were
 //     msgpack lists), and a level left without ids is deleted (the ordinary removal used to leave
-//     one byte for ever).
+//     one byte for ever). The trigger price lists `aupp` / `adnp` are raw 8-byte big-endian prices
+//     (they were msgpack lists too), and one left without prices is deleted.
 //   * LAYOUT: `Order` gains a LAST element "at", `AttachedTpsl { tp, sl, opened }`, and
 //     `OrderEntry` a LAST `u8` "al" (which legs), each written only when it is not the default. An
 //     order without TP/SL keeps its v46 bytes. No new key.
@@ -900,10 +901,11 @@ use crate::fork::PerpFork;
 //     most 128 conditional orders.
 //   * EXECUTION, existing calls of an account with such an entry only: both open-order caps count
 //     its triggers, and an isolated taker flip takes no wallet headroom (v44's fee split).
-//   WRITE SET of a chain that uses none of it: the v46 keys and bytes, but for the trigger levels.
-// The goldens hold no entry with TP/SL. The isolated one has one armed conditional, so its level
-// was re-pinned within 46; from there this byte alone moves both. BusinessSnapshot and
-// CrossSnapshot UNCHANGED.
+//   WRITE SET of a chain that uses none of it: the v46 keys and bytes, but for the trigger
+//   levels and price lists.
+// The goldens hold no entry with TP/SL. The isolated one has one armed conditional, so it was
+// re-pinned for its level within 46 and for its price list within 47; besides, this byte alone
+// moves both. BusinessSnapshot and CrossSnapshot UNCHANGED.
 // CHAIN change: a coordinated wipe on deploy.
 pub(crate) const LAUNCH_COMMITMENT_VERSION: u8 = 47;
 

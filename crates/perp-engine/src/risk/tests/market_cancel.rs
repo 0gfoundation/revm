@@ -610,7 +610,7 @@ fn the_level_drain_writes_each_level_once() {
     // `[INVARIANT]` too: the level would be deleted with its price, if listed, left behind.
     storage::algo_index_insert(&mut ctx, MARKET_ID, true, 14_000, [7; 32]).unwrap();
     let up = crate::storage::keys::algo_up_prices_key(MARKET_ID);
-    storage::store_blob(&mut ctx, up, &storage::encode(&vec![13_000u64]).unwrap()).unwrap();
+    storage::store_blob(&mut ctx, up, &13_000u64.to_be_bytes()).unwrap();
     let err = storage::algo_index_remove_front(&mut ctx, MARKET_ID, true, 14_000, 1).unwrap_err();
     assert!(format!("{err:?}").contains("is not in the sorted list"), "{err:?}");
 }

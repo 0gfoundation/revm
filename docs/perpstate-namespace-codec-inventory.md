@@ -95,10 +95,10 @@ bump for `mkt`'s `mw`, `apik`'s scoped form and the round's execution changes; b
 re-pinned). No row changed in this stage; no key was added.
 
 **Updated 2026-12-27** (v47 round, attached TP/SL, `docs/perpdex-v47-attached-tpsl-spec.md` §4):
-the conditional orders' trigger levels, `aupl` / `adnl`, are raw concatenated ids and an emptied one
-is deleted (their rows, and the ones of the price lists `aupp` / `adnp`, are new here); the order
-record and the `bord` / `sord` entries each gain one trailing element that is written only for an
-order with TP/SL. The rows of those three were stale (they gave 9 and 4 elements) and are rewritten;
+the conditional orders' trigger levels, `aupl` / `adnl`, are raw concatenated ids and their price
+lists, `aupp` / `adnp`, raw 8-byte prices; an emptied one of either is deleted (their two rows are
+new here). The order record and the `bord` / `sord` entries each gain one trailing element that is
+written only for an order with TP/SL. The rows of those three were stale (they gave 9 and 4 elements) and are rewritten;
 they name functions, not line numbers. Both goldens' business snapshots are unchanged. The
 VERSION is 47. Still without a row: `ualg`, the trailing-stop family
 (`trl*`, `tpn*`), `umkt`, `xleg`, `idxm`, `bsew`, `mrbt`.
@@ -139,7 +139,7 @@ for the Stage B cutover.
 | askp | `ask_prices_key(mid)` :241 | `Vec<u64>` ASC (best = .first()) | identical | save :1116, mutate :1150, insert :1456, remove :1487 | load :1099, _ref :1108 |
 | bidl | `bid_level_key(mid,price)` :246 | `LevelBlob{count,ids}` :1221 | **RAW pack_level :1227: count==0 → EMPTY (delete); else count(8B BE) ++ 32B ids.** Deferred via perp_store_struct w/ custom ser_level :1253 | save_level :1347 (via save_bid_level :1375), mutate_level :1170 (push_bid_order :1499, decr_level_count :1551 — count−=n sat, ids.clear() at 0) | load_level :1281, load_level_arc :1312, load_bid_level :1357, _arc :1366, load_bid_count :1532 |
 | askl | `ask_level_key` :251 | `LevelBlob` | identical | save_ask_level :1412, push_ask_order :1512, decr_level_count :1551 | load_ask_level :1394, _arc :1403, load_ask_count :1540 |
-| aupp / adnp | `algo_up_prices_key(mid)` / `algo_down_prices_key(mid)` | `Vec<u64>`, the trigger prices that hold a conditional order: `aupp` ASC (fires on mark ≥ trigger), `adnp` DESC (mark ≤ trigger), so the sweep walks from the front | msgpack array of uints, byte tier (direct store_blob). **Empty = `0x90` (NOT delete)** | algo_index_insert_many, algo_index_remove_many (and the single forms, which call them), algo_index_remove_front — each writes it once per direction, and ONLY when a price joins or leaves | load_algo_up_prices, load_algo_down_prices |
+| aupp / adnp | `algo_up_prices_key(mid)` / `algo_down_prices_key(mid)` | `Vec<u64>`, the trigger prices that hold a conditional order: `aupp` ASC (fires on mark ≥ trigger), `adnp` DESC (mark ≤ trigger), so the sweep walks from the front | **RAW since v47: 8B BE per price, no count; empty = delete**; a length that is not a multiple of 8 is refused (`corrupt trigger-price list blob`). Through VERSION 46 it was a msgpack array of uints, left as `0x90` when emptied. Byte tier: decoded and encoded whole, in the two loads and `save_algo_prices` only | algo_index_insert_many, algo_index_remove_many (and the single forms, which call them), algo_index_remove_front — each writes it once per direction, and ONLY when a price joins or leaves | load_algo_up_prices, load_algo_down_prices |
 | aupl / adnl | `algo_up_level_key(mid,price)` / `algo_down_level_key(mid,price)` | the conditional orders armed at one trigger price, in placement order | **RAW since v47: concatenated 32B ids, no count; empty = delete** (every removal that takes the last id); a length that is not a multiple of 32 is refused (`corrupt order-id queue blob`, as for bidl/askl). Through VERSION 46 it was a msgpack array of 32-integer arrays, left as `0x90` by the ordinary removal. Byte tier: edited on the packed bytes, never decoded into the typed store | algo_index_insert_many (always writes), algo_index_remove_many (writes ONLY when it held one of the ids), algo_index_remove_front | load_algo_level |
 | apik | `api_key_key(user,key_id)` :264 | `ApiKey` | fixarray(2) legacy scope / fixarray(4) scoped (P, M): [bin8(32) pubkey, uint expiry] for a key with the legacy scope `(0x01, [])` — the pre-v46 bytes; [bin8(32) pubkey, uint expiry, uint `P` (grant mask, bit 0 = TRANSFER), array of uint `M` (market whitelist, ascending, ≤ 30; empty = every market)] for any other scope (VERSION 46, v46 D: a custom `Serialize` writes `P` and `M` together or not at all; a fixarray(2) blob decodes as `(0x01, [])`). **Direct encode+store_blob :1651** | save_api_key :1644 (also RMWs akid; `registerApiKey` writes the legacy scope, `registerApiKeyWithPermissions` the scope given — `(0x01, [])` included, which encodes as legacy), delete_api_key :1662 (&[] + RMWs akid; `revokeApiKey`, v46 `revokeApiKeySigned`) | load_api_key :1632 (raw+decode every read) → Option |
 | akid | `api_key_ids_key(user)` :269 | `Vec<u8>` key_ids sorted ASC | **msgpack ARRAY of uints (NOT bin — no serde_bytes)**. **Empty after last delete = `0x90` (1B) — key NOT deleted** | save_api_key_ids :1684 (from save_api_key :1657 only when id newly added; from delete_api_key :1670 always) | load_api_key_ids :1673 |
@@ -176,11 +176,10 @@ USDC sload/sstore — is gone: the custody vault holds and moves the tokens.)
    - `add_market_fee_total`: no write when amount==0;
    - `remove_*_price`, `mutate_*` slow paths, `next_trade_id`, `delete_api_key`: write unconditionally.
 2. **Empty ≠ delete for lists**: bord/sord empty vec = `0x90` key present; akid empty = `0x90` key
-   present; aupp/adnp empty = `0x90` key present. A delete-on-empty typed store forks the
-   commitment. (Contrast: LevelBlob count==0 → EMPTY bytes = delete; preg empty = delete; aupl/adnl
-   empty = delete.)
+   present. A delete-on-empty typed store forks the commitment. (Contrast: LevelBlob count==0 →
+   EMPTY bytes = delete; preg empty = delete; aupl/adnl and aupp/adnp empty = delete.)
 3. **Raw codecs** (never msgpack): preg (20B concat), bidl/askl (pack_level), aupl/adnl (32B
-   concat, since v47), seen ([0x01]),
+   concat, since v47), aupp/adnp (8B BE concat, since v47), seen ([0x01]),
    snlm (36B fixed) and snlp (8B header + 28B entries) — TS-1 replaced snbk (32B concat).
    bidl/askl already flow through `perp_store_struct` with the custom `ser_level` fn-ptr — the
    typed store arm reuses `pack_level`.

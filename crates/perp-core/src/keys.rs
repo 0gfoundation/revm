@@ -48,8 +48,8 @@ const PFX_ASK_LEVEL: [u8; 4] = *b"askl"; // FIFO queue of order IDs at an ask pr
 // than to how many algo orders exist:
 //   * `aupp` ASCENDING  — fires when `mark >= trigger`, so the lowest triggers fire first.
 //   * `adnp` DESCENDING — fires when `mark <= trigger`, so the highest triggers fire first.
-const PFX_ALGO_UP_PRICES: [u8; 4] = *b"aupp"; // sorted Vec<u64>, ASC  (fires on mark >= trigger)
-const PFX_ALGO_DOWN_PRICES: [u8; 4] = *b"adnp"; // sorted Vec<u64>, DESC (fires on mark <= trigger)
+const PFX_ALGO_UP_PRICES: [u8; 4] = *b"aupp"; // sorted prices, 8 raw bytes each, ASC  (fires on mark >= trigger)
+const PFX_ALGO_DOWN_PRICES: [u8; 4] = *b"adnp"; // sorted prices, 8 raw bytes each, DESC (fires on mark <= trigger)
 const PFX_ALGO_UP_LEVEL: [u8; 4] = *b"aupl"; // FIFO of algo order ids at an up-trigger price
 const PFX_ALGO_DOWN_LEVEL: [u8; 4] = *b"adnl"; // FIFO of algo order ids at a down-trigger price
 const PFX_USER_ALGO_ORDERS: [u8; 4] = *b"ualg"; // per-user per-market Vec of live algo order ids
