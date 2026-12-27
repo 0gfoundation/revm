@@ -94,6 +94,9 @@ pub(super) struct Chain {
     written: std::collections::BTreeSet<B256>,
     /// Refusal reasons, for the coverage table.
     reasons: BTreeMap<String, u64>,
+    /// The entries placed with TP/SL, and what became of them and of their legs.
+    tpsl_entries: std::collections::BTreeSet<B256>,
+    tpsl: BTreeMap<&'static str, u64>,
 }
 
 impl Chain {
@@ -125,7 +128,38 @@ impl Chain {
             topics: BTreeMap::new(),
             written: Default::default(),
             reasons: BTreeMap::new(),
+            tpsl_entries: Default::default(),
+            tpsl: BTreeMap::new(),
         }
+    }
+
+    /// Counts what an event says about TP/SL, for the coverage table.
+    fn note_tpsl(&mut self, caller: Address, log: &Log) {
+        use crate::types::CancelReason;
+        use alloy_sol_types::SolEvent;
+        let what = if let Ok(e) = OrderTpslAttached::decode_log_data(&log.data) {
+            self.tpsl_entries.insert(e.orderId);
+            "attached"
+        } else if let Ok(e) = OrderTpslResolved::decode_log_data(&log.data) {
+            match e.outcome {
+                0 if e.user == caller => "armed in its owner's call",
+                0 => "armed in another's call",
+                1 => "not filled",
+                2 => "nothing open",
+                _ => "cleared",
+            }
+        } else if AlgoOrderReduced::decode_log_data(&log.data).is_ok() {
+            "a leg cut"
+        } else if let Ok(e) = AlgoOrderCancelled::decode_log_data(&log.data) {
+            match e.reason {
+                r if r == CancelReason::OcoSiblingFilled as u8 => "a sibling cancelled",
+                r if r == CancelReason::PositionClosed as u8 => "position ended",
+                _ => return,
+            }
+        } else {
+            return;
+        };
+        *self.tpsl.entry(what).or_default() += 1;
     }
 
     /// One transaction, framed like the handler; everything a node or a caller can observe goes
@@ -170,6 +204,8 @@ impl Chain {
             }
         };
         r.extend_from_slice(&(logs.len() as u64).to_be_bytes());
+        logs.iter().for_each(|l| self.note_tpsl(caller, l));
+        let r = &mut self.receipts;
         for Log { address, data } in &logs {
             r.extend_from_slice(address.as_slice());
             for t in data.topics() {
@@ -215,6 +251,20 @@ impl Chain {
         let keys = delta.len();
         let stored = delta.iter().filter(|(_, e)| !e.bytes.is_empty());
         self.written.extend(stored.map(|(k, _)| *k));
+        for id in &self.tpsl_entries {
+            // The bytes of a committed entry with TP/SL: the 17-element record.
+            let row = delta.get(&B256::from(perp_core::keys::order_key(&id.0)));
+            if row.is_some_and(|e| e.bytes.starts_with(&[0xdc, 0x00, 0x11])) {
+                *self.tpsl.entry("stored entries").or_default() += 1;
+            }
+            let (tp, sl) = crate::types::attached_leg_ids(&id.0);
+            for leg in [tp, sl] {
+                let row = delta.get(&B256::from(perp_core::keys::order_key(&leg)));
+                if row.is_some_and(|e| e.bytes.starts_with(&[0xdc, 0x00, 0x11])) {
+                    *self.tpsl.entry("stored legs").or_default() += 1;
+                }
+            }
+        }
         let drop = match self.decoded {
             Decoded::Kept => false,
             Decoded::Dropped => true,
@@ -399,6 +449,79 @@ impl Chain {
         }
     }
 
+    /// The triggers of an entry with TP/SL: usually both, close enough for some to fire within a
+    /// few pushes; now and then on the wrong side.
+    fn triggers(&mut self, k: usize, side: u8, price: u64) -> (u64, u64) {
+        let index = self.index[k];
+        let at = if price == 0 { index } else { price };
+        let (low, high) = (at.min(index), at.max(index));
+        let below = low - (low * (20 + self.rng.below(300)) / 10_000).max(1);
+        let above = high + (high * (20 + self.rng.below(300)) / 10_000).max(1);
+        let long = (side == 0) != self.rng.chance(4);
+        let (tp, sl) = if long { (above, below) } else { (below, above) };
+        match self.rng.below(6) {
+            0 => (tp, 0),
+            1 => (0, sl),
+            _ => (tp, sl),
+        }
+    }
+
+    fn entry(&mut self, k: usize) -> placeOrderWithTpslCall {
+        let o = self.order(k);
+        let (tp, sl) = self.triggers(k, o.side, o.price);
+        placeOrderWithTpslCall {
+            marketId: o.marketId,
+            side: o.side,
+            price: o.price,
+            quantity: o.quantity,
+            orderType: o.orderType,
+            tif: o.tif,
+            clientOrderId: o.clientOrderId,
+            // Mostly without the reduce-only bit, which an entry with TP/SL may not carry.
+            flags: if self.rng.chance(90) { o.flags & !1 } else { o.flags },
+            tpTriggerPrice: tp,
+            slTriggerPrice: sl,
+        }
+    }
+
+    fn signed_entry(&mut self, i: usize, k: usize) -> Vec<u8> {
+        let o = self.entry(k);
+        let account = user(i);
+        let mut msg = [0u8; 126];
+        let mut c = write_signed_header(&mut msg, b"perpdex_v1_tpsl_order", 1);
+        c = put(&mut msg, c, account.as_slice());
+        c = put(&mut msg, c, &o.marketId.to_be_bytes());
+        c = put(&mut msg, c, &[o.side]);
+        c = put(&mut msg, c, &o.price.to_be_bytes());
+        c = put(&mut msg, c, &o.quantity.to_be_bytes());
+        c = put(&mut msg, c, &[o.orderType, o.tif]);
+        c = put(&mut msg, c, o.clientOrderId.as_slice());
+        c = put(&mut msg, c, &o.tpTriggerPrice.to_be_bytes());
+        c = put(&mut msg, c, &o.slTriggerPrice.to_be_bytes());
+        c = put(&mut msg, c, &self.now.to_be_bytes());
+        c = put(&mut msg, c, &60u64.to_be_bytes());
+        c = put(&mut msg, c, &[1, o.flags]);
+        assert_eq!(c, msg.len());
+        placeOrderWithTpslSignedCall {
+            account,
+            marketId: o.marketId,
+            side: o.side,
+            price: o.price,
+            quantity: o.quantity,
+            orderType: o.orderType,
+            tif: o.tif,
+            clientOrderId: o.clientOrderId,
+            tpTriggerPrice: o.tpTriggerPrice,
+            slTriggerPrice: o.slTriggerPrice,
+            timestamp: self.now,
+            recvWindow: 60,
+            keyId: 1,
+            flags: o.flags,
+            signature: key(i).sign(&msg).to_bytes().to_vec().into(),
+        }
+        .abi_encode()
+    }
+
     fn signed_order(&mut self, i: usize, k: usize) -> Vec<u8> {
         let o = self.order(k);
         // Mostly valid; sometimes stale, or signed by the wrong key.
@@ -444,13 +567,21 @@ impl Chain {
         let m = MARKETS[k];
         match self.rng.below(100) {
             0..=29 => {
-                let o = self.order(k);
-                if let Some(ret) = self.call(u, &o) {
+                let input = if self.rng.chance(45) {
+                    self.entry(k).abi_encode()
+                } else {
+                    self.order(k).abi_encode()
+                };
+                if let Some(ret) = self.call_full(u, &input, GAS, false) {
                     self.orders.push((u, m, B256::from_slice(&ret[..32])));
                 }
             }
             30..=39 => {
-                let input = self.signed_order(i, k);
+                let input = if self.rng.chance(35) {
+                    self.signed_entry(i, k)
+                } else {
+                    self.signed_order(i, k)
+                };
                 let relayer = user(self.rng.below(USERS as u64) as usize);
                 if let Some(ret) = self.call_full(relayer, &input, GAS, false) {
                     self.orders.push((u, m, B256::from_slice(&ret[..32])));
@@ -573,6 +704,7 @@ impl Chain {
             1 => setLeverageCall { marketId: MARKETS[k], leverage: 10 }.abi_encode(),
             // Not whitelisted for a sub-account.
             2 => createSubAccountCall { name: "x".into() }.abi_encode(),
+            _ if self.rng.chance(30) => self.entry(k).abi_encode(),
             _ => self.order(k).abi_encode(),
         };
         let caller = if self.rng.chance(10) { user(9) } else { master };
@@ -873,6 +1005,26 @@ fn assert_coverage(c: &Chain) {
             }
             assert!(short.is_empty(), "baseline coverage too thin:\n{short}\nall:\n{table}");
         }};
+    }
+    // An entry with TP/SL has no key prefix or selector of its own that would give a missing case
+    // away, so each end of an entry and of a leg is asked for by name.
+    for (what, at_least) in [
+        ("attached", 150),
+        ("stored entries", 50),
+        ("stored legs", 50),
+        ("armed in its owner's call", 20),
+        ("armed in another's call", 20),
+        ("not filled", 20),
+        ("nothing open", 5),
+        ("cleared", 5),
+        // Rare: the makers here are deep, and a leg is cut only by a fire the book cannot fill.
+        ("a leg cut", 1),
+        ("a sibling cancelled", 10),
+        ("position ended", 20),
+    ] {
+        let n = c.tpsl.get(what).copied().unwrap_or(0);
+        writeln!(table, "TP/SL: {what} {n}").unwrap();
+        assert!(n >= at_least, "TP/SL coverage: {what} {n} < {at_least}: {:?}", c.tpsl);
     }
     let kinds: std::collections::BTreeSet<[u8; 4]> =
         c.written.iter().map(|k| k[..4].try_into().unwrap()).collect();
