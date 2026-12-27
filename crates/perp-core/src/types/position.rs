@@ -185,12 +185,14 @@ pub struct PerpPosition {
     /// positional msgpack.
     ///
     /// It exists for position-BOUND conditional orders (`types::Order::is_position_bound` — a
-    /// `closePosition` stop / take-profit): one records this value at placement
-    /// (`Order::position_generation`) and, when its trigger fires, is spent with
-    /// `CancelReason::PositionClosed` if the two differ. That is Binance's `GTE_GTC` — the order
-    /// expires with its position — done LAZILY: closing a position touches no order, the check
-    /// costs nothing until the order would fire, and it still refuses the dangerous case of an old
-    /// stop closing a NEW position opened the same way after the bound one was closed.
+    /// `closePosition` stop / take-profit, a trailing stop, a leg of an entry's TP/SL): one records
+    /// this value at placement (`Order::position_generation`) and, when its trigger fires, is spent
+    /// with `CancelReason::PositionClosed` if the two differ. That is Binance's `GTE_GTC` — the
+    /// order expires with its position — done LAZILY: closing a position touches no order (except an
+    /// attached TP/SL leg, which the match that ends the position usually cancels at once,
+    /// `trading::cancel_dead_legs` in perp-engine), the check costs nothing until the order would
+    /// fire, and it still refuses the dangerous case of an old stop closing a NEW position opened
+    /// the same way after the bound one was closed.
     ///
     /// # Owned by `storage::save_position`, and by nothing else
     ///

@@ -185,8 +185,8 @@ pub(crate) fn authenticate_and_burn<H: PerpHost>(
 }
 
 /// [`authenticate_and_burn`], also returning the replay marker it burned — `keccak256(signature)`,
-/// which `placeOrderSigned` and `placeAlgoOrderSigned` take as the new order's id, so the
-/// signature is hashed once.
+/// which `placeOrderSigned`, `placeOrderWithTpslSigned` and `placeAlgoOrderSigned` take as the new
+/// order's id, so the signature is hashed once.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn authenticate_and_burn_hashed<H: PerpHost>(
     context: &mut H,

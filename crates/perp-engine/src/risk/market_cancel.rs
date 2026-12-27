@@ -11,15 +11,20 @@
 //!
 //! # Why it converges (and never loops)
 //!
-//! While halted nothing can be placed, so the set only shrinks. Every LIVE removal costs one unit
-//! of the budget; a stale id costs nothing but is dropped (in a book FIFO, the level the walk stops
-//! in is trimmed to start at its next live id, so no dead id is read twice). The price indexes
-//! list only live levels (the band-GC invariant), so each call re-finds the remaining work from
-//! the far end. Anything that would break that — a book id whose record is not resting there
-//! (Q49), a fixed-index entry naming another trigger (Q46), a trailing head the structure cannot
-//! reach (Q48), a level whose live count outlives its ids, a listed trigger price with no id behind
-//! it — is `[INVARIANT]`, and the whole call reverts (Q45): a corrupt market must be seen, not
-//! skipped, and it can neither hang the call nor make `done` unreachable silently.
+//! While halted nothing can be placed, so repeated calls run out of orders. One thing still adds
+//! some (v47): an owner's own cancel of a part-filled entry with TP/SL creates its legs, at most two
+//! per entry and only once. The walk takes the book before the conditionals, so the repeated calls
+//! clear them too, and after `done` no entry is left that could create one.
+//!
+//! Every LIVE removal costs one unit of the budget; a stale id costs nothing but is dropped (in a
+//! book FIFO, the level the walk stops in is trimmed to start at its next live id, so no dead id is
+//! read twice). The price indexes list only live levels (the band-GC invariant), so each call
+//! re-finds the remaining work from the far end. Anything that would break that — a book id whose
+//! record is not resting there (Q49), a fixed-index entry naming another trigger (Q46), a trailing
+//! head the structure cannot reach (Q48), a level whose live count outlives its ids, a listed
+//! trigger price with no id behind it — is `[INVARIANT]`, and the whole call reverts (Q45): a
+//! corrupt market must be seen, not skipped, and it can neither hang the call nor make `done`
+//! unreachable silently.
 
 use super::*;
 use crate::interface::IPerpDex::{cancelMarketOrdersCall, cancelMarketOrdersReturn};

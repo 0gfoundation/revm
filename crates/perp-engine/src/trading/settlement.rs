@@ -2553,11 +2553,11 @@ fn taker_cash_at_hand(
 /// `a_taker_flip_next_to_a_cross_leg_above_its_initial_margin_…`.
 ///
 /// `this_market` is the taker's own position as the flush will leave it (ISOLATED: it is flipping
-/// one); the others' positions are read from storage, resident after the gates' fold. The
-/// conditional lists are the one new read: `user_algo_orders` per market, this one and every
-/// market in the user's index (the index's activity predicate includes the conditional list, so a
-/// market with an armed conditional is always in it) — at most `MAX_USER_MARKETS` = 16, on a flip
-/// only, stopping at the first non-empty one.
+/// one); the others' positions are read from storage, resident after the gates' fold. The new
+/// reads, on a flip only, are `user_algo_orders` per market, this one and every market in the
+/// user's index (the index's activity predicate includes the conditional list, so a market with an
+/// armed conditional is always in it) — at most `MAX_USER_MARKETS` = 16, stopping at the first
+/// non-empty one — and the other markets' entry lists, as above.
 fn taker_reserve<H: PerpHost>(
     context: &mut H,
     user: Address,

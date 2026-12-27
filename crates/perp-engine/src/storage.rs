@@ -1361,7 +1361,9 @@ pub fn save_position<H: PerpHost>(
     // the caller loaded the position and edited `amount` / `margin` / …, never this, so ownership
     // here means no call site has to remember it and a stale copy cannot roll it back. A position-
     // bound conditional order compares against it when it fires (`algo::fire`) — that comparison
-    // is the whole lazy expiry, which is why closing a position costs nothing more than this.
+    // is the whole lazy expiry, which is why closing a position costs nothing more than this —
+    // except an attached TP/SL leg, which the match that ends the position usually cancels at once
+    // (`trading::cancel_dead_legs`).
     //
     // Per SAVE, not per fill: a match flushes each participant once. That loses nothing, because
     // every fill one match applies to one participant moves their `amount` the same way (a maker's

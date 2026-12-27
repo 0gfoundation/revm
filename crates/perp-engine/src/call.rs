@@ -558,7 +558,9 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // created wherever the entry ends, usually in a call its owner does not pay for. For the
         // taker who ends other users' entries they are one more constant factor on the makers'
         // work this table does not price (above): at most two order writes and one list write per
-        // entry, plus one trigger-level write per distinct trigger price.
+        // entry, one trigger-level write per distinct trigger price and two price-list writes. A
+        // match that ends positions also examines up to 128 conditional orders, and the legs it
+        // cancels cost the same kinds of write.
         m.insert(placeOrderWithTpslCall::SELECTOR, (PLACE_ORDER_WITH_TPSL_GAS, false));
         m.insert(cancelOrderCall::SELECTOR, (CANCEL_ORDER_GAS, false));
         // v44 V5a (spec §2.9 — a placeholder in an existing tier; the chain team decides). FLAT,
@@ -698,7 +700,9 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // (`risk::run_out_of_band_expiry_sweep`), and the numbers are why. Its cap is
         // `MAX_BAND_EXPIRIES_PER_UPDATE` = 64 orders, each costing roughly what one `cancelOrder`
         // costs INSIDE the engine (a book detach, a per-user entry removal, an aggregates-only
-        // position write, an order delete, one log — no matching, no settlement, no account write).
+        // position write, an order delete, one log — no matching, no settlement, no account write;
+        // like `cancelOrder`, it also creates the legs of an entry with TP/SL that had filled: two
+        // records, the owner's conditional list, their places in the trigger index, three logs).
         // Priced at the `CANCEL_ORDER_GAS` rate that would be 64 × 80_000 = 5_120_000; the sweep it
         // sits next to is already 50 liquidations, each of which does a cancel-ALL plus a full
         // market-order close through the book plus settlement plus up to `ADL_BUDGET_PER_UPDATE`

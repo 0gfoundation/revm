@@ -8,8 +8,9 @@ use crate::sweep_skip::{record_sweep_skip, skip_log, Skip, SkipKind, SkipLocals}
 /// Max orders EXPIRED per `updateIndexPrice` by [`run_out_of_band_expiry_sweep`].
 ///
 /// **Unit: orders, not levels.** Every unit of cost here is per order — one book detach, one
-/// per-user entry removal, one aggregate write, one order delete, one log — and a single price level
-/// can hold an unbounded number of them, so capping levels would cap nothing.
+/// per-user entry removal, one aggregate write, one order delete, one log, and the legs of an entry
+/// with TP/SL that had filled (v47) — and a single price level can hold an unbounded number of them,
+/// so capping levels would cap nothing.
 ///
 /// **Why a cap at all.** This runs on EVERY oracle update, i.e. every block, inside the transaction
 /// that also moves the mark, settles funding and runs the liquidation sweep. Users control the
@@ -146,6 +147,10 @@ pub(super) const EXPIRY_SKIPS_PER_SIDE: u32 = 4;
 /// that, which is why the loop is free to run in the deterministic order the event stream wants:
 /// price order (ascending asks / descending bids), then FIFO within a level. No hash-map iteration
 /// anywhere.
+///
+/// An entry with TP/SL that had filled also writes its legs (v47): two records, the owner's
+/// conditional list, and up to two trigger levels and two price lists, each of those rewritten whole
+/// (a level of 10,000 ids takes about 0.2 ms). So at most 128 level rewrites per tick.
 pub(super) fn run_out_of_band_expiry_sweep<H: PerpHost>(
     context: &mut H,
     market_id: u64,

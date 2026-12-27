@@ -640,8 +640,8 @@ pub(crate) fn retire_algo_order<H: PerpHost>(
 }
 
 /// The last step of every conditional order that ends without becoming an ordinary one: its record
-/// deleted, `AlgoOrderCancelled(reason)`. The caller has taken it out of its trigger index and off
-/// the owner's list.
+/// deleted, `AlgoOrderCancelled(reason)`. The caller takes it out of its trigger index and off the
+/// owner's list in the same call, before this or after.
 pub(crate) fn end_algo_order<H: PerpHost>(
     context: &mut H,
     owner: Address,
@@ -1058,6 +1058,12 @@ impl TriggerBudgets {
 /// within a block**, so a drain finishes the remaining triggers at the very price that fired them;
 /// the exposure is only to the gap between oracle ticks with nobody draining.
 ///
+/// A leg of an entry's TP/SL (v47) that is already due when it is armed is the exception. Armed by a
+/// fire of this walk, it fires in this call only if the walk has not read that far yet; armed later
+/// in the call, or by an ordinary call between ticks, it does not. None of these sets the
+/// deferred-work bit, so no drain is called for: the leg waits for the next sweep and fires if its
+/// trigger still holds then.
+///
 /// # Walk order
 ///
 /// Both index lists are sorted so the firing end is the FRONT, and the walk stops at the first
@@ -1097,8 +1103,9 @@ pub(crate) fn run_trigger_sweep<H: PerpHost>(
                 }
                 let Some(order) = storage::load_order(context, &algo_id)? else {
                     // Cancelled since this level was read, by an earlier fire of this pass. Whoever
-                    // deleted the record took the id out of its level first, so the index is
-                    // already right, and looking again would read a crowded level once per id.
+                    // deleted the record also took the id out of its level, before that fire
+                    // returned, so the index is already right, and looking again would read a
+                    // crowded level once per id.
                     continue;
                 };
                 if order.trigger_price == 0 {
@@ -1591,8 +1598,9 @@ fn rearm<H: PerpHost>(
     storage::save_order(context, algo_id, &rec)?;
     storage::algo_index_insert(context, market_id, rec.trigger_up, rec.trigger_price, *algo_id)?;
     let mut live = storage::load_user_algo_orders(context, owner, market_id)?;
-    // `fire` removed it from this list, so this restores a length it already had (≤ the
-    // conditional cap).
+    // `fire` removed it from this list, so this takes back the place it had. The child's own match
+    // may have added legs since (v47), but those were counted from their entry's placement on, so
+    // the list stays within the conditional cap.
     live.push(*algo_id);
     storage::save_user_algo_orders(context, owner, market_id, &live)
 }
