@@ -147,6 +147,9 @@ pub mod trailing;
 /// conditional list before it was placed, so it converts one counted order into another and cannot
 /// raise the count.
 ///
+/// A TP/SL leg an open entry may still become counts from the moment the entry is accepted (v47,
+/// `storage::reserved_tpsl_legs`), so an entry that carries TP/SL is checked whatever its kind.
+///
 /// `MAX_ALGO_ORDERS_PER_MARKET` is a sub-cap INSIDE this one, not on top of it.
 pub const MAX_OPEN_ORDERS_PER_MARKET: usize = 200;
 
@@ -159,6 +162,9 @@ pub const MAX_OPEN_ORDERS_PER_MARKET: usize = 200;
 ///
 /// Binance's limit is 200 per ACCOUNT across all symbols; this is per (user, market), which is
 /// the unit the cancel-all walk actually pays for.
+///
+/// Counts the TP/SL legs reserved by open entries (v47), so at most 16 open entries of an account
+/// may carry both triggers in one market.
 pub const MAX_ALGO_ORDERS_PER_MARKET: usize = 32;
 
 const FLAG_REDUCE_ONLY: u8 = 1 << 0;
@@ -435,14 +441,17 @@ fn place_core<H: PerpHost>(
         ));
     }
 
+    // The TP/SL legs the account's open entries may still become hold their places in both caps
+    // (`storage::reserved_tpsl_legs`, v47).
     let mut live = storage::load_user_algo_orders(context, account, market_id)?;
-    if live.len() >= MAX_ALGO_ORDERS_PER_MARKET {
+    let conditionals = live.len() + storage::reserved_tpsl_legs(context, account, market_id)?;
+    if conditionals >= MAX_ALGO_ORDERS_PER_MARKET {
         return Err(perp_err(
             "placeAlgoOrder: too many open conditional orders in this market",
         ));
     }
     // The combined cap: an untriggered conditional is an open order too.
-    if storage::book_order_count(context, account, market_id)? + live.len()
+    if storage::book_order_count(context, account, market_id)? + conditionals
         >= MAX_OPEN_ORDERS_PER_MARKET
     {
         return Err(perp_err("placeAlgoOrder: max open orders reached"));
@@ -1209,6 +1218,14 @@ pub(crate) fn fire_trailing<H: PerpHost>(
 /// all-or-nothing — so one that would pass the cap is rejected write-clean and voided as
 /// `TriggerRejected`, exactly like an unfillable one.
 ///
+/// # An attached TP/SL leg (v47)
+///
+/// Position-bound like a closePosition, with a fixed quantity: it fires for what its entry opened,
+/// bounded by `|position|`. What it closes, its sibling no longer protects — cut or cancelled
+/// (`OcoSiblingFilled`, 14) by the item itself, after the child — and a refused or faulted
+/// placement leaves the sibling as it was. A fire that closes the whole position ends both legs'
+/// position life: the child's own match has then cancelled the sibling with `PositionClosed` (11).
+///
 /// # Q3: maxQuantity tranches
 ///
 /// A closePosition fire places `min(|position|, maxQuantity)` — one order may not exceed
@@ -1470,9 +1487,10 @@ fn fire<H: PerpHost>(
     }
 }
 
-/// The ITEM of one fire ([`fire`]): the fired order's placement and, when it re-arms, the re-arm
-/// ([`rearm`]). Returns whether the conditional was re-armed. Runs under the fire's checkpoint,
-/// which [`fire`] opens and closes on every path — so every `?` stays in here.
+/// The ITEM of one fire ([`fire`]): the fired order's placement, the re-arm when it re-arms
+/// ([`rearm`]), and what the other leg of an attached TP/SL pair then still protects
+/// (`trading::follow_sibling`, v47). Returns whether the conditional was re-armed. Runs under the
+/// fire's checkpoint, which [`fire`] opens and closes on every path — so every `?` stays in here.
 #[allow(clippy::too_many_arguments)]
 fn place_fired<H: PerpHost>(
     context: &mut H,
@@ -1499,6 +1517,8 @@ fn place_fired<H: PerpHost>(
         // Through the one encoder, so the fired order is reduce-only AND carries the mode set at
         // `placeAlgoOrder` — the trigger inherits it.
         crate::trading::encode_order_flags(true, order.stp),
+        // The child of a leg protects nothing itself.
+        None,
         crate::trading::PlacementOrigin::Triggered,
         crate::trading::TouchBudget::SINGLE,
         &mut 0,
@@ -1509,14 +1529,17 @@ fn place_fired<H: PerpHost>(
     // (book or band liquidity, an STP `EXPIRE_TAKER` stop) is terminal, exactly as a fire at or
     // below `maxQuantity` is — so no re-arm is ever zero-progress. A capped tranche takes the
     // same re-arm, and the next fire re-sizes either way.
-    if p.touch_capped || (tranche && p.status == OrderStatus::Filled) {
+    let rearmed = p.touch_capped || (tranche && p.status == OrderStatus::Filled);
+    if rearmed {
         if !p.touch_capped {
             debug_assert_eq!(p.filled, qty, "a tranche fills exactly what it placed");
         }
         rearm(context, market_id, algo_id, order, from, p.filled)?;
-        return Ok(true);
     }
-    Ok(false)
+    // One cancels the other (v47): the sibling of an attached TP/SL leg protects what this fire
+    // did not close, re-armed or spent. A no-op for every other conditional.
+    crate::trading::follow_sibling(context, owner, market_id, algo_id, order, p.filled)?;
+    Ok(rearmed)
 }
 
 /// Put a fired conditional back into the FIXED trigger index for what it did not close (see

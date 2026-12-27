@@ -271,6 +271,8 @@ pub(crate) fn place_order_core<H: PerpHost>(
     tif_u8: u8,
     client_order_id: [u8; 16],
     flags: u8,
+    // `placeOrderWithTpsl`'s triggers (v47); `None` on every other placement.
+    tpsl: Option<TpslTriggers>,
     origin: PlacementOrigin,
     budget: TouchBudget,
     // Q1: the live makers this placement's walk touched (see `match_order`). Written IN PLACE, so
@@ -301,6 +303,17 @@ pub(crate) fn place_order_core<H: PerpHost>(
         validated.reduce_only,
         IN_LIQUIDATION_REJECT,
     )?;
+    if let Some(t) = tpsl {
+        check_triggers(
+            context,
+            &validated.market,
+            validated.side,
+            validated.kind,
+            price,
+            validated.reduce_only,
+            t,
+        )?;
+    }
     // ── v46 C: a stale CROSS market puts the whole account in reduce-only (spec Q47) ──────────
     //
     // Every non-reduce-only order of an account with a stale cross market — CROSSED in force with
@@ -338,7 +351,18 @@ pub(crate) fn place_order_core<H: PerpHost>(
     // here: a user at the cap can still close. The count is the PRE-match one (a GTC that would have
     // filled completely is refused at the cap too — a submission filter, like Binance's). Pre-write,
     // like the market-index cap above.
-    if validated.kind.has_resting_queue_position() {
+    //
+    // An order with TP/SL is checked whatever its kind (v47): its legs are created when it ends,
+    // where nothing can be refused, so their room is taken here.
+    if let Some(t) = tpsl {
+        storage::ensure_tpsl_capacity(
+            context,
+            account,
+            market_id,
+            t.attached().legs().count_ones() as usize,
+            validated.kind.has_resting_queue_position(),
+        )?;
+    } else if validated.kind.has_resting_queue_position() {
         match origin {
             PlacementOrigin::Submitted => {
                 storage::ensure_open_order_capacity(context, account, market_id)?
@@ -351,7 +375,8 @@ pub(crate) fn place_order_core<H: PerpHost>(
                 #[cfg(debug_assertions)]
                 {
                     let open = storage::book_order_count(context, account, market_id)?
-                        + storage::load_user_algo_orders(context, account, market_id)?.len();
+                        + storage::load_user_algo_orders(context, account, market_id)?.len()
+                        + storage::reserved_tpsl_legs(context, account, market_id)?;
                     debug_assert!(
                         open < crate::trading::algo::MAX_OPEN_ORDERS_PER_MARKET,
                         "a triggered order found {account} at the open-order cap ({open}) in \
@@ -400,8 +425,15 @@ pub(crate) fn place_order_core<H: PerpHost>(
         quantity,
         client_order_id,
         &validated,
+        tpsl.map(TpslTriggers::attached).unwrap_or_default(),
     );
     let mut pending = Some(pending);
+    // What this order opens is read off its owner's position before and after (`taker_opened`).
+    let amount_before = if taker_order.is_entry_with_tpsl() {
+        storage::load_position_ref(context, account, market_id)?.amount
+    } else {
+        0
+    };
 
     // ── reduce-only watchdog (taker side) ────────────────────────────────────────────────────
     //
@@ -519,6 +551,15 @@ pub(crate) fn place_order_core<H: PerpHost>(
             .to_log_data(),
         });
     }
+    // The match is saved: count what it opened, in the position life it left (v47).
+    if taker_order.is_entry_with_tpsl() && taker_order.filled > 0 {
+        let pos = storage::load_position_ref(context, account, market_id)?;
+        record_opened(
+            &mut taker_order,
+            taker_opened(amount_before, pos.amount),
+            pos.generation,
+        );
+    }
     // Single final persist of the taker order. delete-on-terminal: a Filled/Expired taker leaves
     // NO record (it fully filled or its IOC/FOK/market remainder expired — never resting); an
     // Open/PartiallyFilled taker rested, so it is saved live (its book entry / level FIFO / live
@@ -527,6 +568,8 @@ pub(crate) fn place_order_core<H: PerpHost>(
     let filled = taker_order.filled;
     if status.is_terminal() {
         storage::delete_order(context, &order_id)?;
+        // After the order's last event and its own `PositionChanged`; a no-op without TP/SL.
+        resolve_attached(context, account, &order_id, &taker_order, None)?;
     } else {
         // taker_order is owned here — move it in instead of cloning through save_order(&Order).
         storage::save_order_owned(context, &order_id, taker_order)?;
@@ -851,6 +894,9 @@ fn min_notional_reference_price(
 /// emits a log (the match walk is write- and log-free; every `Trade` / `PositionChanged` /
 /// `OrderCancelled` / `InsuranceFund*` is deferred into `MatchRegistry::flush`), so `OrderPlaced`
 /// still comes first for its order.
+///
+/// An order with TP/SL carries its `OrderTpslAttached` here too, logged directly after the
+/// `OrderPlaced`: a refused order logs neither.
 pub(super) struct PendingOrderPlaced {
     user: Address,
     market_id: u64,
@@ -862,6 +908,7 @@ pub(super) struct PendingOrderPlaced {
     tif: u8,
     client_order_id: [u8; 16],
     flags: u8,
+    attached: AttachedTpsl,
 }
 
 /// Flushes the buffered `OrderPlaced` — **exactly once**: the `take()` makes every later call a
@@ -890,6 +937,22 @@ pub(super) fn emit_pending_order_placed<H: PerpHost>(
         }
         .to_log_data(),
     });
+    if p.attached.is_set() {
+        let (tp_id, sl_id) = leg_ids_or_zero(&p.order_id, &p.attached);
+        context.log(Log {
+            address: PERP_DEX_ADDRESS,
+            data: IPerpDex::OrderTpslAttached {
+                user: p.user,
+                marketId: p.market_id,
+                orderId: FixedBytes(p.order_id),
+                tpTriggerPrice: p.attached.tp,
+                slTriggerPrice: p.attached.sl,
+                tpAlgoId: tp_id,
+                slAlgoId: sl_id,
+            }
+            .to_log_data(),
+        });
+    }
 }
 
 /// Builds the taker `Order` in memory plus its not-yet-emitted `OrderPlaced`
@@ -902,6 +965,7 @@ fn announce_new_order(
     quantity: u64,
     client_order_id: [u8; 16],
     validated: &ValidatedOrder,
+    attached: AttachedTpsl,
 ) -> (Order, PendingOrderPlaced) {
     // The record and the event keep the ABI's two independent fields, both DERIVED from the single
     // `OrderKind` (`OrderKind::order_type` / `OrderKind::tif`) — so the pair they carry is
@@ -924,10 +988,11 @@ fn announce_new_order(
         trigger_up: false,
         close_position: false,
         stp: validated.stp,
-        // An ordinary order is bound to no position (only a conditional one can be).
+        // An ordinary order is bound to no position (only a conditional one can be). With TP/SL it
+        // is the position life `attached.opened` counts, set by the first fill that opens.
         position_generation: 0,
         trail_bps: 0,
-        attached: Default::default(),
+        attached,
     };
 
     let pending = PendingOrderPlaced {
@@ -941,6 +1006,7 @@ fn announce_new_order(
         order_type: validated.kind.order_type() as u8,
         tif: validated.kind.tif() as u8,
         client_order_id,
+        attached,
     };
 
     (order, pending)
@@ -1361,6 +1427,7 @@ fn execute_limit_order<H: PerpHost>(
                 tif,
                 client_order_id,
                 OrderFlags::of(taker_order),
+                taker_order.attached.legs(),
                 market,
                 Some(bbo),
                 // PostOnly never matches, so there is nothing deferred to flush.
@@ -1449,6 +1516,7 @@ fn execute_limit_order<H: PerpHost>(
                 tif,
                 client_order_id,
                 OrderFlags::of(taker_order),
+                taker_order.attached.legs(),
                 market,
                 // GTC: matching ran, so the BBO is read inside `rest_in_book` — pre-flush for the
                 // band gate, and again post-flush for the cache write. See the notes there.

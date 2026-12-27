@@ -291,6 +291,9 @@ impl TakerSettlement {
         // Part of the order may REST after these fills (a GTC limit with quantity left): its fee
         // split then takes no headroom (`taker_cash_at_hand`), exactly v44's.
         remainder_may_rest: bool,
+        // The order carries TP/SL (v47): no headroom either, its legs will be conditional orders
+        // (`taker_reserve`).
+        taker_has_tpsl: bool,
     ) -> Result<Option<TakerPlan>, PerpError> {
         // ── An EMPTY fill set has nothing to gate, and no longer pre-validates the REST ─────────
         //
@@ -415,11 +418,20 @@ impl TakerSettlement {
         // reserve — what the taker's own RESTING orders can still draw as maker fills — is O(1)
         // per market (`taker_reserve`): this market's position as the flush leaves it, the
         // others' from storage, cached by the fold just taken; `None` for a resting order on a
-        // cross market or an armed conditional order anywhere.
+        // cross market, or a conditional order anywhere, armed or still to come from an entry's
+        // TP/SL (this market's entries are read off the working lists).
         let flips = legs.flips();
         let cash_at_hand = match fold.as_ref().filter(|_| flips) {
             Some(f) => {
-                let reserve = taker_reserve(context, self.user, (self.market_id, &after_fills))?;
+                let w = &reg.users[i].1;
+                let reserve = if taker_has_tpsl
+                    || holds_attached_legs(&w.buy_entries)
+                    || holds_attached_legs(&w.sell_entries)
+                {
+                    None
+                } else {
+                    taker_reserve(context, self.user, (self.market_id, &after_fills))?
+                };
                 taker_cash_at_hand(wallet, f, remainder_may_rest, reserve)
             }
             None => i128::MIN,
@@ -1031,6 +1043,9 @@ pub(super) enum MakerFillOutcome {
 
 pub(super) struct UserWork {
     pos: crate::types::PerpPosition,
+    /// `pos.amount` as stored before the match: against the final one it says whether the match
+    /// ends this position's life ([`MatchRegistry::flush`]).
+    stored_amount: i64,
     account: crate::types::UserAccount,
     buy_entries: std::collections::VecDeque<crate::types::OrderEntry>,
     sell_entries: std::collections::VecDeque<crate::types::OrderEntry>,
@@ -1251,9 +1266,23 @@ fn taker_silo_mode(amount: i64, net_fill: i128) -> crate::risk::funding::SiloOve
     }
 }
 
+/// A maker order with TP/SL that the walk filled or removed (v47), as the walk left it. What it
+/// opened, and the legs of one that ended, can only be settled once its owner's position is saved:
+/// see [`MatchRegistry::flush`].
+struct AttachedMaker {
+    order_id: [u8; 32],
+    order: crate::types::Order,
+    /// What this match opened with it.
+    opened_now: u64,
+}
+
 pub(super) struct MatchRegistry {
+    /// Whose order this match executes.
+    taker: Address,
     users: Vec<(Address, UserWork)>,
     events: Vec<MatchEvent>,
+    /// In walk order. No allocation while no maker carries TP/SL.
+    attached: Vec<AttachedMaker>,
     /// The EFFECTIVE fee recipient, resolved at most ONCE per match ([`Self::fee_recipient`],
     /// freeze-round spec Q35) — `None` until the first fee needs it — and the credits to it not
     /// yet materialised into a working copy (see [`Self::credit_recipient`]). `i128`, in memory
@@ -1282,11 +1311,13 @@ pub(super) struct MatchRegistry {
 }
 
 impl MatchRegistry {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(taker: Address) -> Self {
         Self {
             maker_cap_deferred: false,
+            taker,
             users: Vec::new(),
             events: Vec::new(),
+            attached: Vec::new(),
             fee_recipient: None,
             recipient_credit_pending: 0,
             rebate_total: 0,
@@ -1295,6 +1326,36 @@ impl MatchRegistry {
 
     pub(super) fn push_event(&mut self, e: MatchEvent) {
         self.events.push(e);
+    }
+
+    /// Queues what one fill did to the maker `order` (its `filled` and `status` already moved):
+    /// delete-on-terminal, or a save. `closed_quantity` is the part of `fill_qty` that closed its
+    /// owner's opposite position.
+    ///
+    /// An order with TP/SL that rests on is saved by the flush instead, once, with what the fill
+    /// opened (v47). A FOK taker may fill its own order: its two legs net to nothing, so such a
+    /// fill opens nothing for the maker order.
+    pub(super) fn maker_order_filled(
+        &mut self,
+        order_id: &[u8; 32],
+        order: &crate::types::Order,
+        fill_qty: u64,
+        closed_quantity: u64,
+    ) {
+        let attached = order.is_entry_with_tpsl();
+        if order.status == OrderStatus::Filled {
+            self.push_event(MatchEvent::DeleteOrder { order_id: *order_id });
+        } else if !attached {
+            self.push_event(MatchEvent::SaveOrder { order_id: *order_id, order: order.clone() });
+        }
+        if attached {
+            let self_fill = order.owner == self.taker.0 .0;
+            self.attached.push(AttachedMaker {
+                order_id: *order_id,
+                order: order.clone(),
+                opened_now: if self_fill { 0 } else { fill_qty.saturating_sub(closed_quantity) },
+            });
+        }
     }
 
     /// Stamps the apportioned `Trade.takerRealizedPnl` onto the `Trade` events the walk already
@@ -1564,6 +1625,8 @@ impl MatchRegistry {
         self.users.push((
             user,
             UserWork {
+                // No funding settle moves the amount, so this is still the stored one.
+                stored_amount: pos.amount,
                 pos,
                 account,
                 buy_entries,
@@ -1820,7 +1883,14 @@ impl MatchRegistry {
         // `Market` (this used to re-`load_market_ref` for them).
         let (bd, pd) = (market.base_decimals, market.price_decimals);
         let mut touched: Vec<Address> = Vec::with_capacity(self.users.len());
+        // Whose position life this match ends, for `cancel_dead_legs`: the taker first, then in
+        // registry order.
+        let mut ended_lives: Vec<Address> = Vec::new();
         for (user, mut w) in self.users {
+            if storage::position_life_ended(w.stored_amount, w.pos.amount) {
+                let at = if user == self.taker { 0 } else { ended_lives.len() };
+                ended_lives.insert(at, user);
+            }
             if w.dirty_buy {
                 storage::save_buy_orders(context, user, market_id, &w.buy_entries)?;
             }
@@ -1983,6 +2053,21 @@ impl MatchRegistry {
             touched.push(user);
         }
 
+        // ── TP/SL on the makers' entries: what their fills opened (v47) ───────────────────────
+        //
+        // Here and not in the walk, because it is counted per position life, and which life a fill
+        // opened into is known only once the position is saved: `save_position` owns `generation`
+        // and moves it on the stored and the saved amount alone. The one save of an entry that
+        // rests on is here too (`maker_order_filled` queued none).
+        for m in &mut self.attached {
+            let owner = Address::from(m.order.owner);
+            let life = storage::load_position_ref(context, owner, market_id)?.generation;
+            super::record_opened(&mut m.order, m.opened_now, life);
+            if !m.order.status.is_terminal() {
+                storage::save_order(context, &m.order_id, &m.order)?;
+            }
+        }
+
         // ── reduce-only: put the book back in shape for the NEXT transaction ─────────────────
         //
         // A fill can shrink or FLIP any of these users' positions, which is one of the three ways
@@ -2013,7 +2098,28 @@ impl MatchRegistry {
                 crate::types::CancelReason::ReduceOnlyPositionShrank,
             )?;
         }
-        Ok(())
+
+        // ── TP/SL: the legs of the positions that ended, then the entries that ended (v47) ────
+        //
+        // In that order: a leg created below belongs to the life just saved, and one entry's end
+        // can also be the end of the position its owner's older legs protected. Every position is
+        // final and no `AccountBalanceChanged` / `PositionChanged` pair is open, so their logs
+        // split nothing. Walk order, and one trigger-index write per level for all of them.
+        super::cancel_dead_legs(context, market_id, &ended_lives)?;
+        let mut slots = Vec::new();
+        for m in self.attached.iter().filter(|m| m.order.status.is_terminal()) {
+            super::resolve_attached_deferring_index(
+                context,
+                Address::from(m.order.owner),
+                &m.order_id,
+                &m.order,
+                // Filled, or removed by the walk (2, 3, 9): none of these takes the owner's
+                // conditional orders with it, so the legs are created.
+                None,
+                &mut slots,
+            )?;
+        }
+        storage::algo_index_insert_many(context, market_id, &slots)
     }
 }
 
@@ -2221,6 +2327,17 @@ pub(super) fn cancel_maker_in_match<H: PerpHost>(
         // The protocol dropped this maker, its owner did not ask.
         reason,
     });
+    if maker_order.is_entry_with_tpsl() {
+        // What an earlier fill opened still gets its legs, for each of the three reasons: a frozen
+        // maker's too (`Liquidation`), since this removal leaves its conditional orders alone and
+        // its position may stay open (a quarantine, an episode that recovers). If the episode goes
+        // on, its cancel-all removes the legs.
+        reg.attached.push(AttachedMaker {
+            order_id: *order_id,
+            order: maker_order.clone(),
+            opened_now: 0,
+        });
+    }
     Ok(())
 }
 
@@ -2426,6 +2543,9 @@ fn taker_cash_at_hand(
 ///   reduce-only order is gated on the available balance, which must still cover its fee (a
 ///   refusal cancels it `TriggerRejected`), and a fired stop-limit child that rests and fills as
 ///   a maker draws from the wallet — neither is in `R`;
+/// * ANY market holds a resting entry with TP/SL (v47): any later fill of it can arm the same
+///   thing. For another market its entry lists are read, and only when the position's side totals
+///   say there are entries; this market's are the caller's to test, on the match's working lists;
 /// * an arithmetic fault.
 ///
 /// A cross POSITION is the caller's other fallback, the fold's `has_cross`
@@ -2470,12 +2590,27 @@ fn taker_reserve<H: PerpHost>(
         if !storage::load_user_algo_orders(context, user, m)?.is_empty() {
             return Ok(None);
         }
+        if pos.total_buy_qty != 0
+            && holds_attached_legs(&*storage::load_buy_orders_ref(context, user, m)?)
+        {
+            return Ok(None);
+        }
+        if pos.total_sell_qty != 0
+            && holds_attached_legs(&*storage::load_sell_orders_ref(context, user, m)?)
+        {
+            return Ok(None);
+        }
         let Some(sum) = reserve_of(&pos).and_then(|r| total.checked_add(r)) else {
             return Ok(None);
         };
         total = sum;
     }
     Ok(Some(total))
+}
+
+/// Does a side list hold an entry with TP/SL?
+fn holds_attached_legs(entries: &std::collections::VecDeque<crate::types::OrderEntry>) -> bool {
+    entries.iter().any(|e| e.attached_legs != 0)
 }
 
 /// Effect summary of [`finalize_core`] (the pure taker-settlement decision).
@@ -4896,7 +5031,7 @@ mod maker_fault_tests {
     #[test]
     fn s7_s8_the_pending_recipient_credit_and_the_rebate_total_are_total() {
         let recipient = Address::repeat_byte(0xad);
-        let mut reg = MatchRegistry::new();
+        let mut reg = MatchRegistry::new(Address::ZERO);
         reg.fee_recipient = Some(recipient); // as `MatchRegistry::fee_recipient` resolves it
         reg.credit_recipient(recipient, u64::MAX);
         reg.credit_recipient(recipient, u64::MAX);

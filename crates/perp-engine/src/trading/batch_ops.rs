@@ -357,6 +357,8 @@ pub(super) fn place_batch_item<H: PerpHost>(
         item.tif,
         item.clientOrderId.0,
         item.flags,
+        // `PlaceItem` has no room for TP/SL (v47): only the single-order selectors carry it.
+        None,
         PlacementOrigin::Submitted,
         budget,
         &mut touches,

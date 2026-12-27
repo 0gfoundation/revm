@@ -4346,9 +4346,9 @@ sol! {
         ///   * 10 (`TriggerRejected`) — the matcher refused the ordinary order it became: an
         ///     unfillable FOK, a crossing PostOnly, a refused rest. Binance's `ALGO_UPDATE`
         ///     `REJECTED` ("denied by the matching engine");
-        ///   * 11 (`PositionClosed`) — a position-bound order (closePosition, or a trailing stop)
-        ///     whose position went flat or flipped after it was placed (even if a new one is open
-        ///     now): Binance's `GTE_GTC` `EXPIRED`;
+        ///   * 11 (`PositionClosed`) — a position-bound order (closePosition, a trailing stop, or a
+        ///     leg of an entry's TP/SL) whose position went flat or flipped after it was placed
+        ///     (even if a new one is open now): Binance's `GTE_GTC` `EXPIRED`;
         ///   * 12 (`TriggerFaulted`, T4) — the ordinary order it became FAILED AFTER IT HAD STARTED
         ///     WRITING: an engine fault (a bug or an overflow), not a market refusal. Every write of
         ///     that placement was rolled back (no `OrderPlaced` / `Trade` of it survives); a
@@ -4357,10 +4357,46 @@ sol! {
         /// A trailing stop still WAITING for its activation price can also be spent with 11, when
         /// that price is reached: then no `AlgoOrderTriggered` precedes it, since it never
         /// triggered (nor activated).
+        /// v47: 11 also appears with no `AlgoOrderTriggered` before it for a LEG of an entry's TP/SL
+        /// (`placeOrderWithTpsl`): the match that ends its position cancels it at once, also inside
+        /// another user's transaction. The leg never triggered; there is nothing to do.
         /// 13 (`MarketCancel`, v44) — the admin or the guardian cleared the HALTED market with
         /// `cancelMarketOrders` (an untriggered conditional of any kind; the call's
         /// `MarketOrdersCancelled` follows its cancels).
+        /// 14 (`OcoSiblingFilled`, v47) — the other leg of the same entry's TP/SL closed all of the
+        /// quantity the two protected, and the position holds other quantity (else it is 11). This
+        /// leg never triggered; there is nothing to do.
         event AlgoOrderCancelled(address indexed user, uint64 indexed marketId, bytes32 indexed algoId, uint8 reason);
+
+        // ── TP/SL attached to an entry (v47) ────────────────────────────────────────────────────
+
+        /// ⚠️ ABI CHANGE (v47): NEW. The order carries TP/SL (`placeOrderWithTpsl(+Signed)`), logged
+        /// directly after its `OrderPlaced`. A trigger price of 0 means that one is absent, and its
+        /// id is then 0 too. The ids are those the legs will have IF they are created: no such
+        /// conditional order exists until `OrderTpslResolved` with outcome 0.
+        event OrderTpslAttached(address indexed user, uint64 indexed marketId, bytes32 indexed orderId, uint64 tpTriggerPrice, uint64 slTriggerPrice, bytes32 tpAlgoId, bytes32 slAlgoId);
+
+        /// ⚠️ ABI CHANGE (v47): NEW. The entry has ended, and this became of its TP/SL. Exactly one
+        /// per `OrderTpslAttached`, in the call that ends the entry — for a resting one often
+        /// another user's, an oracle push or a liquidation.
+        /// `outcome` (`TpslOutcome`, perp-core `types::order`):
+        ///   0 `Armed` — the legs exist: one `AlgoOrderPlaced` per trigger follows, the take-profit
+        ///     first, each for `quantity`;
+        ///   1 `NotFilled` — nothing of the entry had filled;
+        ///   2 `NothingOpen` — it filled, but nothing it opened is still open;
+        ///   3 `Cleared` — it was removed by `cancelAllOrders(+Signed)`, a liquidation, ADL
+        ///     or `cancelMarketOrders`, which remove the conditional orders too, whatever had
+        ///     filled.
+        /// `quantity` is 0 for 1 to 3.
+        /// Position: after the entry's `OrderCancelled` or `OrderExpired`. An entry that filled in
+        /// full has no such event: a taker's row comes after its own `PositionChanged`, a maker's
+        /// at the end of the match, in the order the match met them.
+        event OrderTpslResolved(address indexed user, uint64 indexed marketId, bytes32 indexed orderId, uint64 quantity, uint8 outcome);
+
+        /// ⚠️ ABI CHANGE (v47): NEW. The other leg of the same TP/SL fired and closed part of what
+        /// the two protect: `algoId` is now for `quantity`, its new remaining quantity. It stays
+        /// armed at its trigger.
+        event AlgoOrderReduced(address indexed user, uint64 indexed marketId, bytes32 indexed algoId, uint64 quantity);
 
         // Emitted when a limit order rests in the book (after any immediate fills).
         // quantity = the resting quantity (original qty minus any fills that happened first).
@@ -4409,10 +4445,11 @@ sol! {
         // an ADL counterparty, 9 = self-trade prevention (a same-address GTC / IOC / market taker
         // whose mode is EXPIRE_MAKER or EXPIRE_BOTH met this order; its WHOLE remaining quantity is
         // cancelled — the stream's `X = EXPIRED_IN_MATCH`), 10 = a triggered conditional order was
-        // rejected by the matcher, 11 = a position-bound conditional's (closePosition or trailing
-        // stop) position had closed or flipped since placement (10 and 11 on `AlgoOrderCancelled`
-        // only), 13 = the admin or the guardian cleared the HALTED market with `cancelMarketOrders`
-        // (v44; on both events).
+        // rejected by the matcher, 11 = a position-bound conditional's (closePosition, trailing
+        // stop or, v47, a TP/SL leg) position had closed or flipped since placement (10 and 11 on
+        // `AlgoOrderCancelled` only), 13 = the admin or the guardian cleared the HALTED market with
+        // `cancelMarketOrders` (v44; on both events), 14 = the other leg of a TP/SL pair closed
+        // what the two protected (v47; on `AlgoOrderCancelled` only).
         //
         // Without it this event was byte-identical for a user cancel and a protocol kill (three
         // indexed fields, no data) and — under delete-on-terminal — `getOrder` answers "not found"

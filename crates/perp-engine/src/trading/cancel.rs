@@ -3,7 +3,9 @@ use super::*;
 // ── Cancel helpers ─────────────────────────────────────────────────────────────
 
 /// Atomically executes all four steps of an order cancellation:
-/// remove from book → release reserved margin → delete the order record → emit log.
+/// remove from book → release reserved margin → delete the order record → emit log. An entry with
+/// TP/SL then has them resolved (v47, [`resolve_attached`]): its owner's position must be the saved
+/// one here, and no `AccountBalanceChanged` / `PositionChanged` pair may be open.
 ///
 /// Both the explicit user-initiated cancel path and the auto-cancel-for-margin
 /// path in settlement use this function so the invariant "these steps always
@@ -50,7 +52,9 @@ where
         }
         .to_log_data(),
     });
-    Ok(())
+    // An entry with TP/SL ends here: its legs are created for what it opened (v47). A no-op for
+    // every other order.
+    resolve_attached(context, user, &order_id, &order, Some(reason))
 }
 
 /// Detach `order_id` from its price level: drop it from the level's FIFO queue and,

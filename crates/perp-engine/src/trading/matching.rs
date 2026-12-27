@@ -90,7 +90,7 @@ pub(super) fn match_order<H: PerpHost>(
     // #23 L1: per-user working copies for this match. Each touched maker is loaded
     // once (funding settled at first touch, exactly where the first per-maker settle did it) and
     // saved once at the flush below — same write-key set and net values as the old per-fill saves.
-    let mut registry = settlement::MatchRegistry::new();
+    let mut registry = settlement::MatchRegistry::new(taker_addr);
     // The taker order is mutated in memory per fill; the CALLER persists the final state once.
     // Nothing reads it from storage mid-match: the registry touches only the makers, finalize
     // touches the taker's position/account, and the taker order is not in any book queue yet.
@@ -451,15 +451,14 @@ pub(super) fn match_order<H: PerpHost>(
                     };
                     // delete-on-terminal: a fully-filled maker leaves the map (and the level, via
                     // level_removed); a partial fill stays and is re-queued below.
+                    registry.maker_order_filled(
+                        &maker_id,
+                        &maker_order,
+                        fill_qty,
+                        maker_closed_qty,
+                    );
                     if maker_order.status == OrderStatus::Filled {
-                        registry
-                            .push_event(settlement::MatchEvent::DeleteOrder { order_id: maker_id });
                         level_removed += 1;
-                    } else {
-                        registry.push_event(settlement::MatchEvent::SaveOrder {
-                            order_id: maker_id,
-                            order: maker_order.clone(),
-                        });
                     }
 
                     // Accumulate into the hoisted taker order (saved once after the loop).
@@ -741,15 +740,14 @@ pub(super) fn match_order<H: PerpHost>(
                         OrderStatus::PartiallyFilled
                     };
                     // delete-on-terminal (see the Buy mirror).
+                    registry.maker_order_filled(
+                        &maker_id,
+                        &maker_order,
+                        fill_qty,
+                        maker_closed_qty,
+                    );
                     if maker_order.status == OrderStatus::Filled {
-                        registry
-                            .push_event(settlement::MatchEvent::DeleteOrder { order_id: maker_id });
                         level_removed += 1;
-                    } else {
-                        registry.push_event(settlement::MatchEvent::SaveOrder {
-                            order_id: maker_id,
-                            order: maker_order.clone(),
-                        });
                     }
 
                     taker_order.filled += fill_qty;
@@ -826,6 +824,7 @@ pub(super) fn match_order<H: PerpHost>(
         market,
         taker_reduces_only,
         remainder_may_rest,
+        taker_order.attached.is_set(),
     )?;
 
     // ── THE MATCH IS DECIDED, AND NOTHING IS WRITTEN ──

@@ -103,6 +103,26 @@ fn require_admin<H: PerpHost>(
     Ok(())
 }
 
+/// The TP/SL of an entry a cancel-all removes (v47): dropped, with no leg created, because the
+/// conditional orders are cancelled too. Read off the book entry, so the order is never loaded.
+fn clear_attached<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market_id: u64,
+    entry: &crate::types::OrderEntry,
+) {
+    if entry.attached_legs != 0 {
+        crate::trading::log_tpsl_resolved(
+            context,
+            user,
+            market_id,
+            &entry.order_id,
+            0,
+            crate::types::TpslOutcome::Cleared,
+        );
+    }
+}
+
 /// Cancel every open order for `user` in `market`: its resting BOOK orders on both sides and ALL
 /// its untriggered conditional (algo) orders — fixed stop-loss / take-profit, closePosition,
 /// pending, active and re-armed trailing stops. Returns `(book orders, algo orders)` cancelled.
@@ -119,7 +139,8 @@ fn require_admin<H: PerpHost>(
 /// zeroed side aggregates only when a book order was cancelled (an algo order holds none). So an
 /// account with nothing to cancel writes nothing, and a one-sided book never writes the other
 /// side's list. Event order is deterministic: the buy list, the sell list, then the algo list,
-/// each in stored order.
+/// each in stored order. An entry with TP/SL has its `OrderTpslResolved(Cleared)` directly after its
+/// `OrderCancelled` (v47).
 pub(crate) fn cancel_all_orders_for_market<H: PerpHost>(
     context: &mut H,
     user: Address,
@@ -160,6 +181,7 @@ pub(crate) fn cancel_all_orders_for_market<H: PerpHost>(
             }
             .to_log_data(),
         });
+        clear_attached(context, user, market_id, entry);
         book += 1;
     }
     if bids_touched {
@@ -186,6 +208,7 @@ pub(crate) fn cancel_all_orders_for_market<H: PerpHost>(
             }
             .to_log_data(),
         });
+        clear_attached(context, user, market_id, entry);
         book += 1;
     }
     if asks_touched {

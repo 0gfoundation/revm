@@ -69,8 +69,8 @@ use crate::{
     risk::record_mid_price_sample_for_best_quote_change,
     storage,
     types::{
-        CancelReason, ExpiryReason, Order, OrderEntry, OrderKind, OrderStatus, OrderType,
-        Side, StpMode, TimeInForce,
+        AttachedTpsl, CancelReason, ExpiryReason, Order, OrderEntry, OrderKind, OrderStatus,
+        OrderType, Side, StpMode, TimeInForce,
     },
     PERP_DEX_ADDRESS,
     PerpError,
@@ -102,6 +102,9 @@ pub use cancel_all::*;
 
 mod modify;
 pub use modify::*;
+
+mod attached;
+pub(crate) use attached::*;
 
 mod fok;
 use fok::*;

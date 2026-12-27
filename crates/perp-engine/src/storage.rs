@@ -2059,17 +2059,42 @@ pub fn has_open_orders<H: PerpHost>(
         || !load_user_algo_orders(context, user, market_id)?.is_empty())
 }
 
+/// Conditional orders `user`'s resting entries in `market_id` may still become: the TP/SL legs they
+/// carry ([`crate::types::OrderEntry::attached_legs`], v47). Creating a leg can never be refused, so
+/// each one is counted by the caps from the moment its entry is accepted
+/// (`crate::trading::attached`):
+///
+/// ```text
+/// live conditionals + reserved          <=  MAX_ALGO_ORDERS_PER_MARKET   (32)
+/// book + live conditionals + reserved   <=  MAX_OPEN_ORDERS_PER_MARKET   (200)
+/// ```
+///
+/// Two `_ref` probes, like [`book_order_count`].
+pub fn reserved_tpsl_legs<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market_id: u64,
+) -> Result<usize, PerpError> {
+    let legs_of = |list: &std::collections::VecDeque<OrderEntry>| -> usize {
+        list.iter().map(|e| e.attached_legs.count_ones() as usize).sum()
+    };
+    Ok(legs_of(&*load_buy_orders_ref(context, user, market_id)?)
+        + legs_of(&*load_sell_orders_ref(context, user, market_id)?))
+}
+
 /// Pre-write admission gate for [`crate::trading::algo::MAX_OPEN_ORDERS_PER_MARKET`] on the
 /// ordinary
 /// placement path: refuses when the user's open orders in this market — book buys + book sells +
-/// untriggered conditionals — are already at the cap. Pure read, so a refusal is a genuine
-/// (write-clean) reject.
+/// untriggered conditionals, those its entries' TP/SL still reserve included
+/// ([`reserved_tpsl_legs`]) — are already at the cap. Pure read, so a refusal is a genuine
+/// (write-clean) reject. An order that carries TP/SL itself has its own gate,
+/// [`ensure_tpsl_capacity`].
 ///
 /// The caller decides WHETHER it applies (only to an order that can rest); this only counts.
 ///
-/// The conditional list is read only when it could matter: it never holds more than
-/// [`crate::trading::algo::MAX_ALGO_ORDERS_PER_MARKET`] ids, so while the book count alone is more
-/// than that
+/// The conditional list is read only when it could matter: with the reserved ones it never holds
+/// more than [`crate::trading::algo::MAX_ALGO_ORDERS_PER_MARKET`] ids, so while the book count alone
+/// is more than that
 /// below the cap the answer is already "admit" and the extra (usually cold, usually empty) read is
 /// skipped. Exact, not a heuristic — it is the same comparison with the algo term at its maximum.
 pub fn ensure_open_order_capacity<H: PerpHost>(
@@ -2082,12 +2107,39 @@ pub fn ensure_open_order_capacity<H: PerpHost>(
     if book + MAX_ALGO_ORDERS_PER_MARKET < MAX_OPEN_ORDERS_PER_MARKET {
         return Ok(());
     }
-    let algo = load_user_algo_orders(context, user, market_id)?.len();
+    let algo = load_user_algo_orders(context, user, market_id)?.len()
+        + reserved_tpsl_legs(context, user, market_id)?;
     debug_assert!(
         algo <= MAX_ALGO_ORDERS_PER_MARKET,
         "conditional list of {user} in market {market_id} exceeds its own cap: {algo}"
     );
     if book + algo >= MAX_OPEN_ORDERS_PER_MARKET {
+        return Err(perp_err("placeOrder: max open orders reached"));
+    }
+    Ok(())
+}
+
+/// [`ensure_open_order_capacity`] for an order that carries `legs` TP/SL triggers (v47), of EVERY
+/// order kind: room for the legs, and for the order itself if it `can_rest`. First the conditional
+/// cap, then the combined one. Pure read, pre-write.
+pub fn ensure_tpsl_capacity<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market_id: u64,
+    legs: usize,
+    can_rest: bool,
+) -> Result<(), PerpError> {
+    use crate::trading::algo::{MAX_ALGO_ORDERS_PER_MARKET, MAX_OPEN_ORDERS_PER_MARKET};
+    let algo = load_user_algo_orders(context, user, market_id)?.len()
+        + reserved_tpsl_legs(context, user, market_id)?
+        + legs;
+    if algo > MAX_ALGO_ORDERS_PER_MARKET {
+        return Err(perp_err(
+            "placeOrderWithTpsl: too many open conditional orders in this market",
+        ));
+    }
+    let book = book_order_count(context, user, market_id)? + usize::from(can_rest);
+    if book + algo > MAX_OPEN_ORDERS_PER_MARKET {
         return Err(perp_err("placeOrder: max open orders reached"));
     }
     Ok(())

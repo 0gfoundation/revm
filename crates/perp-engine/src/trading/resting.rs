@@ -196,6 +196,9 @@ pub(super) fn rest_in_book<H: PerpHost>(
     // all three eviction triggers walk, so `reduce_only` has to be ON the entry; `stp` rides along
     // so `getOpenOrders` can echo it off the entry, and `OrderRested` echoes both.
     flags: OrderFlags,
+    // `AttachedTpsl::legs` of the order (v47), mirrored on the entry like the flags: what the
+    // open-order caps count as reserved, and what cancel-all resolves without loading the order.
+    attached_legs: u8,
     market: &crate::types::Market,
     // 2b resolve-once: (best_bid, best_ask). `Some` = the caller already read the BBO (PostOnly
     // threads its do-not-cross read — no match ran, so it is still current). `None` = read it here.
@@ -402,7 +405,7 @@ pub(super) fn rest_in_book<H: PerpHost>(
         assuming_price,
         reduce_only: flags.reduce_only,
         stp: flags.stp,
-        attached_legs: 0,
+        attached_legs,
     };
     // `Bid`/`Ask` grow by this order's notional at its FROZEN Assuming Price — the same
     // per-order-floored `calc_value` term the raw-list fold would contribute, so the aggregates stay
