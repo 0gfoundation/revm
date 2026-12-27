@@ -569,7 +569,7 @@ pub(crate) fn place_order_core<H: PerpHost>(
     if status.is_terminal() {
         storage::delete_order(context, &order_id)?;
         // After the order's last event and its own `PositionChanged`; a no-op without TP/SL.
-        resolve_attached(context, account, &order_id, &taker_order, None)?;
+        resolve_attached(context, account, &order_id, &taker_order, false)?;
     } else {
         // taker_order is owned here — move it in instead of cloning through save_order(&Order).
         storage::save_order_owned(context, &order_id, taker_order)?;

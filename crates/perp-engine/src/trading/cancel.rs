@@ -54,7 +54,8 @@ where
     });
     // An entry with TP/SL ends here: its legs are created for what it opened (v47). A no-op for
     // every other order.
-    resolve_attached(context, user, &order_id, &order, Some(reason))
+    let cleared = reason == CancelReason::MarketCancel;
+    resolve_attached(context, user, &order_id, &order, cleared)
 }
 
 /// Detach `order_id` from its price level: drop it from the level's FIFO queue and,

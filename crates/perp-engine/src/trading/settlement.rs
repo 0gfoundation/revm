@@ -2113,9 +2113,7 @@ impl MatchRegistry {
                 Address::from(m.order.owner),
                 &m.order_id,
                 &m.order,
-                // Filled, or removed by the walk (2, 3, 9): none of these takes the owner's
-                // conditional orders with it, so the legs are created.
-                None,
+                false,
                 &mut slots,
             )?;
         }

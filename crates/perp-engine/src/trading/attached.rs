@@ -218,10 +218,10 @@ fn protected_quantity(order: &Order, pos: &crate::types::PerpPosition) -> u64 {
 /// opened is still open. A no-op for an order without TP/SL.
 ///
 /// Call it once per ended entry, after the entry's own terminal event and after its owner's
-/// position is saved, with the order as it ended (its `filled` included). `reason` is what removed
-/// it from the book, `None` when it filled or its remainder expired; `MarketCancel` creates nothing,
-/// since that call removes the account's conditional orders as well. Cancel-all never loads the
-/// order and says [`TpslOutcome::Cleared`] itself (`risk::cancel_all_orders_for_market`).
+/// position is saved, with the order as it ended (its `filled` included). `cleared`: what removed
+/// it removes the account's conditional orders in the market as well (`cancelMarketOrders`), so
+/// there is nothing to create. Cancel-all never loads the order and says [`TpslOutcome::Cleared`]
+/// itself (`risk::cancel_all_orders_for_market`).
 ///
 /// Cannot be refused: only `[INVARIANT]`s and storage faults come out of it (module doc).
 pub(crate) fn resolve_attached<H: PerpHost>(
@@ -229,13 +229,13 @@ pub(crate) fn resolve_attached<H: PerpHost>(
     owner: Address,
     order_id: &[u8; 32],
     order: &Order,
-    reason: Option<CancelReason>,
+    cleared: bool,
 ) -> Result<(), PerpError> {
     if !order.is_entry_with_tpsl() {
         return Ok(());
     }
     let mut slots = Vec::new();
-    resolve_attached_deferring_index(context, owner, order_id, order, reason, &mut slots)?;
+    resolve_attached_deferring_index(context, owner, order_id, order, cleared, &mut slots)?;
     storage::algo_index_insert_many(context, order.market_id, &slots)
 }
 
@@ -247,14 +247,14 @@ pub(super) fn resolve_attached_deferring_index<H: PerpHost>(
     owner: Address,
     order_id: &[u8; 32],
     order: &Order,
-    reason: Option<CancelReason>,
+    cleared: bool,
     slots: &mut Vec<AlgoIndexSlot>,
 ) -> Result<(), PerpError> {
     if !order.is_entry_with_tpsl() {
         return Ok(());
     }
     let market_id = order.market_id;
-    let (outcome, quantity) = if reason == Some(CancelReason::MarketCancel) {
+    let (outcome, quantity) = if cleared {
         (TpslOutcome::Cleared, 0)
     } else if order.filled == 0 {
         (TpslOutcome::NotFilled, 0)
