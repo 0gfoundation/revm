@@ -5989,6 +5989,12 @@ mod stp_spec;
 #[cfg(test)]
 mod attached_tpsl;
 
+/// The same feature, written independently from the specification rather than from this
+/// implementation or [`attached_tpsl`]: refusals, every end of an entry, the quantity rule, the caps,
+/// one-cancels-the-other, the position's end, and seeded random runs against a model.
+#[cfg(test)]
+mod attached_tpsl_spec;
+
 /// Trading-fee accounting (taker fee attribution) through the full call shell.
 #[cfg(test)]
 mod fee_spec;
