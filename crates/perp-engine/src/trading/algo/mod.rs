@@ -1061,15 +1061,9 @@ pub(crate) fn run_trigger_sweep<H: PerpHost>(
                     return Ok(true);
                 }
                 let Some(order) = storage::load_order(context, &algo_id)? else {
-                    // Cancelled out from under the index; drop the stale entry while we are here
-                    // rather than paying to walk it again next tick.
-                    storage::algo_index_remove(
-                        context,
-                        market_id,
-                        trigger_up,
-                        trigger_price,
-                        &algo_id,
-                    )?;
+                    // Cancelled since this level was read, by an earlier fire of this pass. Whoever
+                    // deleted the record took the id out of its level first, so the index is
+                    // already right, and looking again would read a crowded level once per id.
                     continue;
                 };
                 if order.trigger_price == 0 {
@@ -1091,8 +1085,8 @@ pub(crate) fn run_trigger_sweep<H: PerpHost>(
     // Q1 touch cap stopped (its conditional re-armed with the remainder — a cap, not the market,
     // stopped it), and a Q3 `maxQuantity` tranche that filled in full with more to close (re-armed
     // for the next tranche — `maxQuantity`, not the market, stopped it). Nothing else in here is a
-    // deferral: a stale index entry is cleaned up in passing, a trigger that fired but could not
-    // fill is EXPIRED by the ordinary market path, one the matcher REFUSED is cancelled
+    // deferral: an id whose order is gone is passed over, a trigger that fired but could not fill
+    // is EXPIRED by the ordinary market path, one the matcher REFUSED is cancelled
     // (`TriggerRejected`), and one whose placement FAULTED after writing is rolled back and
     // cancelled (`TriggerFaulted`, 12, T4 — a drain would only meet the same fault) — each a final
     // outcome, not a backlog.

@@ -670,8 +670,14 @@ const TESTNET_WITHDRAWAL_LIMIT: u128 = 1_000_000_000_000_000;
 /// moves it (the scenario's one API key is a `registerApiKey` key, whose bytes v46 keeps).
 /// `BusinessSnapshot` UNCHANGED. Prior value
 /// 0x05908706f93675294c9a1bd294d739626ec9524f22dcbd032ea1b718ac29eed0 (45, v46 C).
+///
+/// RE-PIN within 46 for the v47 round's trigger levels (`docs/perpdex-v47-attached-tpsl-spec.md`
+/// §4), before that round's VERSION 47 bump: CAROL's armed stop is the scenario's one conditional,
+/// and its `aupl` level is now her raw 32-byte id instead of a msgpack list. The key set is the
+/// same. `BusinessSnapshot` UNCHANGED. Prior value
+/// 0x2c69f13a7f894c99aa27a464475c2b778e6504b509e9996daded440c5b4379e0 (46).
 pub(crate) const GOLDEN_COMMITMENT: B256 =
-    b256!("0x2c69f13a7f894c99aa27a464475c2b778e6504b509e9996daded440c5b4379e0");
+    b256!("0xa8049c3ffe3157bd3ec85207e1afc51806f0f33dd3dc78e5ddea410f1a21fdf6");
 
 /// Business end-state read back through view calls after the scenario.
 /// Pins semantics independently of the commitment hash construction.

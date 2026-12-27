@@ -2747,6 +2747,18 @@ pub fn load_algo_down_prices<H: PerpHost>(
         .unwrap_or_default())
 }
 
+fn load_algo_prices<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+    trigger_up: bool,
+) -> Result<Vec<u64>, PerpError> {
+    if trigger_up {
+        load_algo_up_prices(context, market_id)
+    } else {
+        load_algo_down_prices(context, market_id)
+    }
+}
+
 fn save_algo_prices<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -2761,6 +2773,61 @@ fn save_algo_prices<H: PerpHost>(
     store_blob(context, key, &encode(&prices.to_vec())?)
 }
 
+/// Where `price` sits in the direction's sorted list, or where it would go. ASC for the up list,
+/// DESC for the down list — both so the sweep walks from the front.
+fn algo_price_slot(prices: &[u64], trigger_up: bool, price: u64) -> Result<usize, usize> {
+    if trigger_up {
+        prices.binary_search(&price)
+    } else {
+        prices.binary_search_by(|p| price.cmp(p))
+    }
+}
+
+// A trigger level is stored RAW, `id0(32) ++ id1(32) ++ …`, in placement order — the book level's
+// layout without its live count (every id here is live). The edits below work on the packed bytes in
+// place, as the position registry's do: a level has no size limit, and one edit of a 10,000-id
+// msgpack list costs milliseconds. A level left without ids is the empty blob, which deletes the
+// key: trigger prices follow the market, so rows left behind would pile up for ever.
+
+fn algo_level_key(market_id: u64, trigger_up: bool, trigger_price: u64) -> B256 {
+    if trigger_up {
+        algo_up_level_key(market_id, trigger_price)
+    } else {
+        algo_down_level_key(market_id, trigger_price)
+    }
+}
+
+/// The packed ids of the trigger level at `key`, refused — as [`unpack_order_ids`] refuses them —
+/// when they are not whole 32-byte records.
+fn load_algo_level_packed<H: PerpHost>(
+    context: &mut H,
+    key: B256,
+) -> Result<Vec<u8>, PerpError> {
+    let buf = load_blob(context, key)?;
+    if !buf.len().is_multiple_of(32) {
+        return Err(perp_err("corrupt order-id queue blob"));
+    }
+    Ok(buf)
+}
+
+/// Cuts every id `gone` accepts out of a packed level, keeping the others in order. `false` when
+/// there was none.
+fn drop_packed_ids(buf: &mut Vec<u8>, gone: impl Fn(&[u8]) -> bool) -> bool {
+    let held = buf.len();
+    let mut kept = 0;
+    for at in (0..held).step_by(32) {
+        if gone(&buf[at..at + 32]) {
+            continue;
+        }
+        if kept != at {
+            buf.copy_within(at..at + 32, kept);
+        }
+        kept += 32;
+    }
+    buf.truncate(kept);
+    kept != held
+}
+
 /// Algo order ids queued at one trigger price, in placement order.
 pub fn load_algo_level<H: PerpHost>(
     context: &mut H,
@@ -2768,29 +2835,7 @@ pub fn load_algo_level<H: PerpHost>(
     trigger_up: bool,
     trigger_price: u64,
 ) -> Result<Vec<[u8; 32]>, PerpError> {
-    let key = if trigger_up {
-        algo_up_level_key(market_id, trigger_price)
-    } else {
-        algo_down_level_key(market_id, trigger_price)
-    };
-    Ok(cold_load::<_, Vec<[u8; 32]>>(context, key)?
-        .map(|v| (*v).clone())
-        .unwrap_or_default())
-}
-
-fn save_algo_level<H: PerpHost>(
-    context: &mut H,
-    market_id: u64,
-    trigger_up: bool,
-    trigger_price: u64,
-    ids: &[[u8; 32]],
-) -> Result<(), PerpError> {
-    let key = if trigger_up {
-        algo_up_level_key(market_id, trigger_price)
-    } else {
-        algo_down_level_key(market_id, trigger_price)
-    };
-    store_blob(context, key, &encode(&ids.to_vec())?)
+    unpack_order_ids(&load_blob(context, algo_level_key(market_id, trigger_up, trigger_price))?)
 }
 
 /// Insert an algo order into the trigger index: its level FIFO, and its trigger price into the
@@ -2802,23 +2847,14 @@ pub fn algo_index_insert<H: PerpHost>(
     trigger_price: u64,
     order_id: [u8; 32],
 ) -> Result<(), PerpError> {
-    let mut level = load_algo_level(context, market_id, trigger_up, trigger_price)?;
+    let key = algo_level_key(market_id, trigger_up, trigger_price);
+    let mut level = load_algo_level_packed(context, key)?;
     let first_at_price = level.is_empty();
-    level.push(order_id);
-    save_algo_level(context, market_id, trigger_up, trigger_price, &level)?;
+    level.extend_from_slice(&order_id);
+    store_blob_owned(context, key, level)?;
     if first_at_price {
-        let mut prices = if trigger_up {
-            load_algo_up_prices(context, market_id)?
-        } else {
-            load_algo_down_prices(context, market_id)?
-        };
-        // ASC for the up list, DESC for the down list — both so the sweep walks from the front.
-        let pos = if trigger_up {
-            prices.binary_search(&trigger_price)
-        } else {
-            prices.binary_search_by(|p| trigger_price.cmp(p))
-        };
-        if let Err(i) = pos {
+        let mut prices = load_algo_prices(context, market_id, trigger_up)?;
+        if let Err(i) = algo_price_slot(&prices, trigger_up, trigger_price) {
             prices.insert(i, trigger_price);
             save_algo_prices(context, market_id, trigger_up, &prices)?;
         }
@@ -2826,8 +2862,9 @@ pub fn algo_index_insert<H: PerpHost>(
     Ok(())
 }
 
-/// Remove an algo order from the trigger index. Drops the price from the sorted list when its
-/// level empties, so the sweep never walks a price with nothing behind it.
+/// Remove an algo order from the trigger index. When its level empties, the level's key is deleted
+/// and its price dropped from the sorted list, so the sweep never walks a price with nothing behind
+/// it. An id that is not there writes nothing.
 pub fn algo_index_remove<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -2835,26 +2872,16 @@ pub fn algo_index_remove<H: PerpHost>(
     trigger_price: u64,
     order_id: &[u8; 32],
 ) -> Result<(), PerpError> {
-    let mut level = load_algo_level(context, market_id, trigger_up, trigger_price)?;
-    let before = level.len();
-    level.retain(|id| id != order_id);
-    if level.len() == before {
+    let key = algo_level_key(market_id, trigger_up, trigger_price);
+    let mut level = load_algo_level_packed(context, key)?;
+    if !drop_packed_ids(&mut level, |id| id == order_id) {
         return Ok(()); // not indexed (already removed) — idempotent
     }
     let now_empty = level.is_empty();
-    save_algo_level(context, market_id, trigger_up, trigger_price, &level)?;
+    store_blob_owned(context, key, level)?;
     if now_empty {
-        let mut prices = if trigger_up {
-            load_algo_up_prices(context, market_id)?
-        } else {
-            load_algo_down_prices(context, market_id)?
-        };
-        let pos = if trigger_up {
-            prices.binary_search(&trigger_price)
-        } else {
-            prices.binary_search_by(|p| trigger_price.cmp(p))
-        };
-        if let Ok(i) = pos {
+        let mut prices = load_algo_prices(context, market_id, trigger_up)?;
+        if let Ok(i) = algo_price_slot(&prices, trigger_up, trigger_price) {
             prices.remove(i);
             save_algo_prices(context, market_id, trigger_up, &prices)?;
         }
@@ -2880,35 +2907,22 @@ pub fn algo_index_remove_front<H: PerpHost>(
     if n == 0 {
         return Ok(());
     }
-    let mut level = load_algo_level(context, market_id, trigger_up, trigger_price)?;
-    if n > level.len() {
+    let key = algo_level_key(market_id, trigger_up, trigger_price);
+    let mut level = load_algo_level_packed(context, key)?;
+    let held = level.len() / 32;
+    if n > held {
         return Err(perp_invariant_err(format!(
-            "algo_index_remove_front: {n} ids to drop from a level of {} (market {market_id}, \
-             price {trigger_price}, up: {trigger_up})",
-            level.len()
+            "algo_index_remove_front: {n} ids to drop from a level of {held} (market {market_id}, \
+             price {trigger_price}, up: {trigger_up})"
         )));
     }
-    level.drain(..n);
-    if !level.is_empty() {
-        return save_algo_level(context, market_id, trigger_up, trigger_price, &level);
+    level.drain(..n * 32);
+    store_blob_owned(context, key, level)?;
+    if n < held {
+        return Ok(());
     }
-    let key = if trigger_up {
-        algo_up_level_key(market_id, trigger_price)
-    } else {
-        algo_down_level_key(market_id, trigger_price)
-    };
-    store_blob(context, key, &[])?;
-    let mut prices = if trigger_up {
-        load_algo_up_prices(context, market_id)?
-    } else {
-        load_algo_down_prices(context, market_id)?
-    };
-    let pos = if trigger_up {
-        prices.binary_search(&trigger_price)
-    } else {
-        prices.binary_search_by(|p| trigger_price.cmp(p))
-    };
-    let Ok(i) = pos else {
+    let mut prices = load_algo_prices(context, market_id, trigger_up)?;
+    let Ok(i) = algo_price_slot(&prices, trigger_up, trigger_price) else {
         return Err(perp_invariant_err(format!(
             "algo_index_remove_front: the emptied level's price {trigger_price} is not in the \
              sorted list (market {market_id}, up: {trigger_up})"
