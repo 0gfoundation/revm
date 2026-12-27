@@ -22,7 +22,8 @@ pub use oracle::{
 pub use order::{
     attached_leg_ids, attached_leg_sibling, AlgoOrderType, AttachedTpsl, CancelReason,
     ExpiryReason, Order, OrderEntry, OrderKind, OrderStatus, OrderType, Side, StpMode,
-    TimeInForce, WorkingType, ALGO_TYPE_CONDITIONAL, ATTACHED_LEG_SL, ATTACHED_LEG_TP,
+    TimeInForce, TpslOutcome, WorkingType, ALGO_TYPE_CONDITIONAL, ATTACHED_LEG_SL,
+    ATTACHED_LEG_TP,
 };
 pub use position::{
     MarginTier, MarginTiers, MarginType, Market, MarketHot, PerpPosition, SideAggregates,

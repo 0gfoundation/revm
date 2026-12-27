@@ -485,20 +485,27 @@ pub enum CancelReason {
     /// the matcher (an unfillable FOK, a crossing PostOnly, a refused rest). Carried by
     /// `AlgoOrderCancelled`; the trigger is spent.
     TriggerRejected = 10,
-    /// A POSITION-BOUND conditional order ([`Order::is_position_bound`] — a `closePosition` order
-    /// or a trailing stop) triggered after the position it was placed against had ENDED: gone flat
-    /// or flipped, at any point since placement, even if a new position is open now. Nothing is
-    /// placed; carried by `AlgoOrderCancelled` right after `AlgoOrderTriggered`, like 6 and 10. A
-    /// trailing stop is also checked when it ACTIVATES: one whose position ended while it waited
-    /// for its activation price is spent there, with this code and no `AlgoOrderTriggered` (it
-    /// never triggered). Binance's `GTE_GTC` order "EXPIRED" when its position closes.
+    /// A POSITION-BOUND conditional order ([`Order::is_position_bound`] — a `closePosition` order,
+    /// a trailing stop or an attached TP/SL leg) triggered after the position it was placed against
+    /// had ENDED: gone flat or flipped, at any point since placement, even if a new position is
+    /// open now. Nothing is placed; carried by `AlgoOrderCancelled` right after
+    /// `AlgoOrderTriggered`, like 6 and 10. A trailing stop is also checked when it ACTIVATES: one
+    /// whose position ended while it waited for its activation price is spent there, with this code
+    /// and no `AlgoOrderTriggered` (it never triggered). Binance's `GTE_GTC` order "EXPIRED" when
+    /// its position closes.
+    ///
+    /// An attached leg ([`Order::is_attached_leg`], v47) is cancelled by the match that ends its
+    /// position, so it carries this code with no `AlgoOrderTriggered` either, also inside another
+    /// user's transaction. That pass has a work limit per match: a leg it did not reach waits for
+    /// its owner's next position end, or for its trigger as above.
     ///
     /// DISTINCT from [`Self::ReduceOnlyWouldOpen`] (6) on purpose. 6 says "this side would open
     /// now", which is false for the case this code exists for: close a long, open a new long, and
     /// the old closePosition SELL is on the CLOSING side again. It is spent because the position
     /// it was bound to no longer exists, and a consumer reading 6 would look for a flip that never
-    /// happened. The expiry is LAZY — detected when the trigger fires, through
-    /// [`crate::types::PerpPosition::generation`] — so closing a position costs nothing extra.
+    /// happened. For a `closePosition` order and a trailing stop the expiry is LAZY — detected when
+    /// the trigger fires, through [`crate::types::PerpPosition::generation`] — so closing a position
+    /// costs nothing extra.
     PositionClosed = 11,
     /// A conditional (algo) order triggered, and the ordinary order it became FAILED AFTER IT HAD
     /// STARTED WRITING — an engine fault (a bug or an arithmetic overflow), not a market refusal
@@ -643,8 +650,9 @@ impl Order {
     /// Is this conditional order BOUND TO THE POSITION it was placed against? Such an order can be
     /// placed only on the closing side of an open position, and it expires — lazily, at trigger
     /// (or, for a trailing stop, at activation) — once that position goes flat or flips (Binance's
-    /// `GTE_GTC`). A `closePosition` order, a trailing stop and an attached TP/SL leg; the one
-    /// place to extend when another kind binds.
+    /// `GTE_GTC`). A `closePosition` order, a trailing stop and an attached TP/SL leg (which the
+    /// match that ends the position usually cancels at once, see [`CancelReason::PositionClosed`]);
+    /// the one place to extend when another kind binds.
     #[inline]
     pub fn is_position_bound(&self) -> bool {
         self.close_position || self.is_trailing() || self.is_attached_leg()
@@ -711,6 +719,23 @@ impl AttachedTpsl {
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// What became of an entry's TP/SL when the entry ended — `OrderTpslResolved.outcome`, a stable
+/// `u8` wire code (v47).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TpslOutcome {
+    /// The legs were created, for the quantity the entry opened and that is still open.
+    Armed = 0,
+    /// Nothing of the entry had filled.
+    NotFilled = 1,
+    /// It filled, but nothing it opened is still open: the fills only closed an opposite position,
+    /// or the position they opened has ended since.
+    NothingOpen = 2,
+    /// The entry was removed by something that removes the account's conditional orders in the
+    /// market as well (cancel-all, a liquidation, ADL, `cancelMarketOrders`), whatever had filled.
+    Cleared = 3,
 }
 
 /// The bit of byte 0 that tells the two legs of one entry apart: clear = take-profit.
@@ -1021,6 +1046,10 @@ mod stp_mode_tests {
             CancelReason::SelfTradePrevention as u8,
             "one decoder reads STP off both legs"
         );
+        assert_eq!(TpslOutcome::Armed as u8, 0);
+        assert_eq!(TpslOutcome::NotFilled as u8, 1);
+        assert_eq!(TpslOutcome::NothingOpen as u8, 2);
+        assert_eq!(TpslOutcome::Cleared as u8, 3);
     }
 
     /// The stored mode survives the positional codec on both records, as ONE byte (a `repr(u8)`
