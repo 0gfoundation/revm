@@ -1227,6 +1227,7 @@ impl Sim {
                 continue;
             };
             if r.market_id != self.m {
+                assert!(self.markets.contains(&r.market_id), "a record names an unknown market");
                 continue; // judged with its own market
             }
             if r.trigger_price == 0 {

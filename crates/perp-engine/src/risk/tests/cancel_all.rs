@@ -556,6 +556,13 @@ fn a_conditional_id_without_a_record_is_dropped_from_the_list() {
     assert_eq!(cancels(&logs, ALICE, CancelReason::User), (vec![], vec![stop]));
     assert_eq!(logs.len(), 1);
     assert!(storage::load_user_algo_orders(&mut ctx, ALICE, MARKET_ID).unwrap().is_empty());
+
+    // The same when no id of the list has a record.
+    let ghost = arm(&mut ctx, ALICE, AlgoOrderType::StopMarket, SELL, 8_900, 0, 1, RO);
+    storage::delete_order(&mut ctx, &ghost).unwrap();
+    let (counts, logs) = cancel_all(&mut ctx, ALICE, MARKET_ID);
+    assert_eq!((counts, logs.len()), ((0, 0), 0));
+    assert!(storage::load_user_algo_orders(&mut ctx, ALICE, MARKET_ID).unwrap().is_empty());
 }
 
 // ── §7.2 V5a item 5: every trading status ────────────────────────────────────────────────────
