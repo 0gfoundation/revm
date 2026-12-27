@@ -3,6 +3,54 @@ use alloy_sol_types::sol;
 
 sol! {
     interface IPerpDex {
+        // ⚠️ ABI CHANGE (v47 round, `docs/perpdex-v47-attached-tpsl-spec.md`; ONE
+        // `BLOCK_COMMITMENT_VERSION` 47 wipe). Take-profit / stop-loss attached to an entry order,
+        // the OKX way. Additions only: every existing selector, event, signed message and text is
+        // unchanged.
+        //   * Selectors. `placeOrderWithTpsl(…, flags, tpTriggerPrice, slTriggerPrice)` is
+        //     `placeOrder` plus two mark-price triggers (0 = that one absent, not both), and
+        //     `placeOrderWithTpslSigned` its signed twin (prefix `perpdex_v1_tpsl_order`, 126
+        //     bytes; EOA-direct only, spent by submission, key scope as `placeOrderSigned`).
+        //     `getOrderTpsl(orderId)` reads an open entry's triggers and the ids its legs will
+        //     have. Gas 600_000 for both placements, 5_000 for the view. The direct one is allowed
+        //     through `asSubAccount`. Not for batch or modify items, which carry no TP/SL.
+        //   * Life. While the entry is open, filled in part or not, its TP/SL are data on it and no
+        //     conditional order exists. When it ends (filled, cancelled, expired), the engine
+        //     creates one reduce-only TAKE_PROFIT_MARKET and / or STOP_MARKET conditional — a LEG —
+        //     for what the entry opened and that is still open; none if that is nothing. So a part
+        //     already filled has no TP/SL while the rest of the entry is open (as on OKX). The ids
+        //     are known in advance: `h = keccak256(orderId(32) || 0x01)`, the take-profit's is `h`
+        //     with the top bit of byte 0 cleared, the stop-loss's with it set.
+        //   * Legs are ordinary conditionals (`getAlgoOrder`, `getOpenAlgoOrders`,
+        //     `cancelAlgoOrder`), with two rules. One cancels the other: when a leg closes quantity,
+        //     the other is cut to what the first left open (`AlgoOrderReduced`) and cancelled
+        //     (`AlgoOrderCancelled` reason 14) when that is nothing. And both end with the position:
+        //     the match that closes or flips it cancels them (reason 11).
+        //   * Events. `OrderTpslAttached` directly after the entry's `OrderPlaced`;
+        //     `OrderTpslResolved(quantity, outcome)`, exactly one per `OrderTpslAttached`, in the
+        //     call that ends the entry — which can be another user's; `AlgoOrderReduced`. A leg's
+        //     creation is the usual `AlgoOrderPlaced`, with `clientAlgoId` 0.
+        //   * Reasons (`AlgoOrderCancelled` only). 14 is new: the other leg of the pair filled. 11
+        //     may now appear with no `AlgoOrderTriggered` before it, for a leg whose position
+        //     ended, also inside another user's transaction.
+        //   * Caps. Each attached trigger counts as a conditional order from the moment its entry is
+        //     accepted, in the 32 per market and in the 200 open orders, for `placeOrder` and
+        //     `placeAlgoOrder` too: at most 16 open entries with both triggers per account and
+        //     market.
+        //   * Revert texts, the same from both selectors: `placeOrderWithTpsl: a take-profit or
+        //     stop-loss trigger is required`; `placeOrderWithTpsl: a reduce-only order cannot carry
+        //     TP/SL`; `placeOrderWithTpsl: tpTriggerPrice must be a multiple of tickSize`,
+        //     `placeOrderWithTpsl: tpTriggerPrice exceeds maxPrice` and the two with
+        //     `slTriggerPrice`; `placeOrderWithTpsl: take-profit trigger must be above the order
+        //     price`, `… above the mark price`, `placeOrderWithTpsl: stop-loss trigger must be
+        //     below the order price`, `… below the mark price` (for a SELL `below` and `above`
+        //     change places); `placeOrderWithTpsl: too many open conditional orders in this
+        //     market`; and every text of `placeOrder`. Of their own: `placeOrderWithTpsl: invalid
+        //     calldata`, `placeOrderWithTpslSigned: invalid calldata`, `getOrderTpsl: invalid
+        //     calldata`, and the signed preamble's `placeOrderWithTpslSigned: …`.
+        //   * State (no new key): an order and its book entry gain the TP/SL, stored only when
+        //     there is any; the lists of ids per trigger price are now raw 32-byte ids.
+        //
         // ⚠️ ABI CHANGE (v46 round, `docs/perpdex-v46-spec.md`; ONE `BLOCK_COMMITMENT_VERSION` 46
         // wipe). Additions, and new refusals on existing selectors:
         //   * Signed twins. `addPositionMarginSigned` / `removePositionMarginSigned` (prefixes
@@ -1616,6 +1664,9 @@ sol! {
         /// and those count toward the 200 per-market open-order cap shared with resting orders
         /// (see `placeOrder`) — `placeAlgoOrder: max open orders reached`. Its trigger is never
         /// refused by that cap: firing takes it off the conditional list as it enters the book.
+        /// v47: a TP/SL trigger on one of the account's open entries (`placeOrderWithTpsl`) counts
+        /// in both caps like a conditional already placed. The conditionals such an entry becomes
+        /// are created by the engine without this call.
         /// ⚠️ ABI CHANGE (cross P3 review): it also makes its market one the account is ACTIVE in
         /// (the per-user market index `getAccount` walks, and that a cross liquidation's cancel-all
         /// walks — Binance cancels every open order of a liquidated account, conditionals
@@ -2264,7 +2315,8 @@ sol! {
         /// `placeOrder: max open orders reached`, judged on the count BEFORE it matches, so at the
         /// cap even a GTC that would have filled completely is refused. IOC, FOK and market orders
         /// are never refused by it (a user at the cap can always close), and nothing already open
-        /// is cancelled by it.
+        /// is cancelled by it. v47: a TP/SL trigger on an open entry (`placeOrderWithTpsl`) counts
+        /// as the conditional order it may become.
         /// clientOrderId: optional caller-assigned tracking ID; pass bytes16(0) if unused.
         ///   Emitted in events but not stored or validated on-chain.
         /// Returns a unique order ID.
@@ -2518,6 +2570,8 @@ sol! {
         /// `cancelOrderSigned` and as a `batchCancelOrders` item): it is not in the book — cancel it
         /// with `cancelAlgoOrder`. Once it has triggered, its id names an ordinary order and this
         /// cancels it.
+        /// v47: cancelling an entry with TP/SL creates its legs for what it opened, as every end of
+        /// it does (`placeOrderWithTpsl`), on every cancel selector but `cancelAllOrders`.
         function cancelOrder(bytes32 orderId, uint64 marketId) external;
         /// Cancel up to MAX_BATCH_CANCEL (256) open orders in one call (caller must be the owner of each).
         ///
@@ -2548,6 +2602,9 @@ sol! {
         /// order), then the conditionals. No summary event, and no `AccountBalanceChanged`: no
         /// money moves — the available balance rises as the derived open-order requirement falls.
         /// Nothing to cancel returns `(0, 0)` and writes nothing.
+        /// v47: an entry with TP/SL (`placeOrderWithTpsl`) loses them with everything else, whatever
+        /// it had filled: `OrderTpslResolved` outcome 3 follows its `OrderCancelled`, no leg is
+        /// created, and the counts say nothing about it.
         /// Allowed under every trading status (normal, reduce-only, halted, the global halt),
         /// under the withdrawal pause, and while the account is being liquidated: a cancel is
         /// always allowed. Allowed through `asSubAccount` (the sub's own orders only); a contract
@@ -2688,6 +2745,8 @@ sol! {
         /// and reduce-only are all allowed as new orders; conditional (algo) orders are neither
         /// cancelled nor placed here (`cancelAlgoOrder` + `placeAlgoOrder`), but a TRIGGERED
         /// conditional's child is an ordinary order and can be a target.
+        /// v47: an entry with TP/SL (`placeOrderWithTpsl`) can be a target, and that is a cancel:
+        /// what it had opened gets its legs, and the new orders carry no TP/SL.
         ///
         /// Returns two blobs, each the batch selectors' 34-byte records index-aligned to its own
         /// list: `cancelStatuses` exactly as `batchCancelOrders` (tag 1 cancelled, the id echoed;
@@ -3406,7 +3465,8 @@ sol! {
         //     market's conditional orders neither fire nor activate (its mark is frozen and no
         //     sweep runs, so an activated trailing stop's peak does not move either) and nothing is
         //     spent — the first oracle tick after it resumes re-tests them all at its own mark, as
-        //     for any untriggered conditional (NOT latched);
+        //     for any untriggered conditional (NOT latched). Cancelling an entry with TP/SL on a
+        //     halted market still creates its legs (v47);
         //   * cancels of every form (orders and conditionals; direct, signed, batch, and a
         //     modify's cancels): never refused;
         //   * `removePositionMargin(+Signed)`, `setLeverage(+Signed)`, `setMarginType(+Signed)`:
@@ -3541,9 +3601,10 @@ sol! {
         /// trailing stops (SELL, then BUY). Each order is cancelled exactly as its owner's cancel
         /// would be — `OrderCancelled` / `AlgoOrderCancelled` with reason 13 (`MarketCancel`), the
         /// owner's open-order requirement released, no money moved and no `AccountBalanceChanged`
-        /// — and costs one of the 256; an id left behind by a filled or cancelled order costs
-        /// nothing. A call that cancelled at least one order emits one `MarketOrdersCancelled`
-        /// with its counts and `done`.
+        /// (v47: an entry's TP/SL are dropped, `OrderTpslResolved` outcome 3, and no leg is
+        /// created) — and costs one of the 256; an id left behind by a filled or cancelled order
+        /// costs nothing. A call that cancelled at least one order emits one
+        /// `MarketOrdersCancelled` with its counts and `done`.
         ///
         /// `done` is true when the market holds no order any more (both book sides, both trigger
         /// lists and the trailing stops are empty). The call that ends `done` also RESETS the
