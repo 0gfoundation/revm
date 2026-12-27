@@ -14,7 +14,7 @@ use crate::interface::IPerpDex::{
     asSubAccountCall, cancelAlgoOrderCall, cancelAllOrdersCall, cancelMarketOrdersCall,
     createSubAccountCall, drainDeferredWorkCall, getAlgoOrderCall, getOrderTpslCall,
     internalTransferCall, modifyOrdersCall, placeAlgoOrderCall, placeOrderWithTpslCall,
-    setLeverageCall, setMarketStatusCall, IPerpDexEvents, PlaceItem,
+    setLeverageCall, setMarginTypeCall, setMarketStatusCall, IPerpDexEvents, PlaceItem,
 };
 use crate::types::{
     attached_leg_ids, AlgoOrderType, AttachedTpsl, CancelReason, MarginTier, Order, TpslOutcome,
@@ -456,6 +456,45 @@ fn the_trigger_refusals_and_their_order() {
     );
     storage::set_in_liquidation_for_test(&mut w.ctx, ALICE, true).unwrap();
     assert!(w.refuse(ALICE, limit(BUY, 9_900, 1).tpsl(0, 0)).starts_with("placeOrder: -2023"));
+}
+
+/// The trigger checks answer before the stale CROSS market: ALICE holds a resting order on another
+/// market, crossed and never priced, which refuses every entry of hers that has good triggers.
+#[test]
+fn the_trigger_refusals_come_before_the_stale_cross_market() {
+    const OTHER: u64 = MARKET_ID + 1;
+    let mut w = World::new();
+    let other = Market { market_id: OTHER, ..the_market() };
+    crate::tests::save_live_market(&mut w.ctx, &other).unwrap();
+    w.ok(ALICE, &setMarginTypeCall { marketId: OTHER, marginType: 0 }.abi_encode());
+    let rest = placeOrderCall {
+        marketId: OTHER,
+        side: BUY,
+        price: 9_900,
+        quantity: 1,
+        orderType: 0,
+        tif: 0,
+        clientOrderId: FixedBytes::default(),
+        flags: 0,
+    };
+    w.ok(ALICE, &rest.abi_encode());
+    storage::save_market(&mut w.ctx, &Market { mark_ts: 0, ..other }).unwrap();
+    for (ask, text) in [
+        (
+            limit(BUY, 9_900, 1).tpsl(0, 0),
+            "placeOrderWithTpsl: a take-profit or stop-loss trigger is required",
+        ),
+        (
+            limit(BUY, 9_900, 1).tpsl(TP, 9_900),
+            "placeOrderWithTpsl: stop-loss trigger must be below the order price",
+        ),
+        (
+            limit(BUY, 9_900, 1).tpsl(TP, SL),
+            "placeOrder: a cross market's price is stale; only reduce-only orders are accepted",
+        ),
+    ] {
+        assert_eq!(w.refuse(ALICE, ask), text, "{ask:?}");
+    }
 }
 
 /// A take-profit between the order price and the mark: refused exactly when the order could fill in
