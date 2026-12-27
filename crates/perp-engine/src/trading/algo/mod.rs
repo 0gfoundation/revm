@@ -615,11 +615,24 @@ pub(crate) fn retire_algo_order<H: PerpHost>(
     let mut live = storage::load_user_algo_orders(context, account, market_id)?;
     live.retain(|id| id != algo_id);
     storage::save_user_algo_orders(context, account, market_id, &live)?;
+    end_algo_order(context, account, market_id, algo_id, reason)
+}
+
+/// The last step of every conditional order that ends without becoming an ordinary one: its record
+/// deleted, `AlgoOrderCancelled(reason)`. The caller has taken it out of its trigger index and off
+/// the owner's list.
+pub(crate) fn end_algo_order<H: PerpHost>(
+    context: &mut H,
+    owner: Address,
+    market_id: u64,
+    algo_id: &[u8; 32],
+    reason: CancelReason,
+) -> Result<(), PerpError> {
     storage::delete_order(context, algo_id)?;
     context.log(Log {
         address: PERP_DEX_ADDRESS,
         data: IPerpDex::AlgoOrderCancelled {
-            user: account,
+            user: owner,
             marketId: market_id,
             algoId: FixedBytes(*algo_id),
             reason: reason as u8,
@@ -1361,17 +1374,7 @@ fn fire<H: PerpHost>(
         } else {
             CancelReason::ReduceOnlyWouldOpen
         };
-        storage::delete_order(context, algo_id)?;
-        context.log(Log {
-            address: PERP_DEX_ADDRESS,
-            data: IPerpDex::AlgoOrderCancelled {
-                user: owner,
-                marketId: market_id,
-                algoId: FixedBytes(*algo_id),
-                reason: reason as u8,
-            }
-            .to_log_data(),
-        });
+        end_algo_order(context, owner, market_id, algo_id, reason)?;
         // Nothing placed: charged to the no-op cap, not the 30 (Q19).
         return Ok(FireOutcome::NoOp);
     }
@@ -1433,17 +1436,7 @@ fn fire<H: PerpHost>(
             };
             // The revert left the CONDITIONAL record under `algo_id` (the retirement writes above
             // took it out of every index already): spend it.
-            storage::delete_order(context, algo_id)?;
-            context.log(Log {
-                address: PERP_DEX_ADDRESS,
-                data: IPerpDex::AlgoOrderCancelled {
-                    user: owner,
-                    marketId: market_id,
-                    algoId: FixedBytes(*algo_id),
-                    reason: reason as u8,
-                }
-                .to_log_data(),
-            });
+            end_algo_order(context, owner, market_id, algo_id, reason)?;
             if wrote {
                 // An engine fault, not a market outcome: the reason text rides on the skip row.
                 context.log(sweep_skip::skip_log(

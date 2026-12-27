@@ -1220,6 +1220,12 @@ pub fn load_position_ref<H: PerpHost>(
         .unwrap_or_else(|| std::sync::Arc::new(crate::margin::margin_type::never_set_position())))
 }
 
+/// Does saving `new` over the stored `old` amount end the position's life — go flat, or change sign?
+/// [`save_position`] bumps `PerpPosition::generation` on exactly this.
+#[inline]
+pub(crate) fn position_life_ended(old: i64, new: i64) -> bool {
+    old != 0 && (new == 0 || (old < 0) != (new < 0))
+}
 
 pub fn save_position<H: PerpHost>(
     context: &mut H,
@@ -1361,9 +1367,10 @@ pub fn save_position<H: PerpHost>(
     // every fill one match applies to one participant moves their `amount` the same way (a maker's
     // orders a taker hits are all on one side; a self-trade's two legs net to zero), so "the saved
     // amount is 0 or of the other sign" is exactly "it reached zero on the way" — a position cannot
-    // touch zero and come back to the same sign inside one save.
-    let life_ended =
-        old_amount != 0 && (pos.amount == 0 || (old_amount < 0) != (pos.amount < 0));
+    // touch zero and come back to the same sign inside one save. The exception is a FOK that fills
+    // its owner's own resting order among others: it may pass through zero and back, and the amounts
+    // before and after are then those of one position, whose life did not end.
+    let life_ended = position_life_ended(old_amount, pos.amount);
     let mut stored = pos.clone();
     stored.generation = if life_ended {
         old_generation.wrapping_add(1)
