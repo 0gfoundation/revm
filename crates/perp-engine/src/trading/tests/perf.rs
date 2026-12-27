@@ -688,6 +688,10 @@ fn tx_world(makers: &[Address]) -> TxCtx {
     accounts.extend_from_slice(makers);
     let mut ctx = txf::make_tx_ctx(&accounts);
     setup_on(&mut ctx);
+    // The signed benches run the clock on without an oracle: a mark window far ahead keeps the
+    // stale-price guard (v46 C) from refusing their calls.
+    let market = (*storage::load_market_ref(&mut ctx, MARKET_ID).unwrap().unwrap()).clone();
+    storage::save_market(&mut ctx, &Market { mark_ts: u64::MAX, ..market }).unwrap();
     fund_on(&mut ctx, ALICE, BIG);
     fund_on(&mut ctx, BOB, BIG);
     for &m in makers {
