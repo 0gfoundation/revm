@@ -594,22 +594,34 @@ pub(crate) fn remove_algo_order<H: PerpHost>(
     order: &Order,
     reason: CancelReason,
 ) -> Result<(), PerpError> {
+    let slot = unlink_algo_order(context, market_id, algo_id, order)?;
+    storage::algo_index_remove_many(context, market_id, &[slot])?;
+    retire_algo_order(context, account, market_id, algo_id, reason)
+}
+
+/// Takes an untriggered conditional out of the trailing structure if it is a trailing stop, and
+/// returns its place in the FIXED trigger index, which the caller still has to remove
+/// ([`storage::algo_index_remove_many`]: for several orders, once for all of them).
+///
+/// A trailing order lives in the trailing structure — unless a Q1-capped fire RE-ARMED it, which
+/// moves it into the fixed index as a plain stop at the price that fired (see `rearm`), with
+/// `trail_bps` kept. So both removals: each is idempotent (`trailing::remove` returns on a missing
+/// link, the index removal passes over an absent id), and a still-linked pending one is not in the
+/// fixed index at its activation price.
+pub(crate) fn unlink_algo_order<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+    algo_id: &[u8; 32],
+    order: &Order,
+) -> Result<storage::AlgoIndexSlot, PerpError> {
     if order.is_trailing() {
-        // A trailing order lives in the trailing structure — unless a Q1-capped fire RE-ARMED it,
-        // which moves it into the fixed index as a plain stop at the price that fired (see
-        // `rearm`), with `trail_bps` kept. So both removals: each is idempotent (`trailing::remove`
-        // returns on a missing link, `algo_index_remove` writes nothing for an absent id), and a
-        // still-linked pending one is not in the fixed index at its activation price.
         crate::trading::algo::trailing::remove(context, market_id, algo_id, order)?;
     }
-    storage::algo_index_remove(
-        context,
-        market_id,
-        order.trigger_up,
-        order.trigger_price,
-        algo_id,
-    )?;
-    retire_algo_order(context, account, market_id, algo_id, reason)
+    Ok(storage::AlgoIndexSlot {
+        trigger_up: order.trigger_up,
+        trigger_price: order.trigger_price,
+        order_id: *algo_id,
+    })
 }
 
 /// The tail every removal of an untriggered conditional shares, once it is out of its trigger

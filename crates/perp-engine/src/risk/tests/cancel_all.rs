@@ -841,6 +841,45 @@ fn the_two_hundred_order_worst_case_is_one_call() {
     assert!(storage::load_algo_down_prices(&mut ctx, MARKET_ID).unwrap().is_empty());
 }
 
+/// **The conditionals leave the trigger index and the owner's list in one edit each** (v47): the
+/// 32 ALICE may hold, at 16 trigger prices in each direction or at one. The call writes every record,
+/// every level, each price list and her list once; cancelling them one by one writes her list and a
+/// level for every order, and a price list for every price. Both leave the same events in the same
+/// order and the same block delta.
+#[test]
+fn a_cancel_all_writes_each_price_list_and_the_owners_list_once() {
+    use crate::interface::IPerpDex::cancelAlgoOrderCall;
+    use AlgoOrderType::{StopMarket, TakeProfitMarket};
+    let armed = |step: u64| {
+        let mut ctx = fixture(100);
+        for i in 0..16 {
+            arm(&mut ctx, ALICE, StopMarket, SELL, 9_000 - i * step, 0, 1, RO);
+            arm(&mut ctx, ALICE, TakeProfitMarket, SELL, 11_000 + i * step, 0, 1, RO);
+        }
+        ctx
+    };
+    for (step, one_call, one_by_one) in [(10, 32 + 32 + 2 + 1, 32 * 4), (0, 32 + 2 + 2 + 1, 32 * 3 + 2)] {
+        let (mut all, mut single) = (armed(step), armed(step));
+        let (w_all, w_single) = (writes(&mut all), writes(&mut single));
+        let (counts, logs) = cancel_all(&mut all, ALICE, MARKET_ID);
+        assert_eq!(counts, (0, 32));
+        assert_eq!(writes(&mut all) - w_all, one_call, "triggers {step} apart");
+
+        let mut single_logs = Vec::new();
+        for id in open_algo_orders(&mut single, ALICE) {
+            let input = cancelAlgoOrderCall { algoId: id.into(), marketId: MARKET_ID }.abi_encode();
+            single_logs.extend(ok(&mut single, ALICE, &input).1);
+        }
+        assert_eq!(writes(&mut single) - w_single, one_by_one, "triggers {step} apart");
+        assert_eq!(logs, single_logs);
+        let delta = |ctx: &mut TestCtx| -> std::collections::BTreeMap<primitives::B256, Vec<u8>> {
+            let delta = JournalTr::take_perp_delta(ctx.journal_mut());
+            delta.into_iter().map(|(k, e)| (k, e.bytes.to_vec())).collect()
+        };
+        assert_eq!(delta(&mut all), delta(&mut single), "triggers {step} apart");
+    }
+}
+
 // ── §7.2 V5a item 10: liquidation and ADL keep their reasons ────────────────────────────────
 
 /// **The shared walk still says WHY for liquidation (3) and ADL (8)**: driven directly with each

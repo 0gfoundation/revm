@@ -452,11 +452,7 @@ pub(super) fn cancel_dead_legs<H: PerpHost>(
         for id in live {
             match storage::load_order_ref(context, &id)? {
                 Some(o) if o.is_attached_leg() && o.position_generation != generation => {
-                    slots.push(AlgoIndexSlot {
-                        trigger_up: o.trigger_up,
-                        trigger_price: o.trigger_price,
-                        order_id: id,
-                    });
+                    slots.push(algo::unlink_algo_order(context, market_id, &id, &o)?);
                     dead.push(id);
                 }
                 _ => kept.push(id),

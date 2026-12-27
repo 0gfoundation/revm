@@ -244,28 +244,23 @@ pub(crate) fn cancel_all_orders_for_market<H: PerpHost>(
     // owner opens next.
     //
     // Bounded by `algo::MAX_ALGO_ORDERS_PER_MARKET`, which is exactly why that cap exists: this
-    // walk runs inside an already-capped sweep.
-    let mut algo: u32 = 0;
-    let mut missing: Vec<[u8; 32]> = Vec::new();
-    for algo_id in storage::load_user_algo_orders(context, user, market_id)? {
-        match storage::load_order(context, &algo_id)? {
-            Some(order) => {
-                crate::trading::algo::remove_algo_order(
-                    context, user, market_id, &algo_id, &order, reason,
-                )?;
-                algo += 1;
-            }
-            // An id whose record is gone (unreachable while the invariants hold): dropped from the
-            // owner's list rather than kept there for ever (spec Q38). Nothing was cancelled, so
-            // no event and no count.
-            None => missing.push(algo_id),
-        }
+    // walk runs inside an already-capped sweep. One tick can still liquidate 50 accounts, and a
+    // price list or a level holds the triggers of every user, so the fixed index and the owner's
+    // list are written once for all of them.
+    let algo_ids = storage::load_user_algo_orders(context, user, market_id)?;
+    let mut slots = Vec::with_capacity(algo_ids.len());
+    for algo_id in &algo_ids {
+        // An id whose record is gone (unreachable while the invariants hold) leaves the list with
+        // the others (spec Q38). Nothing was cancelled, so no event and no count.
+        let Some(order) = storage::load_order_ref(context, algo_id)? else { continue };
+        slots.push(crate::trading::algo::unlink_algo_order(context, market_id, algo_id, &order)?);
+        crate::trading::algo::end_algo_order(context, user, market_id, algo_id, reason)?;
     }
-    if !missing.is_empty() {
-        let mut live = storage::load_user_algo_orders(context, user, market_id)?;
-        live.retain(|id| !missing.contains(id));
-        storage::save_user_algo_orders(context, user, market_id, &live)?;
+    if !algo_ids.is_empty() {
+        storage::save_user_algo_orders(context, user, market_id, &[])?;
+        storage::algo_index_remove_many(context, market_id, &slots)?;
     }
+    let algo = slots.len() as u32;
 
     // Both order lists are now empty → `Bid = Ask = 0`, so this position's derived open-order
     // requirement drops to 0 by itself. NOTHING is credited back to the wallet: a resting order
