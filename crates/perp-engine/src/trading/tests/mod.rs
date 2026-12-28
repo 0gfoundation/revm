@@ -5997,8 +5997,9 @@ mod attached_tpsl_spec;
 
 /// The same feature where [`attached_tpsl_spec`] does not go: a CROSSED account's liquidation
 /// episode that stops between two markets (then goes on, recovers or is quarantined), an ADL winner
-/// that keeps part, walks past the touch cap, the dead-leg budget of a liquidation close, the drain
-/// of a halted market, the signed cancels, a sub-account in two markets.
+/// that keeps part, walks past the touch cap, how many conditionals a liquidation close looks at
+/// for the positions it ends, the drain of a halted market, the signed cancels, a sub-account in two
+/// markets.
 #[cfg(test)]
 mod attached_tpsl_episode;
 

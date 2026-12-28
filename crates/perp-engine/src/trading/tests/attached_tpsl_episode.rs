@@ -23,7 +23,7 @@ use primitives::{keccak256, Address};
 use super::attached_tpsl_spec::{
     announced, cancel, cancel_all, crowd, entry, extra, item, key, leg_ids, modify_in_mode,
     plain, plain_in, resolved, status_call, update_market, Call, Dir, Entry, Ev, Id, Sim,
-    ADMIN, ALICE, ARMED, BOB, BUY, CAROL, CLEARED, DAVE, DEAD_LEG_SCANS, DIRS, E_2023, FOK, GTC,
+    ADMIN, ALICE, ARMED, BOB, BUY, CAROL, CLEARED, DAVE, DEAD_SCANS, DIRS, E_2023, FOK, GTC,
     IOC, LIMIT, M, MARK, MAX_PRICE, NOTHING_OPEN, NOT_FILLED, NO_ID, PO, RO, R_ADL, R_LIQUIDATION,
     R_MARKET, R_POSITION_CLOSED, R_SIBLING, R_USER, SELL, SIGNED_TS,
 };
@@ -820,7 +820,7 @@ fn a_taker_completes_more_than_64_entries_over_two_calls() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════════════════════
-// §5 The dead-leg budget inside a liquidation close
+// §5 The budget of the positions' end inside a liquidation close
 // ═════════════════════════════════════════════════════════════════════════════════════════════
 
 /// The legs of `makers` that a match ended, in its order.
@@ -858,7 +858,7 @@ fn a_liquidation_close_ends_the_pairs_of_the_first_64_of_its_128_makers() {
         let c = s.ok(CAROL, &liquidate(DAVE, M));
         assert_eq!((s.amount(DAVE), s.liq_flags(DAVE)), (d.sign(), 0));
 
-        let (served, missed) = makers.split_at(DEAD_LEG_SCANS / 2);
+        let (served, missed) = makers.split_at(DEAD_SCANS / 2);
         let mut want: Vec<(Id, u8)> = his.into_iter().map(|id| (id, R_LIQUIDATION)).collect();
         want.extend(dead(served));
         assert_eq!(c.algo_cancels(), want);

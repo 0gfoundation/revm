@@ -675,6 +675,9 @@ pub(crate) fn end_algo_order<H: PerpHost>(
 /// each would otherwise cost thousands of reads in one taker's call. Four full lists.
 pub(crate) const MAX_DEAD_CONDITIONAL_SCANS_PER_MATCH: usize = 128;
 
+// The taker's list, the first one charged, always fits.
+const _: () = assert!(MAX_ALGO_ORDERS_PER_MARKET <= MAX_DEAD_CONDITIONAL_SCANS_PER_MATCH);
+
 /// Cancels (`PositionClosed`, 11) the conditional orders that outlived their position: for each of
 /// `users`, whose position life in `market_id` this match ended, EVERY position-bound one
 /// ([`Order::is_position_bound`]: closePosition, a trailing stop in any state, an attached TP/SL

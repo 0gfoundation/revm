@@ -153,7 +153,7 @@ pub(super) const CLEARED: u8 = 3;
 const ALGO_CAP: usize = 32;
 const OPEN_CAP: usize = 200;
 /// §7: conditional ids examined per match.
-pub(super) const DEAD_LEG_SCANS: usize = 128;
+pub(super) const DEAD_SCANS: usize = 128;
 
 const E_REQUIRED: &str = "placeOrderWithTpsl: a take-profit or stop-loss trigger is required";
 const E_RO: &str = "placeOrderWithTpsl: a reduce-only order cannot carry TP/SL";
@@ -3613,7 +3613,7 @@ pub(super) fn crowd(s: &mut Sim, d: Dir, lists: &[usize]) -> Vec<(Address, Id)> 
 /// (32) does not fit and STOPS the pass, so the fifth is not reached although its 2 would fit.
 #[test]
 fn the_pass_stops_at_the_first_list_that_does_not_fit() {
-    assert_eq!(4 * ALGO_CAP, DEAD_LEG_SCANS);
+    assert_eq!(4 * ALGO_CAP, DEAD_SCANS);
     for d in DIRS {
         for taker_list in [32, 20] {
             let mut s = Sim::new();
@@ -3707,7 +3707,7 @@ fn a_missed_leg_is_spent_with_11_when_its_trigger_fires() {
 }
 
 /// … or the next match that ends a position of that account cancels it, with the newer pair, in
-/// the order of the account's list: every attached leg whose life is not the current one.
+/// the order of the account's list: every order bound to a life that is not the current one.
 #[test]
 fn a_missed_leg_goes_with_the_next_position_that_ends() {
     for d in DIRS {
