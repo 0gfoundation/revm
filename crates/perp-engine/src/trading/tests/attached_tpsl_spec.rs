@@ -4755,3 +4755,8 @@ fn random_placements_are_refused_exactly_at_the_caps() {
         assert!(refusals.contains_key(what), "{what}: {refusals:?}");
     }
 }
+
+/// The position ends (v47, section 7) for every kind of position-bound conditional, written
+/// independently from the specification: a child of this module for its helpers.
+#[path = "position_end_spec.rs"]
+mod position_end_spec;
