@@ -3132,3 +3132,6 @@ fn fuzz_is_deterministic() {
     assert_eq!(a.len(), b.len());
     assert!(a == b, "two runs of one seed diverged");
 }
+
+// `updateIndexPrices` (v47), written from its specification.
+mod price_batch_spec;
