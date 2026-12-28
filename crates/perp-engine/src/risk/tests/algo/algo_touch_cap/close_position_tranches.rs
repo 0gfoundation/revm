@@ -286,10 +286,10 @@ fn q3_4_a_manual_partial_close_between_tranches_shrinks_the_next_one() {
 }
 
 /// Q3-5: the owner closes (or flips) the position by hand between tranches — in two IOCs, since
-/// one over maxQuantity is refused. The re-armed order is spent at its next fire as
-/// `PositionClosed` (11): it never trades, and it never opens the new short.
+/// one over maxQuantity is refused. The second one ends the position and cancels the re-armed order
+/// as `PositionClosed` (11): the drain finds nothing to fire, and it never opens the new short.
 #[test]
-fn q3_5_a_position_closed_or_flipped_between_tranches_spends_the_order() {
+fn q3_5_a_position_closed_or_flipped_between_tranches_cancels_the_order() {
     for (second, left) in [(20, 0), (30, -10)] {
         let mut ctx = fixture(100);
         set_max_qty(&mut ctx, 40);
@@ -300,14 +300,14 @@ fn q3_5_a_position_closed_or_flipped_between_tranches_spends_the_order() {
 
         let e = run_place_order(&sell_ioc_input(40 + second), ALICE, &mut ctx).unwrap_err();
         assert!(format!("{e:?}").contains("placeOrder: quantity exceeds maximum"), "{e:?}");
-        sell_ioc(&mut ctx, 40);
-        sell_ioc(&mut ctx, second);
+        assert!(algo_cancels(&sell_ioc(&mut ctx, 40)).is_empty(), "20 are still open");
+        let logs = sell_ioc(&mut ctx, second);
         assert_eq!(amount(&mut ctx), left);
+        assert_eq!(algo_cancels(&logs), vec![(id, CancelReason::PositionClosed as u8)]);
 
         let (more, logs) = drain(&mut ctx);
         assert!(!more);
-        assert_eq!(triggered(&logs), vec![(id, TRIGGER, BID)]);
-        assert_eq!(algo_cancels(&logs), vec![(id, CancelReason::PositionClosed as u8)]);
+        assert!(triggered(&logs).is_empty() && algo_cancels(&logs).is_empty());
         assert!(evs::<Trade>(&logs).is_empty());
         assert_eq!(amount(&mut ctx), left, "a spent closePosition never opens");
         assert!(record(&mut ctx, id).is_none());

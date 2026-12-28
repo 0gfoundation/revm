@@ -94,8 +94,10 @@ pub(super) struct Chain {
     written: std::collections::BTreeSet<B256>,
     /// Refusal reasons, for the coverage table.
     reasons: BTreeMap<String, u64>,
-    /// The entries placed with TP/SL, and what became of them and of their legs.
+    /// The entries placed with TP/SL, the ids of their legs, and what became of both, and of the
+    /// other conditionals bound to a position.
     tpsl_entries: std::collections::BTreeSet<B256>,
+    tpsl_legs: std::collections::BTreeSet<B256>,
     tpsl: BTreeMap<&'static str, u64>,
 }
 
@@ -129,16 +131,19 @@ impl Chain {
             written: Default::default(),
             reasons: BTreeMap::new(),
             tpsl_entries: Default::default(),
+            tpsl_legs: Default::default(),
             tpsl: BTreeMap::new(),
         }
     }
 
-    /// Counts what an event says about TP/SL, for the coverage table.
+    /// Counts what an event says about TP/SL and about the end of a position's conditionals, for
+    /// the coverage table.
     fn note_tpsl(&mut self, caller: Address, log: &Log) {
         use crate::types::CancelReason;
         use alloy_sol_types::SolEvent;
         let what = if let Ok(e) = OrderTpslAttached::decode_log_data(&log.data) {
             self.tpsl_entries.insert(e.orderId);
+            self.tpsl_legs.extend([e.tpAlgoId, e.slAlgoId]);
             "attached"
         } else if let Ok(e) = OrderTpslResolved::decode_log_data(&log.data) {
             match e.outcome {
@@ -153,7 +158,13 @@ impl Chain {
         } else if let Ok(e) = AlgoOrderCancelled::decode_log_data(&log.data) {
             match e.reason {
                 r if r == CancelReason::OcoSiblingFilled as u8 => "a sibling cancelled",
-                r if r == CancelReason::PositionClosed as u8 => "position ended",
+                r if r == CancelReason::PositionClosed as u8 => {
+                    if self.tpsl_legs.contains(&e.algoId) {
+                        "position ended"
+                    } else {
+                        "position ended: closePosition or trailing"
+                    }
+                }
                 _ => return,
             }
         } else {
@@ -1021,6 +1032,7 @@ fn assert_coverage(c: &Chain) {
         ("a leg cut", 1),
         ("a sibling cancelled", 10),
         ("position ended", 20),
+        ("position ended: closePosition or trailing", 5),
     ] {
         let n = c.tpsl.get(what).copied().unwrap_or(0);
         writeln!(table, "TP/SL: {what} {n}").unwrap();

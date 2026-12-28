@@ -275,8 +275,9 @@ fn set_margin_type_core<H: PerpHost>(
     // 3. Any open order in this market: the resting book orders on both sides AND the untriggered
     //    conditional / trailing orders — the same set the per-market open-order cap counts
     //    (`storage::ensure_open_order_capacity`). Including conditionals is our conservative
-    //    reading; Binance does not say. A position-bound conditional whose position has since
-    //    closed is still in the list (its expiry is lazy) and still blocks.
+    //    reading; Binance does not say. A position-bound conditional leaves the list with its
+    //    position, unless the match that closed it had no budget left for it
+    //    (`algo::cancel_dead_conditionals`): that one still blocks.
     if storage::book_order_count(context, account, market_id)? != 0
         || !storage::load_user_algo_orders(context, account, market_id)?.is_empty()
     {

@@ -38,11 +38,13 @@
 //!   closePosition=true"); a closePosition order is reduce-only by construction.
 //! * It is BOUND TO THE POSITION open when it is placed — Binance's `GTE_GTC`. Placement needs an
 //!   open position with the order on its closing side, and records that position's
-//!   `PerpPosition::generation`. Once the position has gone flat or flipped, the order is spent
-//!   when its trigger fires (`AlgoOrderTriggered`, then `AlgoOrderCancelled(PositionClosed = 11)`),
-//!   even if a new position has been opened the same way since. The expiry is LAZY: closing a
-//!   position touches no order, so until it would fire the dead order still lists in
-//!   `getOpenAlgoOrders` and still counts toward the caps — cancel it to free the slot sooner.
+//!   `PerpPosition::generation`. The match that closes or flips the position cancels the order at
+//!   once (`AlgoOrderCancelled(PositionClosed = 11)`, no `AlgoOrderTriggered`; v47,
+//!   [`cancel_dead_conditionals`]), whoever's call it is. That pass has a work limit per match. An
+//!   order it did not reach is DEAD: it closes nothing any more, even if a new position is opened
+//!   the same way, but it still lists in `getOpenAlgoOrders` and still counts toward the caps until
+//!   its owner cancels it, a later match that ends a position of its owner here reaches it, or its
+//!   trigger fires (`AlgoOrderTriggered`, then 11, nothing placed).
 //! * There is NO one-per-direction limit (Binance's `-4130` is unconfirmed outside `GTE_GTC`, and
 //!   the 32-per-market cap already bounds the list).
 //! * A fire closes at most `maxQuantity` (Q3): a closePosition places `min(|position|,
@@ -71,8 +73,9 @@
 //! activation price (0 = activate now, at the stored mark), `price` the callback rate in basis
 //! points (10..=1000, step 10). Reduce-only is REQUIRED and closePosition REFUSED (Binance offers
 //! it only on the `_MARKET` stop pair). It is position-bound like a closePosition order: placement
-//! needs an open position on its closing side, and it is spent with `PositionClosed` if that
-//! position ended — checked when it activates and when it fires.
+//! needs an open position on its closing side, and the match that ends that position cancels it
+//! with `PositionClosed`, whether it waits, trails or was re-armed. One that match did not reach is
+//! spent with the same reason when it would activate or when it fires.
 //!
 //! # Every conditional order is refused if it would fire NOW
 //!
@@ -523,12 +526,13 @@ fn place_core<H: PerpHost>(
     //
     // A position-bound order (`Order::is_position_bound` — a closePosition one or a trailing
     // stop) belongs to the position that is open NOW: it is refused unless one is open and the
-    // order is on its closing side, and it records which life of the position that is. When it
-    // fires, `fire` compares that against the position's current `generation`; if the position
-    // went flat or flipped in between — even if a new one has since been opened the same way —
-    // the order is spent with `PositionClosed` instead of closing a position it was never placed
-    // against. That comparison is the whole expiry, so closing a position costs nothing extra. A
-    // trailing stop is compared once more, when it activates (`trailing::run_activation_sweep`).
+    // order is on its closing side, and it records which life of the position that is. The match
+    // that ends that life cancels it (`cancel_dead_conditionals`). It may miss some (its budget),
+    // so `fire` compares the recorded life against the position's current `generation` as well: if
+    // the position went flat or flipped in between — even if a new one has since been opened the
+    // same way — the order is spent with `PositionClosed` instead of closing a position it was
+    // never placed against. A trailing stop is compared once more, when it activates
+    // (`trailing::run_activation_sweep`).
     //
     // Still pre-write: the position is only read.
     if order.is_position_bound() {
@@ -665,22 +669,28 @@ pub(crate) fn end_algo_order<H: PerpHost>(
 
 // ── The position ends ─────────────────────────────────────────────────────────────────────────
 
-/// Conditional orders one match may EXAMINE to cancel the TP/SL legs of the positions it ended
-/// ([`cancel_dead_conditionals`]). A leg is told from an ordinary conditional only by its record, so
-/// the bound is on records read: 64 makers (128 in a liquidation) with 32 conditionals each would
-/// otherwise cost thousands of reads in one taker's call. Four full lists.
+/// Conditional orders one match may EXAMINE to cancel the ones bound to the positions it ended
+/// ([`cancel_dead_conditionals`]). Only the record says whether an order is bound, and to which
+/// life, so the bound is on records read: 64 makers (128 in a liquidation) with 32 conditionals
+/// each would otherwise cost thousands of reads in one taker's call. Four full lists.
 pub(crate) const MAX_DEAD_CONDITIONAL_SCANS_PER_MATCH: usize = 128;
 
-/// Cancels (`PositionClosed`, 11) the legs that outlived their position: for each of `users`, whose
-/// position life in `market_id` this match ended, EVERY attached leg bound to another life than the
-/// saved one — so legs an earlier match had no budget for go too.
+/// Cancels (`PositionClosed`, 11) the conditional orders that outlived their position: for each of
+/// `users`, whose position life in `market_id` this match ended, EVERY position-bound one
+/// ([`Order::is_position_bound`]: closePosition, a trailing stop in any state, an attached TP/SL
+/// leg) bound to another life than the saved one — so what an earlier match had no budget for goes
+/// too. A fixed-quantity conditional belongs to no position and stays.
 ///
 /// `users`: the taker first (its list always fits), then the makers in registry order. Each is
 /// charged the length of its conditional list, and the pass STOPS at the first one that does not
-/// fit. What it misses stays listed and dead: the generation check spends it if its trigger fires.
+/// fit. What it misses stays listed and dead: the generation check spends it if its trigger fires,
+/// or, for a waiting trailing stop, if its activation price is reached.
 ///
-/// Before the match's ended entries are resolved, so the legs of the new life do not exist yet. The
-/// trigger index is written once for all of them.
+/// Called by the match flush, before the entries the match ended are resolved, so the TP/SL legs of
+/// the new life do not exist yet. The fixed trigger index is written once for all of them; a
+/// trailing stop leaves its own structure one by one. Also reached from inside the sweeps, whose
+/// fires are matches: a sweep must not go on with a copy it took before a fire of an index level's
+/// ids, a queue head or the trailing meta.
 pub(crate) fn cancel_dead_conditionals<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -702,7 +712,7 @@ pub(crate) fn cancel_dead_conditionals<H: PerpHost>(
         let mut dead = Vec::new();
         for id in live {
             match storage::load_order_ref(context, &id)? {
-                Some(o) if o.is_attached_leg() && o.position_generation != generation => {
+                Some(o) if o.is_position_bound() && o.position_generation != generation => {
                     slots.push(unlink_algo_order(context, market_id, &id, &o)?);
                     dead.push(id);
                 }
@@ -1046,7 +1056,8 @@ pub(crate) fn trigger_fires(trigger_up: bool, trigger_price: u64, mark: u64) -> 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FireOutcome {
     /// Nothing was placed: the fired order had nothing to close (`qty == 0`) and was spent as
-    /// `ReduceOnlyWouldOpen` (6) or `PositionClosed` (11) right after `AlgoOrderTriggered`.
+    /// `ReduceOnlyWouldOpen` (6) or `PositionClosed` (11: its position ended before, in a match
+    /// that had no budget left to cancel it) right after `AlgoOrderTriggered`.
     /// Charged to [`TriggerBudgets::noop`].
     NoOp,
     /// The fire reached the child's placement, whatever happened there: a fill, an unfilled
@@ -1302,8 +1313,9 @@ pub(crate) fn fire_trailing<H: PerpHost>(
 /// Position-bound like a closePosition, with a fixed quantity: it fires for what its entry opened,
 /// bounded by `|position|`. What it closes, its sibling no longer protects — cut or cancelled
 /// (`OcoSiblingFilled`, 14) by the item itself, after the child — and a refused or faulted
-/// placement leaves the sibling as it was. A fire that closes the whole position ends both legs'
-/// position life: the child's own match has then cancelled the sibling with `PositionClosed` (11).
+/// placement leaves the sibling as it was. A fire that closes the whole position ends the life its
+/// owner's position-bound conditionals belong to: the child's own match has then cancelled them,
+/// the sibling included, with `PositionClosed` (11).
 ///
 /// # Q3: maxQuantity tranches
 ///
@@ -1319,11 +1331,11 @@ pub(crate) fn fire_trailing<H: PerpHost>(
 /// market-stop semantics); so a re-arm always closed at least `maxQuantity` ≥ one step. A capped
 /// tranche is the Q1 re-arm, and both re-size from `|position|` at the next fire, so the two clamps
 /// combine with no extra case. The binding survives: a partial close leaves the position's
-/// `generation` alone (`storage::save_position` bumps it only at flat or a flip), and a position
-/// that ended between tranches spends the order at its next fire (`PositionClosed`), as ever. No
-/// reduce-only slot is involved: the conditional is market-type (it never held one) and its child
-/// never rests. No event of its own: per tranche `AlgoOrderTriggered`, the child's `OrderPlaced`
-/// and its `Trade`s, and the record re-appears armed silently.
+/// `generation` alone (`storage::save_position` bumps it only at flat or a flip), and a match that
+/// ends the position between tranches cancels the re-armed order like any other bound one
+/// (`PositionClosed`). No reduce-only slot is involved: the conditional is market-type (it never
+/// held one) and its child never rests. No event of its own: per tranche `AlgoOrderTriggered`, the
+/// child's `OrderPlaced` and its `Trade`s, and the record re-appears armed silently.
 ///
 /// A FIXED quantity was held to `maxQuantity` at placement, but `updateMarket` may lower
 /// `maxQuantity` afterwards. A fire whose child is immediate and may fill in part (MARKET, or a
@@ -1366,7 +1378,8 @@ fn fire<H: PerpHost>(
     //
     // `closePosition` means "whatever is open AT TRIGGER TIME" — of the position it was placed
     // against. A position-bound order whose position has ENDED since placement (gone flat or
-    // flipped: its `generation` moved, see `place_core`) closes nothing, whatever is open now.
+    // flipped: its `generation` moved, see `place_core`) closes nothing, whatever is open now. The
+    // match that ended it has usually cancelled the order; one its budget missed gets here.
     let bound_position_gone =
         order.is_position_bound() && pos.generation != order.position_generation;
     // Q3: may this fire be cut into `maxQuantity` tranches? Only when its child is immediate and may
@@ -1649,8 +1662,8 @@ fn rearm<H: PerpHost>(
     // A closePosition keeps its quantity: it re-sizes from |position| at its next fire.
     if let FireFrom::Trailing { stop } = from {
         // A plain stop at the price that fired it. Never 0, so the "0 = not conditional" sentinel
-        // holds. `trail_bps` is KEPT: the order stays position-bound (its generation check still
-        // applies), and `remove_algo_order` removes it from both structures.
+        // holds. `trail_bps` is KEPT: the order stays position-bound (the match that ends the
+        // position cancels it), and `unlink_algo_order` takes it out of either structure.
         rec.trigger_price = stop;
         // A buy stop fires on mark >= stop, a sell stop on mark <= stop.
         rec.trigger_up = rec.side == Side::Buy;

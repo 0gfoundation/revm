@@ -1392,9 +1392,9 @@ fn mt_with_the_gate_on_each_refusal_is_reached_only_past_the_earlier_ones() {
 }
 
 /// −4047 counts EVERY open order in the market: a resting bid, a resting ask, an untriggered
-/// (reduce-only) STOP_MARKET and TAKE_PROFIT, and the position-bound
-/// closePosition stop and trailing stop — which stay listed after the position closes and still
-/// block until cancelled (§3.6.3, F30: our conservative reading). Each is checked alone.
+/// (reduce-only) STOP_MARKET and TAKE_PROFIT, and the position-bound closePosition stop and
+/// trailing stop, which win over −4048 while their position is open (§3.6.3, F30: our conservative
+/// reading) and go with it (v47), so the switch is free after the close. Each is checked alone.
 #[test]
 fn mt_every_kind_of_open_order_blocks_the_switch() {
     let mut ctx = fresh();
@@ -1419,17 +1419,19 @@ fn mt_every_kind_of_open_order_blocks_the_switch() {
         cancel_algo(&mut ctx, ALICE, M1, id);
     }
     // Position-bound orders: placed against a long, then the long is closed under them.
-    open(&mut ctx, ALICE, M1, 1);
-    let cp = place_algo(&mut ctx, ALICE, &algo_call(M1, STOP_MARKET, SELL, 9_000, 0, 0, 0, CP));
-    let trail = place_algo(&mut ctx, ALICE, &algo_call(M1, TRAILING, SELL, 0, 100, 1, 0, RO));
-    close(&mut ctx, ALICE, M1);
-    assert_eq!(open_algos(&mut ctx, ALICE, M1).len(), 2, "both stay listed after the close");
-    refuse(&mut ctx, ALICE, M1, CROSSED, E_4047);
-    cancel_algo(&mut ctx, ALICE, M1, cp);
-    refuse(&mut ctx, ALICE, M1, CROSSED, E_4047);
-    cancel_algo(&mut ctx, ALICE, M1, trail);
-    assert!(open_algos(&mut ctx, ALICE, M1).is_empty());
-    switch_self(&mut ctx, ALICE, M1, CROSSED);
+    let cp = algo_call(M1, STOP_MARKET, SELL, 9_000, 0, 0, 0, CP);
+    let trail = algo_call(M1, TRAILING, SELL, 0, 100, 1, 0, RO);
+    for input in [cp, trail] {
+        open(&mut ctx, ALICE, M1, 1);
+        refuse(&mut ctx, ALICE, M1, CROSSED, E_4048);
+        let id = place_algo(&mut ctx, ALICE, &input);
+        refuse(&mut ctx, ALICE, M1, CROSSED, E_4047);
+        assert_eq!(open_algos(&mut ctx, ALICE, M1), vec![id]);
+        close(&mut ctx, ALICE, M1);
+        assert!(open_algos(&mut ctx, ALICE, M1).is_empty(), "gone with the position");
+        switch_self(&mut ctx, ALICE, M1, CROSSED);
+        switch_self(&mut ctx, ALICE, M1, ISOLATED);
+    }
 }
 
 /// A reduce-only resting order on its own also blocks (flat is impossible for it, so it is checked

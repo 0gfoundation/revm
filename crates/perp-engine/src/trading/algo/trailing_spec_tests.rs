@@ -36,9 +36,11 @@
 //!   full- or half-size reduce-only TP, the post-fill eviction (6, 5), the prefix rule kept for a
 //!   fired GTC limit, a trailing stop in the same bracket, truncation to the position at fire.
 //! * `c2_*` — commit 2, closePosition parity: RO|CP refused, "would immediately trigger" for all
-//!   eight (type, side) pairs before and after the first tick, binding at placement, the lazy
-//!   expiry after flat / flip / close-and-reopen (as taker and as maker), resizes that keep it,
-//!   the plain reduce-only stop as the unbound contrast.
+//!   eight (type, side) pairs before and after the first tick, binding at placement, the end of
+//!   the bound orders at flat / flip / close-and-reopen (as taker and as maker): cancelled by the
+//!   match that ends the position (v47), or, for one past that match's budget
+//!   ([`close_past_the_budget`]), the lazy expiry; resizes that keep them, the plain reduce-only
+//!   stop as the unbound contrast.
 //! * `t_*` — commit 3, trailing stops: every placement rule (grid, activation side, flags,
 //!   quantity, tif / workingType, tick grid, both caps), activation (now, on touch, through a gap,
 //!   before the first tick), the exact predicate on hand-computed SELL and BUY paths, staggered
@@ -541,6 +543,39 @@ fn deferred(ctx: &mut TestCtx) -> bool {
     storage::load_market_ref(ctx, MARKET_ID).unwrap().unwrap().deferred_work != 0
 }
 
+/// Closes the longs of `owners` in ONE match WITHOUT cancelling the conditional orders bound to
+/// them: they are the last makers of a taker's buy at the mark, behind four longs of 1 whose lists
+/// of 32 trailers use up the 128 conditional orders that match may look at
+/// (`docs/perpdex-v47-attached-tpsl-spec.md` §7). Leaves nothing of the four (their trailers are
+/// cancelled) nor of the taker behind.
+fn close_past_the_budget(ctx: &mut TestCtx, owners: &[Address]) -> Call {
+    let mut makers = Vec::new();
+    let mut cancelled = Vec::new();
+    for k in 900..904u16 {
+        let u = new_user(ctx, k);
+        seed_pos(ctx, u, 1, 1);
+        cancelled.extend((0..32).map(|_| (trail(ctx, u, SELL, 0, 100, 1), R_POSITION_CLOSED)));
+        makers.push(u);
+    }
+    makers.extend(owners);
+    let mut total = 0;
+    for &u in &makers {
+        let q = amount(ctx, u) as u64;
+        rest(ctx, u, SELL, MARK, q);
+        total += q;
+    }
+    let taker = new_user(ctx, 904);
+    seed_pos(ctx, taker, -(total as i64), 1);
+    let c = take(ctx, taker, BUY, total);
+    assert_eq!(trades(&c.logs).len(), makers.len());
+    assert_eq!(algo_cancels(&c.logs), cancelled, "fixture: only the lists ahead of `owners`");
+    assert!(triggered(&c.logs).is_empty());
+    for u in makers.into_iter().chain([taker]) {
+        assert_eq!(amount(ctx, u), 0);
+    }
+    c
+}
+
 // ── Events ───────────────────────────────────────────────────────────────────────────────────
 
 fn evs<E: SolEvent>(logs: &[Log]) -> Vec<E> {
@@ -996,18 +1031,24 @@ fn c2_close_position_and_trailing_need_an_open_position_on_the_closing_side() {
     }
 }
 
-/// Decision 1, the lazy expiry — the case it exists for. ALICE's long is closed and a NEW long of
-/// the same size is opened the same way round. The stale orders are spent with reason 11
-/// (`PositionClosed`) when they would act — the pending trailer when its activation price is
-/// reached (no `AlgoOrderTriggered`: it never triggered), the closePosition stop and the activated
-/// trailer when they fire (`AlgoOrderTriggered`, then 11) — and the new long is NOT closed, with
-/// liquidity sitting right there. Closing the position touched none of them (they still listed).
+/// Decision 1 — the case the binding exists for. ALICE's long is closed and a NEW long of the same
+/// size is opened the same way round. The old position's orders are gone with it: the close cancels
+/// them with reason 11 (`PositionClosed`), none triggered, in her list's order (v47).
+///
+/// Or, `missed`, the close leaves them listed and dead (it is past that match's budget), and they
+/// are spent with 11 when they would act — the pending trailer when its activation price is reached
+/// (no `AlgoOrderTriggered`: it never triggered), the closePosition stop and the activated trailer
+/// when they fire (`AlgoOrderTriggered`, then 11). Either way the new long is NOT closed, with
+/// liquidity sitting right there.
 ///
 /// With `fresh_stop`, a closePosition stop placed AFTER the reopening (on the new position) fires
-/// on the same tick and closes exactly the new 10 — the one Trade of the tick.
+/// on the same tick and closes exactly the new 10 — the one Trade of the tick. That fire ends a
+/// position of the account again, so its match also cancels the old trailer the first one missed,
+/// before the trailing walk of the same tick comes to it: no `AlgoOrderTriggered`.
 #[test]
 fn c2_a_reopened_position_is_never_closed_by_orders_bound_to_the_old_one() {
-    for fresh_stop in [false, true] {
+    for (fresh_stop, missed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let tag = format!("fresh_stop={fresh_stop} missed={missed}");
         let mut ctx = fresh();
         seed_pos(&mut ctx, ALICE, 10, 1);
         seed_pos(&mut ctx, ERIN, -10, 1);
@@ -1015,13 +1056,22 @@ fn c2_a_reopened_position_is_never_closed_by_orders_bound_to_the_old_one() {
         let tr_act = trail(&mut ctx, ALICE, SELL, 0, 100, 10);
         let tr_pend = trail(&mut ctx, ALICE, SELL, 10_200, 100, 10);
 
-        // Close the long completely, as a taker.
-        rest(&mut ctx, BOB, BUY, MARK, 10);
-        let c = take(&mut ctx, ALICE, SELL, 10);
-        assert_eq!(trades(&c.logs), vec![(ALICE, BOB, MARK, 10)]);
+        // Close the long completely: as a taker, or as the last maker of a long match.
+        if missed {
+            close_past_the_budget(&mut ctx, &[ALICE]);
+            assert_eq!(open_algos(&mut ctx, ALICE), vec![cp_old, tr_act, tr_pend]);
+        } else {
+            rest(&mut ctx, BOB, BUY, MARK, 10);
+            let c = take(&mut ctx, ALICE, SELL, 10);
+            assert_eq!(trades(&c.logs), vec![(ALICE, BOB, MARK, 10)]);
+            assert_eq!(
+                algo_cancels(&c.logs),
+                [cp_old, tr_act, tr_pend].map(|id| (id, R_POSITION_CLOSED)).to_vec()
+            );
+            assert_eq!(algo_event_count(&c.logs), 3, "cancelled, and nothing else");
+            assert!(open_algos(&mut ctx, ALICE).is_empty());
+        }
         assert_eq!(amount(&mut ctx, ALICE), 0);
-        assert_eq!(algo_event_count(&c.logs), 0, "closing a position touches no order");
-        assert_eq!(open_algos(&mut ctx, ALICE), vec![cp_old, tr_act, tr_pend]);
 
         // A NEW long, same size, same direction.
         rest(&mut ctx, CAROL, SELL, MARK, 10);
@@ -1030,24 +1080,29 @@ fn c2_a_reopened_position_is_never_closed_by_orders_bound_to_the_old_one() {
         let cp_new = fresh_stop.then(|| place_algo(&mut ctx, ALICE, &cp_stop_call(SELL, 9_500)).0);
 
         let c = tick(&mut ctx, 10_200);
-        assert_eq!(algo_cancels(&c.logs), vec![(tr_pend, R_POSITION_CLOSED)]);
+        let spent = if missed { vec![(tr_pend, R_POSITION_CLOSED)] } else { vec![] };
+        assert_eq!(algo_cancels(&c.logs), spent, "{tag}");
         assert!(activations(&c.logs).is_empty() && triggered(&c.logs).is_empty());
         algo_gone(&mut ctx, tr_pend);
-        // Not yet due: the activated one trails on (peak 10_200, stop ⌊10_200·0.99⌋ = 10_098).
-        assert_eq!(trail_state(&mut ctx, tr_act), (true, 10_200, 10_098));
+        if missed {
+            // Not yet due: the activated one trails on (peak 10_200, stop ⌊10_200·0.99⌋ = 10_098).
+            assert_eq!(trail_state(&mut ctx, tr_act), (true, 10_200, 10_098));
+        }
 
         // Liquidity a wrong close would hit.
         rest(&mut ctx, DAVE, BUY, 9_500, 20);
         let c = tick(&mut ctx, 9_500);
-        let mut want = vec![(cp_old, 9_500, 9_500)];
+        let mut want = Vec::new();
+        want.extend(missed.then_some((cp_old, 9_500, 9_500)));
         want.extend(cp_new.map(|id| (id, 9_500, 9_500)));
-        want.push((tr_act, 10_098, 9_500));
-        assert_eq!(triggered(&c.logs), want, "fresh_stop={fresh_stop}");
-        assert_eq!(
-            algo_cancels(&c.logs),
-            vec![(cp_old, R_POSITION_CLOSED), (tr_act, R_POSITION_CLOSED)],
-            "fresh_stop={fresh_stop}"
-        );
+        want.extend((missed && !fresh_stop).then_some((tr_act, 10_098, 9_500)));
+        assert_eq!(triggered(&c.logs), want, "{tag}");
+        let spent = if missed {
+            vec![(cp_old, R_POSITION_CLOSED), (tr_act, R_POSITION_CLOSED)]
+        } else {
+            vec![]
+        };
+        assert_eq!(algo_cancels(&c.logs), spent, "{tag}");
         match cp_new {
             None => {
                 assert!(placed(&c.logs).is_empty() && trades(&c.logs).is_empty());
@@ -1064,35 +1119,51 @@ fn c2_a_reopened_position_is_never_closed_by_orders_bound_to_the_old_one() {
     }
 }
 
-/// A FLIP ends the position too: long 10 → short 5 leaves the closePosition SELL on today's
-/// opening side, and it is reported as 11, not 6 (`ReduceOnlyWouldOpen`). Flipping back (→ long 3)
-/// puts the side back on the closing side, but the order belongs to a position that ended twice
-/// over: still 11, and the long 3 is untouched.
+/// A FLIP ends the position too: long 10 → short 5 cancels both bound orders with 11, not 6
+/// (`ReduceOnlyWouldOpen`), although the closePosition SELL is on today's opening side. Flipping
+/// back (→ long 3) finds nothing left, and the long 3 is untouched by the old triggers.
+///
+/// `missed`: the long is closed past that match's budget and the short opened by a later call, so
+/// both orders are still listed. Flipping back ends the short, and that match cancels them, the
+/// orders of a life before the one it ended. While the short stays open they are spent with 11 at
+/// their triggers.
 #[test]
 fn c2_a_flip_expires_the_bound_orders_as_position_closed() {
-    for flip_back in [false, true] {
+    for (flip_back, missed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let tag = format!("flip_back={flip_back} missed={missed}");
         let mut ctx = fresh();
         seed_pos(&mut ctx, ALICE, 10, 1);
         seed_pos(&mut ctx, ERIN, -10, 1);
         let cp = place_algo(&mut ctx, ALICE, &cp_stop_call(SELL, 9_500)).0;
         let tr = trail(&mut ctx, ALICE, SELL, 0, 100, 10);
-        rest(&mut ctx, BOB, BUY, MARK, 15);
-        take(&mut ctx, ALICE, SELL, 15);
+        let gone = vec![(cp, R_POSITION_CLOSED), (tr, R_POSITION_CLOSED)];
+        if missed {
+            close_past_the_budget(&mut ctx, &[ALICE]);
+            rest(&mut ctx, BOB, BUY, MARK, 5);
+            let c = take(&mut ctx, ALICE, SELL, 5);
+            assert!(algo_cancels(&c.logs).is_empty(), "{tag}: opening ends no position");
+            assert_eq!(open_algos(&mut ctx, ALICE), vec![cp, tr]);
+        } else {
+            rest(&mut ctx, BOB, BUY, MARK, 15);
+            let c = take(&mut ctx, ALICE, SELL, 15);
+            assert_eq!(algo_cancels(&c.logs), gone, "{tag}");
+        }
         let mut left = -5;
         if flip_back {
             rest(&mut ctx, CAROL, SELL, MARK, 8);
-            take(&mut ctx, ALICE, BUY, 8);
+            let c = take(&mut ctx, ALICE, BUY, 8);
+            assert_eq!(algo_cancels(&c.logs), if missed { gone.clone() } else { vec![] }, "{tag}");
             left = 3;
         }
         assert_eq!(amount(&mut ctx, ALICE), left);
         rest(&mut ctx, DAVE, BUY, 9_500, 20);
         let c = tick(&mut ctx, 9_500);
-        assert_eq!(triggered(&c.logs), vec![(cp, 9_500, 9_500), (tr, 9_900, 9_500)]);
-        assert_eq!(
-            algo_cancels(&c.logs),
-            vec![(cp, R_POSITION_CLOSED), (tr, R_POSITION_CLOSED)],
-            "flip_back={flip_back}"
-        );
+        let (fired, spent) = if missed && !flip_back {
+            (vec![(cp, 9_500, 9_500), (tr, 9_900, 9_500)], gone)
+        } else {
+            (vec![], vec![])
+        };
+        assert_eq!((triggered(&c.logs), algo_cancels(&c.logs)), (fired, spent), "{tag}");
         assert!(placed(&c.logs).is_empty() && trades(&c.logs).is_empty());
         assert_eq!(amount(&mut ctx, ALICE), left);
     }
@@ -1121,9 +1192,9 @@ fn c2_a_resized_position_keeps_its_close_position_order() {
     }
 }
 
-/// The counter sees EVERY amount transition, not only the taker path: ALICE goes flat as a MAKER
-/// (her resting sell is hit) and reopens as a maker (her resting buy is hit). The old order is
-/// still spent with 11 and the reopened long is untouched.
+/// EVERY amount transition counts, not only the taker path: ALICE goes flat as a MAKER (her resting
+/// sell is hit), which cancels the stop with 11 in ERIN's call, and reopens as a maker (her resting
+/// buy is hit). The old trigger finds nothing and the reopened long is untouched.
 #[test]
 fn c2_the_expiry_also_follows_a_position_closed_and_reopened_as_a_maker() {
     let mut ctx = fresh();
@@ -1133,13 +1204,14 @@ fn c2_the_expiry_also_follows_a_position_closed_and_reopened_as_a_maker() {
     let c = take(&mut ctx, ERIN, BUY, 10);
     assert_eq!(trades(&c.logs), vec![(ERIN, ALICE, MARK, 10)]);
     assert_eq!(amount(&mut ctx, ALICE), 0);
+    assert_eq!(algo_cancels(&c.logs), vec![(cp, R_POSITION_CLOSED)]);
+    assert!(triggered(&c.logs).is_empty());
     rest(&mut ctx, ALICE, BUY, MARK, 10);
     take(&mut ctx, ERIN, SELL, 10);
     assert_eq!(amount(&mut ctx, ALICE), 10);
     rest(&mut ctx, DAVE, BUY, 9_500, 20);
     let c = tick(&mut ctx, 9_500);
-    assert_eq!(triggered(&c.logs), vec![(cp, 9_500, 9_500)]);
-    assert_eq!(algo_cancels(&c.logs), vec![(cp, R_POSITION_CLOSED)]);
+    assert_eq!(algo_event_count(&c.logs), 0);
     assert!(trades(&c.logs).is_empty());
     assert_eq!(amount(&mut ctx, ALICE), 10);
 }
@@ -1814,27 +1886,25 @@ fn t_fixed_triggers_spend_the_shared_budget_before_trailing_fires() {
 
 /// **(j) v44 V3: a trailing stop whose position closed is a NO-OP fire** (`AlgoOrderTriggered`,
 /// then `PositionClosed` (11), nothing placed), charged to the no-op cap of 64 — not to the 30
-/// placing fires, and not to the liquidations' 50. 40 such trailers (their two owners closed
-/// against ERIN) and 10 live ones (a 1x long) cross on one tick at 9_000, beside 45 underwater 5x
-/// longs of 1 (equity $10 < MM $15 at $90) that DAVE's 1x short absorbs by ADL. All 50 trailers
-/// fire in activation order, only the 10 live ones place a child, and the liquidations get
-/// `50 − 10` = 40; the drain liquidates the last 5.
+/// placing fires, and not to the liquidations' 50. 40 such trailers (their two owners closed past
+/// the match's budget) and 10 live ones (a 1x long) cross on one tick at 9_000, beside 45
+/// underwater 5x longs of 1 (equity $10 < MM $15 at $90) that DAVE's 1x short absorbs by ADL. All
+/// 50 trailers fire in activation order, only the 10 live ones place a child, and the liquidations
+/// get `50 − 10` = 40; the drain liquidates the last 5.
 #[test]
 fn t_trailing_fires_whose_position_closed_use_the_noop_cap() {
     let mut ctx = fresh();
-    seed_pos(&mut ctx, ERIN, -200, 1);
     let mut noop = Vec::new();
+    let mut owners = Vec::new();
     for (k, n) in [(600u16, 32usize), (601, 8)] {
         let u = new_user(&mut ctx, k);
         seed_pos(&mut ctx, u, 100, 1);
         for _ in 0..n {
             noop.push(trail(&mut ctx, u, SELL, 0, 100, 1));
         }
-        rest(&mut ctx, u, SELL, MARK, 100);
-        take(&mut ctx, ERIN, BUY, 100);
-        assert_eq!(amount(&mut ctx, u), 0);
+        owners.push(u);
     }
-    assert_eq!(amount(&mut ctx, ERIN), 0);
+    close_past_the_budget(&mut ctx, &owners);
     let live = new_user(&mut ctx, 602);
     seed_pos(&mut ctx, live, 100, 1);
     let placing: Vec<Id> = (0..10).map(|_| trail(&mut ctx, live, SELL, 0, 100, 1)).collect();
@@ -3595,16 +3665,16 @@ fn a_halt_holds_a_budget_overflow_until_the_market_resumes() {
 
 /// Kills T19 — "activation leg runs BEFORE the fire leg". The spec fixes the per-tick order
 /// (… fixed triggers → trailing fires → activations → liquidations), and L4 makes it irrelevant
-/// for whether a NEW activation fires — but NOT for the lazy expiry at activation: a fire in the
-/// same tick can END the position a pending trailer is bound to (here as the maker of the fired
-/// order), and only fires-then-activations sees that.
+/// for whether a NEW activation fires — but NOT for a pending trailer whose position a fire of the
+/// same tick ENDS (here as the maker of the fired order): only with fires-then-activations is it
+/// gone before its activation is due.
 ///
 /// ALICE long 10 holds an activated SELL trailer (H 10_000, b 100 → stop 9_900); CAROL short 10
 /// holds a PENDING BUY trailer (activation 9_950) and the BUY 10 @ 9_900 that ALICE's fire hits.
-/// Tick 9_900: ALICE's trailer fires and closes CAROL's short; CAROL's trailer is then reached —
-/// and spent as 11 at activation, never activated (no `AlgoOrderActivated`, gone from her list).
-/// With the legs swapped it activates first (bound to a live generation) and lingers, activated,
-/// on a flat account.
+/// Tick 9_900: ALICE's trailer fires and closes CAROL's short, and that match cancels CAROL's
+/// trailer (11, v47), whose activation price the tick reached: never activated (no
+/// `AlgoOrderActivated`, gone from her list). With the legs swapped it activates first (bound to a
+/// live generation) and is cancelled only after that.
 ///
 /// Second half: with unrelated orders the stream carries the fire leg's `AlgoOrderTriggered`
 /// BEFORE the activation leg's `AlgoOrderActivated` (DAVE's BUY activates at 9_900, stop
@@ -3647,14 +3717,14 @@ fn kill_t19_a_fire_that_ends_a_position_runs_before_that_positions_activation() 
 /// LIQUIDATION's close order (the liquidation runs its own market order through `match_order`,
 /// not `placeOrder`). DAVE is short 3 with a closePosition BUY stop and an activated trailing BUY,
 /// and rests the BUY 3 that ALICE's liquidation sells into: DAVE goes flat as the liquidation's
-/// maker. He then reopens a short 3 the same way round. Both bound orders belong to the ENDED
-/// short and must be spent with 11, never close the new one.
+/// maker, and that match cancels both bound orders with 11 (v47). He then reopens a short 3 the
+/// same way round, and nothing of the ENDED short closes the new one.
 ///
 /// Numbers: ALICE long 3 at 5x (margin $60) is under water at 9_100 (60 − 3·9 = 33 < 3·91/6 =
-/// 45.5) and her liquidation sells 3 into DAVE's bid. The trailer's low is 9_100 after that tick,
-/// so its stop is ⌈9_100·1.01⌉ = 9_191 and the next tick (10_000) fires it. The closePosition
-/// stop (BUY STOP_MARKET 10_500) fires on the tick to 10_500, with BOB's ask there for a wrong
-/// close to hit.
+/// 45.5) and her liquidation sells 3 into DAVE's bid. The trailer's low would be 9_100 after that
+/// tick and its stop ⌈9_100·1.01⌉ = 9_191, which the next tick (10_000) passes; the closePosition
+/// stop's trigger (BUY STOP_MARKET 10_500) is reached by the tick to 10_500, with BOB's ask there
+/// for a wrong close to hit.
 #[test]
 fn kill_c2j_a_maker_closed_by_a_liquidation_ends_its_position_for_bound_orders() {
     let mut ctx = fresh();
@@ -3664,7 +3734,7 @@ fn kill_c2j_a_maker_closed_by_a_liquidation_ends_its_position_for_bound_orders()
     let tr = trail(&mut ctx, DAVE, BUY, 0, 100, 3);
     rest(&mut ctx, DAVE, BUY, 9_100, 3);
 
-    // ALICE is liquidated into DAVE's bid: DAVE is flat, and his bound orders are untouched.
+    // ALICE is liquidated into DAVE's bid: DAVE is flat, and his bound orders are cancelled.
     let c = tick(&mut ctx, 9_100);
     let liq = evs::<Liquidation>(&c.logs);
     assert_eq!(liq.len(), 1);
@@ -3672,49 +3742,37 @@ fn kill_c2j_a_maker_closed_by_a_liquidation_ends_its_position_for_bound_orders()
     assert_eq!(trades(&c.logs).len(), 1);
     assert_eq!((trades(&c.logs)[0].1, trades(&c.logs)[0].3), (DAVE, 3), "DAVE is the maker");
     assert_eq!(amount(&mut ctx, DAVE), 0);
-    assert!(algo_cancels(&c.logs).is_empty() && triggered(&c.logs).is_empty());
-    assert_eq!(open_algos(&mut ctx, DAVE), vec![cp, tr]);
+    assert_eq!(algo_cancels(&c.logs), vec![(cp, R_POSITION_CLOSED), (tr, R_POSITION_CLOSED)]);
+    assert!(triggered(&c.logs).is_empty() && open_algos(&mut ctx, DAVE).is_empty());
 
     // A NEW short 3, same way round.
     rest(&mut ctx, ERIN, BUY, 9_100, 3);
     take(&mut ctx, DAVE, SELL, 3);
     assert_eq!(amount(&mut ctx, DAVE), -3);
 
-    // The trailer (low 9_100 → stop 9_191) fires at 10_000 — spent as 11, nothing placed.
-    let c = tick(&mut ctx, 10_000);
-    assert_eq!(triggered(&c.logs), vec![(tr, 9_191, 10_000)]);
-    assert_eq!(algo_cancels(&c.logs), vec![(tr, R_POSITION_CLOSED)]);
-    assert!(placed(&c.logs).is_empty(), "nothing placed for an order of the ended short");
-    assert_eq!(amount(&mut ctx, DAVE), -3);
-
-    // The closePosition stop fires at 10_500, liquidity right there — spent as 11 too.
-    rest(&mut ctx, BOB, SELL, 10_500, 10);
-    let c = tick(&mut ctx, 10_500);
-    assert_eq!(triggered(&c.logs), vec![(cp, 10_500, 10_500)]);
-    assert_eq!(algo_cancels(&c.logs), vec![(cp, R_POSITION_CLOSED)]);
-    assert!(placed(&c.logs).is_empty() && trades(&c.logs).is_empty());
-    assert_eq!(amount(&mut ctx, DAVE), -3, "the new short is untouched");
-    assert!(open_algos(&mut ctx, DAVE).is_empty());
+    // Past the trailer's stop, then the closePosition stop's trigger, liquidity right there.
+    for index in [10_000, 10_500] {
+        if index == 10_500 {
+            rest(&mut ctx, BOB, SELL, 10_500, 10);
+        }
+        let c = tick(&mut ctx, index);
+        assert_eq!(algo_event_count(&c.logs), 0, "{index}");
+        assert!(placed(&c.logs).is_empty() && trades(&c.logs).is_empty(), "{index}");
+        assert_eq!(amount(&mut ctx, DAVE), -3, "the new short is untouched");
+    }
 }
 
 /// Kills T34 — "trailing fire deferral not propagated to `deferred_work`". In every bracket-style
 /// test another leg's deferral can mask it. Here nothing is open at all: 70 activated trailers
-/// outlived their positions (all three owners closed against ERIN, who is flat too), so every fire
-/// is a NO-OP (`AlgoOrderTriggered` + 11, nothing placed) and the tick spends its no-op cap (64,
-/// v44 V3) on 64 of them with an EMPTY position registry — the trailing leg is the only one that can
-/// raise the flag, and the drain must find the other 6.
+/// outlived their positions (all three owners closed past the match's budget, and the taker is flat
+/// too), so every fire is a NO-OP (`AlgoOrderTriggered` + 11, nothing placed) and the tick spends
+/// its no-op cap (64, v44 V3) on 64 of them with an EMPTY position registry — the trailing leg is
+/// the only one that can raise the flag, and the drain must find the other 6.
 #[test]
 fn kill_t34_a_trailing_overflow_alone_raises_the_deferred_flag() {
     let mut ctx = fresh();
     let ids = crowd(&mut ctx, NOOP_BUDGET + 6, 0);
-    seed_pos(&mut ctx, ERIN, -300, 1);
-    for k in 0..3u16 {
-        let u = extra(k);
-        rest(&mut ctx, u, SELL, MARK, 100);
-        take(&mut ctx, ERIN, BUY, 100);
-        assert_eq!(amount(&mut ctx, u), 0);
-    }
-    assert_eq!(amount(&mut ctx, ERIN), 0);
+    close_past_the_budget(&mut ctx, &[0, 1, 2].map(extra));
     assert!(storage::load_position_registry(&mut ctx, MARKET_ID).unwrap().is_empty());
 
     let c = tick(&mut ctx, 9_900);
@@ -3750,7 +3808,7 @@ fn backlog(logs: &[Log]) -> Vec<(bool, u8, u32, u16, u16, u16)> {
 /// drain that finishes the work closes it with `moreRemaining = false`:
 /// * 60 activated trailers crossing together: the tick fires the placing cap's 30 and stops the
 ///   trailing FIRE walk — bit 2 (value 4) alone, 30 placing fires; the drain fires the other 30;
-/// * 70 activated trailers whose positions closed: 64 NO-OP fires on their own cap — bit 2 again,
+/// * 70 activated trailers that outlived their positions: 64 NO-OP fires on their own cap — bit 2,
 ///   64 no-op fires and no placing one; the drain spends the other 6;
 /// * 70 pending trailers reached together: 64 ACTIVATE (their own cap) — bit 3 (value 8) alone,
 ///   no fire; the drain activates the other 6.
@@ -3778,12 +3836,7 @@ fn f2_each_trailing_cap_reports_its_own_backlog_bit() {
     // The no-op cap: kill_t34's crowd, every position closed before the tick.
     let mut ctx = fresh();
     crowd(&mut ctx, NOOP_BUDGET + 6, 0);
-    seed_pos(&mut ctx, ERIN, -300, 1);
-    for k in 0..3u16 {
-        let u = extra(k);
-        rest(&mut ctx, u, SELL, MARK, 100);
-        take(&mut ctx, ERIN, BUY, 100);
-    }
+    close_past_the_budget(&mut ctx, &[0, 1, 2].map(extra));
     let c = tick(&mut ctx, 9_900);
     let noop = NOOP_BUDGET as u16;
     assert_eq!(backlog(&c.logs), vec![(true, SWEEP_LEG_TRAILING_FIRES, 0, 0, 0, noop)]);

@@ -15,8 +15,9 @@
 //!
 //! * **one cancels the other** ([`follow_sibling`]): what one leg closes, the other no longer
 //!   protects;
-//! * **they end with the position** ([`algo::cancel_dead_conditionals`]): both are bound to the position life the
-//!   entry opened into ([`Order::is_position_bound`]), and the match that ends it cancels them.
+//! * **they end with the position**: both are bound to the position life the entry opened into
+//!   ([`Order::is_position_bound`]), and the match that ends it cancels them, as it does every
+//!   other conditional bound to it ([`algo::cancel_dead_conditionals`]).
 //!
 //! # Creating a leg may never be refused
 //!

@@ -64,11 +64,23 @@
 //!
 //! **Why a new activation or a fresh extreme cannot fire on its own tick (L4).** Its peak is the
 //! current mark `m ≥ 1`, and `b ≥ 10` puts `thr` strictly on the far side of `m`. So running
-//! activation after the fire walk loses no fire. The leg ORDER is still load-bearing, for the
-//! generation check AT activation: a fire in the same tick can end a position (as the taker, or as
-//! the maker another owner's fire hits) that a pending stop is bound to, and only
-//! fires-then-activations spends that stop as `PositionClosed` instead of activating it on a flat
-//! account. It also fixes the stream order: `AlgoOrderTriggered` before `AlgoOrderActivated`.
+//! activation after the fire walk loses no fire. The leg ORDER is still load-bearing: a fire in the
+//! same tick can end a position (as the taker, or as the maker another owner's fire hits) that a
+//! pending stop is bound to. The fire's match cancels that stop, or, past its budget, leaves it to
+//! the generation check at activation; with the activations first it would have activated, and
+//! spent one of their cap, on a position about to end. It also fixes the stream order:
+//! `AlgoOrderTriggered` before `AlgoOrderActivated`.
+//!
+//! # A position that ends takes its stops with it
+//!
+//! The match that ends a position cancels the owner's trailing stops there, pending or activated
+//! (`algo::cancel_dead_conditionals`), through [`remove`], one by one and at most
+//! `algo::MAX_DEAD_CONDITIONAL_SCANS_PER_MATCH` per match. Each removal costs what unlinking a
+//! fired one does; the last waiting one at its price also rewrites the pending price list.
+//!
+//! A fire is such a match, so it can change the meta, the directory, any queue and any link while a
+//! walk is under way: [`run_fire_sweep`] saves its meta before each fire and reads everything again
+//! after it. [`run_activation_sweep`] fires nothing, so its copies stay good.
 //!
 //! # Per-tick legs (`risk::run_deferred_sweeps`, in this order)
 //!
@@ -1075,7 +1087,8 @@ pub(crate) fn place<H: PerpHost>(
 }
 
 /// Remove a trailing order from whichever structure holds it (cancel, liquidation / ADL
-/// cancel-all). Idempotent: an order already out of the structure has no link.
+/// cancel-all, the match that ended its position). Idempotent: an order already out of the
+/// structure has no link.
 pub(crate) fn remove<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -1245,8 +1258,9 @@ pub(crate) fn run_fire_sweep<H: PerpHost>(
             };
             // Charged AFTER the fire, by what it did (v44 V3).
             budgets.charge(outcome);
-            // Re-read rather than trust the copy across `fire`: it runs the whole ordinary
-            // placement path, and nothing there may be assumed not to reach this structure.
+            // Re-read, never trust the copy across `fire`: its match removes the stops of every
+            // position it ended from this very structure (`algo::cancel_dead_conditionals`), the
+            // next front's among them. `f`, `q` and `link` above are not used past it either.
             meta = load_meta(context, market_id)?;
         }
     }
@@ -1255,8 +1269,12 @@ pub(crate) fn run_fire_sweep<H: PerpHost>(
 
 /// The activation walk, on its own `cap`: per side (SELL, then BUY) take pending orders from the
 /// front of the price index while their activation price is reached. Each one either activates at
-/// `(seq, mark)` or — its position having ended since placement — is spent with
-/// `PositionClosed`. Returns whether the cap stopped it with an activation still due.
+/// `(seq, mark)` or — its position having ended since placement, in a match that had no budget left
+/// to cancel it — is spent with `PositionClosed`. Returns whether the cap stopped it with an
+/// activation still due.
+///
+/// It places nothing, so no match runs between its steps, and the meta and the price list it holds
+/// across them are changed by nobody else.
 pub(crate) fn run_activation_sweep<H: PerpHost>(
     context: &mut H,
     market_id: u64,

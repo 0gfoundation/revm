@@ -288,8 +288,8 @@ fn tick(ctx: &mut TestCtx, index: u64, id: [u8; 32]) -> Tick {
 
 /// THE case binding exists for, through REAL trades: the closePosition stop was placed for one
 /// long; ALICE closes it and opens a NEW long the same size. Unbound, the old stop would now
-/// close the new position at a level chosen for the old one. Bound, it fires, finds its
-/// position gone and is spent with `PositionClosed` — the new long is untouched.
+/// close the new position at a level chosen for the old one. Bound, it is cancelled with
+/// `PositionClosed` by the trade that closed its position (v47) — the new long is untouched.
 #[test]
 fn a_close_position_stop_expires_once_its_position_closed_even_if_another_opened() {
     let mut ctx = make_ctx();
@@ -301,8 +301,17 @@ fn a_close_position_stop_expires_once_its_position_closed_even_if_another_opened
 
     // Close the bound long by trading out of it, then open a new long the same way.
     place_order(&mut ctx, MAKER, Side::Buy as u8, ENTRY_PRICE, QTY as u64);
+    let _ = JournalTr::take_logs(ctx.journal_mut());
     market_order(&mut ctx, ALICE, Side::Sell, QTY as u64);
     assert_eq!(position(&mut ctx, ALICE).amount, 0, "fixture: closed by a fill");
+    let logs = JournalTr::take_logs(ctx.journal_mut());
+    let gone: Vec<_> = decode_events::<AlgoOrderCancelled>(&logs)
+        .into_iter()
+        .map(|e| (e.algoId.0, e.reason))
+        .collect();
+    assert_eq!(gone, vec![(id, CancelReason::PositionClosed as u8)]);
+    assert!(storage::load_order(&mut ctx, &id).unwrap().is_none(), "cancelled with its position");
+    assert!(storage::load_user_algo_orders(&mut ctx, ALICE, MARKET_ID).unwrap().is_empty());
     place_order(&mut ctx, MAKER, Side::Sell as u8, ENTRY_PRICE, QTY as u64);
     market_order(&mut ctx, ALICE, Side::Buy, QTY as u64);
     assert_eq!(position(&mut ctx, ALICE).amount, QTY, "fixture: a NEW long, same size");
@@ -312,16 +321,15 @@ fn a_close_position_stop_expires_once_its_position_closed_even_if_another_opened
     place_order(&mut ctx, MAKER, Side::Buy as u8, 9_850, QTY as u64);
     let t = tick(&mut ctx, 9_900, id);
 
-    assert!(t.triggered, "the trigger did fire — the check is at fire time");
-    assert_eq!(t.placed, None, "and placed nothing");
-    assert_eq!(t.cancelled, Some(CancelReason::PositionClosed as u8));
+    assert!(!t.triggered, "nothing left to trigger");
+    assert_eq!((t.placed, t.cancelled), (None, None));
     assert_eq!(position(&mut ctx, ALICE).amount, QTY, "the NEW long is untouched");
-    assert!(storage::load_order(&mut ctx, &id).unwrap().is_none(), "spent");
-    assert!(storage::load_user_algo_orders(&mut ctx, ALICE, MARKET_ID).unwrap().is_empty());
 }
 
-/// A flip ends the life too. Unbound, this was already safe — the SELL is now the opening side,
-/// so it expired as 6 — but it is the bound position that is gone, and 11 says so.
+/// A flip ends the life too. The position is moved by hand here, so no match cancelled the stop: it
+/// is what one past a match's budget meets at its trigger. Unbound, this was already safe — the
+/// SELL is now the opening side, so it expired as 6 — but it is the bound position that is gone,
+/// and 11 says so.
 #[test]
 fn a_close_position_stop_expires_after_a_flip() {
     let mut ctx = make_ctx();

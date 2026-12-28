@@ -555,8 +555,8 @@ fn with_cross_enabled_the_switch_succeeds_both_ways() {
 }
 
 /// `-4047` for EVERY kind of open order — a resting book order, an untriggered conditional, and a
-/// trailing stop left behind by a closed position (its expiry is lazy) — and each lifts once the
-/// order is gone.
+/// trailing stop — and each lifts once the order is gone; the trailing stop goes with the position
+/// it is bound to (v47).
 #[test]
 fn with_cross_enabled_any_open_order_blocks_the_switch() {
     let mut ctx = make_ctx();
@@ -579,8 +579,7 @@ fn with_cross_enabled_any_open_order_blocks_the_switch() {
     rejects(&mut ctx, ALICE, &to_iso, E_OPEN_ORDERS);
     trade(&mut ctx, ALICE, BOB, 1);
     assert_eq!(stored(&mut ctx, ALICE).amount, 0, "flat again");
-    rejects(&mut ctx, ALICE, &to_iso, E_OPEN_ORDERS);
-    cancel_conditional(&mut ctx, ALICE, trailing);
+    assert!(storage::load_order(&mut ctx, &trailing).unwrap().is_none(), "gone with the position");
 
     switches(&mut ctx, ALICE, ALICE, &to_iso, ISOLATED);
 }

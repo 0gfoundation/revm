@@ -2099,12 +2099,13 @@ impl MatchRegistry {
             )?;
         }
 
-        // ── TP/SL: the legs of the positions that ended, then the entries that ended (v47) ────
+        // ── The conditionals of the positions that ended, then the entries that ended (v47) ───
         //
-        // In that order: a leg created below belongs to the life just saved, and one entry's end
-        // can also be the end of the position its owner's older legs protected. Every position is
-        // final and no `AccountBalanceChanged` / `PositionChanged` pair is open, so their logs
-        // split nothing. Walk order, and one trigger-index write per level for all of them.
+        // In that order: a TP/SL leg created below belongs to the life just saved, and one entry's
+        // end can also be the end of the position its owner's older conditionals are bound to.
+        // Every position is final and no `AccountBalanceChanged` / `PositionChanged` pair is open,
+        // so their logs split nothing. Walk order, and one trigger-index write per level for each
+        // of the two.
         super::algo::cancel_dead_conditionals(context, market_id, &ended_lives)?;
         let mut slots = Vec::new();
         for m in self.attached.iter().filter(|m| m.order.status.is_terminal()) {
@@ -2540,7 +2541,8 @@ fn taker_cash_at_hand(
 ///   stop / take-profit, a pending or activated trailing stop (fifth review): when it fires, its
 ///   reduce-only order is gated on the available balance, which must still cover its fee (a
 ///   refusal cancels it `TriggerRejected`), and a fired stop-limit child that rests and fills as
-///   a maker draws from the wallet — neither is in `R`;
+///   a maker draws from the wallet — neither is in `R`. One bound to the very position this flip
+///   ends counts as well, although the flush then cancels it: the list is read before that;
 /// * ANY market holds a resting entry with TP/SL (v47): any later fill of it can arm the same
 ///   thing. For another market its entry lists are read, and only when the position's side totals
 ///   say there are entries; this market's are the caller's to test, on the match's working lists;

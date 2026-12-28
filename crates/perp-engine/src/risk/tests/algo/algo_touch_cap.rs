@@ -395,10 +395,10 @@ fn t14_a_triggered_gtc_clamps_and_re_arms_a_triggered_fok_is_voided() {
 }
 
 /// T15: a re-armed closePosition whose position the owner then closes by hand (two IOC sells, 64
-/// and 22 — each within the cap) is spent at its next fire with `AlgoOrderCancelled(PositionClosed)`:
-/// the position's generation moved.
+/// and 22 — each within the cap) is cancelled by the second one with
+/// `AlgoOrderCancelled(PositionClosed)`, and the drain finds nothing.
 #[test]
-fn t15_a_re_armed_close_position_whose_position_ended_is_spent_as_position_closed() {
+fn t15_a_re_armed_close_position_whose_position_ended_is_cancelled_as_position_closed() {
     let mut ctx = fixture(150);
     bids(&mut ctx, 200, 100);
     let id = arm(&mut ctx, AlgoOrderType::StopMarket, TRIGGER, 0, 0, 0, CP);
@@ -424,10 +424,11 @@ fn t15_a_re_armed_close_position_whose_position_ended_is_spent_as_position_close
     assert_eq!(amount(&mut ctx), 0);
     assert_ne!(storage::load_position(&mut ctx, ALICE, MARKET_ID).unwrap().generation, generation);
 
-    let (more, drained) = drain(&mut ctx);
-    logs.extend(drained);
-    assert!(!more);
     assert_eq!(algo_cancels(&logs), vec![(id, CancelReason::PositionClosed as u8)]);
+
+    let (more, logs) = drain(&mut ctx);
+    assert!(!more);
+    assert!(triggered(&logs).is_empty() && algo_cancels(&logs).is_empty());
     assert_eq!(amount(&mut ctx), 0, "a spent closePosition never opens");
     assert!(record(&mut ctx, id).is_none());
     assert_eq!(armed(&mut ctx, TRIGGER), (vec![], vec![], vec![]));

@@ -25,8 +25,8 @@ mod algo_fire_capacity;
 
 /// closePosition parity with Binance's Algo Order API: the flag pair it refuses, the
 /// "would immediately trigger" refusal every conditional order gets, and the position binding
-/// (`GTE_GTC`) — a closePosition order belongs to the position open when it was placed, and is
-/// spent with `PositionClosed` (11) once that position has gone flat or flipped.
+/// (`GTE_GTC`) — a closePosition order belongs to the position open when it was placed, and ends
+/// with `PositionClosed` (11) when that position goes flat or flips.
 mod close_position_parity;
 
 /// The signed (API-key) path for conditional orders — the one real traders use, since the direct

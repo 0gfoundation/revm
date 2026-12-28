@@ -793,8 +793,9 @@ pub(super) const MAX_SWEEP_ACTIONS_PER_UPDATE: u32 = 50;
 pub(crate) const MAX_TRIGGER_ACTIONS_PER_UPDATE: u32 = 30;
 
 /// Max trigger fires that place NOTHING per sweep (v44 V3, Q19): the fired order had nothing to
-/// close — its position-bound position ended (`AlgoOrderCancelled` 11, `PositionClosed`), or its
-/// position is flat, flipped or fully committed ahead of it (6, `ReduceOnlyWouldOpen`) — so it was
+/// close — the position it is bound to ended in a match that had no budget left to cancel it
+/// (`AlgoOrderCancelled` 11, `PositionClosed`), or, for one bound to no position, its position is
+/// flat, flipped or fully committed ahead of it (6, `ReduceOnlyWouldOpen`) — so it was
 /// retired right after `AlgoOrderTriggered`. Its OWN cap, outside the 50: a reduce-only conditional
 /// needs no position or margin at placement, so charging these to the 30 would let a zero-capital
 /// account rest dummies one tick past the mark and push every real stop to the drain. Each costs a
@@ -1501,11 +1502,12 @@ pub(super) fn run_deferred_sweeps<H: PerpHost>(
     // Activations on their OWN cap: a crowd of crossing activation prices must not spend the
     // budget stop-losses and liquidations need. AFTER the fire walk, and the order is
     // load-bearing: a fire in this tick can END a position — as the taker, or as the maker
-    // another owner's fired order hits — that a pending trailing stop is bound to, and only
-    // fires-then-activations sees that at activation and spends the stop as `PositionClosed`
-    // instead of activating it on a position that no longer exists. (L4 — a new activation
-    // cannot fire on its own tick — covers only the other direction: nothing activated here
-    // could have fired in the walk above.) Pinned by `kill_t19_*` in the trailing spec suite.
+    // another owner's fired order hits — that a pending trailing stop is bound to. That fire's
+    // match cancels the stop (`algo::cancel_dead_conditionals`), and one it had no budget for is
+    // spent as `PositionClosed` when its activation is due; with the activations first, both would
+    // have activated on a position about to end, one of the activation cap each. (L4 — a new
+    // activation cannot fire on its own tick — covers only the other direction: nothing activated
+    // here could have fired in the walk above.) Pinned by `kill_t19_*` in the trailing spec suite.
     let mut activation_cap =
         crate::trading::algo::trailing::MAX_TRAILING_ACTIVATIONS_PER_UPDATE;
     let activation_deferred = crate::trading::algo::trailing::run_activation_sweep(

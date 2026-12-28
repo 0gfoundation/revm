@@ -3477,10 +3477,12 @@ fn a_fired_stop_ends_the_legs_with_the_position() {
     }
 }
 
-/// §7 is about attached legs only: a plain reduce-only stop, a closePosition stop and a trailing
-/// stop stay listed when the position ends, as before v47 (owner question Q1 is open).
+/// §7 (v0.5, owner decision on Q1) covers every conditional bound to the position: a closePosition
+/// stop and a trailing stop go with the legs, in the order of the account's list. A fixed-quantity
+/// stop belongs to no position and stays. (Every other end and state:
+/// `trading::algo::trailing::tests::position_end`.)
 #[test]
-fn other_conditionals_keep_their_lazy_expiry() {
+fn every_conditional_bound_to_the_position_ends_with_it() {
     const CLOSE_POSITION: u8 = 0b10;
     for d in DIRS {
         let (mut s, id) = protected(d, 0, entry(d, 10));
@@ -3492,8 +3494,12 @@ fn other_conditionals_keep_their_lazy_expiry() {
         let trail = s.ok(ALICE, &algo(TRAILING, d.close(), 0, 1_000, 10, RO)).id();
         assert_eq!(s.algos(ALICE), vec![tp_id, sl_id, plain_stop, whole, trail]);
         let c = s.trade(d, ALICE, d.close(), 10);
-        assert_eq!(c.algo_cancels().len(), 2);
-        assert_eq!(s.algos(ALICE), vec![plain_stop, whole, trail]);
+        assert_eq!(
+            c.algo_cancels(),
+            [tp_id, sl_id, whole, trail].map(|id| (id, R_POSITION_CLOSED)).to_vec()
+        );
+        assert!(c.triggered().is_empty());
+        assert_eq!(s.algos(ALICE), vec![plain_stop]);
     }
 }
 

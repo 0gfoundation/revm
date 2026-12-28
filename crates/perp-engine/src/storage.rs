@@ -1359,11 +1359,11 @@ pub fn save_position<H: PerpHost>(
     // every `amount` write comes through, from the SAME already-paid read as the registry hook —
     // no extra load. Set from the STORED value, overriding whatever the caller's struct carries:
     // the caller loaded the position and edited `amount` / `margin` / …, never this, so ownership
-    // here means no call site has to remember it and a stale copy cannot roll it back. A position-
-    // bound conditional order compares against it when it fires (`algo::fire`) — that comparison
-    // is the whole lazy expiry, which is why closing a position costs nothing more than this —
-    // except an attached TP/SL leg, which the match that ends the position usually cancels at once
-    // (`trading::algo::cancel_dead_conditionals`).
+    // here means no call site has to remember it and a stale copy cannot roll it back. It is what
+    // a position-bound conditional order is compared with: by the match that ends the position,
+    // which cancels the ones of an older life (`trading::algo::cancel_dead_conditionals`, called by
+    // its flush once every position is saved), and again when one that match missed would fire or
+    // activate.
     //
     // Per SAVE, not per fill: a match flushes each participant once. That loses nothing, because
     // every fill one match applies to one participant moves their `amount` the same way (a maker's
@@ -2780,9 +2780,9 @@ fn ensure_ask_prices_resident<H: PerpHost>(
 //
 // Deliberately NOT routed through the typed store, unlike the book's `bid_prices`: every edit reads
 // and writes its blobs whole. An ordinary taker pays for that too, not only a tick or a placement
-// (v47: filling an entry with TP/SL arms its legs, ending a position removes them), and both the
-// price lists and the levels grow with the orders of every user. So both are raw bytes, and what
-// arms or retires many orders in one call goes through `algo_index_insert_many` /
+// (v47: filling an entry with TP/SL arms its legs, ending a position removes the orders bound to
+// it), and both the price lists and the levels grow with the orders of every user. So both are raw
+// bytes, and what arms or retires many orders in one call goes through `algo_index_insert_many` /
 // `algo_index_remove_many`, which write each blob once.
 //
 // Sort orders are load-bearing — see `perp_core::keys`. Both lists are walked from the FRONT and

@@ -76,8 +76,9 @@ fn brk_fixed_and_trailing_both_capped_never_fire_twice_per_call() {
     assert_eq!(flag(&mut ctx), 0);
 }
 
-/// A trailing stop re-armed as a fixed stop, whose position the owner then FLIPS by hand, is spent
-/// as `PositionClosed` at its next fire — it never opens on the new short.
+/// A trailing stop re-armed as a fixed stop, whose position the owner then closes and reverses by
+/// hand, is cancelled as `PositionClosed` by the close — the drain finds nothing, and it never
+/// opens on the new short.
 #[test]
 fn brk_rearmed_trailing_then_manual_flip_is_position_closed() {
     let mut ctx = fixture(100);
@@ -86,12 +87,14 @@ fn brk_rearmed_trailing_then_manual_flip_is_position_closed() {
     tick(&mut ctx, BID, 31);
     assert_eq!(amount(&mut ctx), 36);
     assert!(record(&mut ctx, id).unwrap().trigger_price != 0);
-    sell_ioc(&mut ctx, 36);
+    let logs = sell_ioc(&mut ctx, 36);
+    assert_eq!(algo_cancels(&logs), vec![(id, CancelReason::PositionClosed as u8)]);
+    assert!(triggered(&logs).is_empty());
     sell_ioc(&mut ctx, 50);
     assert_eq!(amount(&mut ctx), -50);
     let (more, logs) = drain(&mut ctx);
     assert!(!more);
-    assert_eq!(algo_cancels(&logs), vec![(id, CancelReason::PositionClosed as u8)]);
+    assert!(triggered(&logs).is_empty() && algo_cancels(&logs).is_empty());
     assert!(filled(&logs).is_empty());
     assert_eq!(amount(&mut ctx), -50);
     assert!(record(&mut ctx, id).is_none());
