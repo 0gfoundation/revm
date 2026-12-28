@@ -186,13 +186,12 @@ pub struct PerpPosition {
     ///
     /// It exists for position-BOUND conditional orders (`types::Order::is_position_bound` — a
     /// `closePosition` stop / take-profit, a trailing stop, a leg of an entry's TP/SL): one records
-    /// this value at placement (`Order::position_generation`) and, when its trigger fires, is spent
-    /// with `CancelReason::PositionClosed` if the two differ. That is Binance's `GTE_GTC` — the
-    /// order expires with its position — done LAZILY: closing a position touches no order (except an
-    /// attached TP/SL leg, which the match that ends the position usually cancels at once,
-    /// `algo::cancel_dead_conditionals` in perp-engine), the check costs nothing until the order
-    /// would fire, and it still refuses the dangerous case of an old stop closing a NEW position opened
-    /// the same way after the bound one was closed.
+    /// this value at placement (`Order::position_generation`) and is dead once the two differ. That
+    /// is Binance's `GTE_GTC` — the order expires with its position. The match that ends the
+    /// position cancels the dead ones with `CancelReason::PositionClosed`
+    /// (`algo::cancel_dead_conditionals` in perp-engine); one its work limit left behind is
+    /// compared again when it would activate or fire, which is what keeps an old stop from ever
+    /// closing a NEW position opened the same way after the bound one was closed.
     ///
     /// # Owned by `storage::save_position`, and by nothing else
     ///

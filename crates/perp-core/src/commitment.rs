@@ -896,16 +896,23 @@ use crate::fork::PerpFork;
 //     TP/SL that ends — filled, cancelled or expired, in anybody's call — becomes one reduce-only
 //     market conditional per trigger, for what it opened and that is still open; cancel-all (user,
 //     liquidation, ADL) and `cancelMarketOrders` drop the triggers instead.
-//   * EXECUTION, those conditionals: what one closes, the other is cut by, or cancelled (reason 14);
-//     the match that ends a position cancels the account's legs of it (reason 11), examining at
-//     most 128 conditional orders.
+//   * EXECUTION, those conditionals: what one closes, the other is cut by, or cancelled (reason
+//     14).
+//   * EXECUTION, existing calls: the match that ends a position cancels the account's conditional
+//     orders bound to it (reason 11) — closePosition orders, trailing stops and the conditionals
+//     above — examining at most 128 conditional orders. The first two used to stay stored until
+//     their trigger.
+//   * EXECUTION, the walk over the trigger levels: a spent fire budget sets `Market::deferred_work`
+//     only for a due order that is still there, not for one a fire of the same call has cancelled.
 //   * EXECUTION, existing calls of an account with such an entry only: both open-order caps count
 //     its triggers, and an isolated taker flip takes no wallet headroom (v44's fee split).
-//   WRITE SET of a chain that uses none of it: the v46 keys and bytes, but for the trigger
-//   levels and price lists.
-// The goldens hold no entry with TP/SL. The isolated one has one armed conditional, so it was
-// re-pinned for its level within 46 and for its price list within 47; besides, this byte alone
-// moves both. BusinessSnapshot and CrossSnapshot UNCHANGED.
+//   WRITE SET of a chain that uses none of the new selectors, and where no position ends with a
+//   closePosition order or a trailing stop bound to it: the v46 keys and bytes, but for the
+//   trigger levels and price lists.
+// The goldens hold no entry with TP/SL, and no match of theirs ends a position with a conditional
+// order bound to it. The isolated one has one armed conditional, so it was re-pinned for its level
+// within 46 and for its price list within 47; besides, this byte alone moves both. BusinessSnapshot
+// and CrossSnapshot UNCHANGED.
 // CHAIN change: a coordinated wipe on deploy.
 pub(crate) const LAUNCH_COMMITMENT_VERSION: u8 = 47;
 

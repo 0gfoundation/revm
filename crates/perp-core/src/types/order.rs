@@ -485,27 +485,25 @@ pub enum CancelReason {
     /// the matcher (an unfillable FOK, a crossing PostOnly, a refused rest). Carried by
     /// `AlgoOrderCancelled`; the trigger is spent.
     TriggerRejected = 10,
-    /// A POSITION-BOUND conditional order ([`Order::is_position_bound`] — a `closePosition` order,
-    /// a trailing stop or an attached TP/SL leg) triggered after the position it was placed against
-    /// had ENDED: gone flat or flipped, at any point since placement, even if a new position is
-    /// open now. Nothing is placed; carried by `AlgoOrderCancelled` right after
-    /// `AlgoOrderTriggered`, like 6 and 10. A trailing stop is also checked when it ACTIVATES: one
-    /// whose position ended while it waited for its activation price is spent there, with this code
-    /// and no `AlgoOrderTriggered` (it never triggered). Binance's `GTE_GTC` order "EXPIRED" when
-    /// its position closes.
+    /// The position a POSITION-BOUND conditional order ([`Order::is_position_bound`] — a
+    /// `closePosition` order, a trailing stop or an attached TP/SL leg) was placed against has
+    /// ENDED: gone flat or flipped. Binance's `GTE_GTC` order "EXPIRED" when its position closes.
     ///
-    /// An attached leg ([`Order::is_attached_leg`], v47) is cancelled by the match that ends its
-    /// position, so it carries this code with no `AlgoOrderTriggered` either, also inside another
-    /// user's transaction. That pass has a work limit per match: a leg it did not reach waits for
-    /// its owner's next position end, or for its trigger as above.
+    /// The match that ends the position cancels the order (v47), so `AlgoOrderCancelled` carries
+    /// this code with no `AlgoOrderTriggered` before it, also inside another user's transaction.
+    /// That pass has a work limit per match. An order it did not reach is dead, whatever position
+    /// is open later: a later match that ends a position of its owner cancels it the same way, or
+    /// it is spent when its trigger fires — nothing is placed, and this code comes right after
+    /// `AlgoOrderTriggered`, like 6 and 10 — or, for a trailing stop still waiting for its
+    /// activation price, when that price is reached (again no `AlgoOrderTriggered`).
+    /// [`crate::types::PerpPosition::generation`] is what tells one life of a position from the
+    /// next.
     ///
     /// DISTINCT from [`Self::ReduceOnlyWouldOpen`] (6) on purpose. 6 says "this side would open
-    /// now", which is false for the case this code exists for: close a long, open a new long, and
-    /// the old closePosition SELL is on the CLOSING side again. It is spent because the position
-    /// it was bound to no longer exists, and a consumer reading 6 would look for a flip that never
-    /// happened. For a `closePosition` order and a trailing stop the expiry is LAZY — detected when
-    /// the trigger fires, through [`crate::types::PerpPosition::generation`] — so closing a position
-    /// costs nothing extra.
+    /// now", which is false for the case the check at the trigger exists for: close a long, open a
+    /// new long, and the old closePosition SELL is on the CLOSING side again. It is spent because
+    /// the position it was bound to no longer exists, and a consumer reading 6 would look for a
+    /// flip that never happened.
     PositionClosed = 11,
     /// A conditional (algo) order triggered, and the ordinary order it became FAILED AFTER IT HAD
     /// STARTED WRITING — an engine fault (a bug or an arithmetic overflow), not a market refusal
@@ -602,11 +600,12 @@ pub struct Order {
     /// The owner's [`crate::types::PerpPosition::generation`] in this market when a
     /// POSITION-BOUND conditional order was placed — APPENDED LAST, positional msgpack.
     ///
-    /// Read only when [`Self::is_position_bound`]: at trigger, a value that differs from the
-    /// position's current generation means the position this order was placed against has ended
-    /// (gone flat or flipped), and the order is spent with
-    /// [`CancelReason::PositionClosed`] instead of closing whatever is open now. 0 is also a
-    /// legitimate generation, so binding is read off the order's kind, never off this value.
+    /// Read only when [`Self::is_position_bound`]: a value that differs from the position's current
+    /// generation means the position this order was placed against has ended (gone flat or
+    /// flipped). The match that ended it cancels the order with [`CancelReason::PositionClosed`];
+    /// one it did not reach is spent with that code at its trigger, instead of closing whatever is
+    /// open then. 0 is also a legitimate generation, so binding is read off the order's kind, never
+    /// off this value.
     ///
     /// On an entry with TP/SL ([`Self::is_entry_with_tpsl`]) it is the position life that
     /// [`AttachedTpsl::opened`] counts, and the one its legs are bound to. 0 on every other order,
@@ -648,11 +647,12 @@ const _: () = assert!(core::mem::size_of::<Order>() <= 104);
 
 impl Order {
     /// Is this conditional order BOUND TO THE POSITION it was placed against? Such an order can be
-    /// placed only on the closing side of an open position, and it expires — lazily, at trigger
-    /// (or, for a trailing stop, at activation) — once that position goes flat or flips (Binance's
-    /// `GTE_GTC`). A `closePosition` order, a trailing stop and an attached TP/SL leg (which the
-    /// match that ends the position usually cancels at once, see [`CancelReason::PositionClosed`]);
-    /// the one place to extend when another kind binds.
+    /// placed only on the closing side of an open position, and it ends with that position
+    /// (Binance's `GTE_GTC`): the match that takes the position flat or flips it cancels the order,
+    /// see [`CancelReason::PositionClosed`]. A `closePosition` order, a trailing stop — waiting,
+    /// activated, or re-armed as a fixed stop, which keeps `trail_bps` — and an attached TP/SL leg;
+    /// the one place to extend when another kind binds. A fixed-quantity conditional, reduce-only
+    /// or not, belongs to no position and outlives it.
     #[inline]
     pub fn is_position_bound(&self) -> bool {
         self.close_position || self.is_trailing() || self.is_attached_leg()

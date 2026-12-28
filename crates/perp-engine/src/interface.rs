@@ -24,15 +24,20 @@ sol! {
         //   * Legs are ordinary conditionals (`getAlgoOrder`, `getOpenAlgoOrders`,
         //     `cancelAlgoOrder`), with two rules. One cancels the other: when a leg closes quantity,
         //     the other is cut to what the first left open (`AlgoOrderReduced`) and cancelled
-        //     (`AlgoOrderCancelled` reason 14) when that is nothing. And both end with the position:
-        //     the match that closes or flips it cancels them (reason 11), within a per-match limit.
+        //     (`AlgoOrderCancelled` reason 14) when that is nothing. And both end with the
+        //     position, like every conditional bound to it (next point).
+        //   * ⚠️ Conditionals that END WITH THE POSITION: a closePosition order, a trailing stop
+        //     (waiting, activated or re-armed) and a leg. The match that closes or flips the
+        //     position now cancels them at once, within a per-match limit (`placeAlgoOrder`). Until
+        //     v46 a closePosition order and a trailing stop stayed listed, dead, until their
+        //     trigger. A fixed-quantity conditional still outlives the position.
         //   * Events. `OrderTpslAttached` directly after the entry's `OrderPlaced`;
         //     `OrderTpslResolved(quantity, outcome)`, exactly one per `OrderTpslAttached`, in the
         //     call that ends the entry — which can be another user's; `AlgoOrderReduced`. A leg's
         //     creation is the usual `AlgoOrderPlaced`, with `clientAlgoId` 0.
         //   * Reasons (`AlgoOrderCancelled` only). 14 is new: the other leg of the pair filled. 11
-        //     may now appear with no `AlgoOrderTriggered` before it, for a leg whose position
-        //     ended, also inside another user's transaction.
+        //     now usually appears with no `AlgoOrderTriggered` before it, for any conditional whose
+        //     position ended, also inside another user's transaction.
         //   * Caps. Each attached trigger counts as a conditional order from the moment its entry is
         //     accepted, in the 32 per market and in the 200 open orders, for `placeOrder` and
         //     `placeAlgoOrder` too: at most 16 open entries with both triggers per account and
@@ -1754,10 +1759,12 @@ sol! {
         ///     the STP bits as for every conditional.
         ///   * It is BOUND TO THE POSITION like a closePosition order (next paragraph but one):
         ///     placement needs an open position with `side` its closing side (`placeAlgoOrder:
-        ///     TRAILING_STOP_MARKET requires an open position on the closing side`), and once that
-        ///     position has gone flat or flipped the order is spent with `AlgoOrderCancelled`
-        ///     reason 11 — when it would have ACTIVATED (that event alone: it never triggered), or
-        ///     when it FIRES (`AlgoOrderTriggered`, then reason 11, nothing placed).
+        ///     TRAILING_STOP_MARKET requires an open position on the closing side`), and the match
+        ///     that closes or flips that position cancels the order (`AlgoOrderCancelled` reason
+        ///     11), whether it waits for its activation price, trails, or was re-armed as a plain
+        ///     stop. One the match did not reach is spent with reason 11 when it would have
+        ///     ACTIVATED (that event alone: it never triggered), or when it FIRES
+        ///     (`AlgoOrderTriggered`, then reason 11, nothing placed).
         ///   * ⚠️ SAMPLING — a deliberate divergence. The best mark is taken over the STORED mark,
         ///     written once per oracle tick (`priceUpdateInterval`, 15 s on our markets) as
         ///     `median(price1, price2, contract)`; Binance trails `CONTRACT_PRICE` continuously by
@@ -1804,8 +1811,8 @@ sol! {
         ///   first, it waits armed (not latched) and the next tick on which the trigger holds fires
         ///   the next tranche. A tranche the book or the band cannot fill in full expires its
         ///   remainder and ENDS the conditional, as any closePosition fire does. A position reduced
-        ///   by hand between tranches just makes the next tranche smaller; one closed or flipped
-        ///   ends the order as below (reason 11). A fixed `quantity` above `maxQuantity` is
+        ///   by hand between tranches just makes the next tranche smaller; closing or flipping it
+        ///   cancels the order as below (reason 11). A fixed `quantity` above `maxQuantity` is
         ///   refused at placement; if `updateMarket` lowers `maxQuantity` below it afterwards, a
         ///   fire whose child is MARKET or a limit IOC closes in tranches the same way (each
         ///   `min(quantity left, |position|, maxQuantity)`; the re-armed record's quantity is what
@@ -1814,13 +1821,17 @@ sol! {
         ///   reason 10.
         ///   A closePosition order is BOUND TO THE POSITION open when it is placed (Binance's
         ///   `GTE_GTC`): placement needs an open position with `side` its closing side, else
-        ///   `placeAlgoOrder: closePosition requires an open position on the closing side`. If that
-        ///   position goes flat or flips before the trigger fires — even if a new one is opened the
-        ///   same way afterwards — the order is spent when it fires: `AlgoOrderTriggered`, then
-        ///   `AlgoOrderCancelled` reason 11, nothing placed. The check is LAZY (closing a position
-        ///   touches no order), so until then the dead order still lists in `getOpenAlgoOrders`
-        ///   and counts toward the caps; cancel it to free the slot sooner. There is no
-        ///   one-per-direction limit. A trailing stop is bound the same way (above).
+        ///   `placeAlgoOrder: closePosition requires an open position on the closing side`.
+        ///   ⚠️ v47: when that position goes flat or flips, the match that ends it cancels the
+        ///   order at once: `AlgoOrderCancelled` reason 11, no `AlgoOrderTriggered`, also inside
+        ///   another user's transaction. (Until v46 the order stayed listed until its trigger.) A
+        ///   match looks at a bounded number of conditional orders for this. One it did not reach
+        ///   closes nothing any more, even if a new position is opened the same way, but it still
+        ///   lists in `getOpenAlgoOrders` and counts toward the caps until it is cancelled, a later
+        ///   match that ends the account's position there reaches it, or its trigger fires
+        ///   (`AlgoOrderTriggered`, then reason 11, nothing placed). There is no one-per-direction
+        ///   limit. A trailing stop is bound the same way (above). A fixed-quantity conditional is
+        ///   not: it outlives the position and stays until it fires or is cancelled.
         ///   There is no one-shot "close my position now" conditional either, and none is needed:
         ///   a reduce-only MARKET `placeOrder` with `|position| ≤ quantity ≤ maxQuantity` closes the
         ///   whole position at once (it is truncated to |position| — see `placeOrder` flags bit 0);
@@ -2239,8 +2250,10 @@ sol! {
         ///   3. any open order of the caller's in the market, a resting book order OR an
         ///      untriggered conditional / trailing stop — `-4047 Margin type cannot be changed if
         ///      there exists open orders.` Counting conditional orders is OUR conservative reading;
-        ///      Binance does not say. A position-bound conditional whose position has since closed
-        ///      still lists in `getOpenAlgoOrders` and still counts — cancel it first;
+        ///      Binance does not say. A position-bound conditional (closePosition, a trailing stop,
+        ///      a TP/SL leg) is cancelled when its position closes; one that match did not reach
+        ///      (see `placeAlgoOrder`) still lists in `getOpenAlgoOrders` and counts — cancel it
+        ///      first;
         ///   4. a non-zero position in the market — `-4048 Margin type cannot be changed if there
         ///      exists position.`;
         ///   5. the account is being liquidated — `-2023 User in liquidation mode now.` (its
@@ -2527,11 +2540,9 @@ sol! {
         ///   * one cancels the other: what one leg closes, the other no longer protects. It is cut
         ///     to the rest (`AlgoOrderReduced`), or cancelled when nothing is left
         ///     (`AlgoOrderCancelled` reason 14). Cancelling one leg by hand leaves the other;
-        ///   * a leg ends with the position: the match that closes or flips it cancels both legs
-        ///     (reason 11). A match looks at a bounded number of conditional orders for this. A leg
-        ///     it did not reach closes nothing any more, but still lists in `getOpenAlgoOrders` and
-        ///     still counts toward the caps until it is cancelled, its trigger fires (reason 11), or
-        ///     a later match that ends the account's position there reaches it.
+        ///   * a leg ends with the position, like a closePosition order: the match that closes or
+        ///     flips it cancels both legs (reason 11), within the per-match limit that
+        ///     `placeAlgoOrder` describes, with what becomes of a leg it did not reach.
         ///
         /// `cancelAllOrders(+Signed)`, the cancel-all of a liquidation or of ADL, and
         /// `cancelMarketOrders` drop the TP/SL of the entries they remove and create no legs: they
@@ -4510,36 +4521,34 @@ sol! {
         /// A conditional order was removed. `reason` shares the `CancelReason` space with
         /// `OrderCancelled` so one decoder covers both. Usually an UNTRIGGERED one (0 = its owner
         /// cancelled it — `cancelAlgoOrder(+Signed)`, or v44's `cancelAllOrders(+Signed)` —, …).
-        /// Four reasons instead follow a FIRED trigger (`AlgoOrderTriggered`
-        /// immediately precedes them) and mean the trigger is spent with nothing placed (no
+        /// 11 (`PositionClosed`) — a position-bound order (closePosition, a trailing stop, or a leg
+        /// of an entry's TP/SL) whose position went flat or flipped: Binance's `GTE_GTC` `EXPIRED`.
+        /// v47: the match that ends the position cancels it, with no `AlgoOrderTriggered`, also
+        /// inside another user's transaction. There is nothing to do. A match looks at a bounded
+        /// number of conditional orders for this. One it did not reach is spent with 11 later:
+        /// after its `AlgoOrderTriggered`, as below, or, for a trailing stop still WAITING for its
+        /// activation price, when that price is reached (it never triggered nor activated).
+        /// Four reasons can follow a FIRED trigger (`AlgoOrderTriggered`
+        /// immediately precedes them) and then mean the trigger is spent with nothing placed (no
         /// `OrderPlaced`):
         ///   * 6 (`ReduceOnlyWouldOpen`) — nothing was left to reduce at trigger time;
         ///   * 10 (`TriggerRejected`) — the matcher refused the ordinary order it became: an
         ///     unfillable FOK, a crossing PostOnly, a refused rest. Binance's `ALGO_UPDATE`
         ///     `REJECTED` ("denied by the matching engine");
-        ///   * 11 (`PositionClosed`) — a position-bound order (closePosition, a trailing stop, or a
-        ///     leg of an entry's TP/SL) whose position went flat or flipped after it was placed
-        ///     (even if a new one is open now): Binance's `GTE_GTC` `EXPIRED`;
+        ///   * 11 (`PositionClosed`) — the position it was bound to had ended before (even if a new
+        ///     one is open now);
         ///   * 12 (`TriggerFaulted`, T4) — the ordinary order it became FAILED AFTER IT HAD STARTED
         ///     WRITING: an engine fault (a bug or an overflow), not a market refusal. Every write of
         ///     that placement was rolled back (no `OrderPlaced` / `Trade` of it survives); a
         ///     `SweepItemSkipped` (kind 2) with the reason text follows. Never produced in normal
         ///     operation — page an operator.
-        /// A trailing stop still WAITING for its activation price can also be spent with 11, when
-        /// that price is reached: then no `AlgoOrderTriggered` precedes it, since it never
-        /// triggered (nor activated).
-        /// v47: 11 also appears with no `AlgoOrderTriggered` before it for a LEG of an entry's TP/SL
-        /// (`placeOrderWithTpsl`): the match that ends its position cancels it, also inside another
-        /// user's transaction. There is nothing to do. A match looks at a bounded number of
-        /// conditional orders for this; `placeOrderWithTpsl` says what becomes of a leg it did not
-        /// reach.
         /// 13 (`MarketCancel`, v44) — the admin or the guardian cleared the HALTED market with
         /// `cancelMarketOrders` (an untriggered conditional of any kind; the call's
         /// `MarketOrdersCancelled` follows its cancels).
         /// 14 (`OcoSiblingFilled`, v47) — the other leg of the same entry's TP/SL closed all of the
         /// quantity the two protected, and the position holds other quantity (else it is 11). There
         /// is nothing to do.
-        /// Order in the stream: what a match cancels because it moved a position (11 for a leg, a
+        /// Order in the stream: what a match cancels because it moved a position (11 here, a
         /// reduce-only eviction on `OrderCancelled`) comes before the `PositionChanged` of its
         /// TAKER, but after that of a maker.
         event AlgoOrderCancelled(address indexed user, uint64 indexed marketId, bytes32 indexed algoId, uint8 reason);
@@ -4626,7 +4635,7 @@ sol! {
         // whose mode is EXPIRE_MAKER or EXPIRE_BOTH met this order; its WHOLE remaining quantity is
         // cancelled — the stream's `X = EXPIRED_IN_MATCH`), 10 = a triggered conditional order was
         // rejected by the matcher, 11 = a position-bound conditional's (closePosition, trailing
-        // stop or, v47, a TP/SL leg) position had closed or flipped since placement (10 and 11 on
+        // stop or, v47, a TP/SL leg) position closed or flipped after placement (10 and 11 on
         // `AlgoOrderCancelled` only), 13 = the admin or the guardian cleared the HALTED market with
         // `cancelMarketOrders` (v44; on both events), 14 = the other leg of a TP/SL pair closed
         // what the two protected (v47; on `AlgoOrderCancelled` only).
