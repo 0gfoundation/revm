@@ -466,7 +466,7 @@ fn is_batch(sel: [u8; 4]) -> bool {
     .contains(&sel)
 }
 
-/// A signed selector — the shell's own list (`call::SIGNED_SELECTORS`, sixteen since v47), so a new
+/// A signed selector — the shell's own list (`call::SIGNED_SELECTORS`, seventeen since v47), so a new
 /// one is swept as signed without being listed here too.
 fn is_signed(sel: [u8; 4]) -> bool {
     crate::call::is_signed_selector(sel)
@@ -1441,6 +1441,17 @@ mod reads {
         report("reads v47 TP/SL selectors", &s);
         assert_read_covered("v47 TP/SL selectors", &s);
         assert_eq!((s.calls, s.swept), (V47_TPSL_CALLS, V47_TPSL_CALLS));
+    }
+
+    /// v47's `modifyOrder` ([`super::v47_modify_order`]) — the target, its level and its owner's
+    /// lists, then every read of its placement, with the order taken out — every read of every call
+    /// failed in turn.
+    #[test]
+    fn v47_modify_order() {
+        let s = super::v47_modify_order_swept(Sweeping::start_reads(1));
+        report("reads v47 modifyOrder", &s);
+        assert_read_covered("v47 modifyOrder", &s);
+        assert_eq!((s.calls, s.swept), (V47_MODIFY_ORDER_CALLS, V47_MODIFY_ORDER_CALLS));
     }
 
     /// The end of a position with every kind of conditional bound to it
@@ -2815,6 +2826,212 @@ fn v47_position_end_swept(sweeping: Sweeping) -> Stats {
     assert!(storage::load_algo_up_prices(&mut h, MARKET_ID).unwrap().is_empty());
     assert!(storage::load_algo_down_prices(&mut h, MARKET_ID).unwrap().is_empty());
     s
+}
+
+// ── v47: modifyOrder ───────────────────────────────────────────────────────────────────────────
+
+/// Calls in [`v47_modify_order_swept`].
+const V47_MODIFY_ORDER_CALLS: u64 = 16;
+
+/// Every write of `modifyOrder`, swept in full on the standalone host: TP/SL changed in place; a
+/// move within the queue, one that crosses and one that fills the order, each with the order taken
+/// out first; the end of an order, which arms its legs; refusals after the order was taken out; and
+/// the signed form, accepted and refused. A `Reject` after any write must revert the whole call
+/// exactly — the order in its place again, whether the fault hit it on the way out or in — and a
+/// `Fatal` discards exactly. The undo backstop's witness counts every one of those rejects and none
+/// of the refusals.
+#[test]
+fn v47_modify_order() {
+    let s = v47_modify_order_swept(Sweeping::start(1));
+    report("v47 modifyOrder", &s);
+    assert_covered("v47 modifyOrder", &s);
+    assert_eq!((s.calls, s.swept), (V47_MODIFY_ORDER_CALLS, V47_MODIFY_ORDER_CALLS));
+    assert!(s.kept_burn > 0, "no signed modify kept its burn through a rollback: {s:?}");
+}
+
+/// The scenario of [`v47_modify_order`] under `sweeping` (the write or the READ failpoint); returns
+/// its totals. The world is [`super::undo_backstop::world`]'s (BOB's ask of 3 at `PRICE` and bid of
+/// 2 at `PRICE − 100` resting), with the mark set to `PRICE` and an API key for ALICE.
+fn v47_modify_order_swept(sweeping: Sweeping) -> Stats {
+    use super::undo_backstop::{world, ALICE, BOB, GAS, MARKET_ID, PRICE};
+    use crate::account::signing::{put, write_signed_header};
+    use crate::storage;
+    use ed25519_dalek::{Signer, SigningKey};
+    use primitives::FixedBytes;
+    use IPerpDex::*;
+
+    const TP: u64 = PRICE + 1_000;
+    const SL: u64 = PRICE - 1_000;
+    let sk = SigningKey::from_bytes(&[0x7e; 32]);
+    let mut h = world();
+    storage::save_mark_price(&mut h, MARKET_ID, PRICE).unwrap();
+    let key = crate::types::ApiKey::legacy(sk.verifying_key().to_bytes(), 0);
+    storage::save_api_key(&mut h, ALICE, 0, key).unwrap();
+    h.commit_tx();
+    h.end_block();
+    let (chain, now) = (h.chain_id, h.now);
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    let mut calls = 0;
+    // One transaction (swept on copies first), its own block; returns its output.
+    let mut send = |h: &mut InMemoryHost, caller: Address, input: &[u8], expect: Option<&str>| {
+        calls += 1;
+        maybe_sweep(h, caller, input, GAS);
+        let is_modify = [modifyOrderCall::SELECTOR, modifyOrderSignedCall::SELECTOR]
+            .contains(&effective_selector(input));
+        if is_modify {
+            assert_witnessed(h, caller, input, GAS);
+        }
+        let counted = crate::call::last_perp_write_then_revert().0;
+        let out = run_perp_dex_call(input, GAS, caller, U256::ZERO, false, h)
+            .unwrap_or_else(|e| panic!("hard failure {e:?}"));
+        match expect {
+            None => assert!(!out.reverted, "reverted: {}", revert_reason(&out)),
+            Some(want) => assert_eq!(revert_reason(&out), want),
+        }
+        assert_eq!(crate::call::last_perp_write_then_revert().0, counted, "a refusal was counted");
+        h.commit_tx();
+        h.end_block();
+        out
+    };
+    // ALICE's bid with TP/SL.
+    let entry = |price: u64, quantity: u64| {
+        placeOrderWithTpslCall {
+            marketId: MARKET_ID,
+            side: 0,
+            price,
+            quantity,
+            orderType: 0,
+            tif: 0,
+            clientOrderId: FixedBytes::default(),
+            flags: 0,
+            tpTriggerPrice: TP,
+            slTriggerPrice: SL,
+        }
+        .abi_encode()
+    };
+    // `price == 0` is a market order.
+    let sell = |price: u64, quantity: u64| {
+        placeOrderCall {
+            marketId: MARKET_ID,
+            side: 1,
+            price,
+            quantity,
+            orderType: u8::from(price == 0),
+            tif: 0,
+            clientOrderId: FixedBytes::default(),
+            flags: 0,
+        }
+        .abi_encode()
+    };
+    let out = send(&mut h, ALICE, &entry(PRICE - 50, 5), None);
+    let id = placeOrderWithTpslCall::abi_decode_returns(&out.bytes).unwrap();
+    let modify = |price: u64, total: u64, mode: u8, tp: u64, sl: u64| modifyOrderCall {
+        orderId: id,
+        price,
+        totalQuantity: total,
+        tpslMode: mode,
+        tpTriggerPrice: tp,
+        slTriggerPrice: sl,
+    };
+    let signed = |m: modifyOrderCall| {
+        let mut msg = [0u8; 134];
+        let mut c = write_signed_header(&mut msg, b"perpdex_v1_single_modify", chain);
+        c = put(&mut msg, c, ALICE.as_slice());
+        c = put(&mut msg, c, m.orderId.as_slice());
+        c = put(&mut msg, c, &m.price.to_be_bytes());
+        c = put(&mut msg, c, &m.totalQuantity.to_be_bytes());
+        c = put(&mut msg, c, &[m.tpslMode]);
+        c = put(&mut msg, c, &m.tpTriggerPrice.to_be_bytes());
+        c = put(&mut msg, c, &m.slTriggerPrice.to_be_bytes());
+        c = put(&mut msg, c, &now.to_be_bytes());
+        c = put(&mut msg, c, &60u64.to_be_bytes());
+        c = put(&mut msg, c, &[0]);
+        assert_eq!(c, msg.len());
+        modifyOrderSignedCall {
+            account: ALICE,
+            orderId: m.orderId,
+            price: m.price,
+            totalQuantity: m.totalQuantity,
+            tpslMode: m.tpslMode,
+            tpTriggerPrice: m.tpTriggerPrice,
+            slTriggerPrice: m.slTriggerPrice,
+            timestamp: now,
+            recvWindow: 60,
+            keyId: 0,
+            signature: sk.sign(&msg).to_bytes().to_vec().into(),
+        }
+        .abi_encode()
+    };
+
+    send(&mut h, BOB, &sell(0, 2), None);
+    // In place: one trigger less on the entry, then both again.
+    send(&mut h, ALICE, &modify(PRICE - 50, 5, 1, 0, 0).abi_encode(), None);
+    send(&mut h, ALICE, &modify(PRICE - 50, 5, 1, TP, 0).abi_encode(), None);
+    // Behind BOB's bid, and refused from there: a price of 0, and a take-profit under the price.
+    send(&mut h, ALICE, &modify(PRICE - 100, 6, 2, 0, SL - 100).abi_encode(), None);
+    let zero = Some("placeOrder: limit order price must be > 0");
+    send(&mut h, ALICE, &modify(0, 6, 0, 0, 0).abi_encode(), zero);
+    let above = Some("placeOrderWithTpsl: take-profit trigger must be above the order price");
+    send(&mut h, BOB, &signed(modify(TP, 6, 0, 0, 0)), above);
+    // Signed, relayed by BOB: across his ask of 3, and one rests.
+    send(&mut h, BOB, &signed(modify(PRICE, 6, 0, 0, 0)), None);
+    let o = storage::load_order(&mut h, &id.0).unwrap().unwrap();
+    assert_eq!((o.filled, o.quantity, o.attached.opened), (5, 6, 5));
+    // Its end: the legs for all it opened, with a new stop-loss. An order that ends has no price.
+    send(&mut h, ALICE, &modify(0, 5, 2, 0, SL).abi_encode(), None);
+    // Another one, moved, filled in part and ended by a signed call; and one its move fills.
+    let another = |h: &mut InMemoryHost, send: &mut dyn FnMut(&mut _, _, &[u8], _) -> PerpOutput| {
+        let out = send(h, ALICE, &entry(PRICE - 200, 4), None);
+        let id = placeOrderWithTpslCall::abi_decode_returns(&out.bytes).unwrap();
+        move |price, total| modifyOrderCall { orderId: id, ..modify(price, total, 0, 0, 0) }
+    };
+    let second = another(&mut h, &mut send);
+    send(&mut h, ALICE, &second(PRICE - 100, 4).abi_encode(), None);
+    send(&mut h, BOB, &sell(PRICE - 100, 1), None);
+    send(&mut h, BOB, &signed(second(PRICE, 1)), None);
+    let third = another(&mut h, &mut send);
+    send(&mut h, BOB, &sell(PRICE, 4), None);
+    send(&mut h, ALICE, &third(PRICE, 4).abi_encode(), None);
+    let s = sweeping.finish();
+    assert_eq!(calls, V47_MODIFY_ORDER_CALLS);
+    let mut legs = Vec::new();
+    for leg in storage::load_user_algo_orders(&mut h, ALICE, MARKET_ID).unwrap() {
+        let o = storage::load_order(&mut h, &leg).unwrap().unwrap();
+        legs.push((o.trigger_price, o.quantity));
+    }
+    assert_eq!(legs, [(TP, 5), (SL, 5), (TP, 1), (SL, 1), (TP, 4), (SL, 4)]);
+    s
+}
+
+/// The undo backstop's witness on one call (`call::record_backstop_rollback`), which must be told of
+/// nothing but a refusal: a `Reject` after EACH of the call's writes is counted, whether it hits
+/// `modifyOrder` while the order is taken out, in its placement or after it. (A sticky write is not
+/// counted, as ever.)
+fn assert_witnessed(h: &InMemoryHost, caller: Address, input: &[u8], gas: u64) {
+    let _allow = crate::call::allow_backstop();
+    let before = crate::call::last_perp_write_then_revert();
+    let count = || crate::call::last_perp_write_then_revert().0;
+    for k in 1.. {
+        let mut trial = h.cloned();
+        let (w0, s0, n0) =
+            (trial.perp_write_count(), trial.perp_sticky_write_count(), count());
+        let out = {
+            let _armed = fault::arm(k, FaultKind::Reject);
+            run_perp_dex_call(input, gas, caller, U256::ZERO, false, &mut trial).unwrap()
+        };
+        if !fault::take_tripped() {
+            break;
+        }
+        let wrote = trial.perp_write_count() - w0 > trial.perp_sticky_write_count() - s0;
+        if out.reverted {
+            assert_eq!(count() - n0, u64::from(wrote), "write {k}: {}", revert_reason(&out));
+        } else {
+            assert!(!wrote || is_signed(effective_selector(input)), "write {k} was absorbed");
+        }
+    }
+    use core::sync::atomic::Ordering::Relaxed;
+    crate::call::PERP_WRITE_THEN_REVERT_COUNT.store(before.0, Relaxed);
+    crate::call::LAST_WRITE_THEN_REVERT_SELECTOR.store(before.1, Relaxed);
 }
 
 // ── v44 V5b: the market-wide cancel ────────────────────────────────────────────────────────────
