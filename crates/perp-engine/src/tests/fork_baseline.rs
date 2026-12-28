@@ -803,9 +803,25 @@ impl Chain {
             self.call_full(user(7), &sel, gas, false);
             self.call_full(user(7), &sel, gas, true);
             // Added since the fixture was recorded. Its refusals write nothing, so keeping their
-            // receipts out of the digest leaves the recorded blocks comparable, byte for byte.
+            // receipts out of the digest leaves the recorded blocks comparable, byte for byte. They
+            // are checked here instead.
             if sel == updateIndexPricesCall::SELECTOR {
-                self.receipts.truncate(recorded);
+                // As `call_full` writes them: a tag, the outcome, the number of logs (none).
+                let text = alloy_sol_types::Revert::from("updateIndexPrices: invalid calldata");
+                let text = alloy_sol_types::SolError::abi_encode(&text);
+                let len = (text.len() as u64).to_be_bytes();
+                let want = [
+                    &b"\x02OutOfGas"[..],
+                    &[0; 8],
+                    &[1],
+                    &gas.to_be_bytes(),
+                    &len,
+                    &text,
+                    &[0; 8],
+                    b"\x02StaticRestrictionViolation",
+                    &[0; 8],
+                ];
+                assert_eq!(self.receipts.split_off(recorded), want.concat());
             }
         }
     }
