@@ -28,8 +28,9 @@
 //!   revert, never a halt, never a wrap). The text names the site:
 //!   `arithmetic overflow (<module or selector>: <quantity>)`.
 //!
-//! Both are consensus data like every `Reject` text: either can land in a `SweepItemSkipped.reason`.
-//! Only a `Fatal` is node-local (T4 P0), and no overflow is ever `Fatal`.
+//! Both are consensus data like every `Reject` text: either can land in a `SweepItemSkipped.reason`
+//! or an `IndexPriceStepSkipped.reason`. Only a `Fatal` is node-local (T4 P0), and no overflow is
+//! ever `Fatal`.
 
 /// PerpDEX engine error.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,11 +41,11 @@ pub enum PerpError {
     /// not decode (`msgpack decode error`). See the module docs for the two prefix sub-kinds.
     /// Becomes a REVERT with an `Error(string)` payload at the precompile boundary.
     ///
-    /// ⚠️ **The text is consensus data.** A system-tx sweep that skips a faulted item publishes the
-    /// item's `Reject` text in its skip event, i.e. in the receipts root. So the message must be a
-    /// deterministic function of the transaction and the state: never format a std hash collection
-    /// (`HashMap` / `HashSet` iteration order is per-process), a pointer, a timing, or any other
-    /// node-local value into it.
+    /// ⚠️ **The text is consensus data.** A system-tx sweep that skips a faulted item, and a price
+    /// batch that skips a faulted step, publish the `Reject` text in the skip's event, i.e. in the
+    /// receipts root. So the message must be a deterministic function of the transaction and the
+    /// state: never format a std hash collection (`HashMap` / `HashSet` iteration order is
+    /// per-process), a pointer, a timing, or any other node-local value into it.
     Reject(String),
     /// Fatal: a storage-layer failure (T4 P0: `host::db_err`, a node fault another node need not
     /// share) or an accounting failure that makes the state unsafe to continue from. Propagates as

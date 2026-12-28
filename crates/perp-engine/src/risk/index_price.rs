@@ -134,7 +134,9 @@ pub const BATCH_FUTURE_TIMESTAMP_REJECT: &str =
 /// and the order of the markets, the timestamp. What concerns one market skips that market's step
 /// alone: a refused price ([`check_external_price`]), or an engine fault ([`batch_step`]). A market
 /// whose stops faulted gets no liquidation sweep: that would cancel its users' orders, meet the
-/// same corrupt structure and quarantine up to `MAX_APPLY_FAULTS_PER_SWEEP` of them.
+/// same corrupt structure and quarantine up to `MAX_APPLY_FAULTS_PER_SWEEP` of them. The accounts
+/// are settled after the last stage, by the call shell (`storage::flush_account_snapshots`). That
+/// is no market's step: a fault there reverts the whole call.
 ///
 /// Each step loads its market again: a cross episode of an earlier one may have set its
 /// `deferred_work`.
@@ -671,13 +673,13 @@ fn write_index_price_update<H: PerpHost>(
         // first theoretical sample slot for this funding epoch.
         //
         // This is ALSO where funding resumes after an emergency halt: the halted market's first
-        // accepted push — `updateIndexPrice` or `updateIndexPriceFromBook`, both take
-        // `apply_halted_index_price_update` — forfeited the running epoch (rule D4), so the first
-        // push after it resumes finds no epoch (`epoch_start_ts == 0`) and no boundary
-        // (`next_funding_ts == 0`) and starts a fresh one here — window + `fundingInterval`, as on
-        // a new market. The halted stretch is never sampled. (A halt no accepted push observed —
-        // lifted before the next one, or every push in it stale — forfeited nothing: the epoch
-        // simply continues, its missed slots forward-filled as across any oracle silence.)
+        // accepted push — by any selector, all take `apply_halted_index_price_update` — forfeited
+        // the running epoch (rule D4), so the first push after it resumes finds no epoch
+        // (`epoch_start_ts == 0`) and no boundary (`next_funding_ts == 0`) and starts a fresh one
+        // here — window + `fundingInterval`, as on a new market. The halted stretch is never
+        // sampled. (A halt no accepted push observed — lifted before the next one, or every push in
+        // it stale — forfeited nothing: the epoch simply continues, its missed slots forward-filled
+        // as across any oracle silence.)
         if acc.epoch_start_ts == 0 {
             acc.start_epoch(effective_timestamp, effective_timestamp, pi)?;
             if funding.next_funding_ts == 0 {
@@ -938,8 +940,8 @@ fn compute_mark_inputs<H: PerpHost>(
 /// emergency stop's price freeze (spec §5.1–§5.2, decisions D2/D4). The caller owns the same
 /// CONTRACT as for a normal market (authorisation, decoding, the floor and the staleness gate, all
 /// exactly as before). Two callers:
-/// * `updateIndexPrice` — the index bounded and derived as on a normal market (the handover ramp
-///   is in `mode`, `Some`, saved with the index);
+/// * an external price ([`write_external_price`], alone or in a batch) — the index bounded and
+///   derived as on a normal market (the handover ramp is in `mode`, `Some`, saved with the index);
 /// * `updateIndexPriceFromBook` — `index_price` is the STORED index, re-recorded unchanged at the
 ///   new window (the frozen book derives nothing), and `mode` is `None`: the index-mode state does
 ///   not change, so it is not rewritten.

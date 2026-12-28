@@ -792,7 +792,7 @@ pub struct Market {
     /// no mark move anywhere. So a `0` is NOT a proof that there is nothing to do.
     ///
     /// That asymmetry is only acceptable because the drain is ADDITIVE: the sweeps still run inside
-    /// every `updateIndexPrice`, so a false `0` degrades to exactly today's behaviour — the work
+    /// every oracle push, so a false `0` degrades to exactly today's behaviour — the work
     /// waits for the next oracle tick — rather than being dropped. **Do not make this bit the sole
     /// trigger.**
     ///
@@ -871,12 +871,12 @@ pub struct Market {
     ///
     /// # One production writer
     ///
-    /// The normal push (`updateIndexPrice`, `updateIndexPriceFromBook` on a non-halted market)
-    /// saves the mark and this window in ONE write (`storage::save_mark`). A halted push records
-    /// the index only and leaves both alone, so the mark ages through a halt; `updateMarket` keeps
-    /// it (load-modify-save). `storage::save_mark_price` (fixtures, benches) stamps the block time:
-    /// "fresh as of this block". So `mark_ts >= IndexPriceState::mark_ts()` wherever both exist,
-    /// equal on every production path (checked in `debug_assertions` builds by the drain).
+    /// The normal push (by any selector, on a non-halted market) saves the mark and this window in
+    /// ONE write (`storage::save_mark`). A halted push records the index only and leaves both
+    /// alone, so the mark ages through a halt; `updateMarket` keeps it (load-modify-save).
+    /// `storage::save_mark_price` (fixtures, benches) stamps the block time: "fresh as of this
+    /// block". So `mark_ts >= IndexPriceState::mark_ts()` wherever both exist, equal on every
+    /// production path (checked in `debug_assertions` builds by the drain).
     #[serde(default, rename = "mw")]
     pub mark_ts: u64,
 }

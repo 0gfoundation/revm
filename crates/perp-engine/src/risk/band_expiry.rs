@@ -51,7 +51,8 @@ pub(super) const MAX_BAND_EXPIRIES_PER_UPDATE: u32 = crate::batch::MAX_BATCH_PLA
 pub(super) const EXPIRY_SKIPS_PER_SIDE: u32 = 4;
 
 /// Expire the resting orders that a mark move has stranded OUT OF BAND **at the touch**, run
-/// synchronously at the tail of [`run_update_index_price`] once the new mark is persisted.
+/// synchronously inside an oracle push once the new mark is persisted, or in a drain
+/// ([`run_stop_sweeps`]).
 ///
 /// # Which orders, and why only these
 ///

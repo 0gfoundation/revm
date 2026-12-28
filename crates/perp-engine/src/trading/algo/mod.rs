@@ -1297,8 +1297,8 @@ pub(crate) fn fire_trailing<H: PerpHost>(
 /// index (its price lists or levels), and this function's own pre-item reads and retirement writes
 /// (the position, the capacity walk, the index removal, the user's conditional list) — and, for a
 /// trailing stop, its directory, queues, links and meta, and its own record not decoding
-/// (`load_order` in `trailing::run_fire_sweep`, after the unlink). They fail the whole tick, every
-/// tick, until a release fixes them.
+/// (`load_order` in `trailing::run_fire_sweep`, after the unlink). They fail the whole tick (in a
+/// price batch, the market's stops step), every tick, until a release fixes them.
 ///
 /// # The Q1 touch cap: RE-ARM, and defer
 ///

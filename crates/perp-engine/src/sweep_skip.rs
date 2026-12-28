@@ -61,8 +61,10 @@
 //! (`updateIndexPrices`, v47): there it fails one market's STEP — its price, its stops or its
 //! liquidation sweep, each under its own checkpoint — which is rolled back, reported by
 //! `IndexPriceStepSkipped` and recorded here like an item ([`SkipKind::PriceStep`] and the two
-//! after it), so the market's price goes on and the other markets lose nothing
-//! (`risk::run_update_index_prices`). The faults:
+//! after it), so the market's price goes on and the other markets' steps still run
+//! (`risk::run_update_index_prices`). A cross account with a leg or an order in the faulted market
+//! can still meet the fault in another market's sweep, which then quarantines it, as under single
+//! pushes. The faults:
 //!
 //! * the trigger index: its price lists and levels, and a fixed trigger's own record not decoding
 //!   (`load_order` in `run_trigger_sweep`, before the item), with the stale-entry cleanup;
@@ -74,7 +76,10 @@
 //!   included);
 //! * the out-of-band expiry's price indexes and level FIFOs (one order's own record not decoding
 //!   IS that order's skip);
-//! * the liquidation registry itself, and the `deferred_work` write.
+//! * the liquidation registry itself, and the `deferred_work` write;
+//! * the settlement at the end of the call (`storage::flush_account_snapshots`: the insurance
+//!   fund's record not decoding when a negative wallet is cleared). It is outside every step too,
+//!   so it fails a whole price batch.
 //!
 //! # In the engine's own tests: STRICT
 //!
@@ -129,7 +134,8 @@ impl SkipKind {
     }
 }
 
-/// The longest `SweepItemSkipped.reason`, in bytes ([`event_reason`]).
+/// The longest `SweepItemSkipped.reason` or `IndexPriceStepSkipped.reason`, in bytes
+/// ([`event_reason`]).
 pub const MAX_SKIP_REASON_BYTES: usize = 256;
 
 /// Per `run_liquidation_sweep` call: after this many APPLY-stage skips — each one a quarantine —
@@ -215,9 +221,10 @@ pub(crate) fn step_skip_log(kind: SkipKind, market_id: u64, reason: &str) -> Log
 
 // ── Node-local diagnostics ────────────────────────────────────────────────────────────────────
 
-/// Process-wide count of skipped system-loop items ([`record_sweep_skip`]).
+/// Process-wide count of skipped system-loop items and faulted price batch steps
+/// ([`record_sweep_skip`]).
 pub static PERP_SWEEP_SKIP_COUNT: AtomicU64 = AtomicU64::new(0);
-/// The last skip's [`SkipKind`] (as its wire value).
+/// The last skip's [`SkipKind`], as a number.
 pub static LAST_SWEEP_SKIP_KIND: AtomicU32 = AtomicU32::new(0);
 /// The market of the last skip.
 pub static LAST_SWEEP_SKIP_MARKET: AtomicU64 = AtomicU64::new(0);

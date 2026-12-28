@@ -11,11 +11,12 @@
 //!
 //! `E − Σ MM` only moves when (a) the mark or the funding index of a market the account holds a
 //! cross position in moves — which happens only in that market's tick, whose sweep scans its
-//! registry, and the account is in it — or (b) the account itself (or a counterparty, through ADL
-//! or a fill) writes, which the next tick of any of its markets then sees. So scanning
-//! `registry(m)` on `m`'s tick and judging each cross candidate on its whole account catches every
-//! account at the latest on the next tick of any market it holds (cross report §3.4); a keeper's
-//! `liquidate()` closes even that window.
+//! registry, and the account is in it (a price batch moves every mark before its first sweep and
+//! then scans every market it priced; one whose step faulted waits for its next push) — or (b) the
+//! account itself (or a counterparty, through ADL or a fill) writes, which the next tick of any of
+//! its markets then sees. So scanning `registry(m)` on `m`'s tick and judging each cross candidate
+//! on its whole account catches every account at the latest on the next tick of any market it holds
+//! (cross report §3.4); a keeper's `liquidate()` closes even that window.
 //!
 //! # The episode ([`liquidate_cross_account`])
 //!
@@ -26,7 +27,7 @@
 //! 3. CANCEL every open order in every market of the account — book orders and untriggered
 //!    conditional / trailing / closePosition orders, ISOLATED markets included (owner decisions Q2,
 //!    R3). One step per market that has anything to cancel.
-//! 4. CLOSE market by market: the trigger market first (its mark is the fresh one, the band centred
+//! 4. CLOSE market by market: the trigger market first (its mark is a fresh one, the band centred
 //!    on it), then the other cross markets by `MM_k` descending, ties by market id ascending
 //!    (deviation D2 — Binance publishes no order). Per market: settle its funding into the cross
 //!    wallet; a LIMIT IOC for the whole `|amount_k|` at the MM-share bankruptcy price clamped into

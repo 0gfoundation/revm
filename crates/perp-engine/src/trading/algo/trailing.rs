@@ -1278,8 +1278,9 @@ pub(crate) fn run_fire_sweep<H: PerpHost>(
             save_meta(context, market_id, &meta)?;
             let stop = display_stop(side, f.peak, f.cb, market.tick_size);
             // Outside the fire's item (its checkpoint opens inside `fire_trailing`): a stop record
-            // that does not decode fails the whole tick — a known structural mode (amendment A11,
-            // listed in `sweep_skip`), like the fixed trigger's `load_order`.
+            // that does not decode fails the whole tick, in a price batch the market's stops step —
+            // a known structural mode (amendment A11, listed in `sweep_skip`), like the fixed
+            // trigger's `load_order`.
             let outcome = match storage::load_order(context, &id)? {
                 Some(order) => {
                     // Re-armed by the Q1 touch cap (into the FIXED index): the rest is deferred.

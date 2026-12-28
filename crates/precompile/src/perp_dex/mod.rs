@@ -69,8 +69,9 @@ pub use perp_engine::call::{
 
 /// Re-exported diagnostics of the engine's system-loop skips (T4): the count, kind and market of
 /// the last item a system transaction skipped (`SweepItemSkipped` — a liquidation candidate, a
-/// trigger fire or an out-of-band expiry that faulted and was rolled back), and its full reason
-/// text. Node-local; never emitted in normal operation, so any movement should page an operator.
+/// trigger fire or an out-of-band expiry that faulted and was rolled back) or the last faulted step
+/// of an `updateIndexPrices` (`IndexPriceStepSkipped`, kinds 4 to 6), and its full reason text.
+/// Node-local; never emitted in normal operation, so any movement should page an operator.
 pub use perp_engine::sweep_skip::{
     last_perp_sweep_skip, last_perp_sweep_skip_reason, PERP_SWEEP_SKIP_COUNT,
 };

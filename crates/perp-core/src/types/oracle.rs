@@ -251,7 +251,7 @@ impl IndexPriceHistory {
     }
 }
 
-/// Per-market funding state — auto-updated by updateIndexPrice at epoch boundaries.
+/// Per-market funding state — auto-updated by the oracle's pushes at epoch boundaries.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 pub struct FundingState {
     /// Last computed funding rate in FUNDING_RATE_ONE units (1e6 = 100%).
@@ -473,7 +473,7 @@ pub struct IndexPriceState {
     pub timestamp: u64,
     /// How many seconds the stored MARK's window trails [`Self::timestamp`] — see
     /// [`Self::mark_ts`]. `0` whenever the push that wrote `timestamp` also (re)computed the mark:
-    /// every push on a normal or reduce-only market, from either selector. Only a push on a HALTED
+    /// every push on a normal or reduce-only market, by any selector. Only a push on a HALTED
     /// market (the emergency stop) records the index without the mark, and sets it to `timestamp −`
     /// the mark's window, so the mark keeps its own age through the halt (owner rule Q10's
     /// stale-mark test reads it).
