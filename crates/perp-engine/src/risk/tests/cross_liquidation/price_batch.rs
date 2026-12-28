@@ -97,6 +97,18 @@ fn sorted(logs: &[Log]) -> Vec<String> {
     v
 }
 
+/// `n` new accounts, each resting a one-contract bid on `m` at `price`.
+fn one_lot_bids(ctx: &mut TestCtx, m: u64, price: u64, n: usize) {
+    for i in 0..n {
+        let mut b = [0xE1; 20];
+        b[18..].copy_from_slice(&(i as u16).to_be_bytes());
+        let u = Address::from(b);
+        JournalTr::load_account(ctx.journal_mut(), u).unwrap();
+        set_wallet(ctx, u, usd(1_000));
+        rest(ctx, u, m, BUY, price, 1);
+    }
+}
+
 // ── ALICE's cross account over two markets ───────────────────────────────────────────────────
 
 /// ALICE CROSSED: `side` 10 of M1 and, against it (`hedge`) or with it, 10 of M2, both at $100, every
@@ -234,14 +246,7 @@ fn a_continuation_left_in_a_later_market_is_that_markets_own_step() {
     let cap = crate::trading::MAX_LIQUIDATION_MAKER_ACCOUNTS;
     // Ten more makers than one IOC walks, one contract each, and ALICE's M2 leg as large.
     trade(&mut ctx, M2, ALICE, CAROL, BUY, px(100), cap as u64);
-    for i in 0..cap + 10 {
-        let mut b = [0xE1; 20];
-        b[18..].copy_from_slice(&(i as u16).to_be_bytes());
-        let u = Address::from(b);
-        JournalTr::load_account(ctx.journal_mut(), u).unwrap();
-        set_wallet(&mut ctx, u, usd(1_000));
-        rest(&mut ctx, u, M2, BUY, px(100), 1);
-    }
+    one_lot_bids(&mut ctx, M2, px(100), cap + 10);
     set_wallet(&mut ctx, ALICE, usd(420));
     no_trades(&mut ctx);
     assert_eq!(pos(&mut ctx, ALICE, M2).amount, cap as i64 + 10);
@@ -476,8 +481,8 @@ fn the_gas_is_one_push_per_market_on_the_batch_envelope() {
     }
 }
 
-/// **Spec §5 and §7.5.** Refused, unknown, halted and not newer beside a good market: each concerns
-/// itself alone. A refusal is no engine fault: the strict skip check of these tests stays silent.
+/// **Spec §5 and §7.5.** Refused, unknown and halted beside a good market: each concerns itself
+/// alone. A refusal is no engine fault: the strict skip check of these tests stays silent.
 #[test]
 fn a_refused_price_skips_only_its_own_market() {
     let base = three_markets();
@@ -531,7 +536,187 @@ fn a_repeated_round_only_works_on_the_markets_that_were_missing() {
     assert_eq!(ctx.perp_write_count(), writes);
 }
 
+/// `SweepBacklog` tells the bit after the market's own sweep. M1's finds nothing to do and clears
+/// its bit; then M2's sweep ADLs KEEPER against ALICE, which takes her below maintenance, and her
+/// episode there stops in M1 on the maker cap and sets the bit again.
+#[test]
+fn a_later_sweep_can_set_the_bit_of_a_market_already_reported() {
+    let cap = crate::trading::MAX_LIQUIDATION_MAKER_ACCOUNTS;
+    let mut ctx = make_ctx();
+    at(&mut ctx, T0);
+    for m in MARKETS {
+        tick_at(&mut ctx, m, px(100), T0);
+    }
+    // M2: KEEPER ISOLATED long 100 at 3x, first in the registry, so the sweep judges her first;
+    // ALICE CROSSED short 109. M1: ALICE long `cap` + 10.
+    set_leverage(&mut ctx, KEEPER, M2, 3);
+    trade(&mut ctx, M2, KEEPER, BOB, BUY, px(100), 1);
+    trade(&mut ctx, M2, ALICE, KEEPER, SELL, px(100), 99);
+    trade(&mut ctx, M2, ALICE, CAROL, SELL, px(100), 10);
+    trade(&mut ctx, M1, ALICE, BOB, BUY, px(100), cap as u64 + 10);
+    one_lot_bids(&mut ctx, M1, px(97), cap + 10);
+    // At M2 $40: E = $3,100 against Σ MM = $3,026.67. Once 100 of her short is closed at KEEPER's
+    // bankruptcy price of $66.67 instead: $433 against $2,360.
+    set_wallet(&mut ctx, ALICE, usd(-3_440));
+    no_trades(&mut ctx);
+    storage::save_deferred_work(&mut ctx, M1, true).unwrap();
+    at(&mut ctx, T0 + P);
+    let logs = push(&mut ctx, T0 + P, &[(M1, px(100)), (M2, px(40))]);
+    assert_eq!(liquidated(&logs), [(KEEPER, M2), (ALICE, M2), (ALICE, M1)]);
+    assert_eq!(pos(&mut ctx, ALICE, M1).amount, 10);
+    let rows: Vec<_> =
+        evs::<SweepBacklog>(&logs).iter().map(|b| (b.marketId, b.moreRemaining)).collect();
+    assert_eq!(rows, [(M1, false)]);
+    assert!(deferred(&mut ctx, M1), "set after the row");
+    // The work is not lost: a drain finds it.
+    let logs = ok(&mut ctx, MAKER, &drainDeferredWorkCall { marketId: M1 }.abi_encode());
+    assert_eq!(liquidated(&logs), [(ALICE, M1)]);
+    assert_eq!(pos(&mut ctx, ALICE, M1).amount, 0);
+}
+
 // ── Faults ───────────────────────────────────────────────────────────────────────────────────
+
+/// Runs `f` with engine faults allowed, and puts the process-wide skip counters back.
+fn with_faults(f: impl FnOnce()) {
+    let _lock = crate::trading::tests::lock_tripwire_counter();
+    let _skip = crate::sweep_skip::allow_sweep_skip();
+    let _backstop = crate::call::allow_backstop();
+    let saved = crate::sweep_skip::snapshot();
+    f();
+    crate::sweep_skip::restore(&saved);
+}
+
+/// Makes `m`'s fixed-trigger price list undecodable: its stops step faults at every push.
+fn corrupt_triggers(ctx: &mut TestCtx, m: u64) {
+    storage::store_blob(ctx, perp_core::keys::algo_down_prices_key(m), &[1; 7]).unwrap();
+}
+
+/// A market whose stops step faults keeps a fresh price: it takes a new position while none of its
+/// sweeps runs, and the same round sent again does not retry it. Under a single push its price goes
+/// stale instead, and it is reduce-only.
+#[test]
+fn a_market_whose_stops_fault_stays_open_and_a_resend_does_not_retry_it() {
+    with_faults(|| {
+        let mut ctx = two_legs(BUY, true, WALLET);
+        set_leverage(&mut ctx, KEEPER, M1, 3);
+        trade(&mut ctx, M1, KEEPER, BOB, BUY, px(100), 10);
+        no_trades(&mut ctx);
+        corrupt_triggers(&mut ctx, M1);
+        let now = T0 + 6 * P;
+        at(&mut ctx, now);
+        let open = order(M1, BUY, px(60), 1, GTC);
+
+        let mut single = copy(&ctx);
+        let one = updateIndexPriceCall { marketId: M1, indexPrice: px(60), timestamp: now };
+        assert!(call(&mut single, ADMIN, &one.abi_encode()).reverted);
+        let stale = "placeOrder: market price is stale; only reduce-only orders are accepted";
+        rejects(&mut single, MAKER, &open, stale);
+
+        let round = [(M1, px(60)), (M2, px(100))];
+        let logs = push(&mut ctx, now, &round);
+        assert_eq!(skipped(&logs).iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(), [(M1, 1)]);
+        assert_eq!(mark(&mut ctx, M1), px(60));
+        assert!(push(&mut ctx, now, &round).is_empty(), "sent again");
+        assert_eq!(pos(&mut ctx, KEEPER, M1).amount, 10, "below maintenance, not liquidated");
+        ok(&mut ctx, MAKER, &open);
+    });
+}
+
+/// The faulted market gets no liquidation sweep, but another market's sweep can still meet the
+/// fault: ALICE's episode, started by M2's, cancels her orders in M1 and faults there. She is
+/// quarantined.
+#[test]
+fn another_markets_sweep_can_still_meet_the_fault() {
+    with_faults(|| {
+        let mut ctx = two_legs(BUY, false, WALLET);
+        ok(&mut ctx, ALICE, &stop_sell(M1, px(50), 10));
+        set_wallet(&mut ctx, ALICE, usd(420));
+        corrupt_triggers(&mut ctx, M1);
+        at(&mut ctx, T0 + P);
+        let logs = push(&mut ctx, T0 + P, &[(M1, px(60)), (M2, px(100))]);
+        assert_eq!(skipped(&logs).iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(), [(M1, 1)]);
+        let items: Vec<_> = evs::<crate::interface::IPerpDex::SweepItemSkipped>(&logs)
+            .iter()
+            .map(|e| (e.user, e.marketId, e.kind, e.quarantined))
+            .collect();
+        assert_eq!(items, [(ALICE, M2, 1, true)]);
+        assert!(liquidated(&logs).is_empty());
+    });
+}
+
+/// 40 stops of M1 are due and its registry does not decode. The stops step fires its 30; the
+/// liquidation step is rolled back, and with it the note that 10 are left. No drain does them (with
+/// the bit set it would meet the same fault): the market's next push does.
+#[test]
+fn stops_left_on_a_cap_wait_for_the_next_push_when_the_liquidation_step_faults() {
+    with_faults(|| {
+        let mut ctx = make_ctx();
+        at(&mut ctx, T0);
+        for m in MARKETS {
+            tick_at(&mut ctx, m, px(100), T0);
+        }
+        for u in [CAROL, KEEPER] {
+            trade(&mut ctx, M1, u, BOB, BUY, px(100), 100);
+            for _ in 0..20 {
+                ok(&mut ctx, u, &stop_sell(M1, px(95), 1));
+            }
+        }
+        rest(&mut ctx, MAKER, M1, BUY, px(94), 200);
+        no_trades(&mut ctx);
+        let registry = perp_core::keys::position_registry_key(M1);
+        storage::store_blob(&mut ctx, registry, &[7; 19]).unwrap();
+        ctx.journal_mut().commit_tx();
+        let fired = |logs: &[Log]| evs::<AlgoOrderTriggered>(logs).len();
+        let drain = drainDeferredWorkCall { marketId: M1 }.abi_encode();
+
+        at(&mut ctx, T0 + P);
+        let logs = push(&mut ctx, T0 + P, &[(M1, px(94)), (M2, px(100))]);
+        assert_eq!(skipped(&logs).iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(), [(M1, 2)]);
+        assert_eq!(fired(&logs), 30);
+        assert!(!deferred(&mut ctx, M1) && evs::<SweepBacklog>(&logs).is_empty());
+        assert!(ok(&mut ctx, MAKER, &drain).is_empty());
+        let mut set = copy(&ctx);
+        storage::save_deferred_work(&mut set, M1, true).unwrap();
+        assert!(call(&mut set, MAKER, &drain).reverted);
+
+        at(&mut ctx, T0 + 2 * P);
+        let logs = push(&mut ctx, T0 + 2 * P, &[(M1, px(94)), (M2, px(100))]);
+        assert_eq!(fired(&logs), 10);
+    });
+}
+
+/// The settlement at the end of the call is no market's step. M1's stop leaves ALICE flat with a
+/// negative wallet, and the insurance fund that must clear it does not decode: the call reverts and
+/// no market gets its price. Of the single pushes only M1's reverts.
+#[test]
+fn a_fault_in_the_settlement_reverts_the_whole_call() {
+    with_faults(|| {
+        let mut ctx = make_ctx();
+        at(&mut ctx, T0);
+        for m in MARKETS {
+            tick_at(&mut ctx, m, px(100), T0);
+        }
+        trade(&mut ctx, M1, ALICE, BOB, BUY, px(100), 10);
+        ok(&mut ctx, ALICE, &stop_sell(M1, px(90), 10));
+        rest(&mut ctx, MAKER, M1, BUY, px(80), 10);
+        no_trades(&mut ctx);
+        set_wallet(&mut ctx, ALICE, usd(150));
+        PerpHost::perp_store(&mut ctx, perp_core::keys::insurance_fund_key(), vec![0xc1]);
+        at(&mut ctx, T0 + P);
+        ctx.journal_mut().commit_tx();
+
+        let before = delta(&ctx);
+        let mut all = copy(&ctx);
+        let out = call(&mut all, ADMIN, &input(T0 + P, &MARKETS.map(|m| (m, px(80)))));
+        assert!(out.reverted);
+        assert_eq!(delta(&all), before);
+        let reverted = MARKETS.map(|m| {
+            let one = updateIndexPriceCall { marketId: m, indexPrice: px(80), timestamp: T0 + P };
+            call(&mut ctx, ADMIN, &one.abi_encode()).reverted
+        });
+        assert_eq!(reverted, [true, false, false]);
+    });
+}
 
 #[cfg(feature = "fault-inject")]
 mod faults {
