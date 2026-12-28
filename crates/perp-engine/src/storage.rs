@@ -1363,7 +1363,7 @@ pub fn save_position<H: PerpHost>(
     // bound conditional order compares against it when it fires (`algo::fire`) — that comparison
     // is the whole lazy expiry, which is why closing a position costs nothing more than this —
     // except an attached TP/SL leg, which the match that ends the position usually cancels at once
-    // (`trading::cancel_dead_legs`).
+    // (`trading::algo::cancel_dead_conditionals`).
     //
     // Per SAVE, not per fill: a match flushes each participant once. That loses nothing, because
     // every fill one match applies to one participant moves their `amount` the same way (a maker's

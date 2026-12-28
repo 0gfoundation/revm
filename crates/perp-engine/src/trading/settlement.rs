@@ -1883,8 +1883,8 @@ impl MatchRegistry {
         // `Market` (this used to re-`load_market_ref` for them).
         let (bd, pd) = (market.base_decimals, market.price_decimals);
         let mut touched: Vec<Address> = Vec::with_capacity(self.users.len());
-        // Whose position life this match ends, for `cancel_dead_legs`: the taker first, then in
-        // registry order.
+        // Whose position life this match ends, for `algo::cancel_dead_conditionals`: the taker
+        // first, then in registry order.
         let mut ended_lives: Vec<Address> = Vec::new();
         for (user, mut w) in self.users {
             if storage::position_life_ended(w.stored_amount, w.pos.amount) {
@@ -2105,7 +2105,7 @@ impl MatchRegistry {
         // can also be the end of the position its owner's older legs protected. Every position is
         // final and no `AccountBalanceChanged` / `PositionChanged` pair is open, so their logs
         // split nothing. Walk order, and one trigger-index write per level for all of them.
-        super::cancel_dead_legs(context, market_id, &ended_lives)?;
+        super::algo::cancel_dead_conditionals(context, market_id, &ended_lives)?;
         let mut slots = Vec::new();
         for m in self.attached.iter().filter(|m| m.order.status.is_terminal()) {
             super::resolve_attached_deferring_index(

@@ -15,7 +15,7 @@
 //!
 //! * **one cancels the other** ([`follow_sibling`]): what one leg closes, the other no longer
 //!   protects;
-//! * **they end with the position** ([`cancel_dead_legs`]): both are bound to the position life the
+//! * **they end with the position** ([`algo::cancel_dead_conditionals`]): both are bound to the position life the
 //!   entry opened into ([`Order::is_position_bound`]), and the match that ends it cancels them.
 //!
 //! # Creating a leg may never be refused
@@ -368,7 +368,7 @@ pub(crate) fn log_tpsl_resolved<H: PerpHost>(
 ///
 /// Runs in the fire's own item, after the child: a fire that faults keeps the sibling as it was. A
 /// fire that closed the whole position finds none — the child's match has cancelled it already
-/// ([`cancel_dead_legs`], reason 11).
+/// ([`algo::cancel_dead_conditionals`], reason 11).
 pub(super) fn follow_sibling<H: PerpHost>(
     context: &mut H,
     owner: Address,
@@ -410,61 +410,4 @@ pub(super) fn follow_sibling<H: PerpHost>(
         .to_log_data(),
     });
     Ok(())
-}
-
-// ── The position ends ─────────────────────────────────────────────────────────
-
-/// Conditional orders one match may EXAMINE to cancel the legs of the positions it ended
-/// ([`cancel_dead_legs`]). A leg is told from an ordinary conditional only by its record, so the
-/// bound is on records read: 64 makers (128 in a liquidation) with 32 conditionals each would
-/// otherwise cost thousands of reads in one taker's call. Four full lists.
-pub(super) const MAX_DEAD_LEG_SCANS_PER_MATCH: usize = 128;
-
-/// Cancels (`PositionClosed`, 11) the legs that outlived their position: for each of `users`, whose
-/// position life in `market_id` this match ended, EVERY attached leg bound to another life than the
-/// saved one — so legs an earlier match had no budget for go too.
-///
-/// `users`: the taker first (its list always fits), then the makers in registry order. Each is
-/// charged the length of its conditional list, and the pass STOPS at the first one that does not
-/// fit. What it misses stays listed and dead: the generation check spends it if its trigger fires.
-///
-/// Before the match's ended entries are resolved, so the legs of the new life do not exist yet. The
-/// trigger index is written once for all of them.
-pub(super) fn cancel_dead_legs<H: PerpHost>(
-    context: &mut H,
-    market_id: u64,
-    users: &[Address],
-) -> Result<(), PerpError> {
-    let mut scans_left = MAX_DEAD_LEG_SCANS_PER_MATCH;
-    let mut slots = Vec::new();
-    for &user in users {
-        let live = storage::load_user_algo_orders(context, user, market_id)?;
-        let Some(left) = scans_left.checked_sub(live.len()) else {
-            break;
-        };
-        scans_left = left;
-        if live.is_empty() {
-            continue;
-        }
-        let generation = storage::load_position_ref(context, user, market_id)?.generation;
-        let mut kept = Vec::with_capacity(live.len());
-        let mut dead = Vec::new();
-        for id in live {
-            match storage::load_order_ref(context, &id)? {
-                Some(o) if o.is_attached_leg() && o.position_generation != generation => {
-                    slots.push(algo::unlink_algo_order(context, market_id, &id, &o)?);
-                    dead.push(id);
-                }
-                _ => kept.push(id),
-            }
-        }
-        if dead.is_empty() {
-            continue;
-        }
-        storage::save_user_algo_orders(context, user, market_id, &kept)?;
-        for id in dead {
-            algo::end_algo_order(context, user, market_id, &id, CancelReason::PositionClosed)?;
-        }
-    }
-    storage::algo_index_remove_many(context, market_id, &slots)
 }
