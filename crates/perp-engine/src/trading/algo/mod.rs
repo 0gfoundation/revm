@@ -118,6 +118,7 @@ use crate::types::{
 use crate::{errors::perp_err, storage, PerpError, PERP_DEX_ADDRESS};
 use alloy_primitives::IntoLogData;
 use alloy_sol_types::SolCall;
+use core::ops::Deref;
 use primitives::{Address, Bytes, FixedBytes, Log};
 
 /// Trailing stops (`TRAILING_STOP_MARKET`): the grouped-lazy per-market structure and its sweeps.
@@ -598,34 +599,33 @@ pub(crate) fn remove_algo_order<H: PerpHost>(
     order: &Order,
     reason: CancelReason,
 ) -> Result<(), PerpError> {
-    let slot = unlink_algo_order(context, market_id, algo_id, order)?;
-    storage::algo_index_remove_many(context, market_id, &[slot])?;
+    unlink_algo_orders(context, market_id, &[(*algo_id, order)])?;
     retire_algo_order(context, account, market_id, algo_id, reason)
 }
 
-/// Takes an untriggered conditional out of the trailing structure if it is a trailing stop, and
-/// returns its place in the FIXED trigger index, which the caller still has to remove
-/// ([`storage::algo_index_remove_many`]: for several orders, once for all of them).
+/// Takes untriggered conditionals out of the index each one waits in, the fixed one or the trailing
+/// structure, with ONE edit of each for all of them ([`storage::algo_index_remove_many`],
+/// [`trailing::remove_many`]): both hold the prices of every user, and one call can end many orders.
 ///
 /// A trailing order lives in the trailing structure — unless a Q1-capped fire RE-ARMED it, which
 /// moves it into the fixed index as a plain stop at the price that fired (see `rearm`), with
-/// `trail_bps` kept. So both removals: each is idempotent (`trailing::remove` returns on a missing
-/// link, the index removal passes over an absent id), and a still-linked pending one is not in the
-/// fixed index at its activation price.
-pub(crate) fn unlink_algo_order<H: PerpHost>(
+/// `trail_bps` kept. So both removals: each passes over an order it does not hold, and a
+/// still-linked pending one is not in the fixed index at its activation price.
+pub(crate) fn unlink_algo_orders<H: PerpHost, O: Deref<Target = Order>>(
     context: &mut H,
     market_id: u64,
-    algo_id: &[u8; 32],
-    order: &Order,
-) -> Result<storage::AlgoIndexSlot, PerpError> {
-    if order.is_trailing() {
-        crate::trading::algo::trailing::remove(context, market_id, algo_id, order)?;
-    }
-    Ok(storage::AlgoIndexSlot {
-        trigger_up: order.trigger_up,
-        trigger_price: order.trigger_price,
-        order_id: *algo_id,
-    })
+    orders: &[([u8; 32], O)],
+) -> Result<(), PerpError> {
+    trailing::remove_many(context, market_id, orders)?;
+    let slots: Vec<_> = orders
+        .iter()
+        .map(|(id, o)| storage::AlgoIndexSlot {
+            trigger_up: o.trigger_up,
+            trigger_price: o.trigger_price,
+            order_id: *id,
+        })
+        .collect();
+    storage::algo_index_remove_many(context, market_id, &slots)
 }
 
 /// The tail every removal of an untriggered conditional shares, once it is out of its trigger
@@ -687,17 +687,17 @@ pub(crate) const MAX_DEAD_CONDITIONAL_SCANS_PER_MATCH: usize = 128;
 /// or, for a waiting trailing stop, if its activation price is reached.
 ///
 /// Called by the match flush, before the entries the match ended are resolved, so the TP/SL legs of
-/// the new life do not exist yet. The fixed trigger index is written once for all of them; a
-/// trailing stop leaves its own structure one by one. Also reached from inside the sweeps, whose
-/// fires are matches: a sweep must not go on with a copy it took before a fire of an index level's
-/// ids, a queue head or the trailing meta.
+/// the new life do not exist yet. Both trigger indexes are edited once for all of them. Also reached
+/// from inside the sweeps, whose fires are matches: a sweep must not go on with a copy it took
+/// before a fire of an index level's ids, a queue head or the trailing meta.
 pub(crate) fn cancel_dead_conditionals<H: PerpHost>(
     context: &mut H,
     market_id: u64,
     users: &[Address],
 ) -> Result<(), PerpError> {
     let mut scans_left = MAX_DEAD_CONDITIONAL_SCANS_PER_MATCH;
-    let mut slots = Vec::new();
+    // Of all the users, in the order cancelled.
+    let mut dead = Vec::new();
     for &user in users {
         let live = storage::load_user_algo_orders(context, user, market_id)?;
         let Some(left) = scans_left.checked_sub(live.len()) else {
@@ -709,25 +709,24 @@ pub(crate) fn cancel_dead_conditionals<H: PerpHost>(
         }
         let generation = storage::load_position_ref(context, user, market_id)?.generation;
         let mut kept = Vec::with_capacity(live.len());
-        let mut dead = Vec::new();
+        let first = dead.len();
         for id in live {
             match storage::load_order_ref(context, &id)? {
                 Some(o) if o.is_position_bound() && o.position_generation != generation => {
-                    slots.push(unlink_algo_order(context, market_id, &id, &o)?);
-                    dead.push(id);
+                    dead.push((id, o))
                 }
                 _ => kept.push(id),
             }
         }
-        if dead.is_empty() {
+        if dead.len() == first {
             continue;
         }
         storage::save_user_algo_orders(context, user, market_id, &kept)?;
-        for id in dead {
-            end_algo_order(context, user, market_id, &id, CancelReason::PositionClosed)?;
+        for (id, _) in &dead[first..] {
+            end_algo_order(context, user, market_id, id, CancelReason::PositionClosed)?;
         }
     }
-    storage::algo_index_remove_many(context, market_id, &slots)
+    unlink_algo_orders(context, market_id, &dead)
 }
 
 // ── Entry points ──────────────────────────────────────────────────────────────────────────────
@@ -1666,7 +1665,7 @@ fn rearm<H: PerpHost>(
     if let FireFrom::Trailing { stop } = from {
         // A plain stop at the price that fired it. Never 0, so the "0 = not conditional" sentinel
         // holds. `trail_bps` is KEPT: the order stays position-bound (the match that ends the
-        // position cancels it), and `unlink_algo_order` takes it out of either structure.
+        // position cancels it), and `unlink_algo_orders` takes it out of either structure.
         rec.trigger_price = stop;
         // A buy stop fires on mark >= stop, a sell stop on mark <= stop.
         rec.trigger_up = rec.side == Side::Buy;

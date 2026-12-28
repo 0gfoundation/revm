@@ -1258,7 +1258,7 @@ fn decline_then_spike_costs_log_pages_not_n() {
 /// One fire and one activation each cost a constant number of trailing operations plus the
 /// refront's binary search — the per-event rows of the module's work table, measured. The fires
 /// here are the expensive kind: every order sits on its own stack element, so each pop moves the
-/// front one element up and searches for it.
+/// front one element up and searches for it. So do 32 orders of one account that leave together.
 #[test]
 fn per_fire_and_per_activation_cost_is_constant() {
     let (mut h, mut seq, mark) = decline(4_000);
@@ -1266,6 +1266,26 @@ fn per_fire_and_per_activation_cost_is_constant() {
     assert_eq!(sm.len - sm.base, 4_000);
     let pages = sm.len.div_ceil(PAGE) + 1;
     let log2_pages = 64 - pages.leading_zeros() as u64;
+    // One account's 32 at once, as when its position ends: the oldest, each of them the front when
+    // its turn comes, and 32 from the middle. One meta read and write for all.
+    let mk = market(&mut h);
+    for u in [0, 60] {
+        let before = ops::snapshot();
+        let gone = crate::risk::cancel_all_orders_for_market(
+            &mut h,
+            user(u),
+            MKT,
+            &mk,
+            CancelReason::User,
+        );
+        let o = ops::since(before);
+        assert_eq!(gone.unwrap(), (0, 32));
+        assert!(o.reads <= 1 + 32 * (4 + log2_pages + 1), "account {u}: {o:?}");
+        assert!(o.writes + o.deletes <= 1 + 32 * 4, "account {u}: {o:?}");
+        println!("32 at once, account {u}: {o:?}");
+    }
+    check_structure(&mut h);
+
     // A crash through every 10 % stop: they all fire, oldest (highest peak) first, one per call.
     seq += 15;
     let crash = mark / 10 * 8;
@@ -1337,6 +1357,83 @@ fn placement_and_cancel_cost_is_constant() {
         let _ = id2;
     }
     check_structure(&mut h);
+}
+
+// ── Several orders at once ───────────────────────────────────────────────────────────────────
+
+/// [`remove_many`] leaves the state that taking its orders out one by one leaves, key by key,
+/// whatever share a bucket, a pending level or a stack element and in whatever order they come. An
+/// order that is out already, one that is no trailing stop and a repeated one change nothing.
+#[test]
+fn removing_several_at_once_is_removing_them_one_by_one() {
+    // Active and pending orders taken out, and calls that emptied two or more pending levels.
+    let (mut active, mut pending, mut levels) = (0usize, 0usize, 0u32);
+    for seed in 0..60u64 {
+        // The same random structure, twice.
+        let build = || {
+            let mut r = Rng(0x9e40 ^ seed);
+            let mut mark = 10_000_000;
+            let mut h = new_host(mark);
+            let mut ids = Vec::new();
+            for i in 0..6 {
+                seed_position(&mut h, user(i), if i % 2 == 0 { POS } else { -POS }, mark);
+            }
+            for step in 1..=12u64 {
+                mark = mark + TICK * r.below(200) - TICK * 100;
+                set_mark(&mut h, step * 15, mark);
+                on_mark(&mut h, MKT, step * 15, mark).unwrap();
+                for _ in 0..r.below(6) {
+                    let i = r.below(6) as usize;
+                    let side = if i % 2 == 0 { Side::Sell } else { Side::Buy };
+                    // Far enough that no mark here reaches it; few enough to share a level.
+                    let away = 50_000 + TICK * r.below(5);
+                    let at = match side {
+                        _ if r.chance(50) => 0,
+                        Side::Sell => 10_000_000 + away,
+                        Side::Buy => 10_000_000 - away,
+                    };
+                    ids.push(place(&mut h, user(i), side, at, 100 * (1 + r.below(4)) as u16));
+                }
+            }
+            (h, ids)
+        };
+        let ((mut grouped, ids), (mut single, same)) = (build(), build());
+        assert_eq!(ids, same);
+        assert_eq!(stored(&grouped), stored(&single));
+        let mut r = Rng(seed);
+        let mut left: BTreeSet<Id> = ids.iter().copied().collect();
+        while !left.is_empty() {
+            // Any ids: some are out already, some come twice.
+            let mut some: Vec<_> = (0..1 + r.below(12))
+                .map(|_| {
+                    let id = r.pick(&ids);
+                    (id, storage::load_order_ref(&mut grouped, &id).unwrap().unwrap())
+                })
+                .collect();
+            some.push(([7; 32], Order { trail_bps: 0, ..(*some[0].1).clone() }.into()));
+            let before = check_structure(&mut grouped);
+            remove_many(&mut grouped, MKT, &some).unwrap();
+            for (id, o) in &some {
+                remove_many(&mut single, MKT, &[(*id, &**o)]).unwrap();
+                left.remove(id);
+            }
+            assert_eq!(stored(&grouped), stored(&single), "seed {seed}");
+            let after = check_structure(&mut grouped);
+            let held: BTreeSet<Id> = (0..2)
+                .flat_map(|s| after.active[s].keys().chain(after.pending[s].keys()))
+                .copied()
+                .collect();
+            assert_eq!(held, left, "seed {seed}");
+            for s in 0..2 {
+                active += before.active[s].len() - after.active[s].len();
+                pending += before.pending[s].len() - after.pending[s].len();
+                let prices = |w: &Walked| w.pending[s].values().copied().collect::<BTreeSet<_>>();
+                levels += u32::from(prices(&before).len() >= prices(&after).len() + 2);
+            }
+        }
+        assert!(is_empty(&mut grouped, MKT).unwrap());
+    }
+    assert!(active > 400 && pending > 400 && levels > 20, "{active} {pending} {levels}");
 }
 
 // ── Scenarios through the real oracle path ───────────────────────────────────────────────────

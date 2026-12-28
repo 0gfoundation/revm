@@ -743,6 +743,56 @@ fn everything_bound_goes_at_once_in_list_order() {
     }
 }
 
+// ── What it costs ─────────────────────────────────────────────────────────────────────────────
+
+/// The waiting stops of one match leave together. Each side's activation-price list holds the
+/// prices of every user, so it may not be rewritten once per stop: a match that ends four
+/// positions with 32 stops each, every stop alone at its price, writes each list and the meta once.
+/// So does the owner's cancel-all, which a liquidation runs too.
+#[test]
+fn the_waiting_stops_of_one_match_leave_in_one_list_write() {
+    const N: usize = MAX_ALGO_ORDERS_PER_MARKET;
+    for d in DIRS {
+        let other = if d == Dir::Long { Dir::Short } else { Dir::Long };
+        let mut s = Sim::new();
+        // `N` waiting stops for account `k`, which holds `amount` contracts in direction `d`. A
+        // higher `k` waits closer to the mark, so the strangers' prices come last, and in both
+        // calls the front of a list, which the meta holds, moves.
+        let crowd = |s: &mut Sim, k: usize, d: Dir, amount: i64| {
+            s.enroll(k);
+            let u = s.hold(k, amount * d.sign());
+            let at = |n: usize| 800 + TICK as i64 * ((20 - k) * N + n) as i64;
+            let ids: Vec<Id> =
+                (0..N).map(|n| s.trail(u, d.close(), d.p(at(n)), 100, 1)).collect();
+            (u, ids)
+        };
+        let strangers = [crowd(&mut s, 10, d, 1), crowd(&mut s, 11, other, 1)];
+        let (taker, mut gone) = crowd(&mut s, 12, other, 3);
+        for k in 13..16 {
+            let (u, ids) = crowd(&mut s, k, d, 1);
+            s.rest(u, d.close(), MARK, 1);
+            gone.extend(ids);
+        }
+        let (last, lasts) = crowd(&mut s, 16, d, 1);
+
+        let before = ops::snapshot();
+        let logs = s.take(taker, d.open(), MARK, 3);
+        let o = ops::since(before);
+        assert_eq!(cancels(&logs), closed(&gone));
+        assert_eq!(o.writes, 3, "the two price lists and the meta: {o:?}");
+        assert_eq!(o.deletes, 2 * 4 * N as u64, "a link and a level each: {o:?}");
+
+        let before = ops::snapshot();
+        let (_, logs) = s.ok(last, &cancelAllOrdersCall { marketId: MKT }.abi_encode());
+        let o = ops::since(before);
+        assert_eq!(cancels(&logs), lasts.iter().map(|&id| (id, USER)).collect::<Vec<_>>());
+        assert_eq!(o.writes, 2, "one price list and the meta: {o:?}");
+        for (u, ids) in strangers {
+            assert_eq!(s.live(u), ids);
+        }
+    }
+}
+
 // ── The budget and its lazy remainder ─────────────────────────────────────────────────────────
 
 /// Four accounts whose lists of 32 use up a match's budget of 128 — trailing stops that trail,

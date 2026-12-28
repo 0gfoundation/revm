@@ -233,9 +233,9 @@ fn trim_level_front<H: PerpHost>(
 /// consumed — live orders retired, stale ids (record missing, or already triggered:
 /// `trigger_price == 0`) dropped for free — and [`storage::algo_index_remove_front`] removes it in
 /// one write, deleting the level and its price when it empties. A re-armed trailing stop is taken
-/// out of the trailing structure too (`trailing::remove`: a no-op, it has no link). A live record
-/// naming another market, direction or trigger price is `[INVARIANT]`, and so is a listed price
-/// with no id behind it (it would stay listed for ever, `done` never coming).
+/// out of the trailing structure too (`trailing::remove_many`: a no-op, it has no link). A live
+/// record naming another market, direction or trigger price is `[INVARIANT]`, and so is a listed
+/// price with no id behind it (it would stay listed for ever, `done` never coming).
 fn drain_fixed<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -281,9 +281,7 @@ fn drain_fixed<H: PerpHost>(
                         spent = true;
                         break;
                     }
-                    if order.is_trailing() {
-                        trailing::remove(context, market_id, id, &order)?;
-                    }
+                    trailing::remove_many(context, market_id, &[(*id, &order)])?;
                     let owner = Address::from(order.owner);
                     retire_algo_order(context, owner, market_id, id, CancelReason::MarketCancel)?;
                     walk.budget -= 1;

@@ -74,9 +74,9 @@
 //! # A position that ends takes its stops with it
 //!
 //! The match that ends a position cancels the owner's trailing stops there, pending or activated
-//! (`algo::cancel_dead_conditionals`), through [`remove`], one by one and at most
-//! `algo::MAX_DEAD_CONDITIONAL_SCANS_PER_MATCH` per match. Each removal costs what unlinking a
-//! fired one does; the last waiting one at its price also rewrites the pending price list.
+//! (`algo::cancel_dead_conditionals`), at most `algo::MAX_DEAD_CONDITIONAL_SCANS_PER_MATCH` = 128
+//! per match, and takes all of them out together ([`remove_many`]). Each costs what unlinking a
+//! fired one does; the meta and each side's pending price list are written once for all of them.
 //!
 //! A fire is such a match, so it can change the meta, the directory, any queue and any link while a
 //! walk is under way: [`run_fire_sweep`] saves its meta before each fire and reads everything again
@@ -117,18 +117,26 @@
 //! | each fire (≤ 30 + 64, shared with the fixed triggers) | ≤ 8 + ⌈log2 Pg⌉ + 1 pages | ≤ 5 |
 //! | each activation (≤ 64) | ≤ 10 + the order and the position | ≤ 9 |
 //! | any activation due on a side | + the pending price list, O(P) bytes | + ≤ 1 rewrite of it |
+//! | each stop that ends with its position (≤ 128 per match; a fire is one) | ≤ 4 + ⌈log2 Pg⌉ + 1 pages | ≤ 4 |
+//! | such a match | + the meta, + each side's pending price list | + ≤ 1 rewrite of each |
 //!
-//! (Pinned by `tests::per_fire_and_per_activation_cost_is_constant` and
-//! `tests::decline_then_spike_costs_log_pages_not_n`.) None of it depends on N, the number of
-//! trailing orders: the stack is the only per-side state that grows, and it is searched, never
-//! scanned. So one tick costs at most ~2·(2 + ⌈log2 Pg⌉) + (30 + 64)·(13 + ⌈log2 Pg⌉) + 64·19 +
-//! 32 trailing storage operations plus `fire()` itself (30 placing fires and 64 that place nothing,
-//! v44 V3) — about 4k at a year-long stack — whatever N is. The one term that is not constant in
-//! BYTES is the pending price list: 8 bytes per DISTINCT pending activation price, read once and
-//! written at most once on a tick where an activation is due (never on a quiet tick,
-//! `pend_front`). It is the fixed-trigger index's own shape (`aupp`/`adnp`, which today's sweep
-//! reads in full on EVERY tick), reused here as specified; every per-ORDER operation on it is
-//! O(1).
+//! (Pinned by `tests::per_fire_and_per_activation_cost_is_constant`,
+//! `tests::decline_then_spike_costs_log_pages_not_n` and
+//! `tests::position_end::the_waiting_stops_of_one_match_leave_in_one_list_write`.) None of it
+//! depends on N, the number of trailing orders: the stack is the only per-side state that grows,
+//! and it is searched, never scanned. So the legs of one tick cost at most ~2·(2 + ⌈log2 Pg⌉) +
+//! (30 + 64)·(13 + ⌈log2 Pg⌉) + 64·19 + 32 trailing storage operations (30 placing fires and 64
+//! that place nothing, v44 V3) — about 4k at a year-long stack — whatever N is.
+//!
+//! `fire()` itself comes on top, and its match can cost this structure more than all the legs: the
+//! placing fires and the liquidation closes of a tick are at most 50 matches, which can take up to
+//! 50 · 128 stops out, at most 9 + ⌈log2 Pg⌉ operations each.
+//!
+//! The one term that is not constant in BYTES is the pending price list: 8 bytes per DISTINCT
+//! pending activation price, read once and written at most once by a tick's activations (never on a
+//! quiet tick, `pend_front`) and by each match or cancel-all that takes waiting stops out. It is
+//! the fixed-trigger index's own shape (`aupp`/`adnp`, which today's sweep reads in full on EVERY
+//! tick), reused here as specified.
 //!
 //! `S` grows only by an activation at a mark strictly worse than the top — at most one entry per
 //! tick per side, since one tick is one `seq` — and every new extreme shrinks it. An attacker who
@@ -148,6 +156,7 @@ use crate::interface::IPerpDex;
 use crate::types::{CancelReason, Market, Order, Side};
 use crate::{errors::perp_invariant_err, storage, PerpError, PERP_DEX_ADDRESS};
 use alloy_primitives::IntoLogData;
+use core::ops::Deref;
 use perp_core::keys::{
     trail_bucket_key, trail_dir_key, trail_link_key, trail_meta_key, trail_pending_level_key,
     trail_pending_prices_key, trail_stack_page_key,
@@ -852,13 +861,28 @@ fn pending_remove<H: PerpHost>(
 ) -> Result<(), PerpError> {
     let key = trail_pending_level_key(market_id, side as u8, price);
     if queue_unlink(context, key, id, link)?.now_empty {
-        let mut prices = load_pending_prices(context, market_id, side)?;
-        if let Ok(i) = pending_search(side, &prices, price) {
-            prices.remove(i);
-        }
-        save_pending_prices(context, market_id, side, &prices)?;
-        sm.pend_front = prices.first().copied().unwrap_or(0);
+        pending_drop_prices(context, market_id, side, sm, &mut [price])?;
     }
+    Ok(())
+}
+
+/// Take `gone`, the activation prices whose last order has left, off a side's list: one write of it
+/// for all of them, none for no price.
+fn pending_drop_prices<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+    side: Side,
+    sm: &mut SideMeta,
+    gone: &mut [u64],
+) -> Result<(), PerpError> {
+    if gone.is_empty() {
+        return Ok(());
+    }
+    gone.sort_unstable();
+    let mut prices = load_pending_prices(context, market_id, side)?;
+    prices.retain(|p| gone.binary_search(p).is_err());
+    save_pending_prices(context, market_id, side, &prices)?;
+    sm.pend_front = prices.first().copied().unwrap_or(0);
     Ok(())
 }
 
@@ -1086,27 +1110,46 @@ pub(crate) fn place<H: PerpHost>(
     save_meta(context, market_id, &meta)
 }
 
-/// Remove a trailing order from whichever structure holds it (cancel, liquidation / ADL
-/// cancel-all, the match that ended its position). Idempotent: an order already out of the
-/// structure has no link.
-pub(crate) fn remove<H: PerpHost>(
+/// Remove the trailing stops among `orders` from whichever structure holds each (cancel,
+/// cancel-all, the match that ended their position): the same structure as removing them one by one
+/// in the order given, with at most ONE write of the meta and one of each side's pending price
+/// list. One match can take out 128 stops that wait at prices of their own, and that list holds the
+/// prices of every user. Idempotent: an order already out of the structure has no link, and is
+/// passed over like one that is no trailing stop.
+pub(crate) fn remove_many<H: PerpHost, O: Deref<Target = Order>>(
     context: &mut H,
     market_id: u64,
-    id: &[u8; 32],
-    order: &Order,
+    orders: &[([u8; 32], O)],
 ) -> Result<(), PerpError> {
-    let Some(link) = load_link(context, id)? else {
+    if !orders.iter().any(|(_, o)| o.is_trailing()) {
         return Ok(());
-    };
-    let side = order.side;
-    let mut meta = load_meta(context, market_id)?;
-    let sm = &mut meta.sides[side as usize];
-    if link.active {
-        unlink_active(context, market_id, side, sm, id, &link, order.trail_bps)?;
-    } else {
-        pending_remove(context, market_id, side, sm, order.trigger_price, id, &link)?;
     }
-    save_meta(context, market_id, &meta)
+    let mut meta = load_meta(context, market_id)?;
+    let before = meta;
+    // The pending prices each side lost its last order at, indexed like `Meta::sides`.
+    let mut emptied: [Vec<u64>; 2] = Default::default();
+    for (id, order) in orders.iter().filter(|(_, o)| o.is_trailing()) {
+        // Read here, not before the loop: taking out its neighbour has rewritten this link.
+        let Some(link) = load_link(context, id)? else { continue };
+        let side = order.side;
+        if link.active {
+            let sm = &mut meta.sides[side as usize];
+            unlink_active(context, market_id, side, sm, id, &link, order.trail_bps)?;
+        } else {
+            let key = trail_pending_level_key(market_id, side as u8, order.trigger_price);
+            if queue_unlink(context, key, id, &link)?.now_empty {
+                emptied[side as usize].push(order.trigger_price);
+            }
+        }
+    }
+    for side in SIDES {
+        let (sm, gone) = (&mut meta.sides[side as usize], &mut emptied[side as usize]);
+        pending_drop_prices(context, market_id, side, sm, gone)?;
+    }
+    if meta != before {
+        save_meta(context, market_id, &meta)?;
+    }
+    Ok(())
 }
 
 /// Take the HEAD of `side`'s structure out THROUGH the structure — the market-wide cancel's
@@ -1119,8 +1162,8 @@ pub(crate) fn remove<H: PerpHost>(
 /// Every pass unlinks one order, so a loop over it strictly shrinks the structure. Anything the
 /// walk cannot reach — a missing directory entry, queue, link or order record, a link in the wrong
 /// state, a record that is not this side's trailing stop — is `corrupt(..)`, an `[INVARIANT]`:
-/// unlike [`remove`], which returns quietly on a missing link (and a loop of "first id → `remove`
-/// → retire" would then never progress), nothing here is skipped silently.
+/// unlike [`remove_many`], which passes over a missing link (and a loop of "first id → remove →
+/// retire" would then never progress), nothing here is skipped silently.
 pub(crate) fn drain_head<H: PerpHost>(
     context: &mut H,
     market_id: u64,
