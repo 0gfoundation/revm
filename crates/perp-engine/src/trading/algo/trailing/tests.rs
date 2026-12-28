@@ -14,6 +14,10 @@
 //! * the decline-then-spike worst case, with storage-operation counts;
 //! * scenarios through the real oracle path.
 
+/// A position that ends takes its orders along (v47): every kind and state, every way it ends, the
+/// budget, and the three walks of a tick.
+mod position_end;
+
 use super::*;
 use crate::host::InMemoryHost;
 use crate::interface::IPerpDex::{
@@ -118,7 +122,8 @@ fn seed_position(h: &mut InMemoryHost, u: Address, amount: i64, mark: u64) {
     .unwrap();
 }
 
-/// Close and reopen the same way: one more `generation`, same exposure.
+/// Close and reopen the same way, without a match: one more `generation`, same exposure, and the
+/// orders bound to the old life still listed, as past a match's budget.
 fn bump_generation(h: &mut InMemoryHost, u: Address) {
     let p = storage::load_position(h, u, MKT).unwrap();
     let flat = PerpPosition { amount: 0, v_quote_balance: 0, margin: 0, ..p.clone() };
@@ -1487,7 +1492,8 @@ fn placement_refusals() {
     assert!(format!("{e:?}").contains("too many open conditional orders"), "{e:?}");
 }
 
-/// Bound to the position (decision 1): spent with `PositionClosed` when the position ended — at
+/// Bound to the position (decision 1). One whose position ended without a match cancelling it
+/// (moved by hand here; on a chain, past the match's budget) is spent with `PositionClosed` — at
 /// FIRE for an activated order (`Triggered` then `Cancelled(11)`, nothing placed), at ACTIVATION
 /// for a pending one (`Cancelled(11)` alone) — even though a same-way position is open again.
 #[test]
