@@ -709,6 +709,8 @@ fn signed_domain_prefixes_are_pairwise_distinct_and_non_nesting() {
         (b"perpdex_v1_modify", None),
         // v47: `perpdex_v1_order_tpsl` would have nested with `perpdex_v1_order`.
         (b"perpdex_v1_tpsl_order", Some(126)),
+        // v47: `perpdex_v1_modify_order` would have nested with `perpdex_v1_modify`.
+        (b"perpdex_v1_single_modify", Some(134)),
     ];
     assert_eq!(prefixes.len(), crate::call::SIGNED_SELECTORS.len(), "one prefix per signed selector");
     for (i, (a, a_len)) in prefixes.iter().enumerate() {

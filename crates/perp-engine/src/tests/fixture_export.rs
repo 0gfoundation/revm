@@ -236,7 +236,7 @@ call_table!(
     modifyOrdersCall, modifyOrdersSignedCall, registerApiKeyWithPermissionsCall,
     getApiKeyPermissionsCall, rearmLiquidationCall, getLiquidationQuarantineCall,
     getPriceStalenessCall, placeOrderWithTpslCall, placeOrderWithTpslSignedCall, getOrderTpslCall,
-    updateIndexPricesCall,
+    updateIndexPricesCall, modifyOrderCall, modifyOrderSignedCall,
 );
 
 macro_rules! event_table {
@@ -265,7 +265,7 @@ event_table!(
     InsuranceFundWithdrawalExecuted, MarketManagerUpdated, OracleAddressUpdated, GuardianUpdated,
     MarketStatusChanged, GlobalStatusChanged, WithdrawalsPausedChanged, FundingRateComputed,
     MarketOrdersCancelled, SweepBacklog, OrderTpslAttached, OrderTpslResolved, AlgoOrderReduced,
-    IndexPriceStepSkipped,
+    IndexPriceStepSkipped, OrderModified,
 );
 
 fn call_name(sel: [u8; 4]) -> &'static str {
@@ -296,6 +296,15 @@ fn fixture_export_name_tables_cover_the_interface() {
     assert_eq!(events.len(), I::IPerpDexEvents::SELECTORS.len(), "event_table! is incomplete");
     for t in I::IPerpDexEvents::SELECTORS {
         assert!(events.iter().any(|(e, _)| e.0 == *t), "event_table! misses an event");
+    }
+}
+
+/// `call::SIGNED_SELECTORS` is exactly the functions whose name ends in `Signed`: a signed one that
+/// is left out would be admitted from a contract, where anybody can burn a signature for nothing.
+#[test]
+fn the_signed_selectors_are_the_functions_named_signed() {
+    for (sel, name) in call_table() {
+        assert_eq!(crate::call::is_signed_selector(sel), name.ends_with("Signed"), "{name}");
     }
 }
 

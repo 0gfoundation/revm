@@ -54,6 +54,7 @@ selector gas static signed sub_account
 63009556 20000 yes - -
 643093a5 100000 - - -
 65cacaa4 5000 yes - -
+6cbd8a68 680000 - - yes
 6e5c1533 5000 - - -
 6e919cda 5000 yes - -
 6e9960c3 5000 yes - -
@@ -105,6 +106,7 @@ c37e1243 600000 - yes -
 d0468156 5000 yes - -
 d7490d71 50000 - - yes
 dbe0090c 30000 - - -
+dce5ac97 680000 - yes -
 e04f671f 5000 yes - -
 e74b981b 30000 - - -
 e7e26ac6 20000 - - yes

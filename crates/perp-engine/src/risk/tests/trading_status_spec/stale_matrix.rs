@@ -86,6 +86,8 @@ fn stale_rule(name: &str) -> StaleRule {
         | "placeOrderSigned (plain)"
         | "placeOrderWithTpsl"
         | "placeOrderWithTpslSigned"
+        | "modifyOrder (move, plain)"
+        | "modifyOrderSigned (move)"
         | "asSubAccount (placeOrder)" => StaleRefusesUnlessClosing,
         "batchPlaceOrders"
         | "batchPlaceOrdersSigned"
@@ -103,11 +105,13 @@ fn stale_rule(name: &str) -> StaleRule {
 
 /// The names [`stale_rule`] lists (kept in step with it by hand; the test below checks both
 /// directions).
-const LISTED: [&str; 20] = [
+const LISTED: [&str; 22] = [
     "placeOrder (plain)",
     "placeOrderSigned (plain)",
     "placeOrderWithTpsl",
     "placeOrderWithTpslSigned",
+    "modifyOrder (move, plain)",
+    "modifyOrderSigned (move)",
     "asSubAccount (placeOrder)",
     "batchPlaceOrders",
     "batchPlaceOrdersSigned",
@@ -194,6 +198,8 @@ fn run_stale_cell(row: &Row, price: Price, (market, global, how): (u8, u8, &str)
             assert!(logs.is_empty(), "[{label}] a refusal logged");
             assert!(world(&mut ctx) == before, "[{label}] a refusal moved stored state");
             match act.burns {
+                // A move is refused with the order taken out, and rolled back (`world` above).
+                None if row.name.starts_with("modifyOrder (move") => {}
                 None => assert_eq!(wrote, 0, "[{label}] a refusal wrote"),
                 Some(hash) => assert!(
                     storage::is_signature_seen(&mut ctx, &hash).unwrap(),

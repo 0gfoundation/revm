@@ -56,6 +56,7 @@ fn the_documented_widths_sum_to_the_real_message_lengths() {
         ("perpdex_v1_key_revoke", 66),
         // v47.
         ("perpdex_v1_tpsl_order", 126),
+        ("perpdex_v1_single_modify", 134),
     ] {
         assert_eq!(
             declared_width(prefix),

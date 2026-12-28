@@ -50,7 +50,8 @@ use crate::batch::{PerpBatchReason, BATCH_STATUS_RECORD_LEN};
 use crate::call::selectors_map;
 use crate::interface::IPerpDex::{
     addPositionMarginCall, addPositionMarginSignedCall, asSubAccountCall, batchCancelOrdersCall,
-    batchCancelOrdersSignedCall, modifyOrdersCall, modifyOrdersSignedCall,
+    batchCancelOrdersSignedCall, modifyOrderCall, modifyOrderSignedCall, modifyOrdersCall,
+    modifyOrdersSignedCall,
     batchPlaceOrdersCall, batchPlaceOrdersSignedCall, cancelAlgoOrderCall,
     cancelAlgoOrderSignedCall, cancelOrderCall, cancelOrderSignedCall, createSubAccountCall,
     depositInsuranceFundCall, drainDeferredWorkCall, getAccountCall,
@@ -131,6 +132,8 @@ const GAS: u64 = 10_000_000;
 const E_HALTED: &str = "placeOrder: market halted";
 const E_REDUCE_ONLY: &str =
     "placeOrder: market is reduce-only; only reduce-only orders are accepted";
+/// v47: a `modifyOrder` that changes only TP/SL.
+const E_MODIFY_TPSL_HALTED: &str = "modifyOrder: market halted";
 const E_ALGO_HALTED: &str = "placeAlgoOrder: market halted";
 const E_ALGO_SIGNED_HALTED: &str = "placeAlgoOrderSigned: market halted";
 const E_REMOVE_HALTED: &str = "removePositionMargin: market halted";
@@ -396,6 +399,64 @@ fn spec_table() -> Vec<Row> {
                 let id = rest_bid(ctx);
                 relayed(signed_modify(ctx, sk, id, MODIFY_STOP))
                     .then(move |ctx, d| assert_modified(ctx, d, id))
+            },
+        ),
+        // v47 (`docs/perpdex-v47-modify-order-spec.md` §2, §4): an order that moves is judged as a
+        // new one; TP/SL changed in place follow the conditionals' rule; ending the order is a
+        // cancel.
+        row("modifyOrder (move, plain)", modifyOrderCall::SELECTOR, PlainOrder, |ctx, _| {
+            let id = rest_bid(ctx);
+            act(ALICE, modify_order_input(id, MOVED_BID, 1, [0, 0]))
+                .then(move |ctx, _| assert_modified_order(ctx, id, MOVED_BID, [0, 0]))
+        }),
+        row(
+            "modifyOrder (move, reduce-only)",
+            modifyOrderCall::SELECTOR,
+            ReduceOnlyOrder,
+            |ctx, _| {
+                let id = ok(ctx, ALICE, &order_input(SELL, ASK, RO))[..32].try_into().unwrap();
+                act(ALICE, modify_order_input(id, ASK + 100, 1, [0, 0]))
+                    .then(move |ctx, _| assert_modified_order(ctx, id, ASK + 100, [0, 0]))
+            },
+        ),
+        row(
+            "modifyOrder (TP/SL only)",
+            modifyOrderCall::SELECTOR,
+            HaltRefuses(E_MODIFY_TPSL_HALTED),
+            |ctx, _| {
+                let id = rest_bid(ctx);
+                act(ALICE, modify_order_input(id, BID, 1, [TP, SL]))
+                    .then(move |ctx, _| assert_modified_order(ctx, id, BID, [TP, SL]))
+            },
+        ),
+        row("modifyOrder (end)", modifyOrderCall::SELECTOR, Unaffected, |ctx, _| {
+            let id = rest_half_filled_bid(ctx);
+            act(ALICE, modify_order_input(id, MOVED_BID, 1, [0, 0]))
+                .then(move |ctx, _| assert_gone(ctx, id))
+        }),
+        row("modifyOrderSigned (move)", modifyOrderSignedCall::SELECTOR, PlainOrder, |ctx, sk| {
+            let id = rest_bid(ctx);
+            relayed(signed_modify_order(ctx, sk, id, MOVED_BID, 1, [0, 0]))
+                .then(move |ctx, _| assert_modified_order(ctx, id, MOVED_BID, [0, 0]))
+        }),
+        row(
+            "modifyOrderSigned (TP/SL only)",
+            modifyOrderSignedCall::SELECTOR,
+            HaltRefuses(E_MODIFY_TPSL_HALTED),
+            |ctx, sk| {
+                let id = rest_bid(ctx);
+                relayed(signed_modify_order(ctx, sk, id, BID, 1, [TP, SL]))
+                    .then(move |ctx, _| assert_modified_order(ctx, id, BID, [TP, SL]))
+            },
+        ),
+        row(
+            "modifyOrderSigned (end)",
+            modifyOrderSignedCall::SELECTOR,
+            Unaffected,
+            |ctx, sk| {
+                let id = rest_half_filled_bid(ctx);
+                relayed(signed_modify_order(ctx, sk, id, MOVED_BID, 1, [0, 0]))
+                    .then(move |ctx, _| assert_gone(ctx, id))
             },
         ),
         // §4: "asSubAccount applies the rule of the call it wraps" — here a plain placeOrder for
@@ -1326,6 +1387,86 @@ fn rest_bid(ctx: &mut TestCtx) -> [u8; 32] {
     ok(ctx, ALICE, &order_input(BUY, BID, 0))[..32].try_into().unwrap()
 }
 
+/// ALICE's plain bid for 2 of which MAKER has sold her 1; its id.
+fn rest_half_filled_bid(ctx: &mut TestCtx) -> [u8; 32] {
+    let bid = |quantity| placeOrderCall {
+        marketId: MARKET_ID,
+        side: BUY,
+        price: BID,
+        quantity,
+        orderType: 0,
+        tif: 0,
+        clientOrderId: FixedBytes::default(),
+        flags: 0,
+    };
+    let id = ok(ctx, ALICE, &bid(2).abi_encode())[..32].try_into().unwrap();
+    ok(ctx, MAKER, &placeOrderCall { side: SELL, tif: 1, ..bid(1) }.abi_encode());
+    assert_eq!(storage::load_order(ctx, &id).unwrap().unwrap().filled, 1);
+    id
+}
+
+/// Where a `modifyOrder` row moves [`rest_bid`]'s order.
+const MOVED_BID: u64 = BID - 100;
+
+/// ALICE's `modifyOrder` of `id`; `[0, 0]` keeps its TP/SL.
+fn modify_order_input(id: [u8; 32], price: u64, total: u64, [tp, sl]: [u64; 2]) -> Vec<u8> {
+    modifyOrderCall {
+        orderId: FixedBytes(id),
+        price,
+        totalQuantity: total,
+        tpslMode: if tp == 0 { 0 } else { 3 },
+        tpTriggerPrice: tp,
+        slTriggerPrice: sl,
+    }
+    .abi_encode()
+}
+
+/// [`modify_order_input`], signed.
+fn signed_modify_order(
+    ctx: &TestCtx,
+    sk: &SigningKey,
+    id: [u8; 32],
+    price: u64,
+    total: u64,
+    [tp, sl]: [u64; 2],
+) -> Signed {
+    let mode = if tp == 0 { 0 } else { 3 };
+    let fields: [&[u8]; 10] = [
+        ALICE.as_slice(),
+        &id,
+        &price.to_be_bytes(),
+        &total.to_be_bytes(),
+        &[mode],
+        &tp.to_be_bytes(),
+        &sl.to_be_bytes(),
+        &T.to_be_bytes(),
+        &RECV.to_be_bytes(),
+        &[0],
+    ];
+    let signature = sign(ctx, sk, b"perpdex_v1_single_modify", &fields);
+    let input = modifyOrderSignedCall {
+        account: ALICE,
+        orderId: FixedBytes(id),
+        price,
+        totalQuantity: total,
+        tpslMode: mode,
+        tpTriggerPrice: tp,
+        slTriggerPrice: sl,
+        timestamp: T,
+        recvWindow: RECV,
+        keyId: 0,
+        signature: signature.clone(),
+    }
+    .abi_encode();
+    signed(input, &signature)
+}
+
+/// The order `id` is live at `price` with these triggers.
+fn assert_modified_order(ctx: &mut TestCtx, id: [u8; 32], price: u64, tpsl: [u64; 2]) {
+    let o = storage::load_order(ctx, &id).unwrap().expect("the order is still the same order");
+    assert_eq!((o.price, [o.attached.tp, o.attached.sl]), (price, tpsl));
+}
+
 /// ALICE's reduce-only stop, placed while the market is normal; its id.
 fn rest_algo(ctx: &mut TestCtx) -> [u8; 32] {
     ok(ctx, ALICE, &algo_input())[..32].try_into().unwrap()
@@ -1933,6 +2074,8 @@ fn run_cell(row: &Row, (market, global, how): (u8, u8, &str), paused: bool) {
             assert!(logs.is_empty(), "[{label}] a refusal logged");
             assert!(world(&mut ctx) == before, "[{label}] a refusal moved stored state");
             match act.burns {
+                // A move is refused with the order taken out, and rolled back (`world` above).
+                None if row.name.starts_with("modifyOrder (move") => {}
                 // Unsigned: refused before its first write.
                 None => assert_eq!(wrote, 0, "[{label}] a refusal wrote"),
                 // Signed: the signature is spent (the burn precedes every refusal that can lift),
@@ -2003,8 +2146,9 @@ fn every_selector_follows_the_spec_rule_table() {
     // +modifyOrdersSigned, each twice (ALLOW_FAILURE and STOP_ON_FAILURE); then v46 D's
     // +registerApiKeyWithPermissions +getApiKeyPermissions; then v46 E's +rearmLiquidation
     // +getLiquidationQuarantine; then v46 C's +getPriceStaleness; then v47's +placeOrderWithTpsl
-    // +placeOrderWithTpslSigned +getOrderTpsl +updateIndexPrices.
-    assert_eq!((shell.len(), table.len()), (120, 124));
+    // +placeOrderWithTpslSigned +getOrderTpsl +updateIndexPrices, and +modifyOrder in four rows and
+    // +modifyOrderSigned in three.
+    assert_eq!((shell.len(), table.len()), (122, 131));
     for r in &table {
         let is_static = selectors_map()[&r.selector].1;
         assert_eq!(matches!(r.rule, Rule::View), is_static, "{}: view iff static", r.name);
@@ -2747,6 +2891,55 @@ fn the_v47_price_batch_abi_is_pinned() {
     let mut text = B256::ZERO;
     text[..2].copy_from_slice(b"ab");
     let words = [uint(2), uint(0x40), uint(2), text];
+    assert_eq!(log.data.as_ref(), words.iter().flat_map(|w| w.0).collect::<Vec<u8>>());
+}
+
+/// **`modifyOrder`'s ABI, pinned literally** (`docs/perpdex-v47-modify-order-spec.md` §1, §3, §7;
+/// selectors and topic0 from the same stand-alone keccak256).
+#[test]
+fn the_v47_modify_order_abi_is_pinned() {
+    use crate::interface::{IPerpDex::OrderModified, MODIFY_TPSL_SET_SL, MODIFY_TPSL_SET_TP};
+    use alloy_primitives::IntoLogData;
+    use primitives::{b256, hex, B256};
+    for (signature, want, got, literal, signed) in [
+        (
+            "modifyOrder(bytes32,uint64,uint64,uint8,uint64,uint64)",
+            modifyOrderCall::SIGNATURE,
+            modifyOrderCall::SELECTOR,
+            hex!("6cbd8a68"),
+            false,
+        ),
+        (
+            "modifyOrderSigned(address,bytes32,uint64,uint64,uint8,uint64,uint64,uint64,uint64,\
+             uint8,bytes)",
+            modifyOrderSignedCall::SIGNATURE,
+            modifyOrderSignedCall::SELECTOR,
+            hex!("dce5ac97"),
+            true,
+        ),
+    ] {
+        assert_eq!((signature, literal), (want, got));
+        assert_eq!(selectors_map()[&got], (680_000, false), "{signature}: gas / static");
+        assert_eq!(crate::call::is_signed_selector(got), signed, "{signature}");
+    }
+    assert_eq!((MODIFY_TPSL_SET_TP, MODIFY_TPSL_SET_SL), (1, 2));
+    assert_eq!(crate::types::TpslOutcome::Removed as u8, 4);
+
+    let id = B256::repeat_byte(1);
+    let log = OrderModified {
+        user: ALICE,
+        marketId: 7,
+        orderId: id,
+        price: 11,
+        quantity: 10,
+        filledQuantity: 4,
+    }
+    .to_log_data();
+    let uint = |v: u64| B256::from(U256::from(v));
+    let topic0 = b256!("0cef72bce9cb130e102cbd44ce019fc2fa568ff68538a604a4aeb5dee7bed6c1");
+    let subject = [topic0, B256::left_padding_from(ALICE.as_slice()), uint(7), id];
+    assert_eq!(log.topics(), subject, "user, marketId and the id are indexed");
+    let words = [uint(11), uint(10), uint(4)];
     assert_eq!(log.data.as_ref(), words.iter().flat_map(|w| w.0).collect::<Vec<u8>>());
 }
 

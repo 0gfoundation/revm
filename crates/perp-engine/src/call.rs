@@ -29,6 +29,7 @@ use crate::{
         batchCancelOrdersCall,
         batchCancelOrdersSignedCall, batchPlaceOrdersCall, batchPlaceOrdersSignedCall,
         modifyOrdersCall, modifyOrdersSignedCall, cancelAllOrdersCall, cancelAllOrdersSignedCall,
+        modifyOrderCall, modifyOrderSignedCall,
         cancelMarketOrdersCall,
         cancelOrderCall, cancelOrderSignedCall, createSubAccountCall,
         depositInsuranceFundCall, getMasterCall, getSubAccountsCall, internalTransferCall,
@@ -103,11 +104,13 @@ use crate::{
         run_batch_place_orders_signed, run_cancel_all_orders, run_cancel_all_orders_signed,
         run_cancel_order, run_cancel_order_signed,
         run_get_book_level, run_get_book_prices, run_get_market_fee_total, run_get_open_interest,
-        run_get_open_orders, run_get_order, run_get_order_tpsl, run_modify_orders,
+        run_get_open_orders, run_get_order, run_get_order_tpsl, run_modify_order,
+        run_modify_order_signed, run_modify_orders,
         run_modify_orders_signed, run_place_order, run_place_order_signed,
         run_place_order_with_tpsl, run_place_order_with_tpsl_signed,
     },
-    CANCEL_ORDER_GAS, PLACE_ORDER_GAS, PLACE_ORDER_WITH_TPSL_GAS, UPDATE_INDEX_PRICE_GAS,
+    CANCEL_ORDER_GAS, MODIFY_ORDER_GAS, PLACE_ORDER_GAS, PLACE_ORDER_WITH_TPSL_GAS,
+    UPDATE_INDEX_PRICE_GAS,
 };
 
 /// Output of one perp call through the shell — the engine-side mirror of revm's
@@ -135,10 +138,10 @@ impl PerpOutput {
 
 // ── Signed selectors ──────────────────────────────────────────────────────────
 
-/// The sixteen signed selectors: each authenticates an explicit `account` by an ed25519 signature
+/// The seventeen signed selectors: each authenticates an explicit `account` by an ed25519 signature
 /// and burns that signature with a STICKY write (the replay guard). [`run_perp_dex_call`] admits
 /// them only as a transaction's own call (EOA-direct) — see its caller gate.
-pub const SIGNED_SELECTORS: [[u8; 4]; 16] = [
+pub const SIGNED_SELECTORS: [[u8; 4]; 17] = [
     placeOrderSignedCall::SELECTOR,
     cancelOrderSignedCall::SELECTOR,
     batchPlaceOrdersSignedCall::SELECTOR,
@@ -160,6 +163,7 @@ pub const SIGNED_SELECTORS: [[u8; 4]; 16] = [
     modifyOrdersSignedCall::SELECTOR,
     // v47.
     placeOrderWithTpslSignedCall::SELECTOR,
+    modifyOrderSignedCall::SELECTOR,
 ];
 
 /// Whether `selector` is one of the [`SIGNED_SELECTORS`].
@@ -195,7 +199,7 @@ pub(crate) fn selector_entry(selector: [u8; 4], fork: PerpFork) -> Option<(u64, 
 
 /// `(gas_cost, can_be_called_in_static_context)`
 ///
-/// For the `batch*` selectors, the modifies and `updateIndexPrices` `gas_cost` is only the
+/// For the `batch*` selectors, `modifyOrders(+Signed)` and `updateIndexPrices` `gas_cost` is only the
 /// **envelope floor** ([`batch::BASE_BATCH_GAS`]): it drives the early `gas_cost > gas_limit`
 /// rejection and the static-context check, while the real charge `BASE_BATCH_GAS + N * unit` is
 /// computed from the pre-decode array length in [`run_perp_dex_call`] and is what lands in the
@@ -291,7 +295,7 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // strictly more work — one ed25519 `verify_strict` plus the burn (two or three seen-log
         // writes) and the seen log's bounded GC (at most 11 more) — so
         // parity is a standing under-charge across the whole signed surface, not something these two
-        // introduce. Worth revisiting as one decision for all sixteen signed selectors rather than
+        // introduce. Worth revisiting as one decision for all seventeen signed selectors rather than
         // diverging here; the note at `transferToPerp` about `(1)`-sized calls being freely
         // spammable applies to these too.
         m.insert(transferToPerpSignedCall::SELECTOR, (30_000, false));
@@ -594,6 +598,9 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // v46 B: floor only, like the batches — the real charge is `batch::modify_gas` over both
         // pre-decode lengths (spec Q27).
         m.insert(modifyOrdersCall::SELECTOR, (batch::BASE_BATCH_GAS, false));
+        // v47 (`docs/perpdex-v47-modify-order-spec.md` §7; the chain team decides): one cancel and
+        // one placement with TP/SL, whichever of its three outcomes the call has.
+        m.insert(modifyOrderCall::SELECTOR, (MODIFY_ORDER_GAS, false));
         m.insert(getOrderCall::SELECTOR, (5_000, true));
         // v47: one order read, as `getOrder`.
         m.insert(getOrderTpslCall::SELECTOR, (5_000, true));
@@ -666,6 +673,7 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         m.insert(placeOrderSignedCall::SELECTOR, (PLACE_ORDER_GAS, false));
         // v47: at parity with `placeOrderWithTpsl`, the signed-parity convention.
         m.insert(placeOrderWithTpslSignedCall::SELECTOR, (PLACE_ORDER_WITH_TPSL_GAS, false));
+        m.insert(modifyOrderSignedCall::SELECTOR, (MODIFY_ORDER_GAS, false));
         m.insert(cancelOrderSignedCall::SELECTOR, (CANCEL_ORDER_GAS, false));
         // v44 V5a: at parity with `cancelAllOrders` (the signed-parity convention above; see the
         // `cancelAllOrders` entry for why 200_000 is flat).
@@ -1261,6 +1269,8 @@ pub(crate) fn dispatch<H: PerpHost>(
         s if s == batchPlaceOrdersSignedCall::SELECTOR => {
             run_batch_place_orders_signed(input_bytes, context)
         }
+        s if s == modifyOrderCall::SELECTOR => run_modify_order(input_bytes, caller, context),
+        s if s == modifyOrderSignedCall::SELECTOR => run_modify_order_signed(input_bytes, context),
         s if s == modifyOrdersCall::SELECTOR => run_modify_orders(input_bytes, caller, context),
         s if s == modifyOrdersSignedCall::SELECTOR => {
             run_modify_orders_signed(input_bytes, context)

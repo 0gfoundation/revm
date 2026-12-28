@@ -794,6 +794,13 @@ impl Chain {
     /// call — so the gas and static flags of the whole table are pinned, not only those the random
     /// actions reach. No arguments: a handler either refuses the calldata or takes none.
     fn sweep_shell(&mut self) {
+        // Added since the fixture was recorded.
+        let since: BTreeMap<_, _> = [
+            (updateIndexPricesCall::SELECTOR, "updateIndexPrices"),
+            (modifyOrderCall::SELECTOR, "modifyOrder"),
+            (modifyOrderSignedCall::SELECTOR, "modifyOrderSigned"),
+        ]
+        .into();
         let map = crate::call::selectors_map();
         let mut table: Vec<_> = launch_selectors().map(|s| (s, map[&s])).collect();
         table.sort_unstable();
@@ -802,12 +809,12 @@ impl Chain {
             self.call_full(user(7), &sel, gas - 1, false);
             self.call_full(user(7), &sel, gas, false);
             self.call_full(user(7), &sel, gas, true);
-            // Added since the fixture was recorded. Its refusals write nothing, so keeping their
-            // receipts out of the digest leaves the recorded blocks comparable, byte for byte. They
-            // are checked here instead.
-            if sel == updateIndexPricesCall::SELECTOR {
+            // The refusals of a selector added since write nothing, so keeping their receipts out
+            // of the digest leaves the recorded blocks comparable, byte for byte. They are checked
+            // here instead.
+            if let Some(name) = since.get(&sel) {
                 // As `call_full` writes them: a tag, the outcome, the number of logs (none).
-                let text = alloy_sol_types::Revert::from("updateIndexPrices: invalid calldata");
+                let text = alloy_sol_types::Revert::from(format!("{name}: invalid calldata"));
                 let text = alloy_sol_types::SolError::abi_encode(&text);
                 let len = (text.len() as u64).to_be_bytes();
                 let want = [

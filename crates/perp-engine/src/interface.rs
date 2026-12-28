@@ -65,6 +65,31 @@ sol! {
         //     engine fault, is skipped alone and reported by the new event
         //     `IndexPriceStepSkipped(marketId, stage, reason)`. `updateIndexPrice`,
         //     `updateIndexPriceFromBook` and `drainDeferredWork` are unchanged.
+        // In the same round, on its own (`docs/perpdex-v47-modify-order-spec.md`):
+        //   * Modify one order. `modifyOrder(orderId, price, totalQuantity, tpslMode,
+        //     tpTriggerPrice, slTriggerPrice)` and `modifyOrderSigned(…)` (prefix
+        //     `perpdex_v1_single_modify`, 134 bytes) change the price, the TOTAL quantity or the
+        //     TP/SL of one resting order, which keeps its id, what it has filled and its TP/SL. A
+        //     refused call leaves it as it was, its place in the queue included. Gas 680_000. The
+        //     direct one is allowed through `asSubAccount`. `modifyOrders` is unchanged: there a
+        //     moved order is a new one.
+        //   * ⚠️ AN ORDER ID CAN NOW REST MORE THAN ONCE, and an order's price and quantity can
+        //     change. The new event `OrderModified` says that the order has left its place in the
+        //     book, under new terms; `OrderRested` follows if it rests again. Handle it before the
+        //     selector is used.
+        //   * `OrderTpslAttached` can appear more than once for an order (the latest holds), and
+        //     `OrderTpslResolved` gains outcome 4, `Removed`: the owner took the TP/SL off.
+        //   * Revert texts of its own, the same from both selectors: `modifyOrder: totalQuantity
+        //     must be > 0`, `modifyOrder: invalid tpslMode`, `modifyOrder: a trigger price needs
+        //     its tpslMode bit`, `modifyOrder: order not found`, `modifyOrder: not owner`,
+        //     `modifyOrder: order not modifiable`, `modifyOrder: unknown market`, `modifyOrder:
+        //     nothing to change`, `modifyOrder: market halted`, `modifyOrder: reduce-only capacity
+        //     is smaller than the order`, `modifyOrder: the order would meet your own order`;
+        //     signed only, `modifyOrder: api key not permitted for this market`. And
+        //     `modifyOrder: invalid calldata`, `modifyOrderSigned: invalid calldata`, the signed
+        //     preamble's `modifyOrderSigned: …`, and every text of `placeOrder` and
+        //     `placeOrderWithTpsl`.
+        //   * Constants. `MODIFY_TPSL_SET_TP = 1`, `MODIFY_TPSL_SET_SL = 2`.
         //
         // ⚠️ ABI CHANGE (v46 round, `docs/perpdex-v46-spec.md`; ONE `BLOCK_COMMITMENT_VERSION` 46
         // wipe). Additions, and new refusals on existing selectors:
@@ -1306,12 +1331,11 @@ sol! {
         ///
         /// `data` is a complete inner calldata (4-byte selector + ABI args) for one of the
         /// whitelisted direct per-user selectors — placeOrder, placeOrderWithTpsl (v47),
-        /// cancelOrder, batchPlaceOrders, batchCancelOrders, modifyOrders (v46), cancelAllOrders
-        /// (v44), placeAlgoOrder, cancelAlgoOrder, setLeverage, setMarginType, addPositionMargin,
-        /// removePositionMargin, transferToPerp, transferFromPerp, registerApiKey,
-        /// registerApiKeyWithPermissions (v46), revokeApiKey, internalTransfer — which then runs
-        /// exactly as if `subAccount` had called
-        /// it directly.
+        /// cancelOrder, batchPlaceOrders, batchCancelOrders, modifyOrders (v46), modifyOrder (v47),
+        /// cancelAllOrders (v44), placeAlgoOrder, cancelAlgoOrder, setLeverage, setMarginType,
+        /// addPositionMargin, removePositionMargin, transferToPerp, transferFromPerp,
+        /// registerApiKey, registerApiKeyWithPermissions (v46), revokeApiKey, internalTransfer —
+        /// which then runs exactly as if `subAccount` had called it directly.
         /// Everything else is rejected: the custody calls (`vaultDeposit` / `vaultWithdraw` take the
         /// vault as their caller, never a user; a sub's money leaves through its master via
         /// `internalTransfer`), createSubAccount, asSubAccount, every `*Signed`
@@ -2809,6 +2833,77 @@ sol! {
         /// and every later item is re-judged.
         function modifyOrders(uint8 mode, bytes32[] cancelOrderIds, PlaceItem[] newOrders)
             external returns (bytes cancelStatuses, bytes placeStatuses);
+        /// ⚠️ ABI CHANGE (v47): NEW. Change the price, the total quantity or the TP/SL of one of the
+        /// caller's resting orders. It stays the SAME order: its id, market, side, tif, reduce-only
+        /// flag, self-trade-prevention mode and client id, what it has filled, and what its TP/SL
+        /// protect are all kept.
+        ///
+        /// orderId: a live BOOK order, open or filled in part. Not an untriggered conditional, a leg
+        ///   of an entry's TP/SL included (`cancelAlgoOrder` and `placeAlgoOrder` change those).
+        /// price: the new limit price.
+        /// totalQuantity: the new TOTAL size of the order, everything it has filled since it was
+        ///   placed included (Binance's `quantity`). Over any chain of modifies the order never
+        ///   fills more than the last total, unless it had filled more before.
+        /// tpslMode: two bits (`MODIFY_TPSL_*`, after this block). Bit 0: `tpTriggerPrice` replaces
+        ///   the take-profit, 0 removes it. Bit 1: the same for the stop-loss. So 0 keeps both and 3
+        ///   sets both. The argument of a bit that is not set must be 0.
+        ///
+        /// What has filled is read when the call runs. Then exactly one of three things happens:
+        ///   (i) `totalQuantity <= filled`: the order ENDS, as if its owner had cancelled it
+        ///       (`OrderCancelled` reason 0), and its TP/SL, kept or new, become legs for what it
+        ///       opened. `price` is not looked at. Accepted under every trading status;
+        ///   (ii) the price and the total are the order's own and only the TP/SL change: they are
+        ///       changed IN PLACE, and the order keeps its place in the queue;
+        ///   (iii) otherwise the order MOVES. It leaves its level and is placed again under the new
+        ///       terms: what it has not filled matches and rests like a new order, at the back of
+        ///       its level, so it can fill at once. The margin and the order slots it held are free
+        ///       for itself. A new total, a smaller one too, moves it even at the same price.
+        ///
+        /// ALL OR NOTHING: a refused call leaves the order exactly as it was, in its place in the
+        /// queue — where it can still fill at its old price (use `cancelOrder` to be out of the
+        /// market). That includes a PostOnly order whose new price would cross, which Binance
+        /// cancels. An order that fills completely in its move is not a refusal.
+        ///
+        /// A move is judged as placing the order, by `placeOrder`'s rules and texts: the market's
+        /// status and stale price, `-2023`, the caps, the margin, the touch cap. So a reduce-only
+        /// order can be moved on a reduce-only market, with a stale price and in liquidation, and
+        /// any other cannot, not even to a smaller total. `minQuantity`, `stepSize` and the minimum
+        /// notional are judged on the TOTAL. It takes the maker fee rate and the Assuming Price of
+        /// the moment, as a new order would. Two outcomes a new order would accept are refused,
+        /// because they would lose or shrink the order:
+        ///   * `modifyOrder: reduce-only capacity is smaller than the order`: a reduce-only order
+        ///     that would be truncated below both what it asks for and what it had left. (Truncated
+        ///     to more than it had left, it is accepted: `OrderModified.quantity` has the total);
+        ///   * `modifyOrder: the order would meet your own order`: self-trade prevention would end
+        ///     it (EXPIRE_TAKER, EXPIRE_BOTH) with nothing filled in this call.
+        ///
+        /// TP/SL. While the order is open nothing changes in what they are: data on it, no
+        /// conditional order, not even for what has filled. They are checked by
+        /// `placeOrderWithTpsl`'s rules and texts, the kept ones too, against the new price: moving
+        /// a buy with a take-profit at 120 to 125 is refused. In (i) there is no order price: only a
+        /// trigger this call sets is checked, for its tick, `maxPrice` and its side of the MARK, and
+        /// only if a leg will be created. A reduce-only order takes none. An order that had none
+        /// when it was placed has not counted what it opened: triggers added later cover only what
+        /// it opens from then on, and the same after both were removed and added again. Protect the
+        /// part already filled with `placeAlgoOrder`.
+        ///
+        /// Refusals, in this order: `modifyOrder: invalid calldata`; `modifyOrder: totalQuantity
+        /// must be > 0`; `modifyOrder: invalid tpslMode`; `modifyOrder: a trigger price needs its
+        /// tpslMode bit`; `modifyOrder: order not found` (unknown, filled, cancelled or expired);
+        /// `modifyOrder: not owner`; `modifyOrder: order not modifiable` (an untriggered conditional
+        /// or a leg); `modifyOrder: unknown market`; `modifyOrder: nothing to change` (the price,
+        /// the total and the resulting TP/SL are the order's own); then (i) the TP/SL checks, (ii)
+        /// `modifyOrder: market halted` and the TP/SL checks, (iii) the placement's.
+        ///
+        /// Events: (i) the TP/SL event, if they changed, then those of a cancel. (ii) the TP/SL
+        /// event. (iii) `OrderModified`; the TP/SL event, if they changed; the match, with this
+        /// order as the taker; then `OrderRested` if something rests, or `OrderExpired`. The TP/SL
+        /// event is `OrderTpslAttached` with the resulting pair, or `OrderTpslResolved` outcome 4
+        /// when both were removed. The book's mid is sampled for the basis window (price2) once,
+        /// after the call. No nonce is used. Gas: a flat 680_000. Allowed through `asSubAccount`.
+        function modifyOrder(
+            bytes32 orderId, uint64 price, uint64 totalQuantity, uint8 tpslMode, uint64 tpTriggerPrice, uint64 slTriggerPrice
+        ) external;
         /// Query order details.
         /// marketId is accepted for ABI compatibility but ignored — orders are looked up globally by orderId.
         function getOrder(bytes32 orderId, uint64 marketId) external view returns (
@@ -4248,6 +4343,37 @@ sol! {
             bytes calldata signature
         ) external returns (bytes cancelStatuses, bytes placeStatuses);
 
+        /// ⚠️ ABI CHANGE (v47): NEW. `modifyOrder` for `account`, authenticated by ed25519 signature.
+        /// Message: "perpdex_v1_single_modify"(24) || chainId(8) || account(20) || orderId(32)
+        ///          || price(8) || totalQuantity(8) || tpslMode(1) || tpTriggerPrice(8)
+        ///          || slTriggerPrice(8) || timestamp(8) || recvWindow(8) || keyId(1)
+        /// = 134 bytes, integers big-endian. timestamp: Unix seconds. recvWindow: max age in seconds
+        /// (capped at 60).
+        /// The refusals that need only the arguments (`modifyOrder: totalQuantity must be > 0`,
+        /// `… invalid tpslMode`, `… a trigger price needs its tpslMode bit`) come BEFORE the key and
+        /// spend nothing. Then, as on every signed selector, the signature is spent by SUBMISSION
+        /// once it has passed the key, recvWindow, expiry, signature and duplicate checks, and every
+        /// refusal of `modifyOrder` from `order not found` on leaves it spent. The key's market scope
+        /// is checked right after the target: `modifyOrder: api key not permitted for this market`.
+        /// ONE SIGNATURE PER PAYLOAD PER SECOND (the replay rule, stated on `placeOrderSigned`). A
+        /// fill between signing and execution is no problem: `totalQuantity` is the total, so the
+        /// order never fills more than was signed for.
+        /// EOA-direct only, like every signed selector; refused through `asSubAccount` (a sub's own
+        /// API key signs with `account` = the sub).
+        function modifyOrderSigned(
+            address account,
+            bytes32 orderId,
+            uint64 price,
+            uint64 totalQuantity,
+            uint8 tpslMode,
+            uint64 tpTriggerPrice,
+            uint64 slTriggerPrice,
+            uint64 timestamp,
+            uint64 recvWindow,
+            uint8 keyId,
+            bytes calldata signature
+        ) external;
+
         // ── Events ───────────────────────────────────────────────────────
         event AdminInitialized(address indexed admin);
         // Emitted by `acceptAdmin` (two-step admin): `newAdmin` took the role from `previousAdmin`.
@@ -4541,6 +4667,18 @@ sol! {
         ///   order ids per batch item, which is not something an indexer can do. `uint8` rather
         ///   than `bool` so a later bit costs no ABI round.
         event OrderPlaced(address indexed user, uint64 indexed marketId, bytes32 indexed orderId, uint8 side, uint64 price, uint64 quantity, uint8 orderType, uint8 tif, bytes16 clientOrderId, uint8 flags);
+
+        /// ⚠️ ABI CHANGE (v47): NEW. The order left its place in the book under new terms
+        /// (`modifyOrder(+Signed)`). `quantity` is its new total, `filledQuantity` what it had filled
+        /// before this call. Same order, same id: side, tif, flags and client id are those of its
+        /// `OrderPlaced`.
+        /// Remove its book entry here. What follows in this call is what follows a placement, with
+        /// this order as the taker: `Trade` rows, then `OrderRested` for what rests (a new entry, at
+        /// the back of its level), or `OrderExpired`, or nothing more if it filled completely. So
+        /// `filledQuantity`, plus the `Trade`s of this order from here on, is what it has filled.
+        /// Not emitted when only the TP/SL change, nor when the new total ends the order
+        /// (`OrderCancelled` reason 0). The user stream's frame is `x = AMENDMENT`.
+        event OrderModified(address indexed user, uint64 indexed marketId, bytes32 indexed orderId, uint64 price, uint64 quantity, uint64 filledQuantity);
 
         // ── Conditional (algo) orders ───────────────────────────────────────────────────────────
         //
@@ -5527,6 +5665,13 @@ pub const TRADING_STATUS_HALTED: u8 = 2;
 pub const MODIFY_MODE_STOP_ON_FAILURE: u8 = 0;
 /// Modify mode 1: a gone cancel target is a tag-0 record, and the new orders run anyway.
 pub const MODIFY_MODE_ALLOW_FAILURE: u8 = 1;
+
+// `modifyOrder(+Signed)`'s `tpslMode` bits (v47), plain `u8`s for the same reason.
+
+/// Modify TP/SL bit 0: replace the take-profit by `tpTriggerPrice` (0 removes it).
+pub const MODIFY_TPSL_SET_TP: u8 = 1;
+/// Modify TP/SL bit 1: replace the stop-loss by `slTriggerPrice` (0 removes it).
+pub const MODIFY_TPSL_SET_SL: u8 = 2;
 
 // The stale-price guard (v46 C), a plain value for the same reason.
 

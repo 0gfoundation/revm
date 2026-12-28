@@ -64,6 +64,8 @@ pub(super) fn leg_ids_or_zero(
 
 // ── Placement ─────────────────────────────────────────────────────────────────
 
+const REDUCE_ONLY_TPSL_REJECT: &str = "placeOrderWithTpsl: a reduce-only order cannot carry TP/SL";
+
 /// The refusals of the triggers themselves, in this order: neither is set; the order is
 /// reduce-only; each one's tick and `maxPrice`; each one's side of the prices it is compared with.
 /// Pure: at most one read, of the best quotes.
@@ -89,7 +91,7 @@ pub(super) fn check_triggers<H: PerpHost>(
         ));
     }
     if reduce_only {
-        return Err(perp_err("placeOrderWithTpsl: a reduce-only order cannot carry TP/SL"));
+        return Err(perp_err(REDUCE_ONLY_TPSL_REJECT));
     }
     check_trigger_prices(market, t)?;
 
@@ -114,6 +116,49 @@ pub(super) fn check_triggers<H: PerpHost>(
         }
     }
     Ok(())
+}
+
+/// The refusals of the triggers `set` that a `modifyOrder` puts on `order` (0 = one it does not set)
+/// in the call that ends it, with [`check_triggers`]' texts. Before anything is written.
+///
+/// Only what becomes a leg is judged: nothing is, when nothing the order opened is still open. A
+/// leg's trigger has no order price to be compared with, only the mark that will fire it. A trigger
+/// the order keeps passes, as on a cancel. Then the caps, for the `order.attached` the call leaves
+/// it with, in the place of the order itself and of `before`, the triggers it held until now.
+pub(super) fn check_triggers_at_end<H: PerpHost>(
+    context: &mut H,
+    owner: Address,
+    market: &Market,
+    order: &Order,
+    set: TpslTriggers,
+    before: &AttachedTpsl,
+) -> Result<(), PerpError> {
+    if set.tp == 0 && set.sl == 0 {
+        return Ok(());
+    }
+    if order.reduce_only {
+        return Err(perp_err(REDUCE_ONLY_TPSL_REJECT));
+    }
+    let pos = storage::load_position_ref(context, owner, market.market_id)?;
+    if protected_quantity(order, &pos) == 0 {
+        return Ok(());
+    }
+    check_trigger_prices(market, set)?;
+    let mark = market.mark_price;
+    if mark != 0 && set.tp != 0 && !beyond(order.side, set.tp, mark) {
+        return Err(tp_side_reject(order.side, "mark"));
+    }
+    if mark != 0 && set.sl != 0 && !beyond(order.side, mark, set.sl) {
+        return Err(sl_side_reject(order.side, "mark"));
+    }
+    storage::ensure_tpsl_capacity(
+        context,
+        owner,
+        market.market_id,
+        order.attached.legs().count_ones() as usize,
+        false,
+        Some(before.legs().count_ones() as usize),
+    )
 }
 
 /// Each trigger's tick and `maxPrice`, the take-profit first; an absent one passes. Pure.
@@ -367,8 +412,24 @@ pub(super) fn log_tpsl_attached<H: PerpHost>(
     });
 }
 
-/// `OrderTpslResolved`: the entry `order_id` has ended, and this is what became of its TP/SL.
-/// Exactly one per `OrderTpslAttached`.
+/// The TP/SL of a live order are `attached` now (`modifyOrder`): an `OrderTpslAttached`, or an
+/// `OrderTpslResolved` that says they were [`TpslOutcome::Removed`].
+pub(super) fn log_tpsl_changed<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market_id: u64,
+    order_id: &[u8; 32],
+    attached: &AttachedTpsl,
+) {
+    if attached.is_set() {
+        log_tpsl_attached(context, user, market_id, order_id, attached);
+    } else {
+        log_tpsl_resolved(context, user, market_id, order_id, 0, TpslOutcome::Removed);
+    }
+}
+
+/// `OrderTpslResolved`: the entry `order_id` has ended, or lost its TP/SL, and this is what became
+/// of them. Exactly one after the last `OrderTpslAttached` of an order.
 pub(crate) fn log_tpsl_resolved<H: PerpHost>(
     context: &mut H,
     user: Address,

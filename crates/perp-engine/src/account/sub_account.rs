@@ -28,7 +28,7 @@ use crate::{
     interface::IPerpDex::{
         self, addPositionMarginCall, asSubAccountCall, batchCancelOrdersCall,
         batchPlaceOrdersCall, cancelAlgoOrderCall, cancelAllOrdersCall, cancelOrderCall,
-        createSubAccountCall, modifyOrdersCall,
+        createSubAccountCall, modifyOrderCall, modifyOrdersCall,
         getMasterCall, getSubAccountsCall, internalTransferCall, placeAlgoOrderCall,
         placeOrderCall, placeOrderWithTpslCall, registerApiKeyCall,
         registerApiKeyWithPermissionsCall,
@@ -90,6 +90,7 @@ pub(crate) const INTERNAL_TRANSFER_STALE_REJECT: &str =
 /// | `batchPlaceOrders` | the batch driver's single owner is `caller`; gas includes its per-item cost |
 /// | `batchCancelOrders` | same owner rule as `cancelOrder`, per item |
 /// | `modifyOrders` | (v46 B) its cancels as `batchCancelOrders`, its new orders as `batchPlaceOrders`: one owner, `caller` (the sub's orders, the sub's nonce); gas includes both lists' per-item cost |
+/// | `modifyOrder` | (v47) ownership is checked against `caller`; the order stays the sub's own, and is judged against the sub's margin and caps |
 /// | `cancelAllOrders` | (v44 V5a) walks only `caller`'s own order lists, so only the sub's orders are cancelled |
 /// | `placeAlgoOrder` | conditional order keyed by `caller`, id from the sub's nonce |
 /// | `cancelAlgoOrder` | ownership checked against `caller` |
@@ -138,6 +139,8 @@ pub fn sub_account_selector_allowed(selector: [u8; 4], fork: PerpFork) -> bool {
         batchCancelOrdersCall::SELECTOR,
         // v46 B.
         modifyOrdersCall::SELECTOR,
+        // v47.
+        modifyOrderCall::SELECTOR,
         cancelAllOrdersCall::SELECTOR,
         placeAlgoOrderCall::SELECTOR,
         cancelAlgoOrderCall::SELECTOR,

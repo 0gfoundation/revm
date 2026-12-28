@@ -31,7 +31,8 @@ use crate::interface::IPerpDex::{
     batchCancelOrdersSignedCall, batchPlaceOrdersSignedCall, cancelAlgoOrderSignedCall,
     cancelAllOrdersSignedCall, cancelOrderSignedCall, placeAlgoOrderSignedCall, placeOrderSignedCall, setLeverageSignedCall,
     setMarginTypeSignedCall, transferFromPerpSignedCall, transferToPerpSignedCall, PlaceItem,
-    addPositionMarginSignedCall, modifyOrdersSignedCall, removePositionMarginSignedCall,
+    addPositionMarginSignedCall, modifyOrderSignedCall, modifyOrdersSignedCall,
+    removePositionMarginSignedCall,
     placeOrderWithTpslSignedCall, revokeApiKeySignedCall,
 };
 use crate::storage::{SEEN_BUCKET_WIDTH_SECS as W, SEEN_RETENTION_BUCKETS as R};
@@ -510,8 +511,43 @@ fn modify(sk: &SigningKey, ts: u64, recv: u64) -> Signed {
     signed(input, &signature)
 }
 
+/// `modifyOrderSigned` (v47) of an unknown id: refused after the burn.
+fn modify_one(sk: &SigningKey, ts: u64, recv: u64) -> Signed {
+    let (order_id, price) = ([0x0e; 32], PRICE - 4 * TICK);
+    let signature = sign(
+        sk,
+        b"perpdex_v1_single_modify",
+        &[
+            ALICE.as_slice(),
+            &order_id,
+            &price.to_be_bytes(),
+            &QTY.to_be_bytes(),
+            &[0],
+            &[0; 16],
+            &ts.to_be_bytes(),
+            &recv.to_be_bytes(),
+            &[0],
+        ],
+    );
+    let input = modifyOrderSignedCall {
+        account: ALICE,
+        orderId: order_id.into(),
+        price,
+        totalQuantity: QTY,
+        tpslMode: 0,
+        tpTriggerPrice: 0,
+        slTriggerPrice: 0,
+        timestamp: ts,
+        recvWindow: recv,
+        keyId: 0,
+        signature: signature.clone(),
+    }
+    .abi_encode();
+    signed(input, &signature)
+}
+
 /// Every signed selector.
-const SELECTORS: [Selector; 16] = [
+const SELECTORS: [Selector; 17] = [
     Selector { name: "placeOrderSigned", build: place_order },
     Selector { name: "cancelOrderSigned", build: cancel_order },
     Selector { name: "batchPlaceOrdersSigned", build: batch_place },
@@ -528,6 +564,7 @@ const SELECTORS: [Selector; 16] = [
     Selector { name: "revokeApiKeySigned", build: revoke_api_key },
     Selector { name: "modifyOrdersSigned", build: modify },
     Selector { name: "placeOrderWithTpslSigned", build: place_order_with_tpsl },
+    Selector { name: "modifyOrderSigned", build: modify_one },
 ];
 
 /// The table is EVERY signed selector — the shell's own list, `call::SIGNED_SELECTORS` — so a new

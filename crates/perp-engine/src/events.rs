@@ -333,6 +333,7 @@ mod group_guard {
 // | emitted             | effect                                                        |
 // |---------------------|---------------------------------------------------------------|
 // | `OrderPlaced(id)`   | remember `id` as born in this call                            |
+// | `OrderModified(id)` | the same (v47): it has left the book and may rest again       |
 // | `OrderRested(id)`   | remember `id` as rested                                       |
 // | `OrderCancelled(id)`| if `id` was born here and did NOT rest here → PANIC           |
 //
@@ -345,9 +346,13 @@ mod group_guard {
 // * an order that never rests is terminal in the call that created it (`Filled` or `Expired`) and
 //   delete-on-terminal removes its record, so it cannot be cancelled later.
 //
-// So "never rested AND cancelled" is only expressible inside the one call that placed the order —
-// which is exactly the window this guard watches. The bounded per-call form is not a weaker
-// approximation of the durable property; it is the only place the property can be violated.
+// `modifyOrder` (v47) moves a resting order: `OrderModified` ends its rest, as it removes a
+// projector's entry, and from there the call has to end it or rest it again like a placement. So it
+// counts as a second birth, and the two rules read the same for it.
+//
+// So "never rested AND cancelled" is only expressible inside the one call that placed the order, or
+// moved it — which is exactly the window this guard watches. The bounded per-call form is not a
+// weaker approximation of the durable property; it is the only place the property can be violated.
 //
 // ## Why at the emit site rather than as a walk at the drain
 //
@@ -372,16 +377,16 @@ mod group_guard {
 //
 // ## Two more legs, both about the order lifecycle around an expiry and a self-trade
 //
-// * **`OrderExpired` names an order BORN in this call that did NOT rest.** The mirror image of the
-//   cancel rule: an expiry is the terminal event of a remainder that never reached the book (an IOC
-//   or market remainder, or one self-trade prevention stopped — a GTC included), so it is emitted
-//   by the call that placed the order, after that order's own `OrderPlaced`, and never for an order
-//   that rested. An `OrderExpired` for a rested order would leave a projector's open-order entry
-//   behind forever (it removes on `OrderCancelled`); one for an order not placed here is an expiry
-//   reported for an order that is not this call's taker.
+// * **`OrderExpired` names an order BORN in this call that did NOT rest since.** The mirror image
+//   of the cancel rule: an expiry is the terminal event of a remainder that did not reach the book
+//   (an IOC or market remainder, or one self-trade prevention stopped — a GTC included), so it is
+//   emitted by the call that placed or moved the order, after its `OrderPlaced` or `OrderModified`,
+//   and never for an order that is resting. An `OrderExpired` for a rested order would leave a
+//   projector's open-order entry behind forever (it removes on `OrderCancelled`); one for an order
+//   not placed here is an expiry reported for an order that is not this call's taker.
 // * **An `OrderCancelled(reason = 9)` (self-trade prevention) names the user of the most recent
-//   `OrderPlaced`.** STP only ever cancels a resting order of the TAKER's own address, and the
-//   taker's `OrderPlaced` is flushed at the head of its match, before any event the match queued.
+//   `OrderPlaced` or `OrderModified`.** STP only ever cancels a resting order of the TAKER's own
+//   address, and that event is flushed at the head of its match, before any event the match queued.
 //   A reason-9 cancel of anybody else is a cancel attributed to the wrong cause.
 #[cfg(debug_assertions)]
 mod rested_guard {
@@ -391,7 +396,8 @@ mod rested_guard {
     use crate::{interface::IPerpDex, PERP_DEX_ADDRESS};
 
     std::thread_local! {
-        /// Order ids whose `OrderPlaced` was emitted in this call, and the subset that then rested.
+        /// Order ids whose `OrderPlaced` or `OrderModified` was emitted in this call, and the
+        /// subset that then rested.
         /// Per LOG STREAM, and a log stream belongs to one transaction on one thread.
         static SEEN: core::cell::RefCell<Seen> = core::cell::RefCell::new(Seen::default());
     }
@@ -400,7 +406,7 @@ mod rested_guard {
     struct Seen {
         born: std::collections::BTreeSet<B256>,
         rested: std::collections::BTreeSet<B256>,
-        /// The `user` topic of the most recent `OrderPlaced` — the taker an STP cancel belongs to.
+        /// The `user` topic of the most recent of these — the taker an STP cancel belongs to.
         last_placed_user: Option<B256>,
     }
 
@@ -422,9 +428,10 @@ mod rested_guard {
             return;
         };
 
-        // ⚠️ THE ORDER-ID TOPIC INDEX IS NOT THE SAME ON ALL FOUR EVENTS.
-        //   OrderPlaced / OrderRested / OrderExpired: (user, marketId, orderId) -> topic[3]
-        //   OrderCancelled:                           (user, orderId, marketId) -> topic[2]
+        // ⚠️ THE ORDER-ID TOPIC INDEX IS NOT THE SAME ON ALL FIVE EVENTS.
+        //   OrderPlaced / OrderModified / OrderRested / OrderExpired:
+        //                   (user, marketId, orderId) -> topic[3]
+        //   OrderCancelled: (user, orderId, marketId) -> topic[2]
         // Reading the wrong slot would compare an order id against a market id and this guard would
         // fire on everything, so the index is taken from each event's own declaration.
         let topic = |i: usize| -> B256 {
@@ -433,13 +440,16 @@ mod rested_guard {
                 .expect("the order events declare three indexed fields")
         };
 
-        if topic0 == IPerpDex::OrderPlaced::SIGNATURE_HASH {
+        if topic0 == IPerpDex::OrderPlaced::SIGNATURE_HASH
+            || topic0 == IPerpDex::OrderModified::SIGNATURE_HASH
+        {
             let (id, user) = (topic(3), topic(1));
             SEEN.with(|s| {
                 let mut s = s.borrow_mut();
                 s.born.insert(id);
-                // A placement starts a NEW lifecycle for this id, so an earlier rest of the same id
-                // no longer counts. On a chain an id is never placed twice; it does recur in a test
+                // A placement starts a NEW lifecycle for this id, and a move takes it out of the
+                // book, so an earlier rest of the same id no longer counts. On a chain an id is
+                // never placed twice; it does recur in a test
                 // that builds several fresh contexts on one thread without a call boundary in
                 // between (the same user's first nonce in each), and the expiry leg below must not
                 // read the previous context's rest as this order's.
@@ -456,7 +466,8 @@ mod rested_guard {
                 born && !rested,
                 "OrderExpired lifecycle invariant: order {id} expired but was {} in this call. An \
                  expiry is the terminal event of a taker remainder that NEVER reached the book, \
-                 emitted by the call that placed it — a rested order leaves by OrderCancelled.",
+                 emitted by the call that placed or moved it — a rested order leaves by \
+                 OrderCancelled.",
                 if born { "RESTED" } else { "not PLACED" }
             );
         } else if topic0 == IPerpDex::OrderRested::SIGNATURE_HASH {
@@ -473,8 +484,9 @@ mod rested_guard {
                     last,
                     Some(topic(1)),
                     "STP cancel attribution: OrderCancelled(reason 9) for order {id} names user \
-                     {} but the most recent OrderPlaced (the taker) is {last:?}. Self-trade \
-                     prevention only ever cancels a resting order of the TAKER's own address.",
+                     {} but the most recent OrderPlaced or OrderModified (the taker) is {last:?}. \
+                     Self-trade prevention only ever cancels a resting order of the TAKER's own \
+                     address.",
                     topic(1)
                 );
             }
@@ -484,8 +496,8 @@ mod rested_guard {
             });
             assert!(
                 !violated,
-                "OrderCancelled ⇒ prior OrderRested invariant: order {id} was PLACED in this call \
-                 and CANCELLED without ever having RESTED. A projector keys its open-order map on \
+                "OrderCancelled ⇒ prior OrderRested invariant: order {id} was PLACED (or moved) in \
+                 this call and CANCELLED without ever having RESTED. A projector keys its open-order map on \
                  OrderRested, so this is a removal of a key that was never inserted — it fails \
                  downstream with \"cancelled order not found\". If this is a TIF expiry (an IOC or \
                  market remainder, which never rests), it belongs on OrderExpired, NOT here."
@@ -641,7 +653,8 @@ pub(crate) mod stream_test_support {
         use crate::interface::IPerpDex::{
             Adl, CrossLiquidationEnded, CrossLiquidationStarted, FundingRateComputed,
             InsuranceFundChanged, InsuranceFundDepleted, Liquidation, MarkPriceUpdated,
-            OrderCancelled, OrderExpired, OrderPlaced, OrderRested, PositionMarginAdjusted,
+            OrderCancelled, OrderExpired, OrderModified, OrderPlaced, OrderRested,
+            PositionMarginAdjusted,
         };
         logs.iter()
             .filter_map(|log| {
@@ -670,6 +683,8 @@ pub(crate) mod stream_test_support {
                     named("CrossLiquidationEnded")
                 } else if topic == OrderPlaced::SIGNATURE_HASH {
                     named("OrderPlaced")
+                } else if topic == OrderModified::SIGNATURE_HASH {
+                    named("OrderModified")
                 } else if topic == OrderRested::SIGNATURE_HASH {
                     named("OrderRested")
                 } else if topic == OrderCancelled::SIGNATURE_HASH {
@@ -861,6 +876,21 @@ mod rested_invariant_self_tests {
         }
     }
 
+    fn modified(n: u8) -> Log {
+        Log {
+            address: PERP_DEX_ADDRESS,
+            data: IPerpDex::OrderModified {
+                user: X,
+                marketId: MARKET,
+                orderId: id(n),
+                price: 1,
+                quantity: 2,
+                filledQuantity: 1,
+            }
+            .to_log_data(),
+        }
+    }
+
     fn cancelled(n: u8) -> Log {
         cancelled_with(X, n, 0)
     }
@@ -990,6 +1020,37 @@ mod rested_invariant_self_tests {
     #[should_panic(expected = "without ever having RESTED")]
     fn a_rest_before_the_ids_latest_placement_does_not_license_a_cancel() {
         feed(&[placed(1), rested(1), placed(1), cancelled(1)]);
+    }
+
+    // ── `OrderModified`: the order leaves the book and may come back (v47) ─────────────────────
+
+    /// A move that rests again, then a cancel; and one that fills in part and expires, though the
+    /// order had rested in this very call.
+    #[test]
+    fn a_moved_order_is_born_again() {
+        feed(&[modified(1), rested(1), cancelled(1)]);
+        feed(&[placed(1), rested(1), modified(1), rested(1), cancelled(1)]);
+        feed(&[modified(1), expired(1)]);
+        feed(&[placed(1), rested(1), modified(1), expired(1)]);
+    }
+
+    /// The move ended its rest, so only a new one licenses a cancel.
+    #[test]
+    #[should_panic(expected = "without ever having RESTED")]
+    fn a_moved_order_that_did_not_rest_again_cannot_be_cancelled() {
+        feed(&[placed(1), rested(1), modified(1), cancelled(1)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "but was RESTED in this call")]
+    fn a_moved_order_that_rests_again_cannot_expire() {
+        feed(&[modified(1), rested(1), expired(1)]);
+    }
+
+    /// A moved order is the taker of its call: what self-trade prevention cancels is its owner's.
+    #[test]
+    fn an_stp_cancel_belongs_to_the_moved_order() {
+        feed(&[placed_by(Y, 2), modified(1), cancelled_with(X, 9, STP)]);
     }
 
     // ── `OrderCancelled(9)` ⇒ the most recent `OrderPlaced`'s user ───────────────────────────

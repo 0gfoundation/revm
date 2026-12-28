@@ -52,7 +52,8 @@ use crate::interface::IPerpDex::{
     getMaxMakerRebateCall, getSubAccountsCall, getSymbolConfigCall, getUserFeeRatesCall,
     initAdminCall, setMaxMakerRebateCall,
     internalTransferCall, liquidateCall, placeAlgoOrderCall, placeAlgoOrderSignedCall,
-    getOrderTpslCall, placeOrderCall, placeOrderSignedCall, placeOrderWithTpslCall,
+    getOrderTpslCall, modifyOrderCall, modifyOrderSignedCall, placeOrderCall,
+    placeOrderSignedCall, placeOrderWithTpslCall,
     placeOrderWithTpslSignedCall, registerApiKeyCall, removePositionMarginCall,
     removePositionMarginSignedCall,
     revokeApiKeyCall, revokeApiKeySignedCall, setBasisModeCall, setLeverageCall,
@@ -1042,6 +1043,8 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
             placeOrderWithTpslCall::SELECTOR,
             allow("placeOrderWithTpsl: invalid calldata", 600_000),
         ),
+        // v47: the sub's own resting order.
+        ("modifyOrder", modifyOrderCall::SELECTOR, allow("modifyOrder: invalid calldata", 680_000)),
         ("cancelOrder", cancelOrderCall::SELECTOR, allow("cancelOrder: invalid calldata", 80_000)),
         // A bare selector has no length word, so the batch bills only its 20_000 floor.
         ("batchPlaceOrders", batchPlaceOrdersCall::SELECTOR, allow("batch: truncated calldata (array head)", 20_000)),
@@ -1102,6 +1105,8 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         ("revokeApiKeySigned", revokeApiKeySignedCall::SELECTOR, Deny),
         // v46 B (spec Q31).
         ("modifyOrdersSigned", modifyOrdersSignedCall::SELECTOR, Deny),
+        // v47.
+        ("modifyOrderSigned", modifyOrderSignedCall::SELECTOR, Deny),
         // ── DENY: admin / role / oracle / market-manager / market-config / insurance fund ──
         ("initAdmin", initAdminCall::SELECTOR, Deny),
         ("transferAdmin", transferAdminCall::SELECTOR, Deny),
@@ -1230,10 +1235,10 @@ fn the_as_sub_account_whitelist_matches_the_spec_for_every_selector_in_the_table
     // DENY; then v46 B: +modifyOrders, ALLOW, +modifyOrdersSigned, DENY; then v46 D:
     // +registerApiKeyWithPermissions, ALLOW, +getApiKeyPermissions, DENY; then v46 E:
     // +rearmLiquidation +getLiquidationQuarantine, DENY; then v46 C: +getPriceStaleness, DENY; then
-    // v47: +placeOrderWithTpsl, ALLOW, +placeOrderWithTpslSigned +getOrderTpsl
-    // +updateIndexPrices, DENY.
-    assert_eq!(table.len(), 120);
-    assert_eq!(table.iter().filter(|r| matches!(r.2, Wrap::Allow { .. })).count(), 19);
+    // v47: +placeOrderWithTpsl +modifyOrder, ALLOW, +placeOrderWithTpslSigned +getOrderTpsl
+    // +updateIndexPrices +modifyOrderSigned, DENY.
+    assert_eq!(table.len(), 122);
+    assert_eq!(table.iter().filter(|r| matches!(r.2, Wrap::Allow { .. })).count(), 20);
     // `internalTransfer` is not key-signable (spec §5): no signed twin exists.
     assert!(!names.iter().any(|n| n.starts_with("internalTransfer") && n.ends_with("Signed")));
 

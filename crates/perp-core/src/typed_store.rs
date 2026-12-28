@@ -702,10 +702,11 @@ pub struct TypedPerpStore {
     adl_rankings: u32,
     /// v46 B (`docs/perpdex-v46-spec.md` Q33): while `Some`, a best-quote change only NOTES its
     /// market here instead of recording a mid-price sample, and the call that opened the scope
-    /// (`modifyOrders(+Signed)`) records one sample per noted market, ascending, from the final
-    /// book. `None` = no scope open, the normal case. CALL-scoped (the same [`Self::begin_call`]
-    /// reset), so a reverted call leaves nothing behind; a `BTreeSet` so the order is
-    /// deterministic. Not a storage key: no dirty entry, no `write_count`, no commitment.
+    /// (`modifyOrders(+Signed)`, `modifyOrder(+Signed)`) records one sample per noted market,
+    /// ascending, from the final book. `None` = no scope open, the normal case. CALL-scoped (the
+    /// same [`Self::begin_call`] reset), so a reverted call leaves nothing behind; a `BTreeSet` so
+    /// the order is deterministic. Not a storage key: no dirty entry, no `write_count`, no
+    /// commitment.
     deferred_mid_samples: Option<std::collections::BTreeSet<u64>>,
     /// v46 C (`docs/perpdex-v46-spec.md` Q47, C4): the accounts the stale-price guard's
     /// account-wide walk (`perp_engine::margin::view::stale_cross_market`) found WITHOUT a stale

@@ -153,15 +153,30 @@ struct ValidatedOrder {
     stp: StpMode,
 }
 
-/// Where an ordinary placement comes from. It decides one thing only: whether the per-market
-/// open-order cap ([`crate::trading::algo::MAX_OPEN_ORDERS_PER_MARKET`]) is checked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PlacementOrigin {
+/// Where an ordinary placement comes from: whether the caps on open orders apply to it, whether its
+/// walk may clamp ([`touch_cap_for`]), and whether the order is a new one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PlacementOrigin<'a> {
     /// A user submission: `placeOrder`, `placeOrderSigned`, a batch item (also via `asSubAccount`).
     Submitted,
     /// A conditional order the trigger sweep fired (`algo::fire`), placed inside an ORACLE
     /// transaction on the owner's behalf.
     Triggered,
+    /// `modifyOrder` (v47): a resting order its owner moves, taken out of the book and placed again
+    /// as the SAME order. Judged like a submission, on its total quantity; what is placed is the
+    /// part it has not filled.
+    Modified(&'a MovedOrder),
+}
+
+impl<'a> PlacementOrigin<'a> {
+    /// The order this placement goes on with; `None` when it makes a new one.
+    #[inline]
+    fn moved(self) -> Option<&'a MovedOrder> {
+        match self {
+            PlacementOrigin::Modified(moved) => Some(moved),
+            PlacementOrigin::Submitted | PlacementOrigin::Triggered => None,
+        }
+    }
 }
 
 /// How many LIVE resting maker orders one placement's walk may touch, and the reject it raises when
@@ -234,18 +249,19 @@ impl ExecOutcome {
 /// The ONE policy for what a walk does at its touch cap, from what the order is and where it came
 /// from:
 ///
-/// * a submitted GTC or any FOK REJECTS — a GTC must not rest behind makers it crosses, and a FOK is
-///   all-or-nothing (a triggered FOK's reject becomes `AlgoOrderCancelled(TriggerRejected)`);
+/// * a submitted or modified GTC, or any FOK, REJECTS — a GTC must not rest behind makers it crosses,
+///   and a FOK is all-or-nothing (a triggered FOK's reject becomes `AlgoOrderCancelled(TriggerRejected)`);
 /// * an IOC, a market order, or a triggered GTC CLAMPS — the fills up to the cap stand and the
 ///   remainder expires (`Tif`).
 ///
 /// PostOnly never walks, so its row is never read.
-fn touch_cap_for(kind: OrderKind, origin: PlacementOrigin, budget: TouchBudget) -> TouchCap {
+fn touch_cap_for(kind: OrderKind, origin: PlacementOrigin<'_>, budget: TouchBudget) -> TouchCap {
     let on_trip = match (kind, origin) {
         (OrderKind::Limit(TimeInForce::Fok), _)
-        | (OrderKind::Limit(TimeInForce::Gtc), PlacementOrigin::Submitted) => {
-            TouchTrip::Reject(budget.reject_msg)
-        }
+        | (
+            OrderKind::Limit(TimeInForce::Gtc),
+            PlacementOrigin::Submitted | PlacementOrigin::Modified(_),
+        ) => TouchTrip::Reject(budget.reject_msg),
         _ => TouchTrip::Clamp,
     };
     TouchCap {
@@ -271,9 +287,10 @@ pub(crate) fn place_order_core<H: PerpHost>(
     tif_u8: u8,
     client_order_id: [u8; 16],
     flags: u8,
-    // `placeOrderWithTpsl`'s triggers (v47); `None` on every other placement.
+    // `placeOrderWithTpsl`'s triggers (v47), or those a modified order has now; `None` on every
+    // other placement.
     tpsl: Option<TpslTriggers>,
-    origin: PlacementOrigin,
+    origin: PlacementOrigin<'_>,
     budget: TouchBudget,
     // Q1: the live makers this placement's walk touched (see `match_order`). Written IN PLACE, so
     // it is valid on `Err` too: a reject after a walk (the cap's own, an unfillable FOK, a taker
@@ -361,10 +378,12 @@ pub(crate) fn place_order_core<H: PerpHost>(
             market_id,
             t.attached().legs().count_ones() as usize,
             validated.kind.has_resting_queue_position(),
+            // A modified order has left the book, so it holds no slot here either.
+            None,
         )?;
     } else if validated.kind.has_resting_queue_position() {
         match origin {
-            PlacementOrigin::Submitted => {
+            PlacementOrigin::Submitted | PlacementOrigin::Modified(_) => {
                 storage::ensure_open_order_capacity(context, account, market_id)?
             }
             // NOT re-checked, so the cap can never refuse inside an oracle transaction. It could not
@@ -396,8 +415,14 @@ pub(crate) fn place_order_core<H: PerpHost>(
     //
     // An order that clears this gate can never produce an opening fill, which is why the fill path
     // carries only a watchdog and no clamp. See `crate::trading::reduce_only`.
+    //
+    // Up to here a modified order was judged by its total. From here on `quantity` is what it has
+    // not filled, the part that is placed, and `filled_before` what it has (0 for a new order).
+    let moved = origin.moved();
+    let filled_before = moved.map_or(0, |m| m.order.filled);
+    let quantity = quantity - filled_before;
     let quantity = if validated.reduce_only {
-        crate::trading::reduce_only::admit(
+        let accepted = crate::trading::reduce_only::admit(
             context,
             account,
             market_id,
@@ -407,7 +432,11 @@ pub(crate) fn place_order_core<H: PerpHost>(
             crate::trading::reduce_only::QueuePosition::for_kind(validated.kind, price),
             quantity,
             validated.market.step_size,
-        )?
+        )?;
+        if let Some(m) = moved {
+            m.refuse_if_cut(quantity, accepted)?;
+        }
+        accepted
     } else {
         quantity
     };
@@ -417,7 +446,7 @@ pub(crate) fn place_order_core<H: PerpHost>(
     // error without reverting the frame — so the log is flushed by `emit_pending_order_placed` at
     // the first APPLY point (match flush / rest / the final persist below), keeping its original
     // stream position.
-    let (mut taker_order, pending) = announce_new_order(
+    let (mut taker_order, mut pending) = announce_new_order(
         account,
         &order_id,
         market_id,
@@ -427,6 +456,9 @@ pub(crate) fn place_order_core<H: PerpHost>(
         &validated,
         tpsl.map(TpslTriggers::attached).unwrap_or_default(),
     );
+    if let Some(m) = moved {
+        m.carry_over(&mut taker_order, &mut pending);
+    }
     let mut pending = Some(pending);
     // What this order opens is read off its owner's position before and after (`taker_opened`).
     let amount_before = if taker_order.is_entry_with_tpsl() {
@@ -552,7 +584,7 @@ pub(crate) fn place_order_core<H: PerpHost>(
         });
     }
     // The match is saved: count what it opened, in the position life it left (v47).
-    if taker_order.is_entry_with_tpsl() && taker_order.filled > 0 {
+    if taker_order.is_entry_with_tpsl() && taker_order.filled > filled_before {
         let pos = storage::load_position_ref(context, account, market_id)?;
         record_opened(
             &mut taker_order,
@@ -565,7 +597,7 @@ pub(crate) fn place_order_core<H: PerpHost>(
     // Open/PartiallyFilled taker rested, so it is saved live (its book entry / level FIFO / live
     // count were already written by `rest_in_book`).
     let status = taker_order.status;
-    let filled = taker_order.filled;
+    let filled = taker_order.filled - filled_before;
     if status.is_terminal() {
         storage::delete_order(context, &order_id)?;
         // After the order's last event and its own `PositionChanged`; a no-op without TP/SL.
@@ -896,19 +928,23 @@ fn min_notional_reference_price(
 /// still comes first for its order.
 ///
 /// An order with TP/SL carries its `OrderTpslAttached` here too, logged directly after the
-/// `OrderPlaced`: a refused order logs neither.
+/// `OrderPlaced`: a refused order logs neither. A modified order is not placed anew: its
+/// `OrderModified` stands in for both ([`Self::modified`]).
 pub(super) struct PendingOrderPlaced {
-    user: Address,
-    market_id: u64,
-    order_id: [u8; 32],
+    pub(super) user: Address,
+    pub(super) market_id: u64,
+    pub(super) order_id: [u8; 32],
     side: u8,
-    price: u64,
-    quantity: u64,
+    pub(super) price: u64,
+    /// The whole order's, as `Order::quantity`.
+    pub(super) quantity: u64,
     order_type: u8,
     tif: u8,
     client_order_id: [u8; 16],
     flags: u8,
-    attached: AttachedTpsl,
+    pub(super) attached: AttachedTpsl,
+    /// `Some` for a modified order.
+    pub(super) modified: Option<ModifiedRow>,
 }
 
 /// Flushes the buffered `OrderPlaced` — **exactly once**: the `take()` makes every later call a
@@ -921,6 +957,9 @@ pub(super) fn emit_pending_order_placed<H: PerpHost>(
     let Some(p) = pending.take() else {
         return;
     };
+    if let Some(row) = p.modified {
+        return log_modified(context, &p, row);
+    }
     context.log(Log {
         address: PERP_DEX_ADDRESS,
         data: IPerpDex::OrderPlaced {
@@ -994,6 +1033,7 @@ fn announce_new_order(
         tif: validated.kind.tif() as u8,
         client_order_id,
         attached,
+        modified: None,
     };
 
     (order, pending)
@@ -1383,7 +1423,7 @@ fn execute_limit_order<H: PerpHost>(
     client_order_id: [u8; 16],
     side: Side,
     tif: TimeInForce,
-    origin: PlacementOrigin,
+    origin: PlacementOrigin<'_>,
     cap: TouchCap,
     touches: &mut u32,
     market: &crate::types::Market,
@@ -1453,14 +1493,14 @@ fn execute_limit_order<H: PerpHost>(
             }
             // ── The Q1 touch cap stopped the walk: the remainder EXPIRES, it never rests ─────
             //
-            // Only a TRIGGERED GTC clamps (`touch_cap_for`); a submitted one rejected inside the
-            // walk instead. Resting here would cross the book: the live makers past the cap still
+            // Only a TRIGGERED GTC clamps (`touch_cap_for`); any other rejected inside the walk
+            // instead. Resting here would cross the book: the live makers past the cap still
             // sit at prices this order crosses. Reason `Tif`, as for an IOC the cap stopped. Before
             // the STP check: the two stops are exclusive (a walk ends on one or the other).
             if outcome.touch_capped {
                 debug_assert!(
                     origin == PlacementOrigin::Triggered,
-                    "a submitted GTC trips its touch cap by Reject, never by Clamp"
+                    "only a triggered GTC trips its touch cap by Clamp"
                 );
                 let expiry =
                     cancel_unfilled_remainder(taker_order, outcome.remaining, ExpiryReason::Tif);
@@ -1475,7 +1515,13 @@ fn execute_limit_order<H: PerpHost>(
             // crosses — exactly the self-cross STP exists to refuse — so like Binance
             // (`EXPIRED_IN_MATCH`) the remainder is discarded and the fills before the stop stand.
             // No rest phase, so the barrier is immediate, as on the IOC arm.
+            //
+            // A modified order that filled nothing here would only be lost: refused instead, while
+            // the match is still unwritten.
             if outcome.stp_taker_expired {
+                if origin.moved().is_some() && outcome.remaining == quantity {
+                    return Err(perp_err(MODIFY_OWN_ORDER_REJECT));
+                }
                 let expiry = cancel_unfilled_remainder(
                     taker_order,
                     outcome.remaining,
@@ -1576,26 +1622,29 @@ fn execute_limit_order<H: PerpHost>(
 /// outcome of the walk is known and before anything is written, so a refusal is a clean whole-order
 /// reject; an order that fills or expires in full never gets here and never counts.
 ///
-/// A SUBMITTED reduce-only order is refused at the cap. A TRIGGERED one is not checked — its
-/// conditional held the slot and gave it up in `algo::fire` — only watched in debug builds. A
-/// normal order is not a reduce-only order and costs nothing here.
+/// A SUBMITTED reduce-only order is refused at the cap, and so is a MODIFIED one, which has given up
+/// its own slot by now. A TRIGGERED one is not checked — its conditional held the slot and gave it
+/// up in `algo::fire` — only watched in debug builds. A normal order is not a reduce-only order and
+/// costs nothing here.
 fn ensure_reduce_only_rest_room<H: PerpHost>(
     context: &mut H,
     account: Address,
     market_id: u64,
     taker_order: &Order,
-    origin: PlacementOrigin,
+    origin: PlacementOrigin<'_>,
 ) -> Result<(), PerpError> {
     if !taker_order.reduce_only {
         return Ok(());
     }
     match origin {
-        PlacementOrigin::Submitted => crate::trading::reduce_only::ensure_reduce_only_room(
-            context,
-            account,
-            market_id,
-            crate::trading::reduce_only::REDUCE_ONLY_CAP_REJECT,
-        ),
+        PlacementOrigin::Submitted | PlacementOrigin::Modified(_) => {
+            crate::trading::reduce_only::ensure_reduce_only_room(
+                context,
+                account,
+                market_id,
+                crate::trading::reduce_only::REDUCE_ONLY_CAP_REJECT,
+            )
+        }
         PlacementOrigin::Triggered => {
             #[cfg(debug_assertions)]
             crate::trading::reduce_only::debug_assert_triggered_rest_has_room(

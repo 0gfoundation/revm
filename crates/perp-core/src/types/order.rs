@@ -545,9 +545,11 @@ pub struct Order {
     pub market_id: u64,
     pub side: Side,
     /// Price in the market's configured `price_decimals` fixed-point units.
-    /// Set to 0 for market orders.
+    /// Set to 0 for market orders. `modifyOrder` (v47) moves a resting order to another price,
+    /// under the same id.
     pub price: u64,
-    /// Original total quantity (base-asset units with `base_decimals`).
+    /// Total quantity, `filled` included (base-asset units with `base_decimals`). `modifyOrder`
+    /// can change it, never to `filled` or less: that ends the order.
     pub quantity: u64,
     /// Quantity filled so far.
     pub filled: u64,
@@ -688,7 +690,8 @@ pub struct AttachedTpsl {
     pub sl: u64,
     /// The quantity this entry has opened in the position life [`Order::position_generation`]
     /// names, whether or not it is still open. Less than `filled` when a fill closed an opposite
-    /// position first, or when an earlier life it opened into has ended.
+    /// position first, when an earlier life it opened into has ended, or when it filled in part
+    /// before it carried TP/SL (`modifyOrder`): only fills from then on are counted.
     pub opened: u64,
 }
 
@@ -721,8 +724,8 @@ impl AttachedTpsl {
     }
 }
 
-/// What became of an entry's TP/SL when the entry ended — `OrderTpslResolved.outcome`, a stable
-/// `u8` wire code (v47).
+/// What became of an entry's TP/SL when the entry ended, or lost them — `OrderTpslResolved.outcome`,
+/// a stable `u8` wire code (v47).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TpslOutcome {
@@ -738,6 +741,9 @@ pub enum TpslOutcome {
     /// whatever had filled. An entry of an account in liquidation that a taker meets in the book is
     /// cancelled with the same `CancelReason::Liquidation` but resolves as 0, 1 or 2.
     Cleared = 3,
+    /// Its owner took them off the entry with `modifyOrder`: the one outcome that does not say the
+    /// entry has ended.
+    Removed = 4,
 }
 
 /// The bit of byte 0 that tells the two legs of one entry apart: clear = take-profit.
@@ -778,7 +784,7 @@ pub fn attached_leg_sibling(leg_id: &[u8; 32]) -> [u8; 32] {
 ///
 /// Mirrors `balance::order_entry::OrderEntry` from the offchain engine.
 /// Buy entries are sorted by price DESC; sell entries by price ASC; entries at one price in arrival
-/// order (FIFO — `rest_in_book` inserts after them).
+/// order (FIFO — `rest_in_book` inserts after them; an order `modifyOrder` moves arrives again).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct OrderEntry {
     /// 32-byte order ID. `serde_bytes` → msgpack bin instead of a 32-integer array (P4/#20).
@@ -1052,6 +1058,7 @@ mod stp_mode_tests {
         assert_eq!(TpslOutcome::NotFilled as u8, 1);
         assert_eq!(TpslOutcome::NothingOpen as u8, 2);
         assert_eq!(TpslOutcome::Cleared as u8, 3);
+        assert_eq!(TpslOutcome::Removed as u8, 4);
     }
 
     /// The stored mode survives the positional codec on both records, as ONE byte (a `repr(u8)`

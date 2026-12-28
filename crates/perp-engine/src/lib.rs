@@ -74,5 +74,9 @@ pub const PLACE_ORDER_GAS: u64 = 200_000;
 /// orders it can become (v47).
 pub const PLACE_ORDER_WITH_TPSL_GAS: u64 = 3 * PLACE_ORDER_GAS;
 
+/// Flat gas of `modifyOrder` / `modifyOrderSigned`: the order leaves the book and is placed again,
+/// with TP/SL or without (v47).
+pub const MODIFY_ORDER_GAS: u64 = CANCEL_ORDER_GAS + PLACE_ORDER_WITH_TPSL_GAS;
+
 /// Flat gas of `updateIndexPrice` (also the per-market unit of `updateIndexPrices`).
 pub const UPDATE_INDEX_PRICE_GAS: u64 = 50_000;

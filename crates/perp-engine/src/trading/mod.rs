@@ -104,6 +104,9 @@ pub use cancel_all::*;
 mod modify;
 pub use modify::*;
 
+mod modify_order;
+pub use modify_order::*;
+
 mod attached;
 pub(crate) use attached::*;
 

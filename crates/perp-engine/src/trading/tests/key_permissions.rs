@@ -12,7 +12,8 @@ use crate::interface::IPerpDex::{
     addPositionMarginCall, addPositionMarginSignedCall, asSubAccountCall,
     batchCancelOrdersSignedCall, batchPlaceOrdersSignedCall, cancelAlgoOrderSignedCall,
     cancelAllOrdersSignedCall, cancelOrderSignedCall, createSubAccountCall, drainDeferredWorkCall,
-    getApiKeyPermissionsCall, getApiKeysCall, modifyOrdersSignedCall, placeAlgoOrderCall,
+    getApiKeyPermissionsCall, getApiKeysCall, modifyOrderSignedCall, modifyOrdersSignedCall,
+    placeAlgoOrderCall,
     placeAlgoOrderSignedCall, placeOrderSignedCall, placeOrderWithTpslSignedCall,
     registerApiKeyCall,
     registerApiKeyWithPermissionsCall, removePositionMarginSignedCall, revokeApiKeySignedCall,
@@ -696,6 +697,42 @@ fn modify(ctx: &mut TestCtx, a: Args) -> Signed {
     modify_of(a, mode, &[id], vec![place_item(a.market, PRICE - 9 * TICK)])
 }
 
+/// v47: moves ALICE's bid, rested on the row's market first.
+fn modify_one(ctx: &mut TestCtx, a: Args) -> Signed {
+    let id = rest(ctx, ALICE, a.market, PRICE - 6 * TICK);
+    let price = PRICE - 7 * TICK;
+    let signature = sign(
+        a.key,
+        b"perpdex_v1_single_modify",
+        &[
+            ALICE.as_slice(),
+            &id,
+            &price.to_be_bytes(),
+            &QTY.to_be_bytes(),
+            &[0],
+            &[0; 16],
+            &T.to_be_bytes(),
+            &a.recv.to_be_bytes(),
+            &[a.key],
+        ],
+    );
+    let input = modifyOrderSignedCall {
+        account: ALICE,
+        orderId: id.into(),
+        price,
+        totalQuantity: QTY,
+        tpslMode: 0,
+        tpTriggerPrice: 0,
+        slTriggerPrice: 0,
+        timestamp: T,
+        recvWindow: a.recv,
+        keyId: a.key,
+        signature: signature.clone(),
+    }
+    .abi_encode();
+    signed(input, &signature)
+}
+
 // ── §7.2 D test 4: the table over every signed selector ─────────────────────────────────────────
 
 /// What a scoped key's call on a market outside its whitelist must do.
@@ -731,6 +768,7 @@ fn rows() -> Vec<Row> {
         row("batchPlaceOrdersSigned", batch_place, Records(&[(REJ, R39)])),
         row("batchCancelOrdersSigned", batch_cancel, Records(&[(REJ, R5)])),
         row("modifyOrdersSigned", modify, Records(&[(REJ, R5), (REJ, R39)])),
+        row("modifyOrderSigned", modify_one, Refused("modifyOrder")),
         row("placeAlgoOrderSigned", place_algo, Refused("placeAlgoOrderSigned")),
         row("cancelAlgoOrderSigned", cancel_algo, Refused("cancelAlgoOrderSigned")),
         row("cancelAllOrdersSigned", cancel_all, Refused("cancelAllOrdersSigned")),

@@ -1928,7 +1928,7 @@ pub fn note_adl_ranking<H: PerpHost>(context: &mut H) -> u32 {
 /// Opens the call's deferred mid-sample scope (v46 B, `docs/perpdex-v46-spec.md` Q33): until
 /// [`take_deferred_mid_samples`], `risk::record_mid_price_sample_for_best_quote_change` only notes
 /// its market. Call-scoped (cleared by [`begin_perp_call`]), no storage key. Opened only by
-/// `modifyOrders(+Signed)`.
+/// `modifyOrders(+Signed)` and `modifyOrder(+Signed)`.
 pub fn begin_deferred_mid_samples<H: PerpHost>(context: &mut H) {
     typed_store_mut(context).begin_deferred_mid_samples();
 }
@@ -2135,23 +2135,29 @@ pub fn ensure_open_order_capacity<H: PerpHost>(
 /// [`ensure_open_order_capacity`] for an order that carries `legs` TP/SL triggers (v47), of EVERY
 /// order kind: room for the legs, and for the order itself if it `can_rest`. First the conditional
 /// cap, then the combined one. Pure read, pre-write.
+///
+/// `resting`: the order is in the book already, with this many triggers — `modifyOrder` changing
+/// or ending it there — and the slots it holds are free for itself. `None` for one that is not.
 pub fn ensure_tpsl_capacity<H: PerpHost>(
     context: &mut H,
     user: Address,
     market_id: u64,
     legs: usize,
     can_rest: bool,
+    resting: Option<usize>,
 ) -> Result<(), PerpError> {
     use crate::trading::algo::{MAX_ALGO_ORDERS_PER_MARKET, MAX_OPEN_ORDERS_PER_MARKET};
     let algo = load_user_algo_orders(context, user, market_id)?.len()
         + reserved_tpsl_legs(context, user, market_id)?
+        - resting.unwrap_or(0)
         + legs;
     if algo > MAX_ALGO_ORDERS_PER_MARKET {
         return Err(perp_err(
             "placeOrderWithTpsl: too many open conditional orders in this market",
         ));
     }
-    let book = book_order_count(context, user, market_id)? + usize::from(can_rest);
+    let book = book_order_count(context, user, market_id)? - usize::from(resting.is_some())
+        + usize::from(can_rest);
     if book + algo > MAX_OPEN_ORDERS_PER_MARKET {
         return Err(perp_err("placeOrder: max open orders reached"));
     }
@@ -3476,6 +3482,8 @@ pub fn push_ask_order<H: PerpHost>(
 // (swept by the next match walk), so `ids.len()` no longer tracks liveness — `count` is the
 // authoritative "is the level empty?" signal. Maintained by: rest (push +1), cancel (decr −1),
 // cancel-all (decr −live), and the match walk (`SaveLevel` carries the post-walk survivor count).
+// An order `modifyOrder` moves is the exception: it lives on, so its id leaves the FIFO at once
+// ([`remove_level_id`]).
 // count == 0 → the whole level blob is deleted (stale ids discarded).
 
 pub fn load_bid_count<H: PerpHost>(
@@ -3492,6 +3500,37 @@ pub fn load_ask_count<H: PerpHost>(
     price: u64,
 ) -> Result<u64, PerpError> {
     Ok(ask_level_blob(context, market_id, price)?.count)
+}
+
+/// Takes the live order `order_id` out of its level's FIFO; the count stays, for the caller to
+/// lower ([`decr_level_count`]).
+///
+/// A cancel leaves the id behind, dead because the order's record is gone. An order that goes on
+/// living (`modifyOrder`) must not leave it: the id would find the record again, and with it a place
+/// the order has given up. So an id is in at most one FIFO, at most once. O(depth).
+pub fn remove_level_id<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+    side: Side,
+    price: u64,
+    order_id: &[u8; 32],
+) -> Result<(), PerpError> {
+    let level = match side {
+        Side::Buy => bid_level_blob(context, market_id, price)?,
+        Side::Sell => ask_level_blob(context, market_id, price)?,
+    };
+    let mut ids = level.ids.clone();
+    let Some(at) = ids.iter().position(|id| id == order_id) else {
+        return Err(perp_invariant_err(format!(
+            "the {side:?} level {price} of market {market_id} does not list its live order 0x{}",
+            primitives::hex::encode(order_id)
+        )));
+    };
+    ids.remove(at);
+    match side {
+        Side::Buy => save_bid_level(context, market_id, price, level.count, &ids),
+        Side::Sell => save_ask_level(context, market_id, price, level.count, &ids),
+    }
 }
 
 /// Decrement a side's level count by `n` (orders removed: cancel / bulk-cancel). Returns the new
