@@ -905,8 +905,8 @@ pub fn run_perp_dex_call<H: PerpHost>(
     }
 
     // Write witnesses, sampled before the call's own checkpoint: a REVERTED exit that wrote more
-    // than its sticky writes means validate-then-apply was violated (the backstop below rolls it
-    // back; see `record_backstop_rollback`). Diagnostic only.
+    // than its sticky writes and those its handler declared means validate-then-apply was violated
+    // (the backstop below rolls it back; see `record_backstop_rollback`). Diagnostic only.
     let writes_before = context.perp_write_count();
     let sticky_before = context.perp_sticky_write_count();
 
@@ -999,8 +999,10 @@ pub fn run_perp_dex_call<H: PerpHost>(
         Err(error) => {
             // Non-sticky writes this call made: the ones the backstop is about to roll back. Sticky
             // writes (the signed-call replay burn and its GC) are meant to survive the reject and
-            // are not a violation. May under-count after a batch flush (the folded working-set
-            // count drops there), never over-count.
+            // are not a violation; nor are the writes the handler DECLARED (`modifyOrder` alone:
+            // the order is taken out of the book before its placement can be refused). May
+            // under-count after a batch flush (the folded working-set count drops there), never
+            // over-count.
             let rolled_back = context
                 .perp_write_count()
                 .saturating_sub(writes_before)
@@ -1008,7 +1010,8 @@ pub fn run_perp_dex_call<H: PerpHost>(
                     context
                         .perp_sticky_write_count()
                         .saturating_sub(sticky_before),
-                );
+                )
+                .saturating_sub(crate::storage::declared_rollback(context));
             context.checkpoint_revert(cp);
             crate::events::reset_log_group_guard();
             if rolled_back > 0 {
@@ -1024,6 +1027,11 @@ pub fn run_perp_dex_call<H: PerpHost>(
 
 /// Records a REVERTED call whose non-sticky perp writes the undo backstop just rolled back — a
 /// validate-then-apply violation: the reject was decided after the path had started writing.
+///
+/// `rolled_back` leaves out what the handler declared with `storage::declare_rollback`: a
+/// `modifyOrder` whose placement refuses has already taken the order out, on purpose. It declares
+/// exactly those writes, and only for such a refusal (`trading::modify_order`), so a fault in the
+/// same call is still counted here.
 ///
 /// State is safe either way (the rollback is exact), so in production this is a diagnostic only:
 /// the selector and a process-wide count ([`last_perp_write_then_revert`]). Not a halt and not an

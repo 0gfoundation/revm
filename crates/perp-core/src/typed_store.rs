@@ -718,6 +718,10 @@ pub struct TypedPerpStore {
     /// cross-health memo); a handful of entries (one per account a call places for), searched
     /// linearly. Not a storage key: no dirty entry, no `write_count`, no commitment.
     stale_cross_none: Vec<(Address, u64)>,
+    /// Writes of the CURRENT perp call that its handler expects the call shell to roll back with
+    /// the call ([`Self::declare_rollback`]). CALL-scoped (the same [`Self::begin_call`] reset).
+    /// Not a storage key: no dirty entry, no `write_count`, no commitment.
+    declared_rollback: u64,
 }
 
 impl TypedPerpStore {
@@ -2074,6 +2078,21 @@ impl TypedPerpStore {
         self.adl_rankings = 0;
         self.deferred_mid_samples = None;
         self.stale_cross_none.clear();
+        self.declared_rollback = 0;
+    }
+
+    /// The handler of the current call refuses it although it has made `writes` writes, and knows
+    /// it: the call shell takes them off the count that tells a refusal decided too late
+    /// (`perp_engine::call`), and rolls them back as it does every failed call's.
+    #[inline]
+    pub fn declare_rollback(&mut self, writes: u64) {
+        self.declared_rollback = writes;
+    }
+
+    /// The writes [`Self::declare_rollback`] named in this call, 0 when it was not called.
+    #[inline]
+    pub fn declared_rollback(&self) -> u64 {
+        self.declared_rollback
     }
 
     /// Whether this call already found `user` without a stale cross market at block time `now`

@@ -1944,6 +1944,17 @@ pub fn take_deferred_mid_samples<H: PerpHost>(context: &mut H) -> Vec<u64> {
     typed_store_mut(context).take_deferred_mid_samples()
 }
 
+/// Tells the call shell that this call is refused with `writes` writes behind it, on purpose: see
+/// `call::record_backstop_rollback`. Call-scoped (cleared by [`begin_perp_call`]), no storage key.
+pub fn declare_rollback<H: PerpHost>(context: &mut H, writes: u64) {
+    typed_store_mut(context).declare_rollback(writes);
+}
+
+/// The writes [`declare_rollback`] named in this call; 0 for almost every call.
+pub fn declared_rollback<H: PerpHost>(context: &mut H) -> u64 {
+    typed_store_mut(context).declared_rollback()
+}
+
 /// Whether this call already found `user` without a stale cross market at block time `now` (v46
 /// C, spec Q47 / C4 — the negative-verdict memo of `margin::view::stale_cross_market`).
 /// Call-scoped (cleared by [`begin_perp_call`]), no storage key.

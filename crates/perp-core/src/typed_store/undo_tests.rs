@@ -1254,6 +1254,20 @@ fn the_stale_cross_none_memo_is_call_scoped_and_cleared_by_a_real_rollback() {
     assert!(!s.stale_cross_none_memo(u(), NOW), "the next call starts without it");
 }
 
+/// v47: the writes a handler declares for the call shell are the current call's, and nothing else: no
+/// write of their own, and gone when the next call begins.
+#[test]
+fn a_declared_rollback_is_call_scoped() {
+    let mut s = world(Start::LiveCold);
+    let (writes, dirty) = (s.write_count(), s.dirty_len());
+    assert_eq!(s.declared_rollback(), 0);
+    s.declare_rollback(3);
+    assert_eq!(s.declared_rollback(), 3);
+    assert_eq!((s.write_count(), s.dirty_len()), (writes, dirty));
+    s.begin_call();
+    assert_eq!(s.declared_rollback(), 0, "the next call starts without it");
+}
+
 // ── Release points and counters ───────────────────────────────────────────────
 
 #[test]

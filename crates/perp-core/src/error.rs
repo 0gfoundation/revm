@@ -81,6 +81,11 @@ impl PerpError {
     pub fn is_overflow(&self) -> bool {
         matches!(self, PerpError::Reject(m) if m.starts_with(OVERFLOW_REJECT_PREFIX))
     }
+
+    /// An `[INVARIANT] ` reject ([`perp_invariant_err`]): a bug, not a refusal.
+    pub fn is_invariant(&self) -> bool {
+        matches!(self, PerpError::Reject(m) if m.starts_with("[INVARIANT] "))
+    }
 }
 
 /// Convenience constructor for clean rejects (same call shape as the old `perp_err`).
@@ -149,6 +154,9 @@ mod tests {
         // An invariant that mentions an overflow keeps the invariant kind.
         assert!(!perp_invariant_err("arithmetic overflow (c)").is_overflow());
         assert!(!PerpError::OutOfGas.is_overflow());
+        // The two sub-kinds exclude each other.
+        assert!(perp_invariant_err("b").is_invariant());
+        assert!(!perp_overflow("a: b").is_invariant() && !perp_err("b").is_invariant());
         // (A `Fatal` is never an overflow either: pinned in perp-engine's relabel test, so this
         // file's producer count stays at its `fatal_scan` allowance.)
     }
