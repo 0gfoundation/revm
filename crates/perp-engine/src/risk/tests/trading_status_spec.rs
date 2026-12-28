@@ -76,7 +76,7 @@ use crate::interface::IPerpDex::{
     setMaxMakerRebateCall, setOracleAddressCall, setUserFeeRatesCall, setWithdrawalsPausedCall,
     transferAdminCall, transferFromPerpCall, transferFromPerpSignedCall, transferToPerpCall,
     transferToPerpSignedCall, updateIndexPriceCall, updateIndexPriceFromBookCall,
-    updateMarketCall, GlobalStatusChanged,
+    updateIndexPricesCall, updateMarketCall, GlobalStatusChanged,
     GuardianUpdated, MarkPriceUpdated, MarketStatusChanged, PlaceItem, WithdrawalsPausedChanged,
     getVaultAddressCall, initVaultCall, vaultDepositCall, vaultWithdrawCall, Deposit, Withdraw,
     VaultChanged, acceptAdminCall, cancelVaultChangeCall, executeVaultChangeCall,
@@ -188,8 +188,9 @@ enum Rule {
     BatchPlace,
     /// Refused with exactly this text while withdrawals are paused; no trading status refuses it.
     PauseRefuses(&'static str),
-    /// `updateIndexPrice`: accepted always; on a halted market the index is recorded and the mark
-    /// stays frozen, and `MarkPriceUpdated` carries the frozen mark and `nextFundingTime = 0`.
+    /// `updateIndexPrice` and an item of `updateIndexPrices`: accepted always; on a halted market
+    /// the index is recorded and the mark stays frozen, and `MarkPriceUpdated` carries the frozen
+    /// mark and `nextFundingTime = 0`.
     OraclePush,
     /// `updateIndexPriceFromBook`: succeeds always; on a halted market it is the halted
     /// `updateIndexPrice` of the STORED index — re-recorded at the new window, the mark frozen,
@@ -729,6 +730,30 @@ fn spec_table() -> Vec<Row> {
                 assert_eq!((e.markPrice, e.indexPrice), (mark, 12_000), "the event");
                 if d.halted() {
                     assert_eq!(mark, frozen, "a halted push keeps the mark frozen");
+                    assert_eq!(e.nextFundingTime, 0, "no epoch runs on a halted market");
+                } else {
+                    assert_ne!(mark, frozen, "a normal or reduce-only push moves the mark");
+                }
+            })
+        }),
+        // v47: the same push as an item of a batch, with a market that does not exist beside it.
+        row("updateIndexPrices", updateIndexPricesCall::SELECTOR, OraclePush, |ctx, _| {
+            push_index(ctx, ENTRY_PRICE, 975);
+            let frozen = storage::load_mark_price(ctx, MARKET_ID).unwrap();
+            let input = updateIndexPricesCall {
+                marketIds: vec![MARKET_ID, MARKET_ID + 7],
+                indexPrices: vec![12_000, 12_000],
+                timestamp: 990,
+            };
+            act(ORACLE, input.abi_encode()).then(move |ctx, d| {
+                let e = one_mark_event(d.logs);
+                let mark = storage::load_mark_price(ctx, MARKET_ID).unwrap();
+                let index = storage::load_index_price_state(ctx, MARKET_ID).unwrap();
+                assert_eq!((index.index_price, index.timestamp), (12_000, 990), "the index");
+                assert_eq!((e.markPrice, e.indexPrice), (mark, 12_000), "the event");
+                if d.halted() {
+                    assert_eq!(mark, frozen, "a halted push keeps the mark frozen");
+                    assert_eq!(index.mark_ts(), 975, "the mark keeps its own window");
                     assert_eq!(e.nextFundingTime, 0, "no epoch runs on a halted market");
                 } else {
                     assert_ne!(mark, frozen, "a normal or reduce-only push moves the mark");
@@ -1978,8 +2003,8 @@ fn every_selector_follows_the_spec_rule_table() {
     // +modifyOrdersSigned, each twice (ALLOW_FAILURE and STOP_ON_FAILURE); then v46 D's
     // +registerApiKeyWithPermissions +getApiKeyPermissions; then v46 E's +rearmLiquidation
     // +getLiquidationQuarantine; then v46 C's +getPriceStaleness; then v47's +placeOrderWithTpsl
-    // +placeOrderWithTpslSigned +getOrderTpsl.
-    assert_eq!((shell.len(), table.len()), (119, 123));
+    // +placeOrderWithTpslSigned +getOrderTpsl +updateIndexPrices.
+    assert_eq!((shell.len(), table.len()), (120, 124));
     for r in &table {
         let is_static = selectors_map()[&r.selector].1;
         assert_eq!(matches!(r.rule, Rule::View), is_static, "{}: view iff static", r.name);
@@ -2699,6 +2724,30 @@ fn the_v47_abi_delta_is_pinned() {
         assert_eq!(log.data.as_ref(), data.as_slice(), "{name}: data");
     }
     assert_eq!(crate::types::CancelReason::OcoSiblingFilled as u8, 14);
+}
+
+/// **The batch price update's ABI, pinned literally** (`docs/perpdex-v47-batch-price-spec.md` §2,
+/// §5; selector and topic0 from the same stand-alone keccak256).
+#[test]
+fn the_v47_price_batch_abi_is_pinned() {
+    use crate::interface::IPerpDex::IndexPriceStepSkipped;
+    use alloy_primitives::IntoLogData;
+    use primitives::{b256, hex, B256};
+    let got = updateIndexPricesCall::SELECTOR;
+    assert_eq!(updateIndexPricesCall::SIGNATURE, "updateIndexPrices(uint64[],uint64[],uint64)");
+    assert_eq!(got, hex!("b69a4e23"));
+    // The table entry is the floor; the charge is `batch::batch_dynamic_gas`.
+    assert_eq!(selectors_map()[&got], (20_000, false));
+    assert!(!crate::call::is_signed_selector(got));
+
+    let log = IndexPriceStepSkipped { marketId: 7, stage: 2, reason: "ab".into() }.to_log_data();
+    let uint = |v: u64| B256::from(U256::from(v));
+    let topic0 = b256!("af22369eeadff76791d46bdff4e392f7f05b3924b8b472bdd34fcbaa6c2b2ac5");
+    assert_eq!(log.topics(), [topic0, uint(7)], "marketId is indexed");
+    let mut text = B256::ZERO;
+    text[..2].copy_from_slice(b"ab");
+    let words = [uint(2), uint(0x40), uint(2), text];
+    assert_eq!(log.data.as_ref(), words.iter().flat_map(|w| w.0).collect::<Vec<u8>>());
 }
 
 /// **v46's ABI delta, pinned literally** (`docs/perpdex-v46-spec.md` §3.1, §2.8, §3.6; the

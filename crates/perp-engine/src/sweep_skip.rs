@@ -1,13 +1,13 @@
 //! **Sweep skips** (T4): one faulted item never fails a SYSTEM transaction.
 //!
-//! The system selectors — the oracle tick (`updateIndexPrice`), `updateIndexPriceFromBook` and
-//! `drainDeferredWork` — run loops over items: liquidation candidates, trigger fires, out-of-band
-//! expiries. Owner decisions (2026-11-25): an item whose attempt fails with a non-`Fatal` error
-//! (a `PerpError::Reject` — an engine bug or an arithmetic overflow, never a market refusal, which
-//! the item answers write-clean as an outcome) is rolled back by its OWN checkpoint and SKIPPED;
-//! the transaction, its prices and every other item stand. A `Fatal` (a node-local storage fault)
-//! is never caught: it closes the item's checkpoint and propagates, and the handler discards the
-//! transaction.
+//! The system selectors — the oracle tick (`updateIndexPrice`), `updateIndexPrices` (one tick for
+//! several markets), `updateIndexPriceFromBook` and `drainDeferredWork` — run loops over items:
+//! liquidation candidates, trigger fires, out-of-band expiries. Owner decisions (2026-11-25): an
+//! item whose attempt fails with a non-`Fatal` error (a `PerpError::Reject` — an engine bug or an
+//! arithmetic overflow, never a market refusal, which the item answers write-clean as an outcome)
+//! is rolled back by its OWN checkpoint and SKIPPED; the transaction, its prices and every other
+//! item stand. A `Fatal` (a node-local storage fault) is never caught: it closes the item's
+//! checkpoint and propagates, and the handler discards the transaction.
 //!
 //! Every skip is reported twice:
 //!
@@ -37,10 +37,10 @@
 //! `rearmLiquidation` (v46 E) clears it after a fixing release — then the next sweep judges it
 //! under the normal rules, and a fault that recurs quarantines it again; at most
 //! [`MAX_APPLY_FAULTS_PER_SWEEP`] such skips per sweep
-//! CALL (an oracle tick, or each drain), after which the sweep stops trying candidates in that
-//! call. A fault BEFORE the checkpoint is a skip without a flag, a budget charge or a deferral,
-//! re-reported every pass; at most [`MAX_PRECHECK_SKIP_EVENTS_PER_SWEEP`] of those emit an event
-//! per sweep call. See `risk::liquidation::run_liquidation_sweep`.
+//! CALL (an oracle tick, each market of a price batch, or each drain), after which the sweep stops
+//! trying candidates in that call. A fault BEFORE the checkpoint is a skip without a flag, a budget
+//! charge or a deferral, re-reported every pass; at most [`MAX_PRECHECK_SKIP_EVENTS_PER_SWEEP`] of
+//! those emit an event per sweep call. See `risk::liquidation::run_liquidation_sweep`.
 //!
 //! # Trigger fires and out-of-band expiries
 //!
@@ -57,7 +57,12 @@
 //!
 //! Only ITEMS are skipped. A fault in SHARED structure, outside every item, still fails the whole
 //! system transaction — deterministically, on every tick, freezing that market's price feed until a
-//! release fixes it (a leg-level backstop is a T4.1 candidate):
+//! release fixes it (a leg-level backstop is a T4.1 candidate). Not so in a price batch
+//! (`updateIndexPrices`, v47): there it fails one market's STEP — its price, its stops or its
+//! liquidation sweep, each under its own checkpoint — which is rolled back, reported by
+//! `IndexPriceStepSkipped` and recorded here like an item ([`SkipKind::PriceStep`] and the two
+//! after it), so the market's price goes on and the other markets lose nothing
+//! (`risk::run_update_index_prices`). The faults:
 //!
 //! * the trigger index: its price lists and levels, and a fixed trigger's own record not decoding
 //!   (`load_order` in `run_trigger_sweep`, before the item), with the stale-entry cleanup;
@@ -93,7 +98,9 @@ use primitives::{Address, FixedBytes, Log};
 
 use crate::{interface::IPerpDex, PERP_DEX_ADDRESS};
 
-/// What a system loop skipped — `SweepItemSkipped.kind`. The discriminants are WIRE VALUES.
+/// What a system loop skipped. 0 to 3 are `SweepItemSkipped.kind`: WIRE VALUES. 4 to 6 are the
+/// steps of `updateIndexPrices`, reported on chain by `IndexPriceStepSkipped`, whose `stage` is the
+/// kind less 4 ([`SkipKind::stage`]); as kinds they are node-local.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum SkipKind {
@@ -106,6 +113,20 @@ pub enum SkipKind {
     TriggerFire = 2,
     /// An out-of-band expiry of one stranded resting order.
     BandExpiry = 3,
+    /// Stage 0 of a price batch for one market: its price.
+    PriceStep = 4,
+    /// Stage 1 of a price batch for one market: its band expiry and its stops.
+    StopsStep = 5,
+    /// Stage 2 of a price batch for one market: its liquidation sweep.
+    LiquidationsStep = 6,
+}
+
+impl SkipKind {
+    /// `IndexPriceStepSkipped.stage` of a price batch's step.
+    pub(crate) fn stage(self) -> u8 {
+        debug_assert!(self as u8 >= SkipKind::PriceStep as u8, "{self:?} is no step of a batch");
+        (self as u8).saturating_sub(SkipKind::PriceStep as u8)
+    }
 }
 
 /// The longest `SweepItemSkipped.reason`, in bytes ([`event_reason`]).
@@ -127,11 +148,12 @@ pub const MAX_SKIP_REASON_BYTES: usize = 256;
 /// K) and genuine bugs.
 ///
 /// ⚠️ Per CALL, not per tick or per block: the count is a local of the sweep. An oracle tick is one
-/// call, and so is every `drainDeferredWork` — so while the market's `deferred_work` bit stays set
-/// by the sweep's OTHER work (a step-budget stop, an exhausted ADL budget, the maker cap, or the
-/// trigger, trailing, activation or out-of-band expiry legs), each drain in the same block is a
-/// fresh call and can quarantine up to this many more. The stop itself never sets the bit, so a
-/// market whose only pending work is the fault is not drained again before its next tick.
+/// call, a price batch one per market, and so is every `drainDeferredWork` — so while the market's
+/// `deferred_work` bit stays set by the sweep's OTHER work (a step-budget stop, an exhausted ADL
+/// budget, the maker cap, or the trigger, trailing, activation or out-of-band expiry legs), each
+/// drain in the same block is a fresh call and can quarantine up to this many more. The stop itself
+/// never sets the bit, so a market whose only pending work is the fault is not drained again before
+/// its next tick.
 pub const MAX_APPLY_FAULTS_PER_SWEEP: u32 = 4;
 
 /// Per `run_liquidation_sweep` call: at most this many PRE-CHECKPOINT skips (a candidate whose
@@ -171,6 +193,20 @@ pub(crate) fn skip_log(
             itemId: FixedBytes(item_id),
             kind: kind as u8,
             quarantined,
+            reason: event_reason(reason),
+        }
+        .to_log_data(),
+    }
+}
+
+/// The `IndexPriceStepSkipped` log of one step of a price batch (its reason cut by
+/// [`event_reason`]).
+pub(crate) fn step_skip_log(kind: SkipKind, market_id: u64, reason: &str) -> Log {
+    Log {
+        address: PERP_DEX_ADDRESS,
+        data: IPerpDex::IndexPriceStepSkipped {
+            marketId: market_id,
+            stage: kind.stage(),
             reason: event_reason(reason),
         }
         .to_log_data(),
@@ -319,6 +355,9 @@ mod tests {
         assert_eq!(SkipKind::CrossLiquidation as u8, 1);
         assert_eq!(SkipKind::TriggerFire as u8, 2);
         assert_eq!(SkipKind::BandExpiry as u8, 3);
+        // A step's stage on the wire is its kind less 4.
+        let steps = [SkipKind::PriceStep, SkipKind::StopsStep, SkipKind::LiquidationsStep];
+        assert_eq!(steps.map(|k| (k as u8, k.stage())), [(4, 0), (5, 1), (6, 2)]);
     }
 
     #[test]

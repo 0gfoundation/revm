@@ -62,7 +62,7 @@ use crate::{
         setMaxMakerRebateCall, setUserFeeRatesCall,
         transferAdminCall, transferFromPerpCall, transferFromPerpSignedCall, transferToPerpCall,
         transferToPerpSignedCall, updateIndexPriceCall, updateIndexPriceFromBookCall,
-        updateMarketCall,
+        updateIndexPricesCall, updateMarketCall,
         cancelInsuranceFundWithdrawalCall, executeInsuranceFundWithdrawalCall,
         getPendingInsuranceFundWithdrawalCall, proposeInsuranceFundWithdrawalCall,
         getVaultAddressCall, initVaultCall, vaultDepositCall, vaultWithdrawCall,
@@ -91,7 +91,7 @@ use crate::{
         run_set_leverage_signed, run_set_margin_tiers, run_set_market_manager,
         run_set_market_status, run_set_withdrawals_paused,
         run_set_basis_mode, run_set_oracle_address, run_transfer_admin, run_update_index_price,
-        run_update_index_price_from_book, run_update_market,
+        run_update_index_price_from_book, run_update_index_prices, run_update_market,
         run_cancel_insurance_fund_withdrawal, run_execute_insurance_fund_withdrawal,
         run_get_pending_insurance_fund_withdrawal, run_propose_insurance_fund_withdrawal,
         run_get_fee_recipient, run_get_market_fee_rates, run_set_fee_recipient,
@@ -107,7 +107,7 @@ use crate::{
         run_modify_orders_signed, run_place_order, run_place_order_signed,
         run_place_order_with_tpsl, run_place_order_with_tpsl_signed,
     },
-    CANCEL_ORDER_GAS, PLACE_ORDER_GAS, PLACE_ORDER_WITH_TPSL_GAS,
+    CANCEL_ORDER_GAS, PLACE_ORDER_GAS, PLACE_ORDER_WITH_TPSL_GAS, UPDATE_INDEX_PRICE_GAS,
 };
 
 /// Output of one perp call through the shell — the engine-side mirror of revm's
@@ -195,10 +195,11 @@ pub(crate) fn selector_entry(selector: [u8; 4], fork: PerpFork) -> Option<(u64, 
 
 /// `(gas_cost, can_be_called_in_static_context)`
 ///
-/// For the `batch*` selectors `gas_cost` is only the **envelope floor** ([`batch::BASE_BATCH_GAS`]):
-/// it drives the early `gas_cost > gas_limit` rejection and the static-context check, while the real
-/// charge `BASE_BATCH_GAS + N * unit` is computed from the pre-decode array length in
-/// [`run_perp_dex_call`] and is what lands in the returned [`PerpOutput`].
+/// For the `batch*` selectors, the modifies and `updateIndexPrices` `gas_cost` is only the
+/// **envelope floor** ([`batch::BASE_BATCH_GAS`]): it drives the early `gas_cost > gas_limit`
+/// rejection and the static-context check, while the real charge `BASE_BATCH_GAS + N * unit` is
+/// computed from the pre-decode array length in [`run_perp_dex_call`] and is what lands in the
+/// returned [`PerpOutput`].
 static SELECTORS: OnceLock<HashMap<[u8; 4], (u64, bool)>> = OnceLock::new();
 
 pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
@@ -741,7 +742,12 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // 50 matches, so at most 50 × 128 = 6_400 cancels, about as many as self-trade prevention
         // can add. As there, each removes an order that paid at least `PLACE_ORDER_GAS` when it was
         // placed.
-        m.insert(updateIndexPriceCall::SELECTOR, (50_000, false));
+        m.insert(updateIndexPriceCall::SELECTOR, (UPDATE_INDEX_PRICE_GAS, false));
+        // v47: floor only, like the batches. The real charge is one `updateIndexPrice` per market
+        // of the pre-decode length, `BASE_BATCH_GAS + N × UPDATE_INDEX_PRICE_GAS`: 320_000 for six,
+        // 820_000 for the cap of 16. The sweeps stay unpriced for the reasons above; every cap
+        // counted there is per MARKET, so one call can do the work of N pushes.
+        m.insert(updateIndexPricesCall::SELECTOR, (batch::BASE_BATCH_GAS, false));
         // Same 50_000 as `updateIndexPrice`: the two run the IDENTICAL downstream tail (mark
         // recompute, premium accumulation, band expiry, liquidation sweep), and the book path
         // trades one external-price validation for one MarketHot read plus one small blob.
@@ -918,7 +924,8 @@ pub fn run_perp_dex_call<H: PerpHost>(
     // bad liquidation candidate, trigger fire or out-of-band expiry never reaches this backstop
     // and the tick stands. A `Fatal` is caught by neither. (Structural faults — a corrupt index,
     // trailing structure, level FIFO or registry — are outside every item and still come here:
-    // amendment A11.)
+    // amendment A11. In `updateIndexPrices` they end at the market's step instead, which has its
+    // own checkpoint too, `risk::run_update_index_prices`.)
     //
     // Taken before `begin_perp_call`, the call's first touch of the live store: a store installed
     // by this call is covered too (it starts with an empty undo log; see the journal's
@@ -1324,6 +1331,9 @@ pub(crate) fn dispatch<H: PerpHost>(
         // Index price
         s if s == updateIndexPriceCall::SELECTOR => {
             run_update_index_price(input_bytes, caller, context)
+        }
+        s if s == updateIndexPricesCall::SELECTOR => {
+            run_update_index_prices(input_bytes, caller, context)
         }
         s if s == updateIndexPriceFromBookCall::SELECTOR => {
             run_update_index_price_from_book(input_bytes, caller, context)

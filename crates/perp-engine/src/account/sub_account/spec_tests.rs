@@ -62,7 +62,8 @@ use crate::interface::IPerpDex::{
     setMarketStatusCall, setOracleAddressCall, setWithdrawalsPausedCall,
     setUserFeeRatesCall, transferAdminCall, transferFromPerpCall, transferFromPerpSignedCall,
     transferToPerpCall, transferToPerpSignedCall, updateIndexPriceCall,
-    updateIndexPriceFromBookCall, updateMarketCall, cancelInsuranceFundWithdrawalCall,
+    updateIndexPriceFromBookCall, updateIndexPricesCall, updateMarketCall,
+    cancelInsuranceFundWithdrawalCall,
     executeInsuranceFundWithdrawalCall, getPendingInsuranceFundWithdrawalCall,
     proposeInsuranceFundWithdrawalCall,
     getVaultAddressCall, initVaultCall, vaultDepositCall, vaultWithdrawCall, acceptAdminCall,
@@ -1130,6 +1131,8 @@ fn spec_wrap_table() -> Vec<(&'static str, [u8; 4], Wrap)> {
         ("setBasisMode", setBasisModeCall::SELECTOR, Deny),
         ("updateIndexPrice", updateIndexPriceCall::SELECTOR, Deny),
         ("updateIndexPriceFromBook", updateIndexPriceFromBookCall::SELECTOR, Deny),
+        // v47: the oracle's batch.
+        ("updateIndexPrices", updateIndexPricesCall::SELECTOR, Deny),
         ("depositInsuranceFund", depositInsuranceFundCall::SELECTOR, Deny),
         // v46 E (spec Q71): the re-arm is an admin role.
         ("rearmLiquidation", rearmLiquidationCall::SELECTOR, Deny),
@@ -1227,8 +1230,9 @@ fn the_as_sub_account_whitelist_matches_the_spec_for_every_selector_in_the_table
     // DENY; then v46 B: +modifyOrders, ALLOW, +modifyOrdersSigned, DENY; then v46 D:
     // +registerApiKeyWithPermissions, ALLOW, +getApiKeyPermissions, DENY; then v46 E:
     // +rearmLiquidation +getLiquidationQuarantine, DENY; then v46 C: +getPriceStaleness, DENY; then
-    // v47: +placeOrderWithTpsl, ALLOW, +placeOrderWithTpslSigned +getOrderTpsl, DENY.
-    assert_eq!(table.len(), 119);
+    // v47: +placeOrderWithTpsl, ALLOW, +placeOrderWithTpslSigned +getOrderTpsl
+    // +updateIndexPrices, DENY.
+    assert_eq!(table.len(), 120);
     assert_eq!(table.iter().filter(|r| matches!(r.2, Wrap::Allow { .. })).count(), 19);
     // `internalTransfer` is not key-signable (spec §5): no signed twin exists.
     assert!(!names.iter().any(|n| n.starts_with("internalTransfer") && n.ends_with("Signed")));

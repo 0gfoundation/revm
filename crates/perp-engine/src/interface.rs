@@ -56,6 +56,14 @@ sol! {
         //   * State (no new key): an order and its book entry gain the TP/SL, stored only when
         //     there is any; the lists of ids per trigger price are now raw 32-byte ids, and the
         //     lists of trigger prices raw 8-byte prices.
+        // In the same round, on its own (`docs/perpdex-v47-batch-price-spec.md`):
+        //   * Batch price update. `updateIndexPrices(marketIds, indexPrices, timestamp)` writes the
+        //     prices of up to 16 markets, then runs the stops of all of them, then the liquidations
+        //     of all of them, so no account is judged on one new price and one old one. Oracle
+        //     only. Gas `20_000 + 50_000` per market. A market whose item is refused, or whose step
+        //     hits an engine fault, is skipped alone and reported by the new event
+        //     `IndexPriceStepSkipped(marketId, stage, reason)`. `updateIndexPrice`,
+        //     `updateIndexPriceFromBook` and `drainDeferredWork` are unchanged.
         //
         // ⚠️ ABI CHANGE (v46 round, `docs/perpdex-v46-spec.md`; ONE `BLOCK_COMMITMENT_VERSION` 46
         // wipe). Additions, and new refusals on existing selectors:
@@ -1576,9 +1584,9 @@ sol! {
         /// liquidations on the remaining ≥ 20 of 50 (v44); 64 trailing activations, 128 ADL fills,
         /// 64 band expiries, 128 distinct makers per liquidation close) and its overflow is
         /// deferred, not recorded — the next run re-derives its candidates from scratch. But they
-        /// only run inside `updateIndexPrice`, which is itself rate-limited to one effective call
-        /// per `priceUpdateInterval`, so a backlog drained at most once per interval however deep
-        /// it was. This decouples the two: the backlog can be drained every block.
+        /// only run inside an oracle push, which is itself rate-limited to one effective push of a
+        /// market per `priceUpdateInterval`, so a backlog drained at most once per interval however
+        /// deep it was. This decouples the two: the backlog can be drained every block.
         ///
         /// A liquidation close stopped by its maker cap after filling something leaves the rest of
         /// the position open and does NOT ADL it — the book still holds liquidity for it — and a
@@ -1632,7 +1640,7 @@ sol! {
         /// ⚠️ A `false` return is NOT a proof the market is clean. The flag only records that a
         /// sweep hit a CAP; work can appear with no cap ever being hit — funding accrual alone
         /// pushes a position under maintenance between oracle ticks. That is safe only because this
-        /// is ADDITIVE: the sweeps still run inside every `updateIndexPrice`, so anything this
+        /// is ADDITIVE: the sweeps still run inside every oracle push, so anything this
         /// misses waits for the next tick exactly as it does today.
         ///
         /// Emergency stop: on a market whose EFFECTIVE trading status is halted it returns `false`
@@ -3434,13 +3442,13 @@ sol! {
         function getMarketManagerAddress() external view returns (address manager);
 
         /// Set the authorized oracle address. Admin only. Zero address revokes the role.
-        /// ⚠️ v44 (V2b): the oracle is the ONLY address allowed to call `updateIndexPrice` and
-        /// `updateIndexPriceFromBook` — the admin no longer may. With no oracle set every push
-        /// reverts `not authorised: oracle not set` (prices, funding and the per-push sweeps stop
-        /// until this is called; it takes effect at once). Any address is accepted, the admin's
-        /// own included: a compromised admin can make itself the oracle, in one visible
-        /// `OracleAddressUpdated` — alert on it. `acceptAdmin` does NOT move this role: a new
-        /// admin rotates the oracle FIRST (it is the only key that moves prices), then the
+        /// ⚠️ v44 (V2b): the oracle is the ONLY address allowed to call `updateIndexPrice`,
+        /// `updateIndexPriceFromBook` and (v47) `updateIndexPrices` — the admin no longer may. With
+        /// no oracle set every push reverts `not authorised: oracle not set` (prices, funding and
+        /// the per-push sweeps stop until this is called; it takes effect at once). Any address is
+        /// accepted, the admin's own included: a compromised admin can make itself the oracle, in
+        /// one visible `OracleAddressUpdated` — alert on it. `acceptAdmin` does NOT move this role:
+        /// a new admin rotates the oracle FIRST (it is the only key that moves prices), then the
         /// guardian and the market manager.
         function setOracleAddress(address oracle) external;
         /// Query the current oracle address (zero if not set).
@@ -3501,15 +3509,18 @@ sol! {
         //     `getIndexPrice` follows the feed, the MARK stays where the halt found it (the oracle
         //     feeds no premium sample and runs no sweep — no trailing peaks, band expiry,
         //     conditional fires or activations, liquidations), and `MarkPriceUpdated` is still
-        //     emitted, carrying the frozen mark (see that event). The feeder needs no change;
-        //   * funding: the first push a halted market receives — `updateIndexPrice` or
-        //     `updateIndexPriceFromBook` alike — FORFEITS the running epoch, exactly
-        //     as switching funding off does (`updateMarket`, SIDE-1 rule D4) — `nextFundingTime`
-        //     0, the premium accumulator cleared, no `FundingRateComputed`; the settled rate and
-        //     the cumulative funding index are kept, so funding accrued BEFORE the halt still
-        //     settles. No funding accrues during the halt, and the forfeited part-epoch is never
-        //     charged. The first push after the market resumes starts a fresh epoch (as on a new
-        //     market). A halt no push observes (lifted before the next push) forfeits nothing;
+        //     emitted, carrying the frozen mark (see that event). The feeder needs no change. An
+        //     item of `updateIndexPrices` (v47) is the same push, and its halted market has no part
+        //     in the call's stops and liquidations;
+        //   * funding: the first push a halted market receives — `updateIndexPrice`,
+        //     `updateIndexPrices` or `updateIndexPriceFromBook` alike — FORFEITS the running epoch,
+        //     exactly as switching funding off does (`updateMarket`, SIDE-1 rule D4) —
+        //     `nextFundingTime` 0, the premium accumulator cleared, no `FundingRateComputed`; the
+        //     settled rate and the cumulative funding index are kept, so funding accrued BEFORE the
+        //     halt still settles. No funding accrues during the halt, and the forfeited part-epoch
+        //     is never charged. The first push after the market resumes starts a fresh epoch (as on
+        //     a new market). A halt no push observes (lifted before the next push) forfeits
+        //     nothing;
         //   * `updateIndexPriceFromBook` is the same halted push with the index ALREADY STORED
         //     (its input, the book, is frozen, so it derives no new index): the index re-recorded
         //     at the new window, the epoch forfeited, `MarkPriceUpdated` with the frozen mark — so
@@ -3706,6 +3717,54 @@ sol! {
         /// end-of-call `AccountBalanceChanged` snapshots, if any, follow it. In normal operation
         /// there is none. Never on a HALTED market (no sweep runs).
         function updateIndexPrice(uint64 marketId, uint64 indexPrice, uint64 timestamp) external;
+
+        /// ⚠️ ABI CHANGE (v47): NEW. `updateIndexPrice` for 1 to 16 markets in one transaction:
+        /// `indexPrices[i]` is the price of `marketIds[i]`, `timestamp` is that of every one of
+        /// them. `marketIds` must be strictly ascending.
+        ///
+        /// Three stages. Each goes through the markets in ascending id and finishes before the next
+        /// one starts:
+        ///   0. PRICES: for each market everything `updateIndexPrice` does before its sweeps. The
+        ///      timestamp is floored to the market's own `priceUpdateInterval`, and a window that
+        ///      is not newer is ignored (no event, no sweep). A HALTED market records its index and
+        ///      has no part in the later stages. The price events, `MarkPriceUpdated` and
+        ///      `FundingRateComputed` if an epoch ended, are logged here, before any sweep (a
+        ///      single push logs them after its sweeps).
+        ///   1. STOPS, for each market whose mark stage 0 computed: the trailing stops' best marks,
+        ///      the expiry of orders outside the band, the stop-loss / take-profit and trailing
+        ///      fires, the trailing activations.
+        ///   2. LIQUIDATIONS, for each market that finished stage 1: its liquidation sweep, its
+        ///      `deferredWork` flag and, under `updateIndexPrice`'s rule, its `SweepBacklog`.
+        /// So every margin check of the call sees all the new prices of the call, and every stop
+        /// has had its turn before the first liquidation. The caps are those of a single push, for
+        /// each market (`drainDeferredWork` lists them).
+        ///
+        /// A market WITHOUT A NEW PRICE (not listed, its window not newer, or its item skipped)
+        /// keeps its mark, and the positions in it are judged and closed at that mark as usual:
+        /// nothing waits for the missing price. Only the age rules apply to it: once its mark is
+        /// older than 3 `priceUpdateInterval`s another market's sweep does not close its cross
+        /// legs, though they still count in the account's margin; past 5 its price is stale
+        /// (`getPriceStaleness`). A mark this call computed is exempt from the first rule in every
+        /// sweep of the call, whatever the stamp's age.
+        ///
+        /// One market's failure leaves the others alone: `IndexPriceStepSkipped(marketId, stage,
+        /// reason)`, for a price `updateIndexPrice` would refuse or an engine fault. So a
+        /// successful call does not mean that every listed market was updated: read the events.
+        ///
+        /// Sending a call again is safe. A market already written at that window is ignored and not
+        /// swept again; only the missing ones do work.
+        ///
+        /// Reverts, nothing written, in this order:
+        ///   `updateIndexPrices: invalid calldata`
+        ///   `not authorised: oracle not set` / `not authorised: caller is not oracle`
+        ///   `updateIndexPrices: expected 1 to 16 markets`
+        ///   `updateIndexPrices: marketIds and indexPrices differ in length`
+        ///   `updateIndexPrices: marketIds must be strictly ascending`
+        ///   `updateIndexPrices: timestamp is more than 60 s ahead of the block` (judged as sent)
+        ///
+        /// Gas: `20_000 + 50_000` per market, from the calldata's length word (a call refused for
+        /// its lengths pays the 20_000 alone).
+        function updateIndexPrices(uint64[] marketIds, uint64[] indexPrices, uint64 timestamp) external;
 
         /// Advance the index price from THIS MARKET'S OWN BOOK, for use while the external
         /// price feed has nothing to publish (a US-equity weekend, say).
@@ -4993,8 +5052,9 @@ sol! {
         /// An engine fault (a bug or an arithmetic overflow, never a market refusal) made a SYSTEM
         /// loop skip one item; every write of that item was rolled back. Never emitted in normal
         /// operation: page an operator. (T4, owner decisions 2026-11-25: one faulted item never
-        /// fails a system transaction — an oracle tick, `updateIndexPriceFromBook` or
-        /// `drainDeferredWork`; the tick, its prices and every other item stand.)
+        /// fails a system transaction — an oracle tick, `updateIndexPrices`,
+        /// `updateIndexPriceFromBook` or `drainDeferredWork`; the tick, its prices and every other
+        /// item stand.)
         ///
         /// `kind` (`perp_engine::sweep_skip::SkipKind`):
         ///   * 0 — an ISOLATED liquidation candidate of the liquidation sweep (`user`'s position in
@@ -5020,17 +5080,39 @@ sol! {
         /// accepts only reduce-only and closePosition orders, like `-2023`. A release fixes the
         /// fault; then the admin's `rearmLiquidation(user, marketId, kind)` (v46, `kind` as in this
         /// row) clears the quarantine and the next sweep judges the candidate under the normal
-        /// rules (`getLiquidationQuarantine` confirms one). At most 4 quarantining rows per sweep
-        /// CALL: past them the sweep stops trying candidates in that call (the rest are retried by
-        /// the next one). An oracle tick is one call and so is each `drainDeferredWork`, so drains
-        /// in the same block, while `deferredWork` is set for other work, add up to 4 each.
+        /// rules (`getLiquidationQuarantine` confirms one). At most 4 quarantining rows per SWEEP:
+        /// past them the sweep stops trying candidates (the rest are retried by the next one). An
+        /// oracle tick runs one sweep, `updateIndexPrices` one per market, and each
+        /// `drainDeferredWork` one, so drains in the same block, while `deferredWork` is set for
+        /// other work, add up to 4 each.
         /// A liquidation candidate that faulted BEFORE its checkpoint — its own record, or a shared
         /// one its check reads, does not decode — is skipped with `quarantined = false` and is
-        /// reported again on every pass (at most 4 such rows per sweep call).
+        /// reported again on every pass (at most 4 such rows per sweep).
         ///
         /// `reason` is the engine error's text, cut at 256 bytes on a UTF-8 boundary. It is
         /// consensus data like every log.
         event SweepItemSkipped(address indexed user, uint64 indexed marketId, bytes32 indexed itemId, uint8 kind, bool quarantined, string reason);
+        /// ⚠️ ABI CHANGE (v47): NEW. `updateIndexPrices` skipped one stage of `marketId`: whatever
+        /// that stage had written or logged for it was rolled back, and the rest of the call
+        /// stands.
+        ///
+        /// `stage`:
+        ///   * 0 — the price: nothing was recorded for this market and none of its sweeps runs in
+        ///     this call;
+        ///   * 1 — the stops: its price stands. None of its stops ran, its trailing stops' best
+        ///     marks did not follow the new mark, and it gets no liquidation sweep in this call; its
+        ///     `deferredWork` flag is left as it was. `liquidate` stays available;
+        ///   * 2 — the liquidations: its price and its stops stand. Its liquidation sweep was
+        ///     rolled back, the update of `deferredWork` included.
+        ///
+        /// Stage 0 with one of `updateIndexPrice`'s own refusals of the item (`updateIndexPrice:
+        /// indexPrice must be > 0`, `updateIndexPrice: unknown market`, `updateIndexPrice:
+        /// indexPrice exceeds market maximum`) is the feed's mistake. Any other row is an engine
+        /// fault, never emitted in normal operation: page an operator. An item one of the sweeps
+        /// skips by itself is a `SweepItemSkipped` as in a single push, and its stage stands.
+        ///
+        /// `reason` is cut at 256 bytes on a UTF-8 boundary. It is consensus data like every log.
+        event IndexPriceStepSkipped(uint64 indexed marketId, uint8 stage, string reason);
         // ⚠️ ABI CHANGE (v46, E): NEW. Emitted by `rearmLiquidation`: the admin `by` cleared the
         // quarantine `kind` (as in `SweepItemSkipped`: 0 the ISOLATED position of `(user,
         // marketId)`, 1 the account's cross quarantine, `marketId` echoed). Nothing else happened
@@ -5044,7 +5126,8 @@ sol! {
         // ⚠️ ABI CHANGE (v46, F): NEW. What an oracle push (`updateIndexPrice`,
         // `updateIndexPriceFromBook`) or a `drainDeferredWork` (after its sweep) left undone on
         // `marketId` — the handler's last log; end-of-call `AccountBalanceChanged` snapshots, if
-        // any, follow it:
+        // any, follow it. `updateIndexPrices` (v47) logs one per market with something to report,
+        // right after that market's liquidation sweep:
         //   * `moreRemaining` — the market's new `deferredWork` bit (the drain's return);
         //   * `deferredLegs` — `SWEEP_LEG_*` bits: which sweep leg stopped on a per-call budget
         //     (1 band expiry, 2 fixed triggers, 4 trailing fires, 8 trailing activations, 16

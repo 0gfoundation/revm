@@ -35,6 +35,9 @@
 //!   is after that item's first write, and the whole call must revert (`reject_mid_batch`); an
 //!   absorbed one would mean the per-item write witness missed a write. Anything else fails the
 //!   sweep.
+//! * **A STEP of a price batch** (`updateIndexPrices`, v47: one market's price, stops or
+//!   liquidation sweep) absorbs a `Reject` outside every item the same way, and is verified the
+//!   same way: the reference skips the whole step at its start.
 //! * **A `Fatal` inside an item** is never caught: it closes the item's checkpoint and propagates
 //!   (`fatal_in_item`), and the `Fatal` arm's exact rollback — the journal depth included — is the
 //!   oracle for every inner checkpoint being closed.
@@ -274,6 +277,8 @@ pub(crate) struct Absorbed {
     pub fire_skip: u64,
     /// An out-of-band expiry's skip (T4).
     pub expiry_skip: u64,
+    /// The skip of a price batch's step, by stage (v47).
+    pub step_skip: [u64; 3],
 }
 
 /// Per system-loop item kind.
@@ -282,6 +287,8 @@ pub(crate) struct InItem {
     pub liquidation: u64,
     pub fire: u64,
     pub expiry: u64,
+    /// Inside a price batch's step and outside every item, by stage (v47).
+    pub step: [u64; 3],
 }
 
 impl InItem {
@@ -291,6 +298,7 @@ impl InItem {
             IsolatedLiquidation | CrossLiquidation => self.liquidation += 1,
             TriggerFire => self.fire += 1,
             BandExpiry => self.expiry += 1,
+            PriceStep | StopsStep | LiquidationsStep => self.step[kind.stage() as usize] += 1,
         }
     }
 }
@@ -416,6 +424,10 @@ pub(crate) fn maybe_sweep<H: SweepHost>(h: &H, caller: Address, input: &[u8], ga
         s.fatal_in_item.liquidation += stats.fatal_in_item.liquidation;
         s.fatal_in_item.fire += stats.fatal_in_item.fire;
         s.fatal_in_item.expiry += stats.fatal_in_item.expiry;
+        for i in 0..3 {
+            s.absorbed.step_skip[i] += stats.absorbed.step_skip[i];
+            s.fatal_in_item.step[i] += stats.fatal_in_item.step[i];
+        }
         s.max_skip_spent = s.max_skip_spent.max(stats.max_skip_spent);
         s.adl_restores += stats.adl_restores;
         s.deferred_restores += stats.deferred_restores;
@@ -613,6 +625,9 @@ fn sweep_call<H: SweepHost>(h: &H, caller: Address, input: &[u8], gas: u64, stat
                             }
                             TriggerFire => stats.absorbed.fire_skip += 1,
                             BandExpiry => stats.absorbed.expiry_skip += 1,
+                            PriceStep | StopsStep | LiquidationsStep => {
+                                stats.absorbed.step_skip[rec.kind.stage() as usize] += 1
+                            }
                         }
                     } else if batch && in_batch {
                         // The fault fired right after a counted write of an item: the WHOLE call
@@ -787,7 +802,18 @@ fn assert_skip_exact<H: SweepHost>(
     );
     assert_same_cache(what, "the skip (against its forced-skip reference)", trial_print, &print);
 
-    // Exactly one skip event, the item's.
+    // Exactly one skip event, the step's or the item's.
+    if matches!(rec.kind, SkipKind::PriceStep | SkipKind::StopsStep | SkipKind::LiquidationsStep) {
+        let rows: Vec<_> = trial_logs
+            .iter()
+            .filter_map(|l| IPerpDex::IndexPriceStepSkipped::decode_log_data(&l.data).ok())
+            .filter(|e| e.reason == fault::FAULT_REASON)
+            .map(|e| (e.marketId, e.stage))
+            .collect();
+        assert_eq!(rows, [(rec.market_id, rec.kind.stage())], "{what}: the step's row");
+        assert!(!rec.quarantined, "{what}: a step quarantines nobody");
+        return;
+    }
     let events: Vec<_> = trial_logs
         .iter()
         .filter_map(|l| IPerpDex::SweepItemSkipped::decode_log_data(&l.data).ok())
@@ -879,6 +905,9 @@ fn assert_skip_exact<H: SweepHost>(
                 );
             }
         }
+        SkipKind::PriceStep | SkipKind::StopsStep | SkipKind::LiquidationsStep => {
+            unreachable!("returned above")
+        }
     }
 }
 
@@ -936,6 +965,10 @@ fn assert_covered(name: &str, s: &Stats) {
         (s.absorbed.liquidation_skip, s.absorbed.fire_skip, s.absorbed.expiry_skip),
         (s.fatal_in_item.liquidation, s.fatal_in_item.fire, s.fatal_in_item.expiry),
         "{name}: an in-item Reject was not absorbed as that item's skip: {s:?}"
+    );
+    assert_eq!(
+        s.absorbed.step_skip, s.fatal_in_item.step,
+        "{name}: an in-step Reject was not absorbed as that step's skip: {s:?}"
     );
 }
 

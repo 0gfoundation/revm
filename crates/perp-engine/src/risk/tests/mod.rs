@@ -3884,9 +3884,10 @@ fn set_margin_tiers_requires_admin_or_market_manager() {
 // `setMarginTiers`, `proposeInsuranceFundWithdrawal`; `updateIndexPrice` from a stranger in
 // `oracle_timestamp.rs`); these pin each gated call site from every role it does not grant, so
 // dropping one `require_*` line cannot pass silently. Roles are the ABI docs' (`interface.rs`):
-// `updateIndexPrice` / `updateIndexPriceFromBook` — the configured oracle ONLY (v44 V2b, the admin
-// refused too); `addMarket` / `updateMarket` — admin or the market manager; `setOracleAddress`, `setMarketManagerAddress`, `depositInsuranceFund` — admin
-// only; a zero address revokes a role.
+// `updateIndexPrice` / `updateIndexPriceFromBook` / `updateIndexPrices` — the configured oracle
+// ONLY (v44 V2b, the admin refused too); `addMarket` / `updateMarket` — admin or the market
+// manager; `setOracleAddress`, `setMarketManagerAddress`, `depositInsuranceFund` — admin only; a
+// zero address revokes a role.
 
 const ORACLE: Address = address!("c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0");
 const MANAGER: Address = address!("d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0");
@@ -3962,7 +3963,7 @@ fn role_world(ctx: &mut TestCtx) -> (Address, Address, i128, bool, u64, u64, i12
 fn every_role_gated_selector_refuses_every_other_role() {
     use crate::interface::IPerpDex::{
         depositInsuranceFundCall, setMarketManagerAddressCall, setOracleAddressCall,
-        updateIndexPriceFromBookCall,
+        updateIndexPriceFromBookCall, updateIndexPricesCall,
     };
     const NOT_ORACLE: &str = "not authorised: caller is not oracle";
     const NOT_MANAGER: &str = "not authorised: caller is not admin or market manager";
@@ -3983,6 +3984,19 @@ fn every_role_gated_selector_refuses_every_other_role() {
         (
             "updateIndexPriceFromBook",
             updateIndexPriceFromBookCall { marketId: MARKET_ID }.abi_encode(),
+            vec![ALICE, MANAGER, ADMIN],
+            NOT_ORACLE,
+            ORACLE,
+        ),
+        // The window `updateIndexPrice` wrote in the controls, so this one changes nothing.
+        (
+            "updateIndexPrices",
+            updateIndexPricesCall {
+                marketIds: vec![MARKET_ID],
+                indexPrices: vec![ENTRY_PRICE + 100],
+                timestamp: 31,
+            }
+            .abi_encode(),
             vec![ALICE, MANAGER, ADMIN],
             NOT_ORACLE,
             ORACLE,

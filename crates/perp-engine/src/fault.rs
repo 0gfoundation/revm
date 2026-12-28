@@ -48,9 +48,10 @@
 //! A system loop (the liquidation sweep, a trigger fire, an out-of-band expiry) marks the region
 //! of one ITEM ([`note_item`]), so a sweep can tell a fault that landed inside an item
 //! (`tripped_in_item`, snapshotted at the trip like `tripped_in_batch`) — one the loop must absorb
-//! as a skip, rolled back by the item's own checkpoint. Every skip the loop records
-//! (`sweep_skip::record_sweep_skip`) lands in a thread-local SKIP LOG ([`note_skip`],
-//! `take_skip_log`), which the sweep checks against what it injected.
+//! as a skip, rolled back by the item's own checkpoint. A step of a price batch is such a region
+//! too ([`note_step`]), around the items of its sweep: a fault outside every item belongs to the
+//! step. Every skip the loop records (`sweep_skip::record_sweep_skip`) lands in a thread-local SKIP
+//! LOG ([`note_skip`], `take_skip_log`), which the sweep checks against what it injected.
 //!
 //! The FORCED-SKIP REFERENCE is how a sweep verifies a skip EXACTLY: `force_skip(&record)` makes
 //! the loop skip that same item at its very start (right after its checkpoint opens —
@@ -93,6 +94,16 @@ pub(crate) fn before_read() -> Result<(), PerpError> {
 pub(crate) fn note_item(kind: Option<SkipKind>) {
     #[cfg(feature = "fault-inject")]
     imp::note_item(kind);
+    #[cfg(not(feature = "fault-inject"))]
+    let _ = kind;
+}
+
+/// Marks the region of one step of a price batch, as [`note_item`] does an item's. An item inside
+/// the step takes precedence. A no-op without the `fault-inject` feature.
+#[inline(always)]
+pub(crate) fn note_step(kind: Option<SkipKind>) {
+    #[cfg(feature = "fault-inject")]
+    imp::note_step(kind);
     #[cfg(not(feature = "fault-inject"))]
     let _ = kind;
 }
@@ -315,7 +326,9 @@ mod imp {
         static TRIPPED_IN_BATCH: Cell<bool> = const { Cell::new(false) };
         /// The system-loop item running now ([`note_item`]).
         static ITEM: Cell<Option<SkipKind>> = const { Cell::new(None) };
-        /// … the one running when the failpoint fired.
+        /// The price batch's step running now ([`note_step`]).
+        static STEP: Cell<Option<SkipKind>> = const { Cell::new(None) };
+        /// … the item running when the failpoint fired, else the step.
         static TRIPPED_IN_ITEM: Cell<Option<SkipKind>> = const { Cell::new(None) };
         /// The skips recorded since the last [`arm`] / [`force_skip`] / [`take_skip_log`].
         static SKIP_LOG: RefCell<Vec<SkipRecord>> = const { RefCell::new(Vec::new()) };
@@ -397,6 +410,7 @@ mod imp {
         BATCH.set(false);
         TRIPPED_IN_BATCH.set(false);
         ITEM.set(None);
+        STEP.set(None);
         TRIPPED_IN_ITEM.set(None);
         SKIP_LOG.with(|l| l.borrow_mut().clear());
         Armed(())
@@ -427,13 +441,18 @@ mod imp {
         BATCH.set(attached);
     }
 
-    /// The system-loop item running when the failpoint last fired (`None`: outside every item).
+    /// The system-loop item running when the failpoint last fired, or the price batch's step around
+    /// it (`None`: outside both).
     pub fn tripped_in_item() -> Option<SkipKind> {
         TRIPPED_IN_ITEM.get()
     }
 
     pub(super) fn note_item(kind: Option<SkipKind>) {
         ITEM.set(kind);
+    }
+
+    pub(super) fn note_step(kind: Option<SkipKind>) {
+        STEP.set(kind);
     }
 
     pub(super) fn note_skip(skip: &crate::sweep_skip::Skip<'_>) {
@@ -567,7 +586,7 @@ mod imp {
             ARMED.set(None);
             TRIPPED.set(true);
             TRIPPED_IN_BATCH.set(BATCH.get());
-            TRIPPED_IN_ITEM.set(ITEM.get());
+            TRIPPED_IN_ITEM.set(ITEM.get().or(STEP.get()));
             Some(kind)
         } else {
             None

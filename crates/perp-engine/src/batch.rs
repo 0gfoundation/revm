@@ -7,7 +7,9 @@
 //! `modifyOrders(Signed)` (`trading::modify`) is one more user of the same driver: ONE run over its
 //! cancels then its new orders, in one working set, under the same contract below — with its own
 //! two-array pre-decode reader ([`ModifyLayout`]), gas ([`modify_gas`]) and length gate
-//! ([`check_modify_lens`]).
+//! ([`check_modify_lens`]). v47's `updateIndexPrices` takes only the pre-decode reader and the gas
+//! from here: it runs no driver, and what a failed item does is its own rule
+//! (`risk::run_update_index_prices`).
 //!
 //! # The batch contract (T4, owner decision 4)
 //!
@@ -40,8 +42,9 @@ use crate::{
     interface::IPerpDex::{
         batchCancelOrdersCall, batchCancelOrdersSignedCall, batchPlaceOrdersCall,
         batchPlaceOrdersSignedCall, modifyOrdersCall, modifyOrdersSignedCall,
+        updateIndexPricesCall,
     },
-    storage, CANCEL_ORDER_GAS, PLACE_ORDER_GAS,
+    storage, CANCEL_ORDER_GAS, PLACE_ORDER_GAS, UPDATE_INDEX_PRICE_GAS,
     PerpError,
 };
 use alloy_sol_types::SolCall;
@@ -59,6 +62,12 @@ pub const MAX_BATCH_CANCEL: usize = 256;
 /// Lower than [`MAX_BATCH_CANCEL`] because a placement can sweep the book: this is the
 /// latency/DoS knob, not a gas knob. Enforced on the **decoded** length, exactly like the cancel cap.
 pub const MAX_BATCH_PLACE: usize = 64;
+
+/// Maximum number of markets one `updateIndexPrices` names (v47), enforced on the **decoded**
+/// length like the caps above. Each market runs its own sweeps on its own budgets, so this bounds
+/// the work of one oracle transaction; 16 is also the most markets an account can hold
+/// (`MAX_USER_MARKETS`).
+pub const MAX_BATCH_PRICE_MARKETS: usize = 16;
 
 /// Q1: maximum LIVE resting maker orders ALL the items of one `batchPlaceOrders(Signed)` may touch
 /// together. Each item is also held to the per-taker `MAX_TAKER_MAKER_TOUCHES` (64); an item gets
@@ -254,6 +263,20 @@ impl ModifyLayout {
     }
 }
 
+/// The two array lengths of `updateIndexPrices(uint64[],uint64[],uint64)`, `(marketIds,
+/// indexPrices)`: three head words, then the arrays in that order. Read like a modify's
+/// ([`ModifyLayout::checked_lens`]): canonical offsets only, each length backed by calldata.
+pub fn price_batch_lens(input: &[u8]) -> Result<(usize, usize), PerpError> {
+    const IDS_TAIL: usize = 0x60;
+    let ids = BatchArrayLayout { head_word: 0, tail_offset: IDS_TAIL, elem_size: 32 }
+        .checked_len(input)?;
+    // `checked_len` proved `0x20 + 32·ids` bytes past the first tail exist: no overflow.
+    let prices_tail = IDS_TAIL + 0x20 + 32 * ids;
+    let prices = BatchArrayLayout { head_word: 1, tail_offset: prices_tail, elem_size: 32 }
+        .checked_len(input)?;
+    Ok((ids, prices))
+}
+
 /// Up-front gas of a modify: `BASE_BATCH_GAS + Nc * CANCEL_ORDER_GAS + Np * PLACE_ORDER_GAS`
 /// (spec Q27) — one batch envelope, each item at its single-order selector's price. Saturating,
 /// like [`batch_gas`].
@@ -278,8 +301,8 @@ pub fn modify_gas(nc: usize, np: usize) -> u64 {
 /// enforcement stays on the DECODED length in [`check_batch_len`] (a legal-but-non-minimal encoding
 /// can therefore never fail a valid batch).
 ///
-/// The per-item unit is taken straight from the single-order selector's cost (`CANCEL_ORDER_GAS`,
-/// `PLACE_ORDER_GAS`) — never a re-invented number.
+/// The per-item unit is taken straight from the single call's cost (`CANCEL_ORDER_GAS`,
+/// `PLACE_ORDER_GAS`, `UPDATE_INDEX_PRICE_GAS`) — never a re-invented number.
 ///
 /// `_fork`: no fork has repriced a batch yet. A fork that changes a per-item price must change it
 /// here as well as in the selector table, or a batch keeps the old price; the wrapped path
@@ -300,6 +323,13 @@ pub fn batch_dynamic_gas(selector: [u8; 4], _fork: PerpFork, input: &[u8]) -> Op
             return None;
         }
         return Some(modify_gas(nc, np));
+    }
+    // v47: one unit per market; the floor also when the two lengths differ, which reverts before
+    // any work.
+    if selector == updateIndexPricesCall::SELECTOR {
+        let (ids, prices) = price_batch_lens(input).ok()?;
+        return (ids == prices && ids <= MAX_BATCH_PRICE_MARKETS)
+            .then(|| batch_gas(ids, UPDATE_INDEX_PRICE_GAS));
     }
     let (layout, unit, max) = if selector == batchCancelOrdersCall::SELECTOR {
         (CANCEL_DIRECT_LAYOUT, CANCEL_ORDER_GAS, MAX_BATCH_CANCEL)

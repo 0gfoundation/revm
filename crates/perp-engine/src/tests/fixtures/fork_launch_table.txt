@@ -94,6 +94,7 @@ b18b78dd 5000 yes - -
 b1912d7d 5000 yes - -
 b57c251a 20000 - - yes
 b6737162 30000 - - -
+b69a4e23 20000 - - -
 b73dfadd 5000 yes - -
 b8912db1 30000 - - yes
 bbe7662f 30000 - - -
@@ -127,4 +128,6 @@ batch place 64: 12820000
 modify 0+0: 20000
 modify 1+1: 300000
 modify 256+64: 33300000
+batch price 1: 70000
+batch price 16: 820000
 asSubAccount overhead: 5000

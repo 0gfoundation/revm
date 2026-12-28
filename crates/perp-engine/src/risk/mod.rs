@@ -28,7 +28,8 @@ use crate::{
         setBasisModeCall, setGlobalStatusCall, setGuardianAddressCall, setMarginTiersCall,
         setMarketManagerAddressCall, setMarketStatusCall, setOracleAddressCall,
         setWithdrawalsPausedCall, transferAdminCall,
-        updateIndexPriceCall, updateIndexPriceFromBookCall, updateMarketCall,
+        updateIndexPriceCall, updateIndexPriceFromBookCall, updateIndexPricesCall,
+        updateMarketCall,
     },
     math::{
         calc_funding_rate, calc_value, calc_value_i64, checked_u64_to_i64,
@@ -286,9 +287,10 @@ pub(crate) fn cancel_all_orders_for_market<H: PerpHost>(
     Ok((book, algo))
 }
 
-/// The price pushes' gate (`updateIndexPrice`, `updateIndexPriceFromBook`, their halted paths
-/// included): the configured oracle ONLY (v44 V2b, spec Q10 / Q11). The admin no longer pushes; it
-/// may still make itself the oracle with `setOracleAddress`, one visible `OracleAddressUpdated`.
+/// The price pushes' gate (`updateIndexPrice`, `updateIndexPrices`, `updateIndexPriceFromBook`,
+/// their halted paths included): the configured oracle ONLY (v44 V2b, spec Q10 / Q11). The admin no
+/// longer pushes; it may still make itself the oracle with `setOracleAddress`, one visible
+/// `OracleAddressUpdated`.
 ///
 /// The oracle-zero test comes first, so a zero caller (an `eth_call` from `0x0`) can never pass. No
 /// admin-initialised test: only the admin can set an oracle, so a set oracle implies an admin.

@@ -1,13 +1,14 @@
-//! v44 V2b (`docs/perpdex-v44-spec.md` Q10-Q12, §5.3, §6.3, §7.2 V2b item 1): `updateIndexPrice`
-//! and `updateIndexPriceFromBook` are ORACLE-ONLY — the admin is refused like anyone else, on a
-//! HALTED market too. The role is checked before the market is read: `not authorised: oracle not
-//! set` while no oracle is set (whoever calls, the zero address and the admin included), then `not
-//! authorised: caller is not oracle`. The admin may make itself the oracle (Q12).
+//! v44 V2b (`docs/perpdex-v44-spec.md` Q10-Q12, §5.3, §6.3, §7.2 V2b item 1): `updateIndexPrice`,
+//! `updateIndexPriceFromBook` and v47's `updateIndexPrices` are ORACLE-ONLY — the admin is refused
+//! like anyone else, on a HALTED market too. The role is checked before the market is read: `not
+//! authorised: oracle not set` while no oracle is set (whoever calls, the zero address and the
+//! admin included), then `not authorised: caller is not oracle`. The admin may make itself the
+//! oracle (Q12).
 
 use super::*;
 use alloy_sol_types::SolError;
 use crate::interface::IPerpDex::{
-    setMarketStatusCall, setOracleAddressCall, updateIndexPriceFromBookCall,
+    setMarketStatusCall, setOracleAddressCall, updateIndexPriceFromBookCall, updateIndexPricesCall,
 };
 use crate::types::{TRADING_STATUS_HALTED, TRADING_STATUS_NORMAL};
 
@@ -20,6 +21,10 @@ fn from_book_input(m: u64) -> Vec<u8> {
 
 fn push_input(m: u64, index: u64, ts: u64) -> Vec<u8> {
     updateIndexPriceCall { marketId: m, indexPrice: index, timestamp: ts }.abi_encode()
+}
+
+fn batch_input(m: u64, index: u64, ts: u64) -> Vec<u8> {
+    updateIndexPricesCall { marketIds: vec![m], indexPrices: vec![index], timestamp: ts }.abi_encode()
 }
 
 /// `input` from `caller` must be refused with exactly `reason`, writing and logging nothing.
@@ -65,9 +70,9 @@ fn no_oracle() -> TestCtx {
     ctx
 }
 
-/// No oracle: both selectors refuse EVERY caller — the admin, a stranger, the zero address — with
-/// `oracle not set`, before the market is read (an unknown market gets the same answer). Granting
-/// the role through `setOracleAddress` takes effect at once (§5.3).
+/// No oracle: every push selector refuses EVERY caller — the admin, a stranger, the zero address —
+/// with `oracle not set`, before the market is read (an unknown market gets the same answer).
+/// Granting the role through `setOracleAddress` takes effect at once (§5.3).
 #[test]
 fn with_no_oracle_set_every_push_is_refused_first_with_oracle_not_set() {
     let mut ctx = no_oracle();
@@ -75,6 +80,7 @@ fn with_no_oracle_set_every_push_is_refused_first_with_oracle_not_set() {
         for m in [MARKET_ID, MARKET_ID + 7] {
             refused(&mut ctx, caller, &push_input(m, ENTRY_PRICE, 30), NOT_SET);
             refused(&mut ctx, caller, &from_book_input(m), NOT_SET);
+            refused(&mut ctx, caller, &batch_input(m, ENTRY_PRICE, 30), NOT_SET);
         }
     }
     accepted(&mut ctx, ADMIN, &setOracleAddressCall { oracle: ORACLE }.abi_encode());
@@ -94,6 +100,8 @@ fn the_admin_is_refused_and_the_oracle_passes_on_both_selectors() {
         refused(&mut ctx, caller, &from_book_input(MARKET_ID), NOT_ORACLE);
         refused(&mut ctx, caller, &push_input(MARKET_ID + 7, ENTRY_PRICE, 30), NOT_ORACLE);
         refused(&mut ctx, caller, &from_book_input(MARKET_ID + 7), NOT_ORACLE);
+        refused(&mut ctx, caller, &batch_input(MARKET_ID, ENTRY_PRICE, 30), NOT_ORACLE);
+        refused(&mut ctx, caller, &batch_input(MARKET_ID + 7, ENTRY_PRICE, 30), NOT_ORACLE);
     }
     refused(
         &mut ctx,
@@ -115,6 +123,9 @@ fn the_admin_is_refused_and_the_oracle_passes_on_both_selectors() {
     let logs = accepted(&mut ctx, ORACLE, &from_book_input(MARKET_ID));
     assert_eq!(mark_price_events(&logs)[0].updater, ORACLE);
     assert_eq!(storage::load_index_price_state(&mut ctx, MARKET_ID).unwrap().timestamp, 45);
+    advance_block_to(&mut ctx, 60);
+    let logs = accepted(&mut ctx, ORACLE, &batch_input(MARKET_ID, ENTRY_PRICE, 60));
+    assert_eq!(mark_price_events(&logs)[0].updater, ORACLE);
 }
 
 /// Q11: the rule covers the HALTED paths too — both selectors check the role before reading the
@@ -129,6 +140,7 @@ fn a_halted_market_is_oracle_only_too() {
     for caller in [ADMIN, ALICE, Address::ZERO] {
         refused(&mut ctx, caller, &push_input(MARKET_ID, ENTRY_PRICE + 50, 60), NOT_ORACLE);
         refused(&mut ctx, caller, &from_book_input(MARKET_ID), NOT_ORACLE);
+        refused(&mut ctx, caller, &batch_input(MARKET_ID, ENTRY_PRICE + 50, 60), NOT_ORACLE);
     }
     // The oracle's halted push records the index only (the mark stays frozen).
     let mark = storage::load_mark_price(&mut ctx, MARKET_ID).unwrap();
@@ -148,6 +160,7 @@ fn a_halted_market_is_oracle_only_too() {
     for caller in [ADMIN, ORACLE] {
         refused(&mut ctx, caller, &push_input(MARKET_ID, ENTRY_PRICE, 90), NOT_SET);
         refused(&mut ctx, caller, &from_book_input(MARKET_ID), NOT_SET);
+        refused(&mut ctx, caller, &batch_input(MARKET_ID, ENTRY_PRICE, 90), NOT_SET);
     }
     let resume = setMarketStatusCall { marketId: MARKET_ID, status: TRADING_STATUS_NORMAL };
     accepted(&mut ctx, ADMIN, &resume.abi_encode());

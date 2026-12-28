@@ -3,10 +3,13 @@
 //! calls on every best-quote change).
 
 use super::*;
+use crate::batch::{price_batch_lens, MAX_BATCH_PRICE_MARKETS};
+use crate::sweep_skip::{record_sweep_skip, step_skip_log, Skip, SkipKind, SkipLocals};
 
 // ── Index price & mark price computation ──────────────────────────────────────
 
-/// How far ahead of the executing block an `updateIndexPrice` timestamp may be (Q2).
+/// How far ahead of the executing block the timestamp of an `updateIndexPrice` or
+/// `updateIndexPrices` may be (Q2).
 ///
 /// 0G executes delayed: an oracle transaction is signed before the block that runs it, so an
 /// honest stamp is normally AT OR BELOW block time. A lead comes only from clock skew between the
@@ -105,6 +108,163 @@ pub fn run_update_index_price<H: PerpHost>(
         sweep_pushed_price(context, pushed)?;
     }
     Ok(Bytes::new())
+}
+
+/// Reject reason for an `updateIndexPrices` timestamp beyond [`MAX_ORACLE_FUTURE_SKEW_SECS`].
+pub const BATCH_FUTURE_TIMESTAMP_REJECT: &str =
+    "updateIndexPrices: timestamp is more than 60 s ahead of the block";
+
+/// `updateIndexPrices(uint64[] marketIds, uint64[] indexPrices, uint64 timestamp)` (v47,
+/// `docs/perpdex-v47-batch-price-spec.md`)
+///
+/// [`run_update_index_price`] for up to [`MAX_BATCH_PRICE_MARKETS`] markets, in three stages. Each
+/// goes through the markets in ascending id and finishes before the next one starts:
+///
+/// 0. the prices, with their events ([`write_external_price`]);
+/// 1. the stops of every market whose mark stage 0 computed ([`run_stop_sweeps`]);
+/// 2. the liquidations of every market that finished stage 1 ([`run_liquidations`]).
+///
+/// So every margin check of the call, whichever market's sweep makes it, sees every new price of
+/// the call, and every stop has had its turn before the first liquidation. The budgets are those of
+/// a single push, per market. A market without a new price keeps its mark and is judged and closed
+/// at it, under the age rules as they are (`STALE_MULT`, `STALE_PRICE_INTERVALS`); the marks
+/// computed here are exempt from the first in every sweep of the call.
+///
+/// What concerns the whole call reverts it before any write: the calldata, the caller, the number
+/// and the order of the markets, the timestamp. What concerns one market skips that market's step
+/// alone: a refused price ([`check_external_price`]), or an engine fault ([`batch_step`]). A market
+/// whose stops faulted gets no liquidation sweep: that would cancel its users' orders, meet the
+/// same corrupt structure and quarantine up to `MAX_APPLY_FAULTS_PER_SWEEP` of them.
+///
+/// Each step loads its market again: a cross episode of an earlier one may have set its
+/// `deferred_work`.
+pub fn run_update_index_prices<H: PerpHost>(
+    input_bytes: &[u8],
+    caller: Address,
+    context: &mut H,
+) -> Result<Bytes, PerpError> {
+    // The lengths are held to the calldata BEFORE the decode allocates by them.
+    price_batch_lens(input_bytes).map_err(|_| perp_err("updateIndexPrices: invalid calldata"))?;
+    let args = updateIndexPricesCall::abi_decode_validate(input_bytes)
+        .map_err(|_| perp_err("updateIndexPrices: invalid calldata"))?;
+
+    require_oracle(caller, context)?;
+
+    let n = args.marketIds.len();
+    if n == 0 || n > MAX_BATCH_PRICE_MARKETS {
+        return Err(perp_err(format!(
+            "updateIndexPrices: expected 1 to {MAX_BATCH_PRICE_MARKETS} markets"
+        )));
+    }
+    if args.indexPrices.len() != n {
+        return Err(perp_err("updateIndexPrices: marketIds and indexPrices differ in length"));
+    }
+    // No duplicate, and the outcome is a function of the set of markets.
+    if args.marketIds.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(perp_err("updateIndexPrices: marketIds must be strictly ascending"));
+    }
+    if args.timestamp > context.timestamp().saturating_add(MAX_ORACLE_FUTURE_SKEW_SECS) {
+        return Err(perp_err(BATCH_FUTURE_TIMESTAMP_REJECT));
+    }
+
+    // ── Stage 0: the prices ──────────────────────────────────────────────────
+    let mut pushed = Vec::with_capacity(n);
+    for (&market_id, &price) in args.marketIds.iter().zip(&args.indexPrices) {
+        let step = batch_step(context, market_id, SkipKind::PriceStep, |context| {
+            let market = match check_external_price(context, market_id, price)? {
+                Ok(market) => market,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let pushed =
+                write_external_price(context, market, market_id, price, args.timestamp, caller)?;
+            if let Some(pushed) = &pushed {
+                pushed.log_events(context);
+            }
+            Ok(Ok(pushed))
+        })?;
+        match step {
+            Some(Ok(Some(p))) => pushed.push(p),
+            // The feed's mistake about one market, not a fault: reported, and not recorded as one.
+            Some(Err(refusal)) => {
+                context.log(step_skip_log(SkipKind::PriceStep, market_id, refusal))
+            }
+            // No mark computed (the window is not newer, or the market is halted), or a fault.
+            Some(Ok(None)) | None => {}
+        }
+    }
+    let fresh_markets: Vec<u64> = pushed.iter().map(|p| p.market_id).collect();
+
+    // ── Stage 1: the stops ───────────────────────────────────────────────────
+    let mut stopped = Vec::with_capacity(pushed.len());
+    for p in &pushed {
+        let stops = batch_step(context, p.market_id, SkipKind::StopsStep, |context| {
+            let market = p.load_market(context)?;
+            run_stop_sweeps(context, p.market_id, &market, p.window, p.mark_price)
+        })?;
+        if let Some(stops) = stops {
+            stopped.push((p, stops));
+        }
+    }
+
+    // ── Stage 2: the liquidations ────────────────────────────────────────────
+    for (p, stops) in stopped {
+        batch_step(context, p.market_id, SkipKind::LiquidationsStep, |context| {
+            let market = p.load_market(context)?;
+            let id = p.market_id;
+            let report =
+                run_liquidations(context, id, &market, p.mark_price, stops, &fresh_markets)?;
+            report.emit(context, id);
+            Ok(())
+        })?;
+    }
+    Ok(Bytes::new())
+}
+
+/// Runs one step of a price batch, one market in one stage, under its own checkpoint. A `Reject`
+/// from it is an engine fault: every write and log of the step is rolled back, the fault is
+/// reported (`IndexPriceStepSkipped`, and node-locally like a sweep's skipped item) and `None` lets
+/// the call go on. `Fatal` and the shell errors are not caught: the checkpoint is closed and they
+/// propagate.
+fn batch_step<H: PerpHost, T>(
+    context: &mut H,
+    market_id: u64,
+    kind: SkipKind,
+    step: impl FnOnce(&mut H) -> Result<T, PerpError>,
+) -> Result<Option<T>, PerpError> {
+    let cp = context.checkpoint();
+    crate::fault::note_step(Some(kind));
+    // The fault sweeps' forced-skip reference (`crate::fault`): fail THIS step at its start. Always
+    // `None` in a node build.
+    let forced =
+        crate::fault::take_forced_skip(kind, Address::ZERO, market_id, [0; 32]).is_some();
+    let r = if forced { Err(perp_err(crate::fault::FAULT_REASON)) } else { step(context) };
+    crate::fault::note_step(None);
+    match r {
+        Ok(done) => {
+            context.checkpoint_commit();
+            Ok(Some(done))
+        }
+        Err(PerpError::Reject(reason)) => {
+            // FIRST: the row must survive.
+            context.checkpoint_revert(cp);
+            context.log(step_skip_log(kind, market_id, &reason));
+            record_sweep_skip(&Skip {
+                kind,
+                user: Address::ZERO,
+                market_id,
+                item_id: [0; 32],
+                spent: 0,
+                quarantined: false,
+                reason: &reason,
+                locals: SkipLocals::default(),
+            });
+            Ok(None)
+        }
+        Err(e) => {
+            context.checkpoint_revert(cp);
+            Err(e)
+        }
+    }
 }
 
 /// The market an external price is for, or the text it is refused with. Writes nothing; an `Err` is
@@ -404,9 +564,10 @@ fn sweep_pushed_price<H: PerpHost>(
 /// The half of an index-price update that does not care where the price came from: everything up to
 /// the sweeps, which the caller runs on the returned [`PushedPrice`].
 ///
-/// Split out so the external price and `updateIndexPriceFromBook` cannot drift: mark recomputation,
-/// the index-history checkpoints, the premium accumulator, funding epoch rollover and the events
-/// are one code path with one write set, reached by two different ways of deriving `index_price`.
+/// Split out so the external price, alone or in a batch, and `updateIndexPriceFromBook` cannot
+/// drift: mark recomputation, the index-history checkpoints, the premium accumulator, funding epoch
+/// rollover and the events are one code path with one write set, reached by two different ways of
+/// deriving `index_price`.
 ///
 /// CONTRACT — the caller owns all of this, because it is selector-specific: authorisation,
 /// calldata decoding, loading `market`, bounding `index_price` into `1..=market.max_price`,

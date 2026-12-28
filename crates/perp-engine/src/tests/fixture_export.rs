@@ -236,6 +236,7 @@ call_table!(
     modifyOrdersCall, modifyOrdersSignedCall, registerApiKeyWithPermissionsCall,
     getApiKeyPermissionsCall, rearmLiquidationCall, getLiquidationQuarantineCall,
     getPriceStalenessCall, placeOrderWithTpslCall, placeOrderWithTpslSignedCall, getOrderTpslCall,
+    updateIndexPricesCall,
 );
 
 macro_rules! event_table {
@@ -264,6 +265,7 @@ event_table!(
     InsuranceFundWithdrawalExecuted, MarketManagerUpdated, OracleAddressUpdated, GuardianUpdated,
     MarketStatusChanged, GlobalStatusChanged, WithdrawalsPausedChanged, FundingRateComputed,
     MarketOrdersCancelled, SweepBacklog, OrderTpslAttached, OrderTpslResolved, AlgoOrderReduced,
+    IndexPriceStepSkipped,
 );
 
 fn call_name(sel: [u8; 4]) -> &'static str {

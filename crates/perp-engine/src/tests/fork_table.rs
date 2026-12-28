@@ -10,10 +10,10 @@ use std::{fmt::Write as _, path::PathBuf};
 
 use crate::{
     account::sub_account::{sub_account_selector_allowed, AS_SUB_ACCOUNT_OVERHEAD_GAS},
-    batch::{batch_gas, modify_gas, MAX_BATCH_CANCEL, MAX_BATCH_PLACE},
+    batch::{batch_gas, modify_gas, MAX_BATCH_CANCEL, MAX_BATCH_PLACE, MAX_BATCH_PRICE_MARKETS},
     call::{is_signed_selector, selector_active, selector_entry, selectors_map},
     fork::PerpFork,
-    CANCEL_ORDER_GAS, PLACE_ORDER_GAS,
+    CANCEL_ORDER_GAS, PLACE_ORDER_GAS, UPDATE_INDEX_PRICE_GAS,
 };
 
 /// The selectors in force at [`PerpFork::LATEST`], for the tests that classify every one of them
@@ -47,6 +47,9 @@ fn render() -> String {
     }
     for (c, p) in [(0, 0), (1, 1), (MAX_BATCH_CANCEL, MAX_BATCH_PLACE)] {
         writeln!(out, "modify {c}+{p}: {}", modify_gas(c, p)).unwrap();
+    }
+    for n in [1, MAX_BATCH_PRICE_MARKETS] {
+        writeln!(out, "batch price {n}: {}", batch_gas(n, UPDATE_INDEX_PRICE_GAS)).unwrap();
     }
     writeln!(out, "asSubAccount overhead: {AS_SUB_ACCOUNT_OVERHEAD_GAS}").unwrap();
     out
