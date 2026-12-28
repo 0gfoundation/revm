@@ -147,7 +147,9 @@ fn perp_price_batch_may_be_sent_by_a_contract() {
 }
 
 /// A fault after every write of the transaction in turn. A reject costs one step or one item and
-/// the receipt succeeds, naming it once; a fatal error discards the transaction.
+/// the receipt succeeds, naming it once; a fatal error discards the transaction. The writes of this
+/// scene are those of the two price steps and of ALICE's liquidation, an item; the engine's own
+/// suite has faults in the stops and liquidations steps too.
 #[test]
 fn perp_price_batch_a_fault_after_any_write_costs_one_step_or_the_transaction() {
     // Only the first market falls: ALICE is liquidated, so the last stage writes too.
@@ -195,5 +197,5 @@ fn perp_price_batch_a_fault_after_any_write_costs_one_step_or_the_transaction() 
             }
         }
     }
-    assert!(by_stage[0] > 0 && items > 0, "steps {by_stage:?}, items {items}");
+    assert!(by_stage[0] > 0 && by_stage[1..] == [0, 0] && items > 0, "{by_stage:?}, items {items}");
 }
