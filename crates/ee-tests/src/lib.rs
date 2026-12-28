@@ -146,4 +146,7 @@ mod perp_contract_caller_tests;
 mod perp_price_batch_tests;
 
 #[cfg(test)]
+mod perp_modify_order_tests;
+
+#[cfg(test)]
 mod perp_vault_tests;
