@@ -938,20 +938,7 @@ pub(super) fn emit_pending_order_placed<H: PerpHost>(
         .to_log_data(),
     });
     if p.attached.is_set() {
-        let (tp_id, sl_id) = leg_ids_or_zero(&p.order_id, &p.attached);
-        context.log(Log {
-            address: PERP_DEX_ADDRESS,
-            data: IPerpDex::OrderTpslAttached {
-                user: p.user,
-                marketId: p.market_id,
-                orderId: FixedBytes(p.order_id),
-                tpTriggerPrice: p.attached.tp,
-                slTriggerPrice: p.attached.sl,
-                tpAlgoId: tp_id,
-                slAlgoId: sl_id,
-            }
-            .to_log_data(),
-        });
+        log_tpsl_attached(context, p.user, p.market_id, &p.order_id, &p.attached);
     }
 }
 

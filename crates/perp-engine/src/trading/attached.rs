@@ -91,6 +91,33 @@ pub(super) fn check_triggers<H: PerpHost>(
     if reduce_only {
         return Err(perp_err("placeOrderWithTpsl: a reduce-only order cannot carry TP/SL"));
     }
+    check_trigger_prices(market, t)?;
+
+    let mark = market.mark_price;
+    if t.tp != 0 {
+        if kind.is_limit() && !beyond(side, t.tp, price) {
+            return Err(tp_side_reject(side, "order"));
+        }
+        if mark != 0
+            && !beyond(side, t.tp, mark)
+            && can_fill_at_once(context, market.market_id, side, kind, price)?
+        {
+            return Err(tp_side_reject(side, "mark"));
+        }
+    }
+    if t.sl != 0 {
+        if kind.is_limit() && !beyond(side, price, t.sl) {
+            return Err(sl_side_reject(side, "order"));
+        }
+        if mark != 0 && !beyond(side, mark, t.sl) {
+            return Err(sl_side_reject(side, "mark"));
+        }
+    }
+    Ok(())
+}
+
+/// Each trigger's tick and `maxPrice`, the take-profit first; an absent one passes. Pure.
+fn check_trigger_prices(market: &Market, t: TpslTriggers) -> Result<(), PerpError> {
     for (trigger, name) in [(t.tp, "tpTriggerPrice"), (t.sl, "slTriggerPrice")] {
         if trigger == 0 {
             continue;
@@ -105,45 +132,27 @@ pub(super) fn check_triggers<H: PerpHost>(
             return Err(perp_err(format!("placeOrderWithTpsl: {name} exceeds maxPrice")));
         }
     }
+    Ok(())
+}
 
-    // Is `a` strictly further than `b` in the direction this order profits from?
-    let beyond = |a: u64, b: u64| match side {
+/// Is `a` strictly further than `b` in the direction an order on `side` profits from?
+fn beyond(side: Side, a: u64, b: u64) -> bool {
+    match side {
         Side::Buy => a > b,
         Side::Sell => a < b,
-    };
-    let (tp_side, sl_side) = match side {
-        Side::Buy => ("above", "below"),
-        Side::Sell => ("below", "above"),
-    };
-    let mark = market.mark_price;
-    if t.tp != 0 {
-        if kind.is_limit() && !beyond(t.tp, price) {
-            return Err(perp_err(format!(
-                "placeOrderWithTpsl: take-profit trigger must be {tp_side} the order price"
-            )));
-        }
-        if mark != 0
-            && !beyond(t.tp, mark)
-            && can_fill_at_once(context, market.market_id, side, kind, price)?
-        {
-            return Err(perp_err(format!(
-                "placeOrderWithTpsl: take-profit trigger must be {tp_side} the mark price"
-            )));
-        }
     }
-    if t.sl != 0 {
-        if kind.is_limit() && !beyond(price, t.sl) {
-            return Err(perp_err(format!(
-                "placeOrderWithTpsl: stop-loss trigger must be {sl_side} the order price"
-            )));
-        }
-        if mark != 0 && !beyond(mark, t.sl) {
-            return Err(perp_err(format!(
-                "placeOrderWithTpsl: stop-loss trigger must be {sl_side} the mark price"
-            )));
-        }
-    }
-    Ok(())
+}
+
+/// A take-profit on the wrong side of the `reference` price (`order` or `mark`) of a `side` order.
+fn tp_side_reject(side: Side, reference: &str) -> PerpError {
+    let want = if side == Side::Buy { "above" } else { "below" };
+    perp_err(format!("placeOrderWithTpsl: take-profit trigger must be {want} the {reference} price"))
+}
+
+/// [`tp_side_reject`] for a stop-loss.
+fn sl_side_reject(side: Side, reference: &str) -> PerpError {
+    let want = if side == Side::Buy { "below" } else { "above" };
+    perp_err(format!("placeOrderWithTpsl: stop-loss trigger must be {want} the {reference} price"))
 }
 
 /// Can this order meet a resting one in its own placement? A market order, or a limit order other
@@ -332,6 +341,30 @@ pub(super) fn resolve_attached_deferring_index<H: PerpHost>(
         live.len()
     );
     storage::save_user_algo_orders(context, owner, market_id, &live)
+}
+
+/// `OrderTpslAttached`: the order `order_id` carries `attached`.
+pub(super) fn log_tpsl_attached<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market_id: u64,
+    order_id: &[u8; 32],
+    attached: &AttachedTpsl,
+) {
+    let (tp_id, sl_id) = leg_ids_or_zero(order_id, attached);
+    context.log(Log {
+        address: PERP_DEX_ADDRESS,
+        data: IPerpDex::OrderTpslAttached {
+            user,
+            marketId: market_id,
+            orderId: FixedBytes(*order_id),
+            tpTriggerPrice: attached.tp,
+            slTriggerPrice: attached.sl,
+            tpAlgoId: tp_id,
+            slAlgoId: sl_id,
+        }
+        .to_log_data(),
+    });
 }
 
 /// `OrderTpslResolved`: the entry `order_id` has ended, and this is what became of its TP/SL.
