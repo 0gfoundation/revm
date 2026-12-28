@@ -776,7 +776,10 @@ pub(crate) const LIQUIDATE_CROSS_HEALTHY_REJECT: &str =
 /// registry is re-scanned every update and un-liquidated candidates stay underwater
 /// until the mark moves, so nothing is permanently missed.
 ///
-/// v44 (V3): this is the per-call total of PLACING trigger fires and liquidation steps. Trigger
+/// Per MARKET, like the caps below: each market of a price batch (`updateIndexPrices`) runs its
+/// sweeps on counters of its own.
+///
+/// v44 (V3): this is the per-sweep total of PLACING trigger fires and liquidation steps. Trigger
 /// fires that place an order spend at most [`MAX_TRIGGER_ACTIONS_PER_UPDATE`] of it, and the
 /// liquidation sweep gets `50 − placing fires` (so never fewer than 20); fires that place nothing
 /// are charged to [`MAX_NOOP_FIRES_PER_UPDATE`] instead (`run_deferred_sweeps`).
@@ -805,24 +808,23 @@ pub(crate) const MAX_NOOP_FIRES_PER_UPDATE: u32 = 64;
 
 const _: () = assert!(MAX_TRIGGER_ACTIONS_PER_UPDATE <= MAX_SWEEP_ACTIONS_PER_UPDATE);
 
-/// Total ADL fills allowed across ONE `updateIndexPrice` (shared by every liquidation
-/// in the sweep). ADL closes a book-unfillable residual as forced trades against
-/// opposite-side holders (scheme X: the opposite side, not the Insurance Fund, takes the
-/// residual's shortfall wherever a representable price at or under `maxPrice` lets it — see
-/// `adl::run_adl` for the cases that bill the fund); each fill writes two positions, so this
-/// bounds the per-tx work on the delayed-execution critical path. A residual not fully closed
-/// within the budget stays open and is re-swept next update. The fills already made stay
-/// settled — including any bad debt they billed the fund (a `p_b == 0` short's shortfall, a
-/// fallback winner's, an ISOLATED long's gap below a `maxPrice` its `p_b` is above) — and the
-/// opposite side's offsetting gains persist. A long held at `maxPrice` has paid its filled slices'
-/// gaps out of the rest's silo first, so the rest's bankruptcy price is higher at the next pass,
-/// and a `maxPrice` raise before then makes the rest's winners pay it
+/// Total ADL fills allowed in ONE market's sweep (shared by every liquidation in it). ADL closes a
+/// book-unfillable residual as forced trades against opposite-side holders (scheme X: the opposite
+/// side, not the Insurance Fund, takes the residual's shortfall wherever a representable price at
+/// or under `maxPrice` lets it — see `adl::run_adl` for the cases that bill the fund); each fill
+/// writes two positions, so this bounds the per-tx work on the delayed-execution critical path. A
+/// residual not fully closed within the budget stays open and is re-swept next update. The fills
+/// already made stay settled — including any bad debt they billed the fund (a `p_b == 0` short's
+/// shortfall, a fallback winner's, an ISOLATED long's gap below a `maxPrice` its `p_b` is above) —
+/// and the opposite side's offsetting gains persist. A long held at `maxPrice` has paid its filled
+/// slices' gaps out of the rest's silo first, so the rest's bankruptcy price is higher at the next
+/// pass, and a `maxPrice` raise before then makes the rest's winners pay it
 /// (`adl::isolated_adl_price`).
 const ADL_BUDGET_PER_UPDATE: u32 = 128;
 
-/// Protocol-automatic liquidation sweep, run synchronously at the tail of
-/// [`run_update_index_price`] after the new mark + funding are persisted (so the
-/// `Liquidation` events attach to the oracle's updateIndexPrice receipt). Scans
+/// Protocol-automatic liquidation sweep of one market, run synchronously inside the oracle push
+/// after the new mark + funding are persisted (so the `Liquidation` events attach to that
+/// receipt) — in a price batch after the prices and the stops of EVERY market of it. Scans
 /// the market's open-position registry and liquidates every candidate below
 /// maintenance at the new mark.
 ///
@@ -862,7 +864,8 @@ const ADL_BUDGET_PER_UPDATE: u32 = 128;
 ///   trying candidates in this call (amendment A2): a SHARED or third-party fault — a maker every
 ///   candidate's book leg reaches, an ADL winner, the fee recipient — would otherwise quarantine
 ///   every candidate that reaches it, so the worst case is per CANDIDATE, bounded at 4 per sweep
-///   call, not one per bug. Per CALL: an oracle tick is one, and so is each `drainDeferredWork`
+///   call, not one per bug. Per CALL of this function: an oracle tick is one, a price batch one per
+///   market, and so is each `drainDeferredWork`
 ///   while the market's deferred bit stays set for other work, so drains in the same block add up
 ///   to 4 each (`MAX_APPLY_FAULTS_PER_SWEEP`). The untried candidates are untouched and the stop
 ///   reports no deferral of its own. T2's maker-side validate-then-apply hoists ship in the same
@@ -881,7 +884,8 @@ const ADL_BUDGET_PER_UPDATE: u32 = 128;
 ///
 /// Both skip kinds go through `sweep_skip::record_sweep_skip` (node-local counters, and a STRICT
 /// panic in the engine's own tests unless the test opted in). Structural faults — the registry
-/// itself not decoding — still fail the whole tick (amendment A11).
+/// itself not decoding — still fail the whole tick (amendment A11), or in a price batch this
+/// market's step of it.
 fn run_liquidation_sweep<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -893,9 +897,9 @@ fn run_liquidation_sweep<H: PerpHost>(
     // past the 30th whose owner is below maintenance is liquidated here, and the cancel-all spends
     // that stop (reason 3).
     budget: &mut u32,
-    // The markets whose mark THIS transaction computed (an oracle push) — exempt from the cross
-    // episode's stale-mark guard and, for this market, from the isolated one (v46 C, Q48). Empty
-    // on a drain.
+    // The markets whose mark THIS transaction computed (one on a push, every priced one in a
+    // batch) — exempt from the cross episode's stale-mark guard and, for this market, from the
+    // isolated one (v46 C, Q48). Empty on a drain.
     fresh_markets: &[u64],
 ) -> Result<SweepOutcome, PerpError> {
     use crate::sweep_skip::{
@@ -1370,8 +1374,8 @@ impl SweepReport {
     }
 
     /// Emits `SweepBacklog` under [`Self::should_emit`]: the push's or the drain's last log after
-    /// its sweep — the HANDLER's last; the shell's end-of-call `AccountBalanceChanged` snapshots,
-    /// if any, follow it.
+    /// its sweep — the HANDLER's last (in a price batch, the last of this market's liquidation
+    /// step); the shell's end-of-call `AccountBalanceChanged` snapshots, if any, follow it.
     pub(crate) fn emit<H: PerpHost>(&self, context: &mut H, market_id: u64) {
         if !self.should_emit() {
             return;
@@ -1399,9 +1403,11 @@ fn saturate_u16(n: u32) -> u16 {
 
 /// The two capped sweeps, in order, plus the `Market::deferred_work` bookkeeping they share.
 ///
-/// Both the oracle path and [`run_drain_deferred_work`] go through here, so the ORDER and the bit's
-/// meaning are defined once. Returns what was left behind ([`SweepReport`], whose `deferred` is
-/// the new bit), or `None` when no sweep ran (a halted market): no `SweepBacklog` then.
+/// The single pushes and [`run_drain_deferred_work`] go through here; a price batch
+/// ([`run_update_index_prices`]) runs the same two halves, [`run_stop_sweeps`] for all its markets
+/// and then [`run_liquidations`] for all of them. So the ORDER and the bit's meaning are defined
+/// once. Returns what was left behind ([`SweepReport`], whose `deferred` is the new bit), or `None`
+/// when no sweep ran (a halted market): no `SweepBacklog` then.
 ///
 /// # The order is not arbitrary
 ///
@@ -1414,7 +1420,9 @@ fn saturate_u16(n: u32) -> u16 {
 /// a cache rewritten by an arbitrary number of matches and mid-match auto-cancels.
 ///
 /// That holds identically on the drain path, which is why the drain can reuse this wholesale: a
-/// drain transaction has touched nothing either.
+/// drain transaction has touched nothing either. It holds in a price batch too: a market's band GC
+/// runs after the stops of the markets before it, which touch their own books only, and before any
+/// liquidation, the one sweep that reaches into another market's.
 ///
 /// # The bit is written ONLY on transition
 ///

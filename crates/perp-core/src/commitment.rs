@@ -906,6 +906,10 @@ use crate::fork::PerpFork;
 //     only for a due order that is still there, not for one a fire of the same call has cancelled.
 //   * EXECUTION, existing calls of an account with such an entry only: both open-order caps count
 //     its triggers, and an isolated taker flip takes no wallet headroom (v44's fee split).
+//   * EXECUTION, on its own in the same round (`docs/perpdex-v47-batch-price-spec.md`): the new
+//     selector `updateIndexPrices` pushes the prices of up to 16 markets, then runs the stops of
+//     all of them, then the liquidations of all of them, each step of a market under its own
+//     checkpoint. No new key, no new layout, and the existing selectors keep their writes.
 //   WRITE SET of a chain that uses none of the new selectors, and where no position ends with a
 //   closePosition order or a trailing stop bound to it: the v46 keys and bytes, but for the
 //   trigger levels and price lists.

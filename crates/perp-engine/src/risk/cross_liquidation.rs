@@ -105,8 +105,8 @@ use crate::{
 /// Owner decision Q10: an episode does not close market `k` while `k`'s mark is older than
 /// `STALE_MULT × k.price_update_interval` — it would be closing at a price the market may have long
 /// left. `k` is then left to its own next tick (whose sweep sees the account in its registry) or to
-/// a keeper. The market whose oracle tick is running the sweep is exempt: its mark was written by
-/// this very transaction.
+/// a keeper. A market whose mark this very transaction computed is exempt, whichever market's sweep
+/// runs the episode: the one pushed, or every one priced by the batch.
 ///
 /// v46 C (spec Q48): ISOLATED liquidation outside a push follows the same rule — the drain passes
 /// such a candidate over and `liquidate()` refuses it — through the one predicate
@@ -184,9 +184,10 @@ pub(crate) struct EpisodeCaller<'a> {
     /// it is reported through the sweep's own deferral result instead of a second write of its
     /// `deferred_work`. `None` for `liquidate()`.
     pub(crate) sweep_market: Option<u64>,
-    /// The markets whose mark this very transaction computed (an oracle push), exempt from the
-    /// stale-mark guard. Empty on a drain and on `liquidate()`, where every mark is the stored one
-    /// and is judged by its age.
+    /// The markets whose mark this very transaction computed, exempt from the stale-mark guard: the
+    /// pushed one, or every one a batch (`updateIndexPrices`) priced, those whose sweep has not run
+    /// yet or was skipped included. Empty on a drain and on `liquidate()`, where every mark is the
+    /// stored one and is judged by its age.
     pub(crate) fresh_markets: &'a [u64],
     /// Recorded verbatim in each `Liquidation` row (the caller for `liquidate()`, `Address::ZERO`
     /// for the sweep).
@@ -768,8 +769,8 @@ fn mm_share(e: i128, mm_k: i128, cross_mm: i128) -> i128 {
 /// health check evaluated (`legs`; one it could not — a leg naming no market, or one whose
 /// arithmetic faulted, J4 — is counted in `health.faulted_legs` instead), in a market that is not
 /// HALTED ([`leg_is_halted`], `global_status` the global status the episode read), with a mark that
-/// is neither `0` (J4) nor stale (Q10, judged as the close loop judges it — the market whose tick
-/// runs the episode is fresh). The legs the close loop would skip are exactly the ones that fail
+/// is neither `0` (J4) nor stale (Q10, judged as the close loop judges it — a mark this transaction
+/// computed is fresh). The legs the close loop would skip are exactly the ones that fail
 /// it.
 ///
 /// The account's cross legs ARE its non-zero positions CROSSED in force (`types::CrossLegs`), so

@@ -98,6 +98,9 @@
 //!    position-free crossings cannot eat the stop-loss and liquidation budget.
 //! 6. liquidations.
 //!
+//! In a price batch (`risk::run_update_index_prices`) legs 1 to 5 run for every market before leg 6
+//! runs for the first.
+//!
 //! On a market whose EFFECTIVE trading status is HALTED (the emergency stop) NO leg runs: its
 //! oracle push records the index only and keeps the mark frozen, and `run_deferred_sweeps` returns
 //! before leg 1 (a fired order would be refused, and so spent). Nothing fires, activates or trails

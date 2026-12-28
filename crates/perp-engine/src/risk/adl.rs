@@ -39,7 +39,7 @@ use crate::{
 /// trade, not a synthetic close).
 ///
 /// Runs inside the liquidation sweep, bounded by the shared `budget` (total ADL fills
-/// for the whole `updateIndexPrice`). Any residual left unclosed (budget exhausted, or
+/// for the market's whole sweep). Any residual left unclosed (budget exhausted, or
 /// not enough deeply-in-profit opposite holders) stays open and is re-swept next update.
 ///
 /// Opposite holders with resting orders ARE eligible; their open orders in this market are

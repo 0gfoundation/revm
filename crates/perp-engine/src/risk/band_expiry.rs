@@ -5,7 +5,7 @@ use crate::sweep_skip::{record_sweep_skip, skip_log, Skip, SkipKind, SkipLocals}
 
 // ── Out-of-band resting-order expiry (band GC) ─────────────────────────────────
 
-/// Max orders EXPIRED per `updateIndexPrice` by [`run_out_of_band_expiry_sweep`].
+/// Max orders EXPIRED per market and push by [`run_out_of_band_expiry_sweep`].
 ///
 /// **Unit: orders, not levels.** Every unit of cost here is per order — one book detach, one
 /// per-user entry removal, one aggregate write, one order delete, one log, and the legs of an entry
@@ -93,11 +93,12 @@ pub(super) const EXPIRY_SKIPS_PER_SIDE: u32 = 4;
 /// this same new mark, so every level this function removes was already unreachable to it — the GC
 /// cannot reduce what the sweep can absorb, and cannot flip a book-absorbed close into an
 /// insurance-fund or ADL one. What the GC *does* change is the BBO, and running FIRST is what makes
-/// that harmless in the direction that matters: nothing in `run_update_index_price` before this
-/// point touches the book, so the `best_bid`/`best_ask` cache is provably LIVE here, which is
-/// precisely the precondition [`crate::trading::remove_from_book_after_cancel`] documents. Running
-/// after the sweep would hand this function a cache that had just been rewritten by an arbitrary
-/// number of matches and mid-match auto-cancels.
+/// that harmless in the direction that matters: nothing in an oracle push before this point touches
+/// this market's book (in a price batch, the stops of the markets before it touch only theirs), so
+/// the `best_bid`/`best_ask` cache is provably LIVE here, which is precisely the precondition
+/// [`crate::trading::remove_from_book_after_cancel`] documents. Running after the sweep would hand
+/// this function a cache that had just been rewritten by an arbitrary number of matches and
+/// mid-match auto-cancels.
 ///
 /// That variant choice earns something beyond correctness: its invariant check ("a removal beyond
 /// the cached best is impossible") is a live assertion of this function's entire scoping claim. We
