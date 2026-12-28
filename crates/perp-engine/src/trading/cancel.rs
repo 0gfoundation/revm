@@ -76,6 +76,8 @@ fn detach_order_from_level<H: PerpHost>(
     // next match walk reaches it (load_order → None → skip). When the count hits 0 the level is
     // logically empty: drop the price from the index and clear the (now all-stale) queue in one
     // shot, so single-order-per-level churn (count 1→0 each cancel) never accumulates stale ids.
+    // This leans on the order's record being deleted: a caller that keeps it (`modifyOrder`) takes
+    // the id out first (`storage::remove_level_id`).
     let (old_best, emptied) = match side {
         Side::Buy => {
             let old_best = storage::load_best_bid(context, market_id)?;

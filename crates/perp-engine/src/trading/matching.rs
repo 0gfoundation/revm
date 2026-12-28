@@ -333,7 +333,7 @@ pub(super) fn match_order<H: PerpHost>(
                     //
                     // The `?` is unreachable (T2, W2 proof). A fill executes at the resting
                     // maker's own limit price, for at most its remaining quantity, and both were
-                    // bounded when that order was placed: `price <= maxPrice` and
+                    // bounded when that order was placed or last moved: `price <= maxPrice` and
                     // `quantity <= maxQuantity` of the market AS IT WAS THEN, with
                     // `calc_value(maxPrice, maxQuantity) <= i64::MAX`
                     // (`risk::market::validate_market_bounds`). `calc_value` is monotone in both

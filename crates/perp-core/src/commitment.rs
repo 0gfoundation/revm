@@ -910,6 +910,10 @@ use crate::fork::PerpFork;
 //     selector `updateIndexPrices` pushes the prices of up to 16 markets, then runs the stops of
 //     all of them, then the liquidations of all of them, each step of a market under its own
 //     checkpoint. No new key, no new layout, and the existing selectors keep their writes.
+//   * EXECUTION, on its own in the same round (`docs/perpdex-v47-modify-order-spec.md`): the new
+//     selectors `modifyOrder(+Signed)` change a resting order under its own id. Its id leaves the
+//     FIFO of the level it leaves, which a cancelled order's does not. No new key, no new layout,
+//     and the existing selectors keep their writes.
 //   WRITE SET of a chain that uses none of the new selectors, and where no position ends with a
 //   closePosition order or a trailing stop bound to it: the v46 keys and bytes, but for the
 //   trigger levels and price lists.

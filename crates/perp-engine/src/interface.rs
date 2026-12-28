@@ -701,11 +701,12 @@ sol! {
         ///                   charged at `T`, not at its own price — Binance's vendor Cost formula,
         ///                   measured on mainnet (run9 admission probes; R10 measured the reported
         ///                   `askNotional / qty == limit × 1.0015` for a sell resting below `T`).
-        ///                   `T` is resolved ONCE, when the order is placed, and the term is FROZEN
-        ///                   at `max(T, limit)` for that order's whole life — never re-resolved
+        ///                   `T` is resolved ONCE, when the order is placed (v47: again when
+        ///                   `modifyOrder` moves it), and the term is FROZEN at `max(T, limit)` for
+        ///                   as long as the order rests there — never re-resolved
         ///                   (MEASURED, R12; `types::OrderEntry::assuming_price`, and see the
         ///                   `margin::view` module docs). So this field does NOT move with the
-        ///                   mark: it changes only when an order of this user's is placed,
+        ///                   mark: it changes only when an order of this user's is placed, moved,
         ///                   cancelled or filled. Fields DERIVED from it do move with the mark, but
         ///                   through `N` (the live position notional) — never through this one.
         ///
@@ -2535,8 +2536,9 @@ sol! {
         /// ⚠️ v46 (C) — the stale-price guard (`getPriceStaleness`): a market's price is STALE
         /// when its oracle never pushed, or the block is more than `STALE_PRICE_INTERVALS` (5) ×
         /// `priceUpdateInterval` past its mark's window. Every placement path (this, the signed and
-        /// batch forms, `modifyOrders(+Signed)`, `asSubAccount`) refuses an order WITHOUT the
-        /// reduce-only flag:
+        /// batch forms, `placeOrderWithTpsl(+Signed)`, `modifyOrders(+Signed)`,
+        /// `modifyOrder(+Signed)` when it moves the order, `asSubAccount`) refuses an order WITHOUT
+        /// the reduce-only flag:
         ///   * `placeOrder: market price is stale; only reduce-only orders are accepted` (batch
         ///     reason 38): on a stale market. After the market status (17 / 36) and the side /
         ///     orderType / tif / pair checks, before the size, price and minimum-notional ones;
@@ -2583,7 +2585,8 @@ sol! {
         /// `cancelMarketOrders` drop the TP/SL of the entries they remove and create no legs: they
         /// cancel the conditional orders as well. (An entry of an account in liquidation that a taker
         /// meets in the book is cancelled with the same reason 3, but its legs are created.)
-        /// There is no change of an open entry's TP/SL: cancel it and place it again.
+        /// `modifyOrder` changes, adds or removes the TP/SL of an open entry, and keeps them when it
+        /// moves one.
         ///
         /// Checked before anything is written. After `placeOrder`'s checks of the market status, the
         /// market's stale price, the size, the price and the minimum notional, and `-2023`; before
@@ -2608,8 +2611,8 @@ sol! {
         ///      (200, this order and its triggers included). Legs are created where nothing can be
         ///      refused, so their room is taken here: at most 16 open entries with both triggers
         ///      per account and market.
-        /// The TP/SL cost no margin and no fee. Allowed through `asSubAccount`. Batch and modify
-        /// items carry no TP/SL.
+        /// The TP/SL cost no margin and no fee. Allowed through `asSubAccount`. The items of a batch
+        /// and of `modifyOrders` carry no TP/SL.
         function placeOrderWithTpsl(
             uint64 marketId, uint8 side, uint64 price, uint64 quantity, uint8 orderType, uint8 tif,
             bytes16 clientOrderId, uint8 flags, uint64 tpTriggerPrice, uint64 slTriggerPrice
@@ -2623,6 +2626,8 @@ sol! {
         /// v47: cancelling an entry with TP/SL creates its legs for what it opened, as every end of
         /// it does (`placeOrderWithTpsl`), on every cancel selector but `cancelAllOrders(+Signed)`
         /// and `cancelMarketOrders`.
+        /// To move an order, `modifyOrder` (v47); to get out of the way for certain, this: a refused
+        /// modify leaves the order in the book, where it can still fill at its old price.
         function cancelOrder(bytes32 orderId, uint64 marketId) external;
         /// Cancel up to MAX_BATCH_CANCEL (256) open orders in one call (caller must be the owner of each).
         ///
@@ -2760,10 +2765,11 @@ sol! {
         /// MAX_BATCH_CANCEL (256) of the caller's book orders, THEN places up to MAX_BATCH_PLACE
         /// (64) new orders, in that order, with nothing else in between. A new order is an
         /// ordinary order with its OWN quantity (the size to place now — not Binance's total
-        /// including what already filled): it gets a NEW order id and joins the back of its
-        /// level's queue, so queue priority is lost, as on Binance. Either list may be empty, not
-        /// both. A target may be in any market and the new orders in any markets: nothing ties a
-        /// new order to a cancelled one (reuse the old `clientOrderId` to keep a link).
+        /// including what already filled, which is what `modifyOrder` takes): it gets a NEW order
+        /// id and joins the back of its level's queue, so queue priority is lost, as on Binance.
+        /// Either list may be empty, not both. A target may be in any market and the new orders in
+        /// any markets: nothing ties a new order to a cancelled one (reuse the old `clientOrderId`
+        /// to keep a link).
         ///
         /// `mode` (`MODIFY_MODE_*`, after this block):
         ///   0 = STOP_ON_FAILURE — if any target is not one of the caller's live BOOK orders
@@ -2797,7 +2803,9 @@ sol! {
         /// cancelled nor placed here (`cancelAlgoOrder` + `placeAlgoOrder`), but a TRIGGERED
         /// conditional's child is an ordinary order and can be a target.
         /// v47: an entry with TP/SL (`placeOrderWithTpsl`) can be a target, and that is a cancel:
-        /// what it had opened gets its legs, and the new orders carry no TP/SL.
+        /// what it had opened gets its legs, and the new orders never carry TP/SL. `modifyOrder`
+        /// moves ONE order and keeps its TP/SL, its id and what it has filled; it also leaves the
+        /// order in the book when its new terms are refused.
         ///
         /// Returns two blobs, each the batch selectors' 34-byte records index-aligned to its own
         /// list: `cancelStatuses` exactly as `batchCancelOrders` (tag 1 cancelled, the id echoed;
@@ -2921,7 +2929,8 @@ sol! {
         );
         /// Query a user's open order entries in one market.
         /// Buy orders are returned first, sorted by price descending; sell orders follow, sorted by price ascending.
-        /// Orders at one price are in the order they were placed, oldest first.
+        /// Orders at one price are in the order they came to it, oldest first (placed there, or moved
+        /// there by `modifyOrder`).
         function getOpenOrders(address user, uint64 marketId) external view returns (
             bytes32[] orderIds,
             uint8[]   sides,
@@ -2950,7 +2959,8 @@ sol! {
         /// The queue is LAZY: cancelling an order that is not first at its price only drops the
         /// level's live count, and its id stays here until a match walk sweeps it (or the level
         /// empties) — while the order record itself is already deleted, so `getOrder` on such an
-        /// id REVERTS ("order not found"). A consumer rebuilding the book skips those ids.
+        /// id REVERTS ("order not found"). A consumer rebuilding the book skips those ids. An order
+        /// that `modifyOrder` moves leaves no id behind, so an id whose order is live rests here.
         function getBookLevel(uint64 marketId, uint8 side, uint64 price) external view returns (
             bytes32[] orderIds
         );
@@ -3577,7 +3587,8 @@ sol! {
         //   * new orders (`placeOrder`, `placeOrderSigned`, `placeOrderWithTpsl(+Signed)` — never
         //     reduce-only, so refused under both statuses —, both batch selectors item by item, and
         //     `modifyOrders(+Signed)`'s new orders — under STOP_ON_FAILURE such a refusal reverts
-        //     the whole modify, `modifyOrders: order item {k}: <text>`):
+        //     the whole modify, `modifyOrders: order item {k}: <text>`), and an order that
+        //     `modifyOrder(+Signed)` moves (v47; refused, it stays where it was):
         //     reduce-only accepts only an order carrying the reduce-only flag (`placeOrder: market
         //     is reduce-only; only reduce-only orders are accepted`, batch reason 36); halted
         //     accepts none (`placeOrder: market halted`, batch reason 17);
@@ -3589,8 +3600,10 @@ sol! {
         //     spent — the first oracle tick after it resumes re-tests them all at its own mark, as
         //     for any untriggered conditional (NOT latched). Cancelling an entry with TP/SL on a
         //     halted market still creates its legs (v47);
-        //   * cancels of every form (orders and conditionals; direct, signed, batch, and a
-        //     modify's cancels): never refused;
+        //   * cancels of every form (orders and conditionals; direct, signed, batch, a modify's
+        //     cancels, and a `modifyOrder` whose total is not above what has filled): never refused;
+        //   * `modifyOrder(+Signed)` changing only TP/SL (v47): refused when halted (`modifyOrder:
+        //     market halted`), allowed under reduce-only;
         //   * `removePositionMargin(+Signed)`, `setLeverage(+Signed)`, `setMarginType(+Signed)`:
         //     refused when halted (`<selector>: market halted`, the signed forms with the direct
         //     form's text, after the signature is spent), allowed under reduce-only;
@@ -3657,7 +3670,8 @@ sol! {
         //
         // Every status refusal (reason strings are not ABI, but a backend maps them):
         //   `placeOrder: market halted`              placeOrder, placeOrderSigned (after the burn),
-        //                                            placeOrderWithTpsl(+Signed), asSubAccount;
+        //                                            placeOrderWithTpsl(+Signed), modifyOrder(+Signed)
+        //                                            moving the order, asSubAccount;
         //                                            batch and modify items:
         //                                            reason 17 (`MarketHalted`); a STOP_ON_FAILURE
         //                                            modify: `<sel>: order item {k}: <that text>`
@@ -3666,6 +3680,8 @@ sol! {
         //                                            reason 36 (`MarketReduceOnly`); a
         //                                            STOP_ON_FAILURE modify: `<sel>: order item
         //                                            {k}: <that text>`
+        //   `modifyOrder: market halted`             modifyOrder, modifyOrderSigned (after the burn)
+        //                                            changing only TP/SL
         //   `placeAlgoOrder: market halted`          placeAlgoOrder
         //   `placeAlgoOrderSigned: market halted`    placeAlgoOrderSigned (after the burn)
         //   `removePositionMargin: market halted`    removePositionMargin,
@@ -3917,12 +3933,13 @@ sol! {
         /// is ahead of the block — an oracle stamp may lead it by up to 60 s). Measured from the
         /// floored window, so at 15 s the guard trips 60–75 s after the push itself.
         ///
-        /// While a market is stale a non-reduce-only order on it is refused (`placeOrder: market
-        /// price is stale; only reduce-only orders are accepted`, batch reason 38),
-        /// `removePositionMargin` there is refused, and leverage there cannot be raised; and an
-        /// account holding a CROSSED position or book orders on it cannot place a non-reduce-only
-        /// order on ANY market (reason 40) nor move money out of its perp wallet — see
-        /// `placeOrder`. It is not a trading status: it ends with the next accepted push.
+        /// While a market is stale a non-reduce-only order on it is refused, and cannot be moved
+        /// with `modifyOrder` (`placeOrder: market price is stale; only reduce-only orders are
+        /// accepted`, batch reason 38), `removePositionMargin` there is refused, and leverage there
+        /// cannot be raised; and an account holding a CROSSED position or book orders on it cannot
+        /// place a non-reduce-only order on ANY market (reason 40) nor move money out of its perp
+        /// wallet — see `placeOrder`. It is not a trading status: it ends with the next accepted
+        /// push.
         ///
         /// A HALTED market reports its frozen mark's age, so a long halt reads stale here even
         /// though the account-wide checks exempt a halted market; a resumed market is stale until
@@ -4026,9 +4043,10 @@ sol! {
         /// The whitelist binds every signed call that touches a market: orders (`placeOrderSigned`,
         /// `batchPlaceOrdersSigned` items, `modifyOrdersSigned` new orders), cancels (the TARGET
         /// order's market: `cancelOrderSigned`, `batchCancelOrdersSigned` items,
-        /// `modifyOrdersSigned` cancels), `placeAlgoOrderSigned`, `cancelAlgoOrderSigned` (its
-        /// `marketId` argument), `cancelAllOrdersSigned`, `setLeverageSigned`,
-        /// `setMarginTypeSigned`, `addPositionMarginSigned`, `removePositionMarginSigned`.
+        /// `modifyOrdersSigned` cancels), `modifyOrderSigned` (v47; the target order's market too),
+        /// `placeAlgoOrderSigned`, `cancelAlgoOrderSigned` (its `marketId` argument),
+        /// `cancelAllOrdersSigned`, `setLeverageSigned`, `setMarginTypeSigned`,
+        /// `addPositionMarginSigned`, `removePositionMarginSigned`.
         /// `revokeApiKeySigned` is never restricted, and nothing restricts the wallet's own direct
         /// calls. Every refusal comes AFTER the signature is spent (a re-registration can widen
         /// the slot, so a refused signature must not stay replayable): `placeOrder: api key not
@@ -4108,9 +4126,9 @@ sol! {
         ///   and per item of `batchPlaceOrdersSigned`, `clientAlgoId` on `placeAlgoOrderSigned`.
         ///   The id is signed, so the signature — and every id derived from it — changes.
         /// * A message with NO client id (the transfers, `setLeverageSigned`,
-        ///   `setMarginTypeSigned`, the cancels): wait for the next second, or change any signed
-        ///   field. Every field of every signed message is covered, `recvWindow` included, so that
-        ///   too gives a new signature (a value above 60 still acts as 60).
+        ///   `setMarginTypeSigned`, the cancels, `modifyOrderSigned`): wait for the next second, or
+        ///   change any signed field. Every field of every signed message is covered, `recvWindow`
+        ///   included, so that too gives a new signature (a value above 60 still acts as 60).
         /// * A NON-deterministic (randomized-nonce) signer produces a new signature at every
         ///   signing, so the guard does not dedupe a re-signed retry: both execute. It is a replay
         ///   guard, not an idempotency key — a client that wants an idempotent retry re-sends the
@@ -4656,7 +4674,9 @@ sol! {
         event WithdrawalLimitUpdated(uint128 previousLimit, uint128 newLimit);
 
         // Emitted once per accepted placeOrder / placeOrderSigned call, before any matching.
-        // Fires only when validation passes; a reverted tx emits nothing.
+        // Fires only when validation passes; a reverted tx emits nothing. Once per order id: an order
+        // that `modifyOrder` moves (v47) has `OrderModified` instead, and `price` and `quantity` here
+        // are then no longer its current ones.
         // Feeds: /allOrders (initial record), /openOrders (pending state)
         /// flags: the accepted modifier bitfield (bit 0 = reduceOnly, bits 3:2 = STP mode — `00`
         ///   is EXPIRE_MAKER, the default), echoed so the flags are recoverable from the EVENT
@@ -4763,15 +4783,18 @@ sol! {
 
         // ── TP/SL attached to an entry (v47) ────────────────────────────────────────────────────
 
-        /// ⚠️ ABI CHANGE (v47): NEW. The order carries TP/SL (`placeOrderWithTpsl(+Signed)`), logged
-        /// directly after its `OrderPlaced`. A trigger price of 0 means that one is absent, and its
-        /// id is then 0 too. The ids are those the legs will have IF they are created: no such
-        /// conditional order exists until `OrderTpslResolved` with outcome 0.
+        /// ⚠️ ABI CHANGE (v47): NEW. The order carries TP/SL: logged directly after its `OrderPlaced`
+        /// (`placeOrderWithTpsl(+Signed)`), and again whenever `modifyOrder(+Signed)` changes them,
+        /// with the resulting pair. The latest one holds. A trigger price of 0 means that one is
+        /// absent, and its id is then 0 too. The ids are those the legs will have IF they are created
+        /// (always the same for an order): no such conditional order exists until
+        /// `OrderTpslResolved` with outcome 0.
         event OrderTpslAttached(address indexed user, uint64 indexed marketId, bytes32 indexed orderId, uint64 tpTriggerPrice, uint64 slTriggerPrice, bytes32 tpAlgoId, bytes32 slAlgoId);
 
-        /// ⚠️ ABI CHANGE (v47): NEW. The entry has ended, and this became of its TP/SL. Exactly one
-        /// per `OrderTpslAttached`, in the call that ends the entry — for a resting one often
-        /// another user's, an oracle push or a liquidation.
+        /// ⚠️ ABI CHANGE (v47): NEW. The entry has ended, or its owner took its TP/SL off (4), and
+        /// this became of them. An order whose latest TP/SL event is an `OrderTpslAttached` always
+        /// gets exactly one, in the call that ends the entry — for a resting one often another
+        /// user's, an oracle push or a liquidation — or that removes them.
         /// `outcome` (`TpslOutcome`, perp-core `types::order`):
         ///   0 `Armed` — the legs exist: one `AlgoOrderPlaced` per trigger follows, the take-profit
         ///     first, each for `quantity`;
@@ -4781,11 +4804,14 @@ sol! {
         ///     liquidation or of ADL, or `cancelMarketOrders`, which remove the conditional orders
         ///     too, whatever had filled. Read it here, not from the cancel reason: an entry of an
         ///     account in liquidation that a taker meets in the book is cancelled with the same
-        ///     reason 3 and resolves as 0, 1 or 2.
-        /// `quantity` is 0 for 1 to 3.
-        /// Position: after the entry's `OrderCancelled` or `OrderExpired`. An entry that filled in
-        /// full has no such event: a taker's row comes after its own `PositionChanged`, a maker's
-        /// at the end of the match, in the order the match met them.
+        ///     reason 3 and resolves as 0, 1 or 2;
+        ///   4 `Removed` — `modifyOrder(+Signed)` removed both triggers, or the last one. The entry
+        ///     goes on without them (an `OrderTpslAttached` may follow in a later call), unless the
+        ///     same call ends it.
+        /// `quantity` is 0 for 1 to 4.
+        /// Position, for 0 to 3: after the entry's `OrderCancelled` or `OrderExpired`. An entry
+        /// that filled in full has no such event: a taker's row comes after its own
+        /// `PositionChanged`, a maker's at the end of the match, in the order the match met them.
         event OrderTpslResolved(address indexed user, uint64 indexed marketId, bytes32 indexed orderId, uint64 quantity, uint8 outcome);
 
         /// ⚠️ ABI CHANGE (v47): NEW. The other leg of the same TP/SL fired and closed part of what
@@ -4797,6 +4823,10 @@ sol! {
 
         // Emitted when a limit order rests in the book (after any immediate fills).
         // quantity = the resting quantity (original qty minus any fills that happened first).
+        // v47: once more, for the same id, each time `modifyOrder` moves the order and something
+        // rests: after that call's `OrderModified`, with the new price, everything not filled yet as
+        // the quantity, an `assumingPrice` of that moment, and `clientOrderId` 0, which the engine
+        // does not store (the order keeps the one of its `OrderPlaced`).
         // Feeds: /openOrders (confirm resting), /allOrders (status=NEW/PARTIALLY_FILLED),
         //        and the `@order` websocket stream's `b`/`a` (see `assumingPrice`).
         //
@@ -4808,8 +4838,8 @@ sol! {
         //
         // IT IS EMITTED BECAUSE IT IS NOT DERIVABLE ANYWHERE ELSE. For a SELL it is
         // `max(⌈lastTraded × 1.0015⌉, markPrice, limit)` evaluated AT THE INSTANT OF PLACEMENT and
-        // then frozen for the order's whole life (R12). An indexer without this field would have to
-        // reimplement that rule AND snapshot it at the right moment against a mark and a
+        // then frozen for as long as the order rests (R12). An indexer without this field would
+        // have to reimplement that rule AND snapshot it at the right moment against a mark and a
         // last-traded price it only sees through other logs. The EVALUATION TIMING of exactly this
         // rule caused a live state leak on val0 (there used to be a second resolution of `T` with
         // `save_last_traded_price` between the two — see THE FREEZE in `trading::rest_in_book`), so
@@ -4832,7 +4862,8 @@ sol! {
         // Feeds: /openOrders (remove), /allOrders (status=CANCELED, updateTime)
         //
         // `reason` is `CancelReason` (perp-core `types::order`): 0 = the owner asked (cancelOrder /
-        // cancelOrderSigned / batchCancelOrders / cancelAllOrders(+Signed), the last two v44),
+        // cancelOrderSigned / batchCancelOrders / cancelAllOrders(+Signed), the last two v44, or,
+        // v47, a `modifyOrder(+Signed)` to a total not above what had filled),
         // 1 = taker margin cover mid-match, 2 = maker fill
         // rejected as opening-into-insolvency (an ISOLATED open below maintenance or past its tier,
         // or — cross P3 — a CROSSED open on a wallet with no cash: at or below zero after the
@@ -4862,12 +4893,15 @@ sol! {
         //
         // THE TERMINAL EVENT OF A TAKER REMAINDER THAT WILL NEVER REST: an IOC / market order that
         // did not fully fill, or any order whose walk self-trade prevention STOPPED (a GTC
-        // included). Before it, such an order ended with NO terminal event at all:
+        // included; v47: also one `modifyOrder` moved, after it filled something in that call).
+        // Before it, such an order ended with NO terminal event at all:
         // `cancel_unfilled_remainder` set `OrderStatus::Expired` in memory, delete-on-terminal then
         // removed the record so `getOrder` answered "not found", and the stream read
         // `OrderPlaced → Trade × N → (nothing)`.
         //
-        // `filledQuantity` — how much of the order executed, `quantity − expiredQuantity`. It lets a
+        // `filledQuantity` — how much of the order executed, `quantity − expiredQuantity` (for a moved
+        //                    order everything since it was placed, and the total of its
+        //                    `OrderModified`). It lets a
         //                    consumer reconcile the stream's cumulative `z` against a number the
         //                    engine computed rather than one summed from `Trade` logs it hopes it
         //                    received all of.
@@ -4895,7 +4929,7 @@ sol! {
         // it cannot go on that event. That invariant now has a runtime guard (`events.rs`,
         // `rested_guard`), so re-merging them will fail tests rather than reach a projector; the
         // same guard checks the converse (an `OrderExpired` names an order placed in that call that
-        // never rested).
+        // never rested, or moved in that call and not resting again since).
         //
         // ── WHY EMIT IT AT ALL, GIVEN IT IS DERIVABLE ───────────────────────────────────────────
         //

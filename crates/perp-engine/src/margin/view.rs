@@ -133,7 +133,7 @@ pub struct MarginInfo {
     /// order's Assuming Price is its limit price, so there is no markup here).
     pub bid_notional: u64,
     /// `Ask` — Σ `qty × frozen Assuming Price` over resting SELLS, each order's price fixed at
-    /// `max(T, limit)` when it was placed (`T` = [`crate::math::assuming_price_floor`]). Mainnet R10
+    /// `max(T, limit)` when it came to rest (`T` = [`crate::math::assuming_price_floor`]). Mainnet R10
     /// measured Binance's own reported `askNotional / q == limit × 1.0015` for a sell resting below
     /// `T`, and R12 measured that the value then does not move.
     pub ask_notional: u64,
@@ -417,7 +417,7 @@ pub fn margin_info_of(
 
     // ── Bid / Ask ────────────────────────────────────────────────────────────────────────
     // The side asymmetry lives ENTIRELY in the per-order `assuming_price`: a buy's is its limit
-    // price (no markup), a sell's is `max(T, limit)` fixed when it was placed. So there is no
+    // price (no markup), a sell's is `max(T, limit)` fixed when it came to rest. So there is no
     // read-time `T`, no `MarketHot` load, and no list load on this path — R12 measured that a
     // resting order's reported contribution does not move, and re-deriving it here would be the
     // refuted `H_live`.
