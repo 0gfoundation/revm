@@ -62,9 +62,9 @@
 //! * `adl_*` — R5: the sign-split cross rank, the per-fill clean tier, D7.
 //! * `clr_*` — Q8 / R4: the negative-wallet clearance on every route, never with a position left,
 //!   and a short insurance fund.
-//! * `fuzz_*` — the never-`Err` randomized multi-market runs — five markets, sixteen markets, and a
-//!   crowd that exhausts the sweep's step budget — and their determinism (`P3_FUZZ_SEEDS` /
-//!   `P3_FUZZ_STEPS` and the per-test variables for a long run).
+//! * `fuzz_*` — the never-`Err` randomized multi-market runs — five markets, sixteen markets, a
+//!   crowd that exhausts the sweep's step budget, and price batches (v47) — and their determinism
+//!   (`P3_FUZZ_SEEDS` / `P3_FUZZ_STEPS` and the per-test variables for a long run).
 
 use alloy_sol_types::{SolCall, SolError, SolEvent};
 use context::{BlockEnv, CfgEnv, Context, ContextTr, Journal, JournalTr, TxEnv};
@@ -79,9 +79,10 @@ use crate::interface::IPerpDex::{
     getAccountCall, getAccountReturn, getPositionRiskCall, liquidateCall, placeAlgoOrderCall,
     placeOrderCall, placeOrderSignedCall, registerApiKeyCall, setLeverageCall, setMarginTiersCall,
     setMarginTypeCall, transferFromPerpCall, transferToPerpCall, updateIndexPriceCall,
-    updateMarketCall, AccountBalanceChanged, AccountPosition, Adl, AlgoOrderCancelled,
-    AlgoOrderPlaced, CrossLiquidationEnded, CrossLiquidationStarted, InsuranceFundChanged,
-    InsuranceFundDepleted, Liquidation, OrderCancelled, OrderPlaced, PlaceItem, Trade,
+    updateIndexPricesCall, updateMarketCall, AccountBalanceChanged, AccountPosition, Adl,
+    AlgoOrderCancelled, AlgoOrderPlaced, CrossLiquidationEnded, CrossLiquidationStarted,
+    IndexPriceStepSkipped, InsuranceFundChanged, InsuranceFundDepleted, Liquidation,
+    MarkPriceUpdated, OrderCancelled, OrderPlaced, PlaceItem, Trade,
 };
 use crate::types::{MarginTiers, Market};
 use crate::{run_perp_dex_call, storage, PERP_DEX_ADDRESS};
@@ -2378,6 +2379,8 @@ struct Fuzz {
     lps: [Address; 2],
     index: Vec<u64>,
     stalled_until: Vec<u64>,
+    /// The oracle publishes through `updateIndexPrices` ([`Fuzz::publish`]).
+    batched: bool,
     /// Each market's own tier table, which [`Fuzz::r2_excursion`] restores.
     base_tiers: Vec<Vec<Band>>,
     /// The R2 excursion's own random stream (see [`Fuzz::step`]).
@@ -2390,7 +2393,7 @@ struct Fuzz {
 const LIQ_REFUSALS: [&str; 3] = [E_LIQ_HEALTHY, E_LIQ_NO_POSITION, E_LIQ_ISO_HEALTHY];
 
 impl Fuzz {
-    fn new(seed: u64, n_markets: u64, n_traders: u32, warmup: bool) -> Fuzz {
+    fn new(seed: u64, n_markets: u64, n_traders: u32, warmup: bool, batched: bool) -> Fuzz {
         let mut rng = Rng(seed);
         let specs = fuzz_specs(n_markets);
         let mut w = World::new(specs.clone());
@@ -2459,6 +2462,7 @@ impl Fuzz {
             lps: [DAVE, ERIN],
             index,
             stalled_until,
+            batched,
             base_tiers,
             aux: Rng(seed ^ 0x5232_5232),
             stats: Stats::default(),
@@ -2499,7 +2503,9 @@ impl Fuzz {
                     self.stats.refused_j1 += 1;
                 }
                 assert!(
-                    sel != updateIndexPriceCall::SELECTOR && sel != drainDeferredWorkCall::SELECTOR,
+                    sel != updateIndexPriceCall::SELECTOR
+                        && sel != updateIndexPricesCall::SELECTOR
+                        && sel != drainDeferredWorkCall::SELECTOR,
                     "the oracle / drain path reverted: {e}"
                 );
                 if sel == liquidateCall::SELECTOR {
@@ -2530,6 +2536,49 @@ impl Fuzz {
 
     fn mark(&mut self, m: u64) -> u64 {
         self.w.mark(m)
+    }
+
+    /// The oracle publishes the indexes `items` (ascending market ids): one `updateIndexPrice`
+    /// after the other or, `batched`, all in one `updateIndexPrices`.
+    fn publish(&mut self, items: &[(u64, u64)]) {
+        if self.batched && !items.is_empty() {
+            self.round(items);
+        } else {
+            for &(m, index) in items {
+                self.tick(m, index);
+            }
+        }
+    }
+
+    /// `items` in one call, at the first stamp that is a new window for each of them; then the
+    /// detection property is checked for each.
+    fn round(&mut self, items: &[(u64, u64)]) {
+        let mut ts = 0;
+        for &(m, _) in items {
+            let interval = self.w.spec(m).interval;
+            let last = storage::load_index_price_state(&mut self.w.ctx, m).unwrap().timestamp;
+            ts = ts.max((last + interval).max(self.w.now - self.w.now % interval));
+        }
+        if ts > self.w.now {
+            self.w.set_now(ts);
+        }
+        let input = updateIndexPricesCall {
+            marketIds: items.iter().map(|i| i.0).collect(),
+            indexPrices: items.iter().map(|i| i.1).collect(),
+            timestamp: ts,
+        }
+        .abi_encode();
+        let logs = self.call(ADMIN, &input).unwrap();
+        let priced: Vec<u64> = evs::<MarkPriceUpdated>(&logs).iter().map(|e| e.marketId).collect();
+        assert_eq!(priced, items.iter().map(|i| i.0).collect::<Vec<_>>(), "every item is priced");
+        assert!(evs::<IndexPriceStepSkipped>(&logs).is_empty(), "no step may fault");
+        for &(m, index) in items {
+            self.stats.ticks += 1;
+            self.index[(m - 1) as usize] = index;
+        }
+        for &(m, _) in items {
+            self.after_tick(m, &logs);
+        }
     }
 
     /// The oracle publishes a new index for `m` one interval after its last publication — the
@@ -2744,9 +2793,10 @@ impl Fuzz {
             }
             20 if self.rng.chance(1, 3) => {
                 // A market-wide move: every live oracle publishes a 15–50 % crash (or a spike), one
-                // market per tick — accounts go under together, the sweep budget is shared out,
-                // and the episodes meet each other's stale marks.
+                // market per tick unless `batched` — accounts go under together, the sweep budget
+                // is shared out, and the episodes meet each other's stale marks.
                 let down = self.rng.chance(3, 4);
+                let mut items = Vec::new();
                 for m in markets {
                     let k = (m - 1) as usize;
                     if self.stalled_until[k] > step {
@@ -2755,8 +2805,9 @@ impl Fuzz {
                     let cur = self.index[k];
                     let delta = cur * (15 + self.rng.below(36)) / 100;
                     let next = if down { cur.saturating_sub(delta).max(1) } else { cur + delta };
-                    self.tick(m, next.min(1_000_000));
+                    items.push((m, next.min(1_000_000)));
                 }
+                self.publish(&items);
             }
             _ => {
                 // An oracle tick: small moves mostly, gaps, crashes and spikes.
@@ -2785,7 +2836,18 @@ impl Fuzz {
                 } else {
                     cur.saturating_sub(delta).max(1)
                 };
-                self.tick(m, next);
+                let mut items = vec![(m, next)];
+                if self.batched {
+                    // With the other live markets at their last index, one in five missing.
+                    for o in markets.into_iter().filter(|&o| o != m) {
+                        let i = (o - 1) as usize;
+                        if self.stalled_until[i] <= step && !self.aux.chance(1, 5) {
+                            items.push((o, self.index[i]));
+                        }
+                    }
+                    items.sort_unstable();
+                }
+                self.publish(&items);
             }
         }
         let mut min_w = self.stats.min_wallet;
@@ -2978,10 +3040,9 @@ impl Fuzz {
         while !bad(self).is_empty() {
             rounds += 1;
             assert!(rounds <= 60, "the settle did not converge: {:?}", bad(self));
-            for &m in &markets {
-                let idx = self.index[(m - 1) as usize];
-                self.tick(m, idx);
-            }
+            let items: Vec<_> =
+                markets.iter().map(|&m| (m, self.index[(m - 1) as usize])).collect();
+            self.publish(&items);
             for &m in &markets {
                 for _ in 0..20 {
                     self.call(KEEPER, &drain(m)).unwrap();
@@ -3013,14 +3074,15 @@ fn fuzz_run(
     n_markets: u64,
     n_traders: u32,
     warmup: bool,
+    batched: bool,
 ) -> (Stats, Vec<[u8; 32]>) {
-    let mut f = Fuzz::new(seed, n_markets, n_traders, warmup);
+    let mut f = Fuzz::new(seed, n_markets, n_traders, warmup, batched);
     f.stats.min_wallet = i128::MAX;
     f.stats.min_e = i128::MAX;
     if warmup {
         // The crowd's crash: the first market loses a quarter in one tick.
         let crash = f.index[0] * 3 / 4;
-        f.tick(1, crash);
+        f.publish(&[(1, crash)]);
     }
     for step in 0..steps {
         f.step(step);
@@ -3041,12 +3103,15 @@ fn fuzz_many(
     n_markets: u64,
     n_traders: u32,
     warmup: bool,
+    batched: bool,
 ) -> Stats {
     let mut total = Stats { min_wallet: i128::MAX, min_e: i128::MAX, ..Stats::default() };
     let mut failed = Vec::new();
     for i in 0..seeds {
         let seed = base.wrapping_add(i.wrapping_mul(0x5851_f42d_4c95_7f2d));
-        let r = std::panic::catch_unwind(|| fuzz_run(seed, steps, n_markets, n_traders, warmup));
+        let r = std::panic::catch_unwind(|| {
+            fuzz_run(seed, steps, n_markets, n_traders, warmup, batched)
+        });
         match r {
             Ok((s, _)) => total.add(&s),
             Err(e) => {
@@ -3089,7 +3154,7 @@ fn fuzz_never_err_conserves_and_ends_healthy_five_markets() {
     let seeds = env_u64("P3_FUZZ_SEEDS", 4);
     let steps = env_u64("P3_FUZZ_STEPS", 1_500);
     let base = env_u64("P3_FUZZ_BASE", 0x0003_c0ff_ee00_2026);
-    let s = fuzz_many(base, seeds, steps, 5, 10, false);
+    let s = fuzz_many(base, seeds, steps, 5, 10, false, false);
     if seeds >= 4 && steps >= 1_000 {
         assert!(s.episodes > 0 && s.episodes_ended > 0 && s.cross_closes > 0, "cross episodes");
         assert!(s.iso_closes > 0 && s.adl_fills > 0, "isolated closes and ADL");
@@ -3108,7 +3173,7 @@ fn fuzz_never_err_sixteen_markets() {
     let seeds = env_u64("P3_FUZZ16_SEEDS", 1);
     let steps = env_u64("P3_FUZZ16_STEPS", 1_200);
     let base = env_u64("P3_FUZZ_BASE", 0x0016_c0ff_ee00_2026);
-    fuzz_many(base, seeds, steps, 16, 8, false);
+    fuzz_many(base, seeds, steps, 16, 8, false, false);
 }
 
 /// The fuzz with a CROWD: 60 traders on three markets, each opened near its leverage at the start,
@@ -3120,15 +3185,33 @@ fn fuzz_never_err_crowd_exhausts_the_sweep_budget() {
     let seeds = env_u64("P3_FUZZ_CROWD_SEEDS", 1);
     let steps = env_u64("P3_FUZZ_CROWD_STEPS", 300);
     let base = env_u64("P3_FUZZ_BASE", 0x00c0_0d00_2026);
-    let s = fuzz_many(base, seeds, steps, 3, 60, true);
+    let s = fuzz_many(base, seeds, steps, 3, 60, true, false);
+    assert!(s.deferrals > 0, "the sweep budget was never exhausted");
+}
+
+/// The five-market fuzz and the crowd with an oracle that publishes through `updateIndexPrices`: a
+/// market-wide crash is one call, every other push carries the other live markets at their last
+/// index, one in five of them missing. The same properties hold, detection for every market of the
+/// call.
+#[test]
+fn fuzz_never_err_price_batches() {
+    let seeds = env_u64("P3_FUZZ_BATCH_SEEDS", 2);
+    let steps = env_u64("P3_FUZZ_BATCH_STEPS", 1_200);
+    let base = env_u64("P3_FUZZ_BASE", 0xba7c_00c0_2026);
+    let s = fuzz_many(base, seeds, steps, 5, 10, false, true);
+    if seeds >= 2 && steps >= 1_000 {
+        assert!(s.episodes > 0 && s.cross_closes > 0 && s.iso_closes > 0, "liquidations");
+        assert!(s.adl_fills > 0 && s.min_wallet < 0, "ADL, and a negative wallet");
+    }
+    let s = fuzz_many(base, seeds.div_ceil(4), steps / 4, 3, 60, true, true);
     assert!(s.deferrals > 0, "the sweep budget was never exhausted");
 }
 
 /// A replayed seed is call-for-call identical.
 #[test]
 fn fuzz_is_deterministic() {
-    let (_, a) = fuzz_run(0x00de_7e2a_1234, 400, 5, 6, false);
-    let (_, b) = fuzz_run(0x00de_7e2a_1234, 400, 5, 6, false);
+    let (_, a) = fuzz_run(0x00de_7e2a_1234, 400, 5, 6, false, false);
+    let (_, b) = fuzz_run(0x00de_7e2a_1234, 400, 5, 6, false, false);
     assert_eq!(a.len(), b.len());
     assert!(a == b, "two runs of one seed diverged");
 }
