@@ -241,7 +241,8 @@ pub(crate) fn closing_capacity<H: PerpHost>(
 ///
 /// ⚠️ Truncating to a `step_size` multiple is OUR choice — the measured truncations all happened to
 /// land on the grid, so Binance's behaviour off-grid is unobserved. Flooring keeps the book on-tick
-/// and can only shrink the result, so it cannot break the invariant.
+/// and can only shrink the result, so it cannot break the invariant. Only what the capacity cuts is
+/// floored: a request that fits is accepted as it is.
 pub fn admit<H: PerpHost>(
     context: &mut H,
     user: Address,
@@ -269,7 +270,7 @@ pub fn admit<H: PerpHost>(
     let capacity = closing_capacity(context, user, market_id, side, &pos, queue)?;
 
     let mut accepted = request.min(capacity);
-    if step_size > 0 {
+    if accepted < request && step_size > 0 {
         accepted -= accepted % step_size;
     }
     if accepted == 0 {
