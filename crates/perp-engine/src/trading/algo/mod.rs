@@ -1076,9 +1076,9 @@ impl FireOutcome {
 
 /// The trigger leg's two per-call counters (v44 V3), shared in order by the fixed walk
 /// ([`run_trigger_sweep`]: the up-list, then the down-list) and the trailing fire walk
-/// (`trailing::run_fire_sweep`: SELL, then BUY). Each walk stops at its loop top, with a deferral,
-/// once EITHER counter is 0, so the per-call work stays bounded by both; stale index entries and
-/// already-triggered entries cost nothing.
+/// (`trailing::run_fire_sweep`: SELL, then BUY). Each walk stops, with a deferral, at the first
+/// order still due once EITHER counter is 0, so the per-call work stays bounded by both; stale
+/// index entries and already-triggered entries cost nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TriggerBudgets {
     /// Fires left that may place a child order (of `MAX_TRIGGER_ACTIONS_PER_UPDATE`).
@@ -1144,8 +1144,8 @@ impl TriggerBudgets {
 ///
 /// `budgets` is the call's [`TriggerBudgets`], shared with the trailing fire walk that runs after
 /// this one: each fire is charged by its [`FireOutcome`] — a placing fire one of the 30, a no-op
-/// fire one of the 64 — and the walk stops, deferred, at the first entry it reaches with either
-/// counter at 0.
+/// fire one of the 64 — and the walk stops, deferred, at the first live entry it reaches with
+/// either counter at 0.
 pub(crate) fn run_trigger_sweep<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -1167,11 +1167,6 @@ pub(crate) fn run_trigger_sweep<H: PerpHost>(
                 break; // sorted: nothing further along this list can fire either
             }
             for algo_id in storage::load_algo_level(context, market_id, trigger_up, trigger_price)? {
-                if budgets.exhausted() {
-                    // Budget, not the market, stopped us: a later attempt IN THIS BLOCK finishes
-                    // it at this same mark, which is what `deferred_work` is for.
-                    return Ok(true);
-                }
                 let Some(order) = storage::load_order(context, &algo_id)? else {
                     // Cancelled since this level was read, by an earlier fire of this pass. Whoever
                     // deleted the record also took the id out of its level, before that fire
@@ -1181,6 +1176,13 @@ pub(crate) fn run_trigger_sweep<H: PerpHost>(
                 };
                 if order.trigger_price == 0 {
                     continue; // already triggered; not ours any more
+                }
+                if budgets.exhausted() {
+                    // Budget, not the market, stopped us: a later attempt IN THIS BLOCK finishes
+                    // it at this same mark, which is what `deferred_work` is for. Asked only of an
+                    // order that is still there: the last fire the budget paid for may have
+                    // cancelled everything behind it, and then nothing is left to defer.
+                    return Ok(true);
                 }
                 // A re-armed id lands at the END of this level, which was read before the loop
                 // (and its price, if new, in a list read before that), so it does not fire again in
@@ -1197,12 +1199,13 @@ pub(crate) fn run_trigger_sweep<H: PerpHost>(
     // Three things defer: either trigger counter (the early `return Ok(true)` above), a fire the
     // Q1 touch cap stopped (its conditional re-armed with the remainder — a cap, not the market,
     // stopped it), and a Q3 `maxQuantity` tranche that filled in full with more to close (re-armed
-    // for the next tranche — `maxQuantity`, not the market, stopped it). Nothing else in here is a
-    // deferral: an id whose order is gone is passed over, a trigger that fired but could not fill
-    // is EXPIRED by the ordinary market path, one the matcher REFUSED is cancelled
-    // (`TriggerRejected`), and one whose placement FAULTED after writing is rolled back and
-    // cancelled (`TriggerFaulted`, 12, T4 — a drain would only meet the same fault) — each a final
-    // outcome, not a backlog.
+    // for the next tranche — `maxQuantity`, not the market, stopped it). For the last two it is a
+    // "maybe": a later fire of this call can end the position a re-armed order is bound to and so
+    // cancel it, and the drain then finds nothing. Nothing else in here is a deferral: an id whose
+    // order is gone is passed over, a trigger that fired but could not fill is EXPIRED by the
+    // ordinary market path, one the matcher REFUSED is cancelled (`TriggerRejected`), and one whose
+    // placement FAULTED after writing is rolled back and cancelled (`TriggerFaulted`, 12, T4 — a
+    // drain would only meet the same fault) — each a final outcome, not a backlog.
     //
     // Termination: each call fires a re-armed id at most once (above) and every fire costs one unit
     // of one of the two trigger counters. Across calls at a fixed mark, every capped fire removed
