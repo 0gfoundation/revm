@@ -2695,9 +2695,10 @@ pub fn save_mark_price<H: PerpHost>(
 /// Set [`crate::types::Market::deferred_work`] — the "a sweep stopped on its budget" hint.
 ///
 /// A named setter rather than exposing `mutate_market`, matching `save_mark_price`: the field is a
-/// one-byte flag with one writer (`risk::run_deferred_sweeps`), and that writer is responsible for
-/// calling this ONLY when the value actually changes. Writing `0` over `0` would turn a no-op
-/// `drainDeferredWork` poll — the common case for a keeper — into a storage write per call.
+/// one-byte flag, and its writers (`risk::run_liquidations`, `liquidate()`, a cross episode for
+/// another market) are responsible for calling this ONLY when the value actually changes. Writing
+/// `0` over `0` would turn a no-op `drainDeferredWork` poll — the common case for a keeper — into a
+/// storage write per call.
 pub fn save_deferred_work<H: PerpHost>(
     context: &mut H,
     market_id: u64,

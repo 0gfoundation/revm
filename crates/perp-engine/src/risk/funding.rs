@@ -842,7 +842,7 @@ pub fn run_drain_deferred_work<H: PerpHost>(
 
     // `market.mark_price` is the mark the last oracle tick stored and nothing since has moved it,
     // so the band centre and the maintenance check are the ones the interrupted sweep was using.
-    // No re-load dance is needed here, unlike `apply_index_price_update`, precisely because this
+    // No re-load dance is needed here, unlike `PushedPrice::load_market`, precisely because this
     // call does not write a new mark first.
     let mark_price = market.mark_price;
     // The seq that mark was written at: the trailing step re-runs at the same `(seq, mark)` and so
@@ -860,7 +860,7 @@ pub fn run_drain_deferred_work<H: PerpHost>(
         market.mark_ts
     );
     let report =
-        run_deferred_sweeps(context, args.marketId, &market, seq, mark_price, false, status)?;
+        run_deferred_sweeps(context, args.marketId, &market, seq, mark_price, &[], status)?;
     // v46 F (spec Q72, Q74): the backlog row after the sweep. Reaching here, the bit was set, so a
     // drain that sweeps always reports — the closing row included.
     if let Some(report) = report {

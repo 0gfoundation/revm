@@ -179,18 +179,26 @@ pub(crate) enum CrossLiquidationOutcome {
 
 /// Who is running an episode, which decides two things.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct EpisodeCaller {
+pub(crate) struct EpisodeCaller<'a> {
     /// The market whose SWEEP runs the episode (its oracle tick or its drain) — a continuation on
     /// it is reported through the sweep's own deferral result instead of a second write of its
     /// `deferred_work`. `None` for `liquidate()`.
     pub(crate) sweep_market: Option<u64>,
-    /// The market whose mark this very transaction just published (an oracle tick), exempt from
-    /// the stale-mark guard. `None` on a drain and on `liquidate()`, where every mark is the stored
-    /// one and is judged by its age.
-    pub(crate) fresh_market: Option<u64>,
+    /// The markets whose mark this very transaction computed (an oracle push), exempt from the
+    /// stale-mark guard. Empty on a drain and on `liquidate()`, where every mark is the stored one
+    /// and is judged by its age.
+    pub(crate) fresh_markets: &'a [u64],
     /// Recorded verbatim in each `Liquidation` row (the caller for `liquidate()`, `Address::ZERO`
     /// for the sweep).
     pub(crate) liquidator: Address,
+}
+
+impl EpisodeCaller<'_> {
+    /// Q10: market `k`'s mark is no price to close at — this transaction did not compute it, and it
+    /// is older than `STALE_MULT` intervals ([`liq_mark_is_stale`]).
+    fn mark_is_stale(&self, k: u64, market: &Market, now: u64) -> bool {
+        !self.fresh_markets.contains(&k) && liq_mark_is_stale(market, now)
+    }
 }
 
 /// One cross liquidation EPISODE for `user`, starting at `start_market` — see the module docs.
@@ -209,7 +217,7 @@ pub(crate) fn liquidate_cross_account<H: PerpHost>(
     context: &mut H,
     user: Address,
     start_market: u64,
-    caller: EpisodeCaller,
+    caller: EpisodeCaller<'_>,
     check: CrossCheck,
     budget: &mut u32,
     adl_budget: &mut u32,
@@ -325,7 +333,7 @@ pub(crate) fn liquidate_cross_account<H: PerpHost>(
         }
         // Q10: a stale mark is not a price to liquidate at. Reported to the caller (v46 F, C7):
         // the leg stays open until a push re-prices it.
-        if caller.fresh_market != Some(k) && liq_mark_is_stale(&market, context.timestamp()) {
+        if caller.mark_is_stale(k, &market, context.timestamp()) {
             *stale_skipped = true;
             continue;
         }
@@ -771,7 +779,7 @@ fn every_cross_leg_is_priced<H: PerpHost>(
     context: &mut H,
     health: &CrossHealth,
     legs: &[CrossHealthLeg],
-    caller: EpisodeCaller,
+    caller: EpisodeCaller<'_>,
     global_status: u8,
 ) -> Result<bool, PerpError> {
     if health.faulted_legs != 0 {
@@ -784,7 +792,7 @@ fn every_cross_leg_is_priced<H: PerpHost>(
         };
         if market.mark_price == 0
             || leg_is_halted(&market, global_status)
-            || (caller.fresh_market != Some(k) && liq_mark_is_stale(&market, context.timestamp()))
+            || caller.mark_is_stale(k, &market, context.timestamp())
         {
             return Ok(false);
         }
@@ -920,7 +928,7 @@ fn record_continuation<H: PerpHost>(
     context: &mut H,
     user: Address,
     candidates: &[u64],
-    caller: EpisodeCaller,
+    caller: EpisodeCaller<'_>,
     global_status: u8,
     deferred: &mut bool,
 ) -> Result<(), PerpError> {
@@ -945,7 +953,7 @@ fn record_continuation<H: PerpHost>(
 fn mark_deferred<H: PerpHost>(
     context: &mut H,
     market_id: u64,
-    caller: EpisodeCaller,
+    caller: EpisodeCaller<'_>,
     deferred: &mut bool,
 ) -> Result<(), PerpError> {
     if caller.sweep_market == Some(market_id) {

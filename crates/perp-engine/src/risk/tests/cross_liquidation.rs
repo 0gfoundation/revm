@@ -1142,7 +1142,7 @@ fn an_episode_out_of_budget_records_a_continuation_the_drain_resumes() {
     let ledger = Ledger::open(&mut ctx);
     assert!(fold(&mut ctx, ALICE).below_cross_maintenance());
 
-    let caller = EpisodeCaller { sweep_market: None, fresh_market: None, liquidator: KEEPER };
+    let caller = EpisodeCaller { sweep_market: None, fresh_markets: &[], liquidator: KEEPER };
     let (mut budget, mut adl_budget, mut deferred) = (2, 128, false);
     let check = check_cross_account(&mut ctx, ALICE).unwrap();
     let out = liquidate_cross_account(
@@ -1208,7 +1208,7 @@ fn budgeted_episode(
     start: u64,
     budget: u32,
 ) -> CrossLiquidationOutcome {
-    let caller = EpisodeCaller { sweep_market: None, fresh_market: None, liquidator: KEEPER };
+    let caller = EpisodeCaller { sweep_market: None, fresh_markets: &[], liquidator: KEEPER };
     let (mut budget, mut adl_budget, mut deferred) = (budget, 128, false);
     let check = check_cross_account(ctx, user).unwrap();
     let out = liquidate_cross_account(
@@ -2023,7 +2023,7 @@ fn a_drained_episode_closing_the_last_position_clears_the_negative_wallet() {
     let if0 = insurance_fund_seeded(&mut ctx, usd(1_000));
     let ledger = Ledger::open(&mut ctx);
 
-    let caller = EpisodeCaller { sweep_market: None, fresh_market: None, liquidator: KEEPER };
+    let caller = EpisodeCaller { sweep_market: None, fresh_markets: &[], liquidator: KEEPER };
     let (mut budget, mut adl_budget, mut deferred) = (1, 128, false);
     let check = check_cross_account(&mut ctx, ALICE).unwrap();
     liquidate_cross_account(

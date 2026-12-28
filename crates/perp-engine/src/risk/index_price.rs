@@ -90,16 +90,8 @@ pub fn run_update_index_price<H: PerpHost>(
 
     require_oracle(caller, context)?;
 
-    if args.indexPrice == 0 {
-        return Err(perp_err("updateIndexPrice: indexPrice must be > 0"));
-    }
-    let market = storage::load_market_ref(context, args.marketId)?
-        .ok_or_else(|| perp_err("updateIndexPrice: unknown market"))?;
-    if args.indexPrice > market.max_price {
-        return Err(perp_err(
-            "updateIndexPrice: indexPrice exceeds market maximum",
-        ));
-    }
+    let market =
+        check_external_price(context, args.marketId, args.indexPrice)?.map_err(perp_err)?;
     // Q2: the raw stamp may lead the block by at most MAX_ORACLE_FUTURE_SKEW_SECS. Checked BEFORE
     // the staleness no-op below, so a far-future stamp is refused loudly even when its window is
     // stale, and pre-write (validate-then-apply). No lower bound: an old stamp is accepted, and
@@ -107,11 +99,48 @@ pub fn run_update_index_price<H: PerpHost>(
     if args.timestamp > context.timestamp().saturating_add(MAX_ORACLE_FUTURE_SKEW_SECS) {
         return Err(perp_err(ORACLE_FUTURE_TIMESTAMP_REJECT));
     }
-    let effective_timestamp =
-        align_price_update_timestamp(args.timestamp, market.price_update_interval);
-    let prev_index_state = storage::load_index_price_state(context, args.marketId)?;
+    let pushed =
+        write_external_price(context, market, args.marketId, args.indexPrice, args.timestamp, caller)?;
+    if let Some(pushed) = pushed {
+        sweep_pushed_price(context, pushed)?;
+    }
+    Ok(Bytes::new())
+}
+
+/// The market an external price is for, or the text it is refused with. Writes nothing; an `Err` is
+/// a fault, never a refusal.
+fn check_external_price<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+    price: u64,
+) -> Result<Result<std::sync::Arc<Market>, &'static str>, PerpError> {
+    if price == 0 {
+        return Ok(Err("updateIndexPrice: indexPrice must be > 0"));
+    }
+    let Some(market) = storage::load_market_ref(context, market_id)? else {
+        return Ok(Err("updateIndexPrice: unknown market"));
+    };
+    if price > market.max_price {
+        return Ok(Err("updateIndexPrice: indexPrice exceeds market maximum"));
+    }
+    Ok(Ok(market))
+}
+
+/// Writes one external price that passed [`check_external_price`] and the timestamp bound, and
+/// runs no sweep. `None` when no mark was computed: the window is not newer (nothing written), or
+/// the market is HALTED (the index recorded and its event logged).
+fn write_external_price<H: PerpHost>(
+    context: &mut H,
+    market: std::sync::Arc<Market>,
+    market_id: u64,
+    price: u64,
+    timestamp: u64,
+    updater: Address,
+) -> Result<Option<PushedPrice>, PerpError> {
+    let effective_timestamp = align_price_update_timestamp(timestamp, market.price_update_interval);
+    let prev_index_state = storage::load_index_price_state(context, market_id)?;
     if effective_timestamp <= prev_index_state.timestamp {
-        return Ok(Bytes::new());
+        return Ok(None);
     }
     // ── The emergency stop (spec §5.1) ───────────────────────────────────────
     // Every check above is the one a normal market gets: a HALTED market's feed is authorised and
@@ -126,7 +155,7 @@ pub fn run_update_index_price<H: PerpHost>(
     // one update. Blend linearly to it over INDEX_RAMP_SECS instead. The ramp always LANDS on
     // the external price (see `index_ramp_blend`), so this delays the handover, it does not
     // dilute it.
-    let mut mode = storage::load_index_mode_state(context, args.marketId)?;
+    let mut mode = storage::load_index_mode_state(context, market_id)?;
     if mode.from_book {
         // First external update after a book-driven stretch: anchor the ramp where the book
         // left the index.
@@ -138,7 +167,7 @@ pub fn run_update_index_price<H: PerpHost>(
         let elapsed = effective_timestamp.saturating_sub(mode.ramp_start_ts);
         let blended = crate::math::index_ramp_blend(
             mode.ramp_from,
-            args.indexPrice,
+            price,
             elapsed,
             crate::math::INDEX_RAMP_SECS,
         );
@@ -148,35 +177,37 @@ pub fn run_update_index_price<H: PerpHost>(
         }
         blended.clamp(1, market.max_price)
     } else {
-        args.indexPrice
+        price
     };
     // Keep the accumulator in step with the exposed index on THIS path too, so the book path
     // never needs a seeding special case.
     mode.index_scaled = crate::math::scaled_from_index(index_price);
 
     if status.is_halted() {
-        return apply_halted_index_price_update(
+        apply_halted_index_price_update(
             context,
-            args.marketId,
+            market_id,
             &market,
             index_price,
             effective_timestamp,
-            caller,
+            updater,
             prev_index_state,
             Some(&mode),
-        );
+        )?;
+        return Ok(None);
     }
-    apply_index_price_update(
+    write_index_price_update(
         context,
-        args.marketId,
+        market_id,
         market,
         index_price,
         effective_timestamp,
-        caller,
+        updater,
         prev_index_state,
         &mode,
         status,
     )
+    .map(Some)
 }
 
 /// `updateIndexPriceFromBook(uint64 marketId)` — advance the index from this market's own book
@@ -236,7 +267,7 @@ pub fn run_update_index_price_from_book<H: PerpHost>(
         // Bounded like every recorded index: `updateMarket` may have lowered `maxPrice` below
         // the stored index during the halt.
         let index_price = prev_index_state.index_price.min(market.max_price);
-        return apply_halted_index_price_update(
+        apply_halted_index_price_update(
             context,
             args.marketId,
             &market,
@@ -245,7 +276,8 @@ pub fn run_update_index_price_from_book<H: PerpHost>(
             caller,
             prev_index_state,
             None,
-        );
+        )?;
+        return Ok(Bytes::new());
     }
     // A closed-session oracle needs the session to have been open once: with no prior index
     // there is nothing to walk away from, and the mark would derive from the book alone.
@@ -277,7 +309,7 @@ pub fn run_update_index_price_from_book<H: PerpHost>(
 
     let index_price = crate::math::index_from_scaled(mode.index_scaled).clamp(1, market.max_price);
 
-    apply_index_price_update(
+    let pushed = write_index_price_update(
         context,
         args.marketId,
         market,
@@ -287,15 +319,94 @@ pub fn run_update_index_price_from_book<H: PerpHost>(
         prev_index_state,
         &mode,
         status,
-    )
+    )?;
+    sweep_pushed_price(context, pushed)?;
+    Ok(Bytes::new())
 }
 
-/// The half of an index-price update that does not care where the price came from.
+/// A push that computed a mark ([`write_index_price_update`]): written, its sweeps still to run and
+/// its price events still to log.
+struct PushedPrice {
+    market_id: u64,
+    /// The push's floored window: the index's, and the mark's (`Market::mark_ts`).
+    window: u64,
+    mark_price: u64,
+    /// The market's effective trading status, never halted.
+    status: crate::types::TradingStatus,
+    mark_event: IPerpDex::MarkPriceUpdated,
+    /// Set when the push ended a funding epoch.
+    funding_event: Option<IPerpDex::FundingRateComputed>,
+}
+
+impl PushedPrice {
+    /// The market as the sweeps must see it.
+    ///
+    /// LOADED AGAIN, never the copy the push was computed from: that Arc predates `save_mark`, so
+    /// its `mark_price` is the OLD one. The sweep threads this `Market` down to `match_order`,
+    /// which centres the fill-time price band on `market.mark_price` — so the old copy would check
+    /// maintenance against the NEW mark while banding the close around the OLD one, disagreeing by
+    /// exactly the move that triggered the sweep. At the default band that puts the whole live book
+    /// out of range after any large move: the close absorbs nothing, the residual is insolvent, and
+    /// it routes to ADL instead of the book and the insurance fund — inverting the intended
+    /// precedence precisely when the sweep matters most.
+    fn load_market<H: PerpHost>(
+        &self,
+        context: &mut H,
+    ) -> Result<std::sync::Arc<Market>, PerpError> {
+        let market = storage::load_market_ref(context, self.market_id)?.ok_or_else(|| {
+            crate::errors::perp_invariant_err("index price update: market vanished before sweep")
+        })?;
+        debug_assert_eq!(
+            market.mark_price, self.mark_price,
+            "liquidation sweep: the band centre must be the mark the maintenance check uses"
+        );
+        debug_assert_eq!(market.mark_ts, self.window, "the mirror is this push's window");
+        Ok(market)
+    }
+
+    /// Logs the price events: `MarkPriceUpdated`, then `FundingRateComputed` if an epoch ended.
+    fn log_events<H: PerpHost>(&self, context: &mut H) {
+        let mut log = |data| context.log(Log { address: PERP_DEX_ADDRESS, data });
+        log(self.mark_event.to_log_data());
+        if let Some(funding) = &self.funding_event {
+            log(funding.to_log_data());
+        }
+    }
+}
+
+/// What a single push does once its price is written: the market's sweeps, synchronously inside this
+/// oracle tx (so `Liquidation` logs attach to this receipt, and there is zero window before the
+/// sweep runs), then the price events, then `SweepBacklog`.
+fn sweep_pushed_price<H: PerpHost>(
+    context: &mut H,
+    pushed: PushedPrice,
+) -> Result<(), PerpError> {
+    let market = pushed.load_market(context)?;
+    let backlog = run_deferred_sweeps(
+        context,
+        pushed.market_id,
+        &market,
+        pushed.window,
+        pushed.mark_price,
+        &[pushed.market_id],
+        pushed.status,
+    )?;
+    pushed.log_events(context);
+    // v46 F (spec Q72, Q74): what the sweeps left undone, as the handler's last log — only when
+    // there is something to say. The shell's end-of-call `AccountBalanceChanged` snapshots, if
+    // any, follow it (`call::run_perp_dex_call`).
+    if let Some(report) = backlog {
+        report.emit(context, pushed.market_id);
+    }
+    Ok(())
+}
+
+/// The half of an index-price update that does not care where the price came from: everything up to
+/// the sweeps, which the caller runs on the returned [`PushedPrice`].
 ///
-/// Split out so `updateIndexPrice` and `updateIndexPriceFromBook` cannot drift: mark
-/// recomputation, the index-history checkpoints, the premium accumulator, funding epoch
-/// rollover, the out-of-band expiry sweep, the liquidation sweep and the events are one code
-/// path with one write set, reached by two different ways of deriving `index_price`.
+/// Split out so the external price and `updateIndexPriceFromBook` cannot drift: mark recomputation,
+/// the index-history checkpoints, the premium accumulator, funding epoch rollover and the events
+/// are one code path with one write set, reached by two different ways of deriving `index_price`.
 ///
 /// CONTRACT — the caller owns all of this, because it is selector-specific: authorisation,
 /// calldata decoding, loading `market`, bounding `index_price` into `1..=market.max_price`,
@@ -309,12 +420,12 @@ pub fn run_update_index_price_from_book<H: PerpHost>(
 ///
 /// Never reached on a market whose EFFECTIVE trading status is halted: both callers send that to
 /// [`apply_halted_index_price_update`]. `status` is the status they read, handed on to the sweeps
-/// so it is not read twice.
+/// ([`PushedPrice::status`]) so it is not read twice.
 ///
 /// The stored `IndexPriceState` gets `mark_lag = 0`: this push (re)computes the mark, so the
 /// mark's window is the index's (`IndexPriceState::mark_ts`).
 #[allow(clippy::too_many_arguments)]
-fn apply_index_price_update<H: PerpHost>(
+fn write_index_price_update<H: PerpHost>(
     context: &mut H,
     market_id: u64,
     market: std::sync::Arc<Market>,
@@ -324,7 +435,7 @@ fn apply_index_price_update<H: PerpHost>(
     prev_index_state: IndexPriceState,
     mode: &IndexModeState,
     status: crate::types::TradingStatus,
-) -> Result<Bytes, PerpError> {
+) -> Result<PushedPrice, PerpError> {
     debug_assert!(!status.is_halted(), "a halted market's push publishes no mark");
     // Enforced once, for both paths. NOT a debug_assert: the premium index at
     // `(mark - index) * FUNDING_RATE_ONE / index` below divides with a plain `/`, and the
@@ -522,45 +633,7 @@ fn apply_index_price_update<H: PerpHost>(
         storage::save_premium_accumulator(context, market_id, acc)?;
     }
 
-    // ── 4. Protocol-automatic liquidation sweep ─────────────────────────────────
-    // The new mark + funding are now persisted. Liquidate any position that fell
-    // below maintenance, synchronously inside this oracle tx (so Liquidation logs
-    // attach to this receipt, and there is zero window before the sweep runs).
-    //
-    // RE-LOAD, do not reuse the `market` captured at the top of this function: that Arc predates
-    // `save_mark` above, so its `mark_price` is the OLD one. The sweep threads this `Market`
-    // down to `match_order`, which centres the fill-time price band on `market.mark_price` — so
-    // reusing it would check maintenance against the NEW mark while banding the close around the
-    // OLD one, disagreeing by exactly the move that triggered the sweep. At the default band that
-    // puts the whole live book out of range after any large move: the close absorbs nothing, the
-    // residual is insolvent, and it routes to ADL instead of the book and the insurance fund —
-    // inverting the intended precedence precisely when the sweep matters most.
-    let market = storage::load_market_ref(context, market_id)?
-        .ok_or_else(|| crate::errors::perp_invariant_err("index price update: market vanished before sweep"))?;
-    debug_assert_eq!(
-        market.mark_price, mark_price,
-        "liquidation sweep: the band centre must be the mark the maintenance check uses"
-    );
-    debug_assert_eq!(market.mark_ts, effective_timestamp, "the mirror is this push's window");
-
-    // ── 4b. Out-of-band resting-order expiry, BEFORE the sweep ──────────────────
-    // The band just moved, which is the only thing that strands a level at the touch, so this is
-    // where those levels are created and where they are collected. It runs FIRST because the levels
-    // it removes are unmatchable to the sweep anyway (same band, same mark), so it cannot change
-    // what the close absorbs — while the BBO cache is still provably live, which is what lets the
-    // removal use the cheap cancel-path variant and get its top-of-book invariant check for free.
-    // Capped; see MAX_BAND_EXPIRIES_PER_UPDATE.
-    let backlog = run_deferred_sweeps(
-        context,
-        market_id,
-        &market,
-        effective_timestamp,
-        mark_price,
-        true,
-        status,
-    )?;
-
-    // ── 5. Emit events ────────────────────────────────────────────────────────
+    // ── 4. The events, for the caller to log ──────────────────────────────────
     // ONE price event per update. This used to be `IndexPriceUpdated` immediately followed by
     // `MarkPriceUpdated` describing the same mark under a different field name, which every
     // consumer then had to de-duplicate; the two are merged.
@@ -571,9 +644,12 @@ fn apply_index_price_update<H: PerpHost>(
     // funding state). So it costs zero extra reads and it agrees with `getFundingState` — including
     // BETWEEN epochs, where no `FundingRateComputed` fires and a consumer previously had to cache
     // the last rate across pushes.
-    context.log(Log {
-        address: PERP_DEX_ADDRESS,
-        data: IPerpDex::MarkPriceUpdated {
+    Ok(PushedPrice {
+        market_id,
+        window: effective_timestamp,
+        mark_price,
+        status,
+        mark_event: IPerpDex::MarkPriceUpdated {
             marketId: market_id,
             markPrice: mark_price,
             indexPrice: index_price,
@@ -589,30 +665,17 @@ fn apply_index_price_update<H: PerpHost>(
             // was delivered. A `@markPrice` stream's `E` is block time, not this.
             priceWindowTs: effective_timestamp,
             updater,
-        }
-        .to_log_data(),
-    });
-    if let Some((rate, avg_pi, sample_count)) = computed_rate {
-        context.log(Log {
-            address: PERP_DEX_ADDRESS,
-            data: IPerpDex::FundingRateComputed {
+        },
+        funding_event: computed_rate.map(|(rate, avg_pi, sample_count)| {
+            IPerpDex::FundingRateComputed {
                 marketId: market_id,
                 fundingRate: rate,
                 avgPremiumIndex: avg_pi,
                 sampleCount: sample_count,
                 timestamp: effective_timestamp,
             }
-            .to_log_data(),
-        });
-    }
-    // v46 F (spec Q72, Q74): what the sweeps left undone, as the handler's last log — only when
-    // there is something to say. The shell's end-of-call `AccountBalanceChanged` snapshots, if
-    // any, follow it (`call::run_perp_dex_call`).
-    if let Some(report) = backlog {
-        report.emit(context, market_id);
-    }
-
-    Ok(Bytes::new())
+        }),
+    })
 }
 
 /// The two computed components of the mark's median, and what computing them leaves to persist.
@@ -631,7 +694,7 @@ struct MarkInputs {
 
 /// Price1 and Price2 for an update publishing `index_price` at `effective_timestamp`, off `funding`
 /// as the caller holds it. READ-ONLY: what the basis leaves to persist is returned, so a caller
-/// decides what it writes ([`apply_index_price_update`] all of it; the halted path the index
+/// decides what it writes ([`write_index_price_update`] all of it; the halted path the index
 /// checkpoints only). The one refusal (an index past `i64`, unreachable under `maxPrice`) is before
 /// any write.
 ///
@@ -710,7 +773,7 @@ fn compute_mark_inputs<H: PerpHost>(
     Ok(MarkInputs { price1, price2, legacy_history, ewma_basis })
 }
 
-/// [`apply_index_price_update`] for a market whose EFFECTIVE trading status is HALTED — the
+/// [`write_index_price_update`] for a market whose EFFECTIVE trading status is HALTED — the
 /// emergency stop's price freeze (spec §5.1–§5.2, decisions D2/D4). The caller owns the same
 /// CONTRACT as for a normal market (authorisation, decoding, the floor and the staleness gate, all
 /// exactly as before). Two callers:
@@ -733,7 +796,7 @@ fn compute_mark_inputs<H: PerpHost>(
 ///   first halted push finds a clock to clear; it is also the first push that observes the halt, so
 ///   an epoch whose boundary passed during the halt (or in an oracle silence before it) is
 ///   forfeited too, never settled at the frozen mark. The halted stretch accrues no funding, and
-///   the first push after the market resumes starts a fresh epoch (`apply_index_price_update`'s
+///   the first push after the market resumes starts a fresh epoch (`write_index_price_update`'s
 ///   "initialize epoch" branch);
 /// * emits `MarkPriceUpdated` — the backend's only price stream — carrying the FROZEN mark (not a
 ///   median), the new index, the last SETTLED rate (no epoch is running to predict), its
@@ -758,7 +821,7 @@ fn apply_halted_index_price_update<H: PerpHost>(
     updater: Address,
     prev_index_state: IndexPriceState,
     mode: Option<&IndexModeState>,
-) -> Result<Bytes, PerpError> {
+) -> Result<(), PerpError> {
     // The normal path's guard, for the same reason: the basis arithmetic below reads the index.
     if index_price == 0 {
         return Err(crate::errors::perp_invariant_err(
@@ -831,7 +894,7 @@ fn apply_halted_index_price_update<H: PerpHost>(
         .to_log_data(),
     });
 
-    Ok(Bytes::new())
+    Ok(())
 }
 
 

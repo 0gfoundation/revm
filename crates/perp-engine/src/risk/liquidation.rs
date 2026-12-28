@@ -736,7 +736,7 @@ fn run_liquidate_episode<H: PerpHost>(
     let mut stale_skipped = false;
     let caller = cross_liquidation::EpisodeCaller {
         sweep_market: None,
-        fresh_market: None,
+        fresh_markets: &[],
         liquidator,
     };
     match cross_liquidation::liquidate_cross_account(
@@ -893,10 +893,10 @@ fn run_liquidation_sweep<H: PerpHost>(
     // past the 30th whose owner is below maintenance is liquidated here, and the cancel-all spends
     // that stop (reason 3).
     budget: &mut u32,
-    // This market's mark was published by THIS transaction (an oracle tick) — exempt from the
-    // cross episode's stale-mark guard, and from the isolated one (v46 C, Q48). `false` on a
-    // drain.
-    fresh_mark: bool,
+    // The markets whose mark THIS transaction computed (an oracle push) — exempt from the cross
+    // episode's stale-mark guard and, for this market, from the isolated one (v46 C, Q48). Empty
+    // on a drain.
+    fresh_markets: &[u64],
 ) -> Result<SweepOutcome, PerpError> {
     use crate::sweep_skip::{
         record_sweep_skip, skip_log, Skip, SkipLocals, MAX_APPLY_FAULTS_PER_SWEEP,
@@ -912,8 +912,8 @@ fn run_liquidation_sweep<H: PerpHost>(
     // mark older than `STALE_MULT` intervals — the cross legs' rule (Q10), decided ONCE here. A
     // push's sweep is EXEMPT (C14): it judges at the mark this transaction just computed, even one
     // from an old stamp accepted late.
-    let isolated_stale =
-        !fresh_mark && cross_liquidation::liq_mark_is_stale(market, context.timestamp());
+    let isolated_stale = !fresh_markets.contains(&market_id)
+        && cross_liquidation::liq_mark_is_stale(market, context.timestamp());
     // One ADL-fill budget shared across every liquidation in this sweep (bounds per-tx
     // ADL work regardless of how many positions liquidate).
     let mut adl_budget = ADL_BUDGET_PER_UPDATE;
@@ -942,7 +942,7 @@ fn run_liquidation_sweep<H: PerpHost>(
             market_id,
             market,
             mark_price,
-            fresh_mark,
+            fresh_markets,
             isolated_stale,
             budget,
             &mut adl_budget,
@@ -1157,7 +1157,7 @@ fn sweep_candidate<H: PerpHost>(
     market_id: u64,
     market: &crate::types::Market,
     mark_price: u64,
-    fresh_mark: bool,
+    fresh_markets: &[u64],
     // v46 C (Q48): this sweep runs outside a push and the mark is older than `STALE_MULT`
     // intervals — isolated candidates are passed over.
     isolated_stale: bool,
@@ -1270,7 +1270,7 @@ fn sweep_candidate<H: PerpHost>(
         Attempt::Cross(check) => {
             let caller = cross_liquidation::EpisodeCaller {
                 sweep_market: Some(market_id),
-                fresh_market: fresh_mark.then_some(market_id),
+                fresh_markets,
                 liquidator: Address::ZERO,
             };
             // The episode spends its own steps out of `budget`.
@@ -1441,8 +1441,9 @@ pub(super) fn run_deferred_sweeps<H: PerpHost>(
     // structure's tick sequence.
     seq: u64,
     mark_price: u64,
-    // `mark_price` was published by THIS transaction (the oracle path), not re-read (the drain).
-    fresh_mark: bool,
+    // The markets whose mark THIS transaction computed: this one on the oracle path, none on a
+    // drain, which re-reads the stored mark.
+    fresh_markets: &[u64],
     // `market`'s EFFECTIVE trading status (`storage::effective_trading_status`), as the caller
     // read it.
     status: crate::types::TradingStatus,
@@ -1450,7 +1451,40 @@ pub(super) fn run_deferred_sweeps<H: PerpHost>(
     if status.is_halted() {
         return Ok(None);
     }
+    let stops = run_stop_sweeps(context, market_id, market, seq, mark_price)?;
+    run_liquidations(context, market_id, market, mark_price, stops, fresh_markets).map(Some)
+}
 
+/// What [`run_stop_sweeps`] hands to [`run_liquidations`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StopsDone {
+    /// The `SWEEP_LEG_*` bits of its legs that stopped on a budget.
+    legs: u8,
+    /// Fires that placed an order, which the liquidations' step budget is short of.
+    placing: u32,
+    /// Fires that placed nothing.
+    noop: u32,
+}
+
+/// `leg` when `on`, else no bit.
+fn leg_bit(on: bool, leg: u8) -> u8 {
+    if on {
+        leg
+    } else {
+        0
+    }
+}
+
+/// The first half of [`run_deferred_sweeps`]: everything but the liquidations — the trailing peaks,
+/// the band expiry, the fixed triggers, the trailing fires and the activations, in this order. Not
+/// for a halted market.
+pub(super) fn run_stop_sweeps<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+    market: &Market,
+    seq: u64,
+    mark_price: u64,
+) -> Result<StopsDone, PerpError> {
     // ── Trailing stops, step 1: fold the mark into the peaks — FIRST and NOT budgeted ─────────
     //
     // A peak the budget skipped would make a stop fire later than it should, and a skipped tick
@@ -1497,8 +1531,6 @@ pub(super) fn run_deferred_sweeps<H: PerpHost>(
             mark_price,
             &mut triggers,
         )?;
-    // PLACING fires only: a no-op fire is no liquidation-sized work and takes nothing from the 50.
-    let fires = MAX_TRIGGER_ACTIONS_PER_UPDATE - triggers.placing;
     // Activations on their OWN cap: a crowd of crossing activation prices must not spend the
     // budget stop-losses and liquidations need. AFTER the fire walk, and the order is
     // load-bearing: a fire in this tick can END a position — as the taker, or as the maker
@@ -1518,44 +1550,56 @@ pub(super) fn run_deferred_sweeps<H: PerpHost>(
         mark_price,
         &mut activation_cap,
     )?;
+    // v46 F (spec Q73): which leg stopped on a budget.
+    use crate::interface::{
+        SWEEP_LEG_BAND_EXPIRY, SWEEP_LEG_TRAILING_ACTIVATIONS, SWEEP_LEG_TRAILING_FIRES,
+        SWEEP_LEG_TRIGGERS,
+    };
+    Ok(StopsDone {
+        legs: leg_bit(gc_deferred, SWEEP_LEG_BAND_EXPIRY)
+            | leg_bit(trigger_deferred, SWEEP_LEG_TRIGGERS)
+            | leg_bit(trailing_deferred, SWEEP_LEG_TRAILING_FIRES)
+            | leg_bit(activation_deferred, SWEEP_LEG_TRAILING_ACTIVATIONS),
+        placing: MAX_TRIGGER_ACTIONS_PER_UPDATE - triggers.placing,
+        noop: MAX_NOOP_FIRES_PER_UPDATE - triggers.noop,
+    })
+}
+
+/// The second half of [`run_deferred_sweeps`]: the liquidation sweep on what `stops`, the first
+/// half's result, left of the step budget, then the `deferred_work` bit for both halves. `market`
+/// is read after the first half, or is the copy the first half ran on: it writes no `Market`.
+pub(super) fn run_liquidations<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+    market: &Market,
+    mark_price: u64,
+    stops: StopsDone,
+    fresh_markets: &[u64],
+) -> Result<SweepReport, PerpError> {
+    // PLACING fires only: a no-op fire is no liquidation-sized work and takes nothing from the 50.
     // At least `50 − 30` = 20 (the const assertion next to the caps).
-    let liq_budget = MAX_SWEEP_ACTIONS_PER_UPDATE - fires;
+    let liq_budget = MAX_SWEEP_ACTIONS_PER_UPDATE - stops.placing;
     let mut budget = liq_budget;
     let sweep =
-        run_liquidation_sweep(context, market_id, market, mark_price, &mut budget, fresh_mark)?;
-    let deferred = gc_deferred
-        || trigger_deferred
-        || trailing_deferred
-        || activation_deferred
-        || sweep.deferred;
+        run_liquidation_sweep(context, market_id, market, mark_price, &mut budget, fresh_markets)?;
+    let deferred = stops.legs != 0 || sweep.deferred;
 
     let prior = market.deferred_work != 0;
     if prior != deferred {
         storage::save_deferred_work(context, market_id, deferred)?;
     }
-    // v46 F (spec Q73): which leg stopped on a budget, from the five deferrals above, and bit 5.
-    use crate::interface::{
-        SWEEP_LEG_BAND_EXPIRY, SWEEP_LEG_LIQUIDATIONS, SWEEP_LEG_STALE_MARK,
-        SWEEP_LEG_TRAILING_ACTIVATIONS, SWEEP_LEG_TRAILING_FIRES, SWEEP_LEG_TRIGGERS,
-    };
-    let legs = [
-        (gc_deferred, SWEEP_LEG_BAND_EXPIRY),
-        (trigger_deferred, SWEEP_LEG_TRIGGERS),
-        (trailing_deferred, SWEEP_LEG_TRAILING_FIRES),
-        (activation_deferred, SWEEP_LEG_TRAILING_ACTIVATIONS),
-        (sweep.deferred, SWEEP_LEG_LIQUIDATIONS),
-        (sweep.stale_passed, SWEEP_LEG_STALE_MARK),
-    ]
-    .into_iter()
-    .filter(|&(on, _)| on)
-    .fold(0u8, |acc, (_, bit)| acc | bit);
-    Ok(Some(SweepReport {
+    // v46 F (spec Q73): which leg stopped on a budget, and bit 5.
+    use crate::interface::{SWEEP_LEG_LIQUIDATIONS, SWEEP_LEG_STALE_MARK};
+    let legs = stops.legs
+        | leg_bit(sweep.deferred, SWEEP_LEG_LIQUIDATIONS)
+        | leg_bit(sweep.stale_passed, SWEEP_LEG_STALE_MARK);
+    Ok(SweepReport {
         deferred,
         prior,
         legs,
         unchecked: sweep.unchecked,
         liq_steps: saturate_u16(liq_budget.saturating_sub(budget)),
-        placing: saturate_u16(fires),
-        noop: saturate_u16(MAX_NOOP_FIRES_PER_UPDATE - triggers.noop),
-    }))
+        placing: saturate_u16(stops.placing),
+        noop: saturate_u16(stops.noop),
+    })
 }
