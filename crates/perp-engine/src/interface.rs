@@ -59,9 +59,10 @@ sol! {
         // In the same round, on its own (`docs/perpdex-v47-batch-price-spec.md`):
         //   * Batch price update. `updateIndexPrices(marketIds, indexPrices, timestamp)` writes the
         //     prices of up to 16 markets, then runs the stops of all of them, then the liquidations
-        //     of all of them, so no account is judged on one new price and one old one. Oracle
-        //     only. Gas `20_000 + 50_000` per market. A market whose item is refused, or whose step
-        //     hits an engine fault, is skipped alone and reported by the new event
+        //     of all of them, so no account is judged on some of the call's new prices and not on
+        //     the others. A market without a new price counts at its last one. Oracle only. Gas
+        //     `20_000 + 50_000` per market. A market whose item is refused, or whose step hits an
+        //     engine fault, is skipped alone and reported by the new event
         //     `IndexPriceStepSkipped(marketId, stage, reason)`. `updateIndexPrice`,
         //     `updateIndexPriceFromBook` and `drainDeferredWork` are unchanged.
         //
@@ -1465,8 +1466,8 @@ sol! {
         /// fill executes above the new `maxPrice` — an order left resting above it can no longer
         /// trade there, and a bid above it is expired at the next oracle tick (or at a
         /// `drainDeferredWork`, when the market already has deferred work: `OrderCancelled` reason
-        /// 4) — and the stored mark stays where it was until the next `updateIndexPrice` clamps
-        /// it. An ADL fill — ISOLATED or CROSSED — is held at or below `maxPrice` too (owner
+        /// 4) — and the stored mark stays where it was until the next oracle push clamps it. An
+        /// ADL fill — ISOLATED or CROSSED — is held at or below `maxPrice` too (owner
         /// decisions 2026-11-19): it executes at `min(its price, maxPrice)`. An isolated position's
         /// price is the mark while it still has equity there, its bankruptcy price otherwise, so a
         /// long whose bankruptcy price a lowering left above `maxPrice` is ADL'd AT `maxPrice`, its
@@ -3335,7 +3336,7 @@ sol! {
         /// refusals, all write-free: `rearmLiquidation: invalid calldata`, `not authorised: …`,
         /// `rearmLiquidation: unknown market`, `rearmLiquidation: invalid kind` (> 1).
         /// NOTHING is judged in the call and there is no force-close: the next sweep that reaches
-        /// the candidate (that market's next `updateIndexPrice`, or a `drainDeferredWork`) judges
+        /// the candidate (that market's next oracle push, or a `drainDeferredWork`) judges
         /// it under the normal rules — liquidated if below maintenance, left alone if healthy, and
         /// QUARANTINED AGAIN if the fault recurs (costing that sweep call one of its 4 fault
         /// slots).
@@ -3750,12 +3751,18 @@ sol! {
         /// One market's failure leaves the others alone: `IndexPriceStepSkipped(marketId, stage,
         /// reason)`, for a price `updateIndexPrice` would refuse or an engine fault. So a
         /// successful call does not mean that every listed market was updated: read the events.
+        /// One part is no market's: at the end of the call the accounts it touched are settled (the
+        /// insurance fund clears the negative wallet of one left without a position) and their last
+        /// `AccountBalanceChanged` rows are logged. An engine fault there reverts the whole call.
         ///
         /// Sending a call again is safe. A market already written at that window is ignored and not
-        /// swept again; only the missing ones do work.
+        /// swept again; only the missing ones do work. So a market skipped at stage 0 is tried
+        /// again, and one skipped at stage 1 or 2 is not: its price is recorded, and its sweeps run
+        /// again at its next window.
         ///
         /// Reverts, nothing written, in this order:
-        ///   `updateIndexPrices: invalid calldata`
+        ///   `updateIndexPrices: invalid calldata` (also for a length word the calldata cannot
+        ///     hold, or a non-canonical offset)
         ///   `not authorised: oracle not set` / `not authorised: caller is not oracle`
         ///   `updateIndexPrices: expected 1 to 16 markets`
         ///   `updateIndexPrices: marketIds and indexPrices differ in length`
@@ -3837,8 +3844,8 @@ sol! {
         /// Query the current funding state for a market.
         /// interestRate is in getMarket.
         ///
-        /// `nextFundingTime` 0 means no epoch is running: funding is off, or no `updateIndexPrice`
-        /// has been accepted since it was switched on (SIDE-1, see `updateMarket`) — or since the
+        /// `nextFundingTime` 0 means no epoch is running: funding is off, or no oracle push has
+        /// been accepted since it was switched on (SIDE-1, see `updateMarket`) — or since the
         /// market resumed from a halt, whose first push forfeited the epoch ("Emergency stop").
         /// `fundingRate` is the last SETTLED rate: kept while funding is off or the market is
         /// halted, zeroed when funding is switched on.
@@ -4571,7 +4578,7 @@ sol! {
         /// the tick that activated it, which after a gap can be well past the activation price),
         /// and `stopPrice` is its first stop (tick-rounded). Emitted ONCE per order: in the
         /// placement transaction when it was placed with activation price 0, else in the
-        /// `updateIndexPrice` (or `drainDeferredWork`) that reached the activation price.
+        /// oracle push (or `drainDeferredWork`) that reached the activation price.
         ///
         /// There is no event when the stop moves — that would be one log per order per tick in a
         /// trend. It needs none: `best = max(markPrice, every later MarkPriceUpdated.markPrice)`
@@ -5103,7 +5110,13 @@ sol! {
         ///     marks did not follow the new mark, and it gets no liquidation sweep in this call; its
         ///     `deferredWork` flag is left as it was. `liquidate` stays available;
         ///   * 2 — the liquidations: its price and its stops stand. Its liquidation sweep was
-        ///     rolled back, the update of `deferredWork` included.
+        ///     rolled back, the update of `deferredWork` included. So stops that stage 1 left over
+        ///     on a cap may not be marked for a drain, and then wait for the market's next push.
+        ///
+        /// A fault in a stored structure comes back at every push until a release fixes it. At
+        /// stage 1 or 2 the market's price stays fresh all the same, so unlike a market whose
+        /// single pushes revert it does not become reduce-only: it takes new positions while the
+        /// skipped sweeps do not run. Set it reduce-only or halt it (`setMarketStatus`).
         ///
         /// Stage 0 with one of `updateIndexPrice`'s own refusals of the item (`updateIndexPrice:
         /// indexPrice must be > 0`, `updateIndexPrice: unknown market`, `updateIndexPrice:
@@ -5149,6 +5162,9 @@ sol! {
         // row), when `uncheckedPositions > 0` (a fault-cap stop sets no deferral) or when
         // `deferredLegs != 0` — never in normal operation, never when no sweep runs (a halted
         // market, the drain's fast path).
+        // The row tells the bit after the market's OWN sweep. In `updateIndexPrices` a later
+        // market's sweep can still set it (a cross episode that stops in this market), and no
+        // second row follows: after `moreRemaining = false` a drain may find work all the same.
         event SweepBacklog(
             uint64 indexed marketId,
             bool moreRemaining,
@@ -5238,8 +5254,9 @@ sol! {
         //                       push after the market resumes publishes a median again.
         // * `indexPrice`      — the oracle input for this update (on a HALTED market's
         //                       `updateIndexPriceFromBook`, the stored index re-published). Never
-        //                       0: `updateIndexPrice` rejects 0, and `updateIndexPriceFromBook`
-        //                       refuses (halted: skips, silently) a market with no index yet.
+        //                       0: `updateIndexPrice` rejects 0, `updateIndexPrices` skips the
+        //                       item, and `updateIndexPriceFromBook` refuses (halted: skips,
+        //                       silently) a market with no index yet.
         // * `fundingRate`     — the PREDICTED rate: what the CURRENT epoch would settle at if it
         //                       ended now, `calc_funding_rate(average premium index so far,
         //                       interestRate)` in FUNDING_RATE_ONE (1e6) units. Recomputed on every
@@ -5311,7 +5328,7 @@ sol! {
         //                       window key that must not be. Naming this `...Time` would invite
         //                       exactly the `E` mis-wiring the paragraph above forbids.
         // * `updater`         — the oracle address that made the call (v44: the oracle is the
-        //                       only caller of both push selectors; before, it could be the
+        //                       only caller of every push selector; before, it could be the
         //                       admin).
         //
         // NOT CARRIED, deliberately: the stream's `ap` (see `price2` above), `P` (estimated settle
