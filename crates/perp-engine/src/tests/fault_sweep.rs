@@ -1410,6 +1410,18 @@ mod reads {
         assert_eq!((s.calls, s.swept), (V47_TPSL_CALLS, V47_TPSL_CALLS));
     }
 
+    /// The end of a position with every kind of conditional bound to it
+    /// ([`super::v47_position_end`]) — the owners' conditional lists and records, the queues, links,
+    /// directory, meta and price lists its trailing stops leave — every read of every call failed in
+    /// turn.
+    #[test]
+    fn v47_position_end() {
+        let s = super::v47_position_end_swept(Sweeping::start_reads(1));
+        report("reads v47 position end", &s);
+        assert_read_covered("v47 position end", &s);
+        assert_eq!((s.calls, s.swept), (V47_POSITION_END_CALLS, V47_POSITION_END_CALLS));
+    }
+
     /// v44 V5b's market-wide cancel ([`super::v44_market_cancel_selectors`]) — the market and
     /// status reads of its refusals, the book, the trigger index, the trailing meta and the basis
     /// blobs — every read of every call failed in turn.
@@ -2638,6 +2650,135 @@ fn v47_tpsl_selectors_swept(sweeping: Sweeping) -> Stats {
     assert_eq!(calls, V47_TPSL_CALLS);
     assert_eq!(storage::load_position(&mut h, ALICE, MARKET_ID).unwrap().amount, 0);
     assert!(!storage::has_open_orders(&mut h, ALICE, MARKET_ID).unwrap());
+    assert!(storage::load_algo_up_prices(&mut h, MARKET_ID).unwrap().is_empty());
+    assert!(storage::load_algo_down_prices(&mut h, MARKET_ID).unwrap().is_empty());
+    s
+}
+
+// ── v47: a position ends ───────────────────────────────────────────────────────────────────────
+
+/// Calls in [`v47_position_end_swept`].
+const V47_POSITION_END_CALLS: u64 = 18;
+
+/// Every write of the pass that ends conditionals with their position, swept in full on the
+/// standalone host. Both sides of one match end, each with a closePosition stop, a trailing stop
+/// that trails and two that wait at prices of their own: records, owner lists and logs, then the
+/// links, buckets, directories, levels and price lists of both sides and the one meta, then the
+/// fixed index. The same four of ALICE's again, with a stop that fires in a drain and closes. A
+/// `Reject` after any write must revert the whole match exactly, or, inside the drain, skip the fire
+/// with the four as they were; a `Fatal` discards exactly.
+#[test]
+fn v47_position_end() {
+    let s = v47_position_end_swept(Sweeping::start(1));
+    report("v47 position end", &s);
+    assert_covered("v47 position end", &s);
+    assert_eq!((s.calls, s.swept), (V47_POSITION_END_CALLS, V47_POSITION_END_CALLS));
+    assert!(s.absorbed.fire_skip > 0, "no fault landed inside the fire: {s:?}");
+}
+
+/// The scenario of [`v47_position_end`] under `sweeping` (the write or the READ failpoint); returns
+/// its totals. The world is [`super::undo_backstop::world`]'s (BOB's ask of 3 at `PRICE` and bid of
+/// 2 at `PRICE − 100` resting), with the mark set to `PRICE`.
+fn v47_position_end_swept(sweeping: Sweeping) -> Stats {
+    use super::undo_backstop::{world, ALICE, BOB, GAS, MARKET_ID, PRICE};
+    use crate::storage;
+    use crate::trading::algo::trailing;
+    use crate::types::AlgoOrderType;
+    use primitives::FixedBytes;
+    use IPerpDex::*;
+
+    /// Where ALICE's last stop fires.
+    const STOP: u64 = PRICE - 500;
+    let mut h = world();
+    storage::save_mark_price(&mut h, MARKET_ID, PRICE).unwrap();
+    h.commit_tx();
+    h.end_block();
+    let _tripwire = crate::trading::tests::lock_tripwire_counter();
+    let mut calls = 0;
+    // One transaction (swept on copies first), its own block.
+    let mut send = |h: &mut InMemoryHost, caller: Address, input: &[u8]| {
+        calls += 1;
+        maybe_sweep(h, caller, input, GAS);
+        let out = run_perp_dex_call(input, GAS, caller, U256::ZERO, false, h)
+            .unwrap_or_else(|e| panic!("hard failure {e:?}"));
+        assert!(!out.reverted, "reverted: {}", revert_reason(&out));
+        h.commit_tx();
+        h.end_block();
+    };
+    // `price == 0` is a market order.
+    let plain = |side: u8, price: u64, quantity: u64| {
+        placeOrderCall {
+            marketId: MARKET_ID,
+            side,
+            price,
+            quantity,
+            orderType: u8::from(price == 0),
+            tif: 0,
+            clientOrderId: FixedBytes::default(),
+            flags: 0,
+        }
+        .abi_encode()
+    };
+    let algo = |kind: AlgoOrderType, side: u8, trigger: u64, price: u64, quantity: u64, flags: u8| {
+        placeAlgoOrderCall {
+            algoType: 0,
+            marketId: MARKET_ID,
+            side,
+            orderType: kind as u8,
+            triggerPrice: trigger,
+            price,
+            quantity,
+            tif: 0,
+            workingType: 0,
+            clientAlgoId: FixedBytes::default(),
+            flags,
+        }
+        .abi_encode()
+    };
+    // The four of an account that closes on `side`; a 10 % callback, so none of them fires here.
+    let bound = |side: u8| {
+        let p = |k: i64| (PRICE as i64 + if side == 1 { k } else { -k }) as u64;
+        let trail = |at: u64| algo(AlgoOrderType::TrailingStopMarket, side, at, 1_000, 1, 0b01);
+        [
+            algo(AlgoOrderType::StopMarket, side, p(-2_000), 0, 0, 0b10),
+            trail(0),
+            trail(p(1_000)),
+            trail(p(1_100)),
+        ]
+    };
+    let live = |h: &mut InMemoryHost, u: Address| {
+        storage::load_user_algo_orders(h, u, MARKET_ID).unwrap().len()
+    };
+
+    // ALICE buys 2 of BOB's ask, so she is long 2 and he is short 2.
+    send(&mut h, ALICE, &plain(0, 0, 2));
+    for (u, side) in [(ALICE, 1), (BOB, 0)] {
+        for input in bound(side) {
+            send(&mut h, u, &input);
+        }
+    }
+    assert_eq!((live(&mut h, ALICE), live(&mut h, BOB)), (4, 4));
+    // She sells into his bid of 2: both are flat, and all eight are gone.
+    send(&mut h, ALICE, &plain(1, 0, 2));
+    assert_eq!((live(&mut h, ALICE), live(&mut h, BOB)), (0, 0));
+    assert!(trailing::is_empty(&mut h, MARKET_ID).unwrap());
+    // Again for ALICE, whose stop for 1 fires in a drain.
+    send(&mut h, ALICE, &plain(0, 0, 1));
+    for input in bound(1) {
+        send(&mut h, ALICE, &input);
+    }
+    send(&mut h, ALICE, &algo(AlgoOrderType::StopMarket, 1, STOP, 0, 1, 0b01));
+    send(&mut h, BOB, &plain(0, STOP, 1));
+    storage::save_mark_price(&mut h, MARKET_ID, STOP).unwrap();
+    storage::save_deferred_work(&mut h, MARKET_ID, true).unwrap();
+    h.commit_tx();
+    h.end_block();
+    send(&mut h, BOB, &drainDeferredWorkCall { marketId: MARKET_ID }.abi_encode());
+    let s = sweeping.finish();
+    assert_eq!(calls, V47_POSITION_END_CALLS);
+    assert_eq!(storage::load_position(&mut h, ALICE, MARKET_ID).unwrap().amount, 0);
+    assert_eq!(live(&mut h, ALICE), 0);
+    assert!(trailing::is_empty(&mut h, MARKET_ID).unwrap());
     assert!(storage::load_algo_up_prices(&mut h, MARKET_ID).unwrap().is_empty());
     assert!(storage::load_algo_down_prices(&mut h, MARKET_ID).unwrap().is_empty());
     s
