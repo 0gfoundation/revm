@@ -1762,9 +1762,10 @@ sol! {
         ///     TRAILING_STOP_MARKET requires an open position on the closing side`), and the match
         ///     that closes or flips that position cancels the order (`AlgoOrderCancelled` reason
         ///     11), whether it waits for its activation price, trails, or was re-armed as a plain
-        ///     stop. One the match did not reach is spent with reason 11 when it would have
-        ///     ACTIVATED (that event alone: it never triggered), or when it FIRES
-        ///     (`AlgoOrderTriggered`, then reason 11, nothing placed).
+        ///     stop. One the match did not reach goes the same way with a later match that ends the
+        ///     account's position there, or is spent with reason 11 when it would have ACTIVATED
+        ///     (that event alone: it never triggered), or when it FIRES (`AlgoOrderTriggered`, then
+        ///     reason 11, nothing placed).
         ///   * ⚠️ SAMPLING — a deliberate divergence. The best mark is taken over the STORED mark,
         ///     written once per oracle tick (`priceUpdateInterval`, 15 s on our markets) as
         ///     `median(price1, price2, contract)`; Binance trails `CONTRACT_PRICE` continuously by
@@ -1786,9 +1787,10 @@ sol! {
         ///     same best mark. An activation carried past a tick activates at that tick's mark if
         ///     the price is still reached, and otherwise keeps waiting. The best mark itself is
         ///     never deferred.
-        ///   * Cancelled like any conditional (`cancelAlgoOrder`, liquidation / ADL cancel-all),
-        ///     pending or activated. Cost per tick does not grow with the number of trailing
-        ///     orders (see the `trailing` module for the bound).
+        ///   * Cancelled like any conditional (`cancelAlgoOrder`, `cancelAllOrders`,
+        ///     `cancelMarketOrders`, liquidation / ADL cancel-all) and by the match that ends its
+        ///     position (above), pending or activated. Cost per tick does not grow with the number
+        ///     of trailing orders (see the `trailing` module for the bound).
         ///
         /// workingType: must be 0 (`MARK_PRICE`). ⚠️ Binance's DEFAULT is `CONTRACT_PRICE` (the
         ///   last trade), so a client ported from Binance that omits the field is relying on
@@ -4525,9 +4527,11 @@ sol! {
         /// of an entry's TP/SL) whose position went flat or flipped: Binance's `GTE_GTC` `EXPIRED`.
         /// v47: the match that ends the position cancels it, with no `AlgoOrderTriggered`, also
         /// inside another user's transaction. There is nothing to do. A match looks at a bounded
-        /// number of conditional orders for this. One it did not reach is spent with 11 later:
-        /// after its `AlgoOrderTriggered`, as below, or, for a trailing stop still WAITING for its
-        /// activation price, when that price is reached (it never triggered nor activated).
+        /// number of conditional orders for this. One it did not reach is dead, and ends with 11
+        /// later unless something else cancels it first: with a later match that ends the account's
+        /// position there, in the same way; after its `AlgoOrderTriggered`, as below; or, for a
+        /// trailing stop still WAITING for its activation price, when that price is reached (it
+        /// never triggered nor activated, so no `AlgoOrderTriggered` either).
         /// Four reasons can follow a FIRED trigger (`AlgoOrderTriggered`
         /// immediately precedes them) and then mean the trigger is spent with nothing placed (no
         /// `OrderPlaced`):
@@ -5044,10 +5048,14 @@ sol! {
         //   * `moreRemaining` — the market's new `deferredWork` bit (the drain's return);
         //   * `deferredLegs` — `SWEEP_LEG_*` bits: which sweep leg stopped on a per-call budget
         //     (1 band expiry, 2 fixed triggers, 4 trailing fires, 8 trailing activations, 16
-        //     liquidations, incl. the ADL budget and the distinct-maker cap), and 32
-        //     (`SWEEP_LEG_STALE_MARK`) when a stale mark left something unexamined: outside a push,
-        //     an ISOLATED position whose mark is older than 3 intervals, or a stale leg a cross
-        //     episode of this sweep skipped. 32 is not a deferral and leaves `moreRemaining` alone;
+        //     liquidations, incl. the ADL budget and the distinct-maker cap). 2 or 4 is also set
+        //     when that leg re-armed an order it fired, for the rest of its quantity (the 64-touch
+        //     cap, a `maxQuantity` tranche). A later fire of the call may have ended the position
+        //     and cancelled that order since; the next drain then finds nothing. 32
+        //     (`SWEEP_LEG_STALE_MARK`) is set when a stale mark left something unexamined: outside
+        //     a push, an ISOLATED position whose mark is older than 3 intervals, or a stale leg a
+        //     cross episode of this sweep skipped. It is not a deferral and leaves `moreRemaining`
+        //     alone;
         //   * `uncheckedPositions` — the market's positions the liquidation sweep never reached
         //     (it stopped on its budget, or on the 4-fault cap): an UPPER bound on the backlog,
         //     not a count of positions below maintenance;
@@ -5441,9 +5449,10 @@ pub const MAX_API_KEY_MARKETS: usize = 30;
 
 /// Bit 0: the out-of-band expiry stopped on its budget.
 pub const SWEEP_LEG_BAND_EXPIRY: u8 = 1;
-/// Bit 1: the fixed stop-loss / take-profit fires stopped on a trigger counter.
+/// Bit 1: the fixed stop-loss / take-profit fires stopped on a trigger counter, or re-armed an
+/// order for the rest of its quantity (which a later fire of the call may have cancelled since).
 pub const SWEEP_LEG_TRIGGERS: u8 = 2;
-/// Bit 2: the trailing-stop fires stopped on a trigger counter.
+/// Bit 2: the trailing-stop fires stopped on a trigger counter, or re-armed one, as for bit 1.
 pub const SWEEP_LEG_TRAILING_FIRES: u8 = 4;
 /// Bit 3: the trailing-stop activations stopped on their cap.
 pub const SWEEP_LEG_TRAILING_ACTIVATIONS: u8 = 8;

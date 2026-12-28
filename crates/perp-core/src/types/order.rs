@@ -509,7 +509,7 @@ pub enum CancelReason {
     /// STARTED WRITING — an engine fault (a bug or an arithmetic overflow), not a market refusal
     /// (T4). Every write of that placement was rolled back (no `OrderPlaced` / `Trade` of it
     /// survives) and the trigger is spent. Carried by `AlgoOrderCancelled` right after
-    /// `AlgoOrderTriggered`, like 6, 10 and 11, and followed by a `SweepItemSkipped` (kind 2) that
+    /// `AlgoOrderTriggered`, like 6 and 10, and followed by a `SweepItemSkipped` (kind 2) that
     /// carries the engine's reason text.
     ///
     /// DISTINCT from [`Self::TriggerRejected`] (10) on purpose: 10 is a routine refusal by the

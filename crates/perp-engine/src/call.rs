@@ -558,9 +558,14 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // created wherever the entry ends, usually in a call its owner does not pay for. For the
         // taker who ends other users' entries they are one more constant factor on the makers'
         // work this table does not price (above): at most two order writes and one list write per
-        // entry, one trigger-level write per distinct trigger price and two price-list writes. A
-        // match that ends positions also examines up to 128 conditional orders, and the legs it
-        // cancels cost the same kinds of write.
+        // entry, one trigger-level write per distinct trigger price and two price-list writes.
+        //
+        // Nor does it price the conditional orders that end with a position, whatever the selector
+        // whose match ends it: the match examines up to 128
+        // (`algo::MAX_DEAD_CONDITIONAL_SCANS_PER_MATCH`) and cancels the ones bound to a position
+        // that ended. That is a record, a log and, for a trailing stop, its place in the trailing
+        // queues each; the owner's list once per account; and the trigger levels and price lists
+        // once for all of them.
         m.insert(placeOrderWithTpslCall::SELECTOR, (PLACE_ORDER_WITH_TPSL_GAS, false));
         m.insert(cancelOrderCall::SELECTOR, (CANCEL_ORDER_GAS, false));
         // v44 V5a (spec §2.9 — a placeholder in an existing tier; the chain team decides). FLAT,
@@ -730,6 +735,12 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // and adds no STP; those are capped on their own at `MAX_NOOP_FIRES_PER_UPDATE` = 64 per
         // call (v44 V3), each a level rewrite, a per-user list write, a delete and two logs with no
         // matching — at most 64 retirements, the size of the band GC above, and not priced either.
+        //
+        // NOR for the conditional orders that end with a position (v47; `placeOrderWithTpsl` above
+        // says what one costs). The placing fires and the liquidation closes of a tick are at most
+        // 50 matches, so at most 50 × 128 = 6_400 cancels, about as many as self-trade prevention
+        // can add. As there, each removes an order that paid at least `PLACE_ORDER_GAS` when it was
+        // placed.
         m.insert(updateIndexPriceCall::SELECTOR, (50_000, false));
         // Same 50_000 as `updateIndexPrice`: the two run the IDENTICAL downstream tail (mark
         // recompute, premium accumulation, band expiry, liquidation sweep), and the book path
