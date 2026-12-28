@@ -3574,3 +3574,6 @@ mod rearm_spec;
 /// v46 C: the stale-price guard and isolated liquidation outside a push, with F's rows they
 /// produce, on this suite's three-market fixture (`docs/perpdex-v46-spec.md` §7.2 C, F).
 mod stale_price_spec;
+
+/// v47, the batch price update (`docs/perpdex-v47-batch-price-spec.md`).
+mod price_batch;
