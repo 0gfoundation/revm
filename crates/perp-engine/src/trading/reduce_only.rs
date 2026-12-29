@@ -335,9 +335,7 @@ pub fn admit<H: PerpHost>(
 /// (200) entries. The quadratic shape is deliberate at that size: it keeps the decision in one pure
 /// function ([`next_eviction`]) that the admission gates replay.
 ///
-/// The evicted orders leave the book after the loop, which does not read it: all of one price in one
-/// step, because a step costs a pass over the level, everybody's orders included, and the pass runs
-/// for every maker of a match.
+/// The evicted orders leave their levels at the end ([`leave_levels`]). Nothing before reads the book.
 pub fn restore<H: PerpHost>(
     context: &mut H,
     user: Address,
@@ -345,19 +343,36 @@ pub fn restore<H: PerpHost>(
     side: Side,
     reason: crate::types::CancelReason,
 ) -> Result<(), PerpError> {
+    let mut evicted = Evicted::new();
+    evict(context, user, market, side, reason, &mut evicted)?;
+    leave_levels(context, market.market_id, evicted)
+}
+
+/// Orders that [`restore`] has cancelled and that still stand in their price levels, in the order it
+/// did: side, price, id.
+pub(crate) type Evicted = Vec<(Side, u64, [u8; 32])>;
+
+/// [`restore`] but for its last step.
+fn evict<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market: &crate::types::Market,
+    side: Side,
+    reason: crate::types::CancelReason,
+    evicted: &mut Evicted,
+) -> Result<(), PerpError> {
     let market_id = market.market_id;
-    let mut evicted: Vec<(u64, [u8; 32])> = Vec::new();
     loop {
         let entries = load_side_entries(context, user, market_id, side)?;
         // Fast exit, and the reason this is affordable on the fill path: no reduce-only entry on
         // this side means nothing to check. One scan of a list the caller already had warm.
         if !entries.iter().any(|e| e.reduce_only) {
-            break;
+            return Ok(());
         }
 
         let pos = storage::load_position_ref(context, user, market_id)?;
         let Some(eviction) = next_eviction(&pos, &entries, side) else {
-            break;
+            return Ok(());
         };
         // A side that is no longer the closing side is reported as such whatever the caller's
         // trigger was: "the position flipped or went flat" is the true cause, and it is sufficient
@@ -378,13 +393,34 @@ pub fn restore<H: PerpHost>(
         crate::trading::finish_order_cancellation(
             context, user, market_id, victim, &order, market, reason,
         )?;
-        evicted.push((order.price, victim));
+        evicted.push((side, order.price, victim));
     }
+}
 
-    // Farthest price first and, at one price, in the order of the level's FIFO (`next_eviction`).
-    for level in evicted.chunk_by(|a, b| a.0 == b.0) {
-        let ids: Vec<[u8; 32]> = level.iter().map(|(_, id)| *id).collect();
-        crate::trading::remove_from_book_after_cancel(context, market_id, side, level[0].0, &ids)?;
+/// Takes the `evicted` orders out of their levels, all of one level in one step: a step costs a pass
+/// over the level, everybody's orders included, and the fills of one match can evict 10 orders of each
+/// of its makers.
+///
+/// The levels go in the order of their last orders here. So the prices empty in the order they would
+/// if the orders left one by one, and with them the best price: the first one it moves to in a second
+/// is a sample of the mid price.
+pub(crate) fn leave_levels<H: PerpHost>(
+    context: &mut H,
+    market_id: u64,
+    evicted: Evicted,
+) -> Result<(), PerpError> {
+    let mut levels: Vec<(Side, u64, Vec<[u8; 32]>)> = Vec::new();
+    let mut known = std::collections::BTreeMap::new();
+    for (side, price, id) in evicted.into_iter().rev() {
+        let at = *known.entry((side as u8, price)).or_insert(levels.len());
+        if at == levels.len() {
+            levels.push((side, price, Vec::new()));
+        }
+        levels[at].2.push(id);
+    }
+    for (side, price, mut ids) in levels.into_iter().rev() {
+        ids.reverse();
+        crate::trading::remove_from_book_after_cancel(context, market_id, side, price, &ids)?;
     }
     Ok(())
 }
@@ -452,8 +488,21 @@ pub fn restore_both_sides<H: PerpHost>(
     market: &crate::types::Market,
     reason: crate::types::CancelReason,
 ) -> Result<(), PerpError> {
-    restore(context, user, market, Side::Buy, reason)?;
-    restore(context, user, market, Side::Sell, reason)
+    let mut evicted = Evicted::new();
+    evict_both_sides(context, user, market, reason, &mut evicted)?;
+    leave_levels(context, market.market_id, evicted)
+}
+
+/// [`restore_both_sides`] but for its last step, which a match makes once for all of its makers.
+pub(crate) fn evict_both_sides<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market: &crate::types::Market,
+    reason: crate::types::CancelReason,
+    evicted: &mut Evicted,
+) -> Result<(), PerpError> {
+    evict(context, user, market, Side::Buy, reason, evicted)?;
+    evict(context, user, market, Side::Sell, reason, evicted)
 }
 
 /// How many reduce-only orders one account may hold RESTING in one market — counting, in the same

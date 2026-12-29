@@ -540,6 +540,59 @@ fn an_eviction_writes_each_level_once() {
     assert_eq!(writes[1] - writes[0], 24);
 }
 
+/// Two makers lose their reduce-only asks to fills of one match. `reduce_only`: the prices of each,
+/// for five; the mark has left them behind, so the match passes them by and fills an ask far above.
+fn two_evictions(w: &mut World, reduce_only: [[u64; 2]; 2]) -> Vec<u8> {
+    let (makers, far) = ([ACTOR, CHURN], 14_000);
+    for (i, prices) in makers.into_iter().zip(reduce_only) {
+        w.place(OTHER, &order(SELL, MARK, 10, GTC, 0));
+        w.place(i, &order(BUY, MARK, 10, IOC, 0));
+        for price in prices {
+            w.place(i, &order(SELL, price, 5, GTC, RO));
+        }
+        w.place(i, &order(SELL, far, 10, GTC, 0));
+    }
+    w.mark(far);
+    order(BUY, far, 20, IOC, 0)
+}
+
+/// … and so are the orders that one match evicts from several makers: a level they share is written
+/// once, not once for each.
+#[test]
+fn a_match_evicts_from_each_level_once() {
+    let writes = [10_110, 10_120].map(|other| {
+        let mut w = World::new();
+        let left = [10_100, 10_110, 10_120]
+            .map(|price| ((SELL, price), vec![w.place(KEEPER, &order(SELL, price, 1, GTC, 0))]));
+        let take = two_evictions(&mut w, [[10_100, 10_110], [10_100, other]]);
+        let sent = w.clone().ok(user(OTHER), &take);
+        let shrank = cancelled(&sent.logs);
+        assert_eq!(shrank.len(), 4);
+        assert!(shrank.iter().all(|c| c.1 == CancelReason::ReduceOnlyWouldOpen as u8));
+        let writes = w.writes(user(OTHER), &take);
+        assert_eq!(w.book(), Book::from(left));
+        writes
+    });
+    // Two levels, and three.
+    assert_eq!(writes[1] - writes[0], 1);
+}
+
+/// The prices empty in the order they would if the orders left one by one: the mid price sampled in
+/// this second is that after the first of them, with the second maker's order still in the book.
+#[test]
+fn evictions_empty_the_prices_in_their_order() {
+    for (first, second, sampled) in [(10_100, 10_110, 10_110), (10_110, 10_100, 14_010)] {
+        let mut w = World::new();
+        w.place(KEEPER, &order(SELL, 14_010, 1, GTC, 0));
+        let take = two_evictions(&mut w, [[first; 2], [second; 2]]);
+        w.h.now += 1;
+        w.ok(user(OTHER), &take);
+        let window = storage::load_price_basis_window(&mut w.h, M).unwrap();
+        assert_eq!((window.last_sample_ts, window.last_mid_price), (T + 1, sampled));
+        assert_eq!(storage::load_best_ask(&mut w.h, M).unwrap(), 14_010);
+    }
+}
+
 // ── Every path that takes an order out ────────────────────────────────────────
 
 /// A call that takes at least one order out of the level (`side`, `price`) and leaves others there.
