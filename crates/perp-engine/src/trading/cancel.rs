@@ -9,9 +9,10 @@ use super::*;
 ///
 /// Every cancel of a single order runs through here, so the invariant "these steps always happen
 /// together" is enforced in one place. It needs a live BBO cache
-/// ([`remove_from_book_after_cancel`]). The two passes that can cancel several orders of one price,
-/// the taker's margin cover and the reduce-only eviction, take them out of the book together, after
-/// the other steps ([`finish_order_cancellation`]).
+/// ([`remove_from_book_after_cancel`]). Three passes take their orders of one price out of the level
+/// together instead: the taker's margin cover and the reduce-only eviction, after the other steps
+/// ([`finish_order_cancellation`]), and cancel-all (`risk::cancel_all_orders_for_market`), which
+/// empties the owner's lists and totals as a whole too.
 ///
 /// `reason` is the attribution stamped on the `OrderCancelled` log. It is a required argument, not
 /// a default, precisely because the callers are USER cancels and protocol kills and the event used

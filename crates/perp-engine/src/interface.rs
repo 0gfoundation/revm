@@ -92,6 +92,9 @@ sol! {
         //     preamble's `modifyOrderSigned: …`, and every text of `placeOrder` and
         //     `placeOrderWithTpsl`.
         //   * Constants. `MODIFY_TPSL_SET_TP = 1`, `MODIFY_TPSL_SET_SL = 2`.
+        // In the same round, on its own (`docs/perpdex-v47-level-prune-spec.md`):
+        //   * `getBookLevel` lists exactly the orders resting at the price. The id of a cancelled
+        //     order used to stay there for a while.
         //
         // ⚠️ ABI CHANGE (v46 round, `docs/perpdex-v46-spec.md`; ONE `BLOCK_COMMITMENT_VERSION` 46
         // wipe). Additions, and new refusals on existing selectors:

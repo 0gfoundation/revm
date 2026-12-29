@@ -41,7 +41,8 @@
 //!   copied; a `&mut` keeps it, so `Arc::make_mut`'s copy-on-write makes the one clone), or for
 //!   `MarketHot` (five `Copy` `u64`s) the previous value itself. At most one snapshot per
 //!   (epoch, key): a key whose dirty-set stamp is the current epoch is already covered, and later
-//!   writes in that epoch record nothing;
+//!   writes in that epoch record nothing. The level whose last order leaves is one too
+//!   ([`TypedPerpStore::level_remove`]): its blob moves into the record;
 //! * every write that names its exact edit records the INVERSE of that edit, never a copy of the
 //!   value: the three big collections — order lists (≤ 200 entries), price indexes (up to ~20k
 //!   levels) and level FIFOs (thousands of ids): insert at `i` ↔ remove at `i` — and the order
@@ -415,7 +416,8 @@ impl LegPrev {
 /// dirty set, `Some(stamp)` = present with that stamp (the slot is implied by the identity).
 #[derive(Clone, Debug)]
 enum Undo {
-    /// Whole-value snapshot of a small struct (or of a collection replaced whole by `set_*`).
+    /// Whole-value snapshot of a small struct (or of a collection replaced whole by `set_*`, or of
+    /// a level whose last order leaves).
     Snap { prev_dirty: Option<u64>, prev: PrevSlot },
     /// Whole-value snapshot of a [`MarketHot`], BY VALUE (five `u64`s — the `u128` open interest is
     /// two halves, so the record stays 8-byte aligned): a snapshot like `Snap`
