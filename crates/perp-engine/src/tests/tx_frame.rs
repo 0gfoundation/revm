@@ -195,6 +195,8 @@ pub(crate) struct TxFramer {
     block_time: Duration,
     block_keys: u64,
     since_block: u64,
+    /// The test-only checks of the price levels are no part of a node's call.
+    _unchecked: crate::storage::level_check::Allowed,
 }
 
 impl TxFramer {
@@ -213,6 +215,7 @@ impl TxFramer {
             block_time: Duration::ZERO,
             block_keys: 0,
             since_block: 0,
+            _unchecked: crate::storage::level_check::allow_faults(),
         }
     }
 

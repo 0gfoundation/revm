@@ -39,6 +39,7 @@ fn place_input(side: u8, price: u64, qty: u64, order_type: u8, tif: u8) -> Vec<u
 #[test]
 #[ignore = "perf baseline; run with --release --ignored --nocapture"]
 fn perf_place_rest_then_cancel() {
+    let _unchecked = storage::level_check::allow_faults(); // the bench would time the checks
     let mut ctx = make_ctx();
     setup(&mut ctx);
     fund(&mut ctx, ALICE, BIG);
@@ -259,6 +260,7 @@ fn perf_block_mixed() {
     const ROUNDS: u64 = 600;
     const SWEEP_EVERY: u64 = 20;
 
+    let _unchecked = storage::level_check::allow_faults(); // the bench would time the checks
     let mut ctx = make_ctx();
     setup(&mut ctx);
     let makers: Vec<Address> = (1..=N_MAKERS).map(user_addr).collect();
@@ -335,6 +337,7 @@ fn perf_block_bbo_churn() {
     use crate::storage::bench_counter as bc;
     const ROUNDS: u64 = 2000; // each round = place+cancel @ bid AND place+cancel @ ask (4 calls)
 
+    let _unchecked = storage::level_check::allow_faults(); // the bench would time the checks
     let bid_px = PRICE - TICK; // best bid
     let ask_px = PRICE + TICK; // best ask (bid_px < ask_px => orders never cross => no matches)
 

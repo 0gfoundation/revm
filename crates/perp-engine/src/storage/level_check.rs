@@ -9,7 +9,7 @@
 //!
 //! A node has neither. There an unlisted id is no reason to refuse a cancel
 //! ([`super::remove_level_ids`]), and a listed id without a live record is skipped. A test that
-//! plants such a level holds [`allow_faults`].
+//! plants such a level holds [`allow_faults`], and so does a bench, which would time the checks.
 
 use super::*;
 use crate::typed_store::{Resident, TypedPerpStore};
@@ -33,7 +33,7 @@ impl Drop for Allowed {
 }
 
 /// Opts this thread out of the checks while the guard lives: for a test that plants a level which is
-/// not what its orders say.
+/// not what its orders say, and for a bench.
 pub(crate) fn allow_faults() -> Allowed {
     ALLOWED.with(|a| a.set(a.get() + 1));
     Allowed(())
@@ -60,8 +60,11 @@ pub(super) fn expect_listed(
     price: u64,
     order_ids: &[[u8; 32]],
 ) {
+    if !strict() {
+        return;
+    }
     // Not resident: the removal fills it and asks again.
-    let Some(level) = resident(store, side, market, price).filter(|_| strict()) else { return };
+    let Some(level) = resident(store, side, market, price) else { return };
     for id in order_ids {
         assert!(
             level.ids.contains(id),
