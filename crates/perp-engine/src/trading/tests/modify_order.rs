@@ -387,16 +387,13 @@ impl World {
                     Side::Sell => storage::load_ask_level_arc(&mut self.h, MARKET_ID, price),
                 }
                 .unwrap();
-                let mut live = 0;
                 for id in &level.ids {
-                    // A dead id is one without a record.
-                    let Some(o) = self.order(*id) else { continue };
-                    assert_eq!((o.side, o.price), (side, price), "a level lists a live stranger");
+                    let o = self.order(*id).expect("a level lists an id without a record");
+                    assert_eq!((o.side, o.price), (side, price), "a level lists a stranger");
                     assert!(resting.insert(*id, (side, price)).is_none(), "an id is listed twice");
-                    live += 1;
                 }
-                assert!(live > 0, "{side:?} {price}: an empty level is listed");
-                assert_eq!(live, level.count, "{side:?} {price}: the live count");
+                assert!(level.count > 0, "{side:?} {price}: an empty level is listed");
+                assert_eq!(level.ids.len() as u64, level.count, "{side:?} {price}: the live count");
             }
         }
         for user in USERS {
@@ -1060,37 +1057,34 @@ fn a_rest_off_the_step_is_not_cut() {
 // ── The FIFO rule ─────────────────────────────────────────────────────────────
 
 /// Spec §2 "The stale id", §8.4: an order leaves its old level for good. Moved away and back, or in
-/// place with a new total, it is last; a level it leaves empty is gone; dead ids stay where they
-/// are; and everything that walks the old and the new level afterwards finds each order once, where
-/// it rests ([`World::check`] after every call).
+/// place with a new total, it is last; a level it leaves empty is gone; and everything that walks
+/// the old and the new level afterwards finds each order once, where it rests ([`World::check`]
+/// after every call).
 #[test]
 fn an_order_is_listed_only_where_it_rests() {
     let world = || {
         let mut w = World::new();
-        let dead = w.place(BOB, &plain(BUY, AT, 1, GTC, 0));
         let bobs = w.place(BOB, &plain(BUY, AT, 3, GTC, 0));
         let id = w.place(ALICE, &plain(BUY, AT, 5, GTC, 0));
         let carols = w.place(CAROL, &plain(BUY, AT, 2, GTC, 0));
-        let cancel = cancelOrderCall { orderId: dead.into(), marketId: MARKET_ID };
-        w.ok(BOB, &cancel.abi_encode());
-        assert_eq!(w.fifo(BUY, AT), [dead, bobs, id, carols]);
-        (w, id, [dead, bobs, carols])
+        assert_eq!(w.fifo(BUY, AT), [bobs, id, carols]);
+        (w, id, [bobs, carols])
     };
-    let (mut w, id, others @ [dead, bobs, carols]) = world();
+    let (mut w, id, others @ [bobs, carols]) = world();
     // Away and back.
     w.modify(id, to(AT + 50, 5));
     assert_eq!((w.fifo(BUY, AT), w.fifo(BUY, AT + 50)), (others.to_vec(), vec![id]));
     assert_eq!(w.best(), (AT + 50, 0));
     w.modify(id, to(AT, 5));
-    assert_eq!((w.fifo(BUY, AT), w.fifo(BUY, AT + 50)), (vec![dead, bobs, carols, id], vec![]));
+    assert_eq!((w.fifo(BUY, AT), w.fifo(BUY, AT + 50)), (vec![bobs, carols, id], vec![]));
     assert_eq!(storage::load_bid_prices(&mut w.h, MARKET_ID).unwrap(), [AT]);
     // The same price: a new total, larger or smaller.
     let (mut w, id, _) = world();
     w.modify(id, to(AT, 6));
-    assert_eq!(w.fifo(BUY, AT), [dead, bobs, carols, id]);
+    assert_eq!(w.fifo(BUY, AT), [bobs, carols, id]);
     let bobs_too = w.place(BOB, &plain(BUY, AT, 1, GTC, 0));
     w.modify(id, to(AT, 4));
-    assert_eq!(w.fifo(BUY, AT), [dead, bobs, carols, bobs_too, id]);
+    assert_eq!(w.fifo(BUY, AT), [bobs, carols, bobs_too, id]);
 
     // Afterwards, on both levels, with the order at the old one again or at the new one.
     type After = fn(&mut World);

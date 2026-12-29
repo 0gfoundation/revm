@@ -1242,7 +1242,7 @@ impl World {
         self.m.orders.get(&id).cloned().unwrap_or_else(|| panic!("{id:?} is not open"))
     }
 
-    /// The raw FIFO of a level, dead ids included.
+    /// The raw FIFO of a level.
     fn fifo(&mut self, m: u64, side: u8, price: u64) -> Vec<Id> {
         let ids = if side == BUY {
             storage::load_bid_level(&mut self.h, m, price)
@@ -1423,27 +1423,17 @@ impl World {
                 assert_eq!(cached, best.copied().unwrap_or(0), "the cached best of {side}");
             }
         }
-        // The raw levels, wherever an order ever rested: an id at most once in at most one FIFO.
-        let mut listed = BTreeSet::new();
+        // The raw levels, wherever an order ever rested: exactly its orders, in their order.
         for &(m, side, price) in &self.prices {
             let blob = if side == BUY {
                 storage::load_bid_level_arc(h, m, price).unwrap()
             } else {
                 storage::load_ask_level_arc(h, m, price).unwrap()
             };
-            let mut live = Vec::new();
-            for &id in &blob.ids {
-                assert!(listed.insert(id), "{:?} is listed twice, again at {price}", Id(id));
-                if self.m.orders.contains_key(&Id(id)) {
-                    live.push(Id(id));
-                }
-            }
+            let listed: Vec<Id> = blob.ids.iter().map(|&id| Id(id)).collect();
             let want = self.m.levels.get(&(m, side, price)).cloned().unwrap_or_default();
-            assert_eq!(live, want, "the live ids at {price} on side {side}");
+            assert_eq!(listed, want, "the ids at {price} on side {side}");
             assert_eq!(blob.count, want.len() as u64, "the live count at {price}");
-            if want.is_empty() {
-                assert!(blob.ids.is_empty(), "an empty level keeps ids");
-            }
         }
         // Nothing of an ended order is left.
         for id in &self.m.seen {
@@ -1476,10 +1466,10 @@ impl World {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Spot {
     Alone,
-    /// Others' orders at its price, dead ids between them; ahead of it too unless it has filled
-    /// (the first in the queue fills first).
+    /// Others' orders at its price, ahead of it too unless it has filled (the first in the queue
+    /// fills first). Some more stood there and were cancelled, from every place around it.
     Queue,
-    /// The same with live and dead ids ahead and behind, which a filled order reaches by a move.
+    /// The same with others ahead and behind, which a filled order reaches by a move.
     Moved,
 }
 
@@ -1525,9 +1515,8 @@ struct Scene {
     cfg: Cfg,
     d: Dir,
     id: Id,
-    /// The others at its price: live ones (BOB's last) and dead ids.
+    /// The others at its price (BOB's last).
     others: Vec<Id>,
-    dead: Vec<Id>,
 }
 
 /// The order's price, 1 % on its passive side of the mark; its total and what a `part` one filled.
@@ -1552,14 +1541,13 @@ impl Scene {
         }
         let at = d.p(AT);
         let first = if cfg.spot == Spot::Moved { d.p(AT - 100) } else { at };
-        let (mut others, mut dead) = (Vec::new(), Vec::new());
-        let mut other = |w: &mut World, u: Address, qty: u64, live: bool| {
+        let (mut others, mut cancelled) = (Vec::new(), Vec::new());
+        let mut other = |w: &mut World, u: Address, qty: u64, stays: bool| {
             let id = w.rest(u, d.open(), at, qty);
-            if live {
+            if stays {
                 others.push(id);
             } else {
-                w.ok(u, &cancel(id));
-                dead.push(id);
+                cancelled.push((u, id));
             }
         };
         let place_it = |w: &mut World| {
@@ -1606,13 +1594,16 @@ impl Scene {
                 id
             }
         };
-        let mut s = Scene { w, cfg, d, id, others, dead };
+        for (u, id) in cancelled {
+            w.ok(u, &cancel(id));
+        }
+        let mut s = Scene { w, cfg, d, id, others };
         let (at, open) = (s.at(), d.open());
         let fifo = s.w.fifo(M, open, at);
-        for id in s.others.iter().chain(&s.dead) {
+        for id in &s.others {
             assert!(fifo.contains(id), "fixture: {id:?} is not in the FIFO");
         }
-        assert_eq!(fifo.len(), 1 + s.others.len() + s.dead.len());
+        assert_eq!(fifo.len(), 1 + s.others.len());
         let o = s.w.open_order(s.id);
         assert_eq!((o.price, o.total, o.filled, o.has_tpsl()), (at, TOTAL, s.filled(), cfg.tpsl));
         assert_eq!(o.opened, if cfg.tpsl && cfg.part { PART } else { 0 });
@@ -1835,12 +1826,10 @@ fn a_move_is_the_same_order_at_the_back_of_a_level() {
 fn a_move(cfg: Cfg) {
     let d = cfg.d;
     let mut s = Scene::new(cfg);
-    // The levels the order moves to are not empty, and have a dead id in the middle.
+    // The levels the order moves to are not empty.
     for k in [-150, -50] {
-        let live = s.w.rest(CAROL, d.open(), d.p(k), 1);
-        let dead = s.w.rest(CAROL, d.open(), d.p(k), 1);
-        s.w.ok(CAROL, &cancel(dead));
-        assert_eq!(s.w.fifo(M, d.open(), d.p(k)), [live, dead]);
+        let carols = s.w.rest(CAROL, d.open(), d.p(k), 1);
+        assert_eq!(s.w.fifo(M, d.open(), d.p(k)), [carols]);
     }
     let before = storage::load_order(&mut s.w.h, &s.id.0).unwrap().unwrap();
     let rate = setUserFeeRatesCall { user: ALICE, makerFeePpm: 123, takerFeePpm: 456 };
@@ -4441,7 +4430,7 @@ fn a_refused_placement_declares_the_writes_of_the_take_out() {
             assert_eq!(declared(&mut s.w, a), 0);
             assert_eq!(declared(&mut s.w, a.tp(3)), 0);
             let n = declared(&mut s.w, a.price(d.p(1_010)).tp(d.p(1_020)));
-            assert!(n >= 4, "record, list, level, position: {n}");
+            assert!(n >= 3, "level, list, position: {n}");
             // Forgotten at the next call.
             s.w.ok(BOB, &place(d.open(), d.p(-300), 1, GTC, 0));
             assert_eq!(storage::declared_rollback(&mut s.w.h), 0);
@@ -4450,7 +4439,9 @@ fn a_refused_placement_declares_the_writes_of_the_take_out() {
 }
 
 /// An `[INVARIANT]` (a corrupt book) is counted by the witness, whether taking the order out finds it
-/// or the placement does: nothing is declared for it, and the call is rolled back.
+/// or the placement does: nothing is declared for it, and the call is rolled back. A level that does
+/// not list the order is no reason to refuse (`docs/perpdex-v47-level-prune-spec.md`, section 4):
+/// the order moves, and the count it leaves is right again.
 #[test]
 fn a_corrupt_book_is_not_declared() {
     let _lock = crate::trading::tests::lock_tripwire_counter();
@@ -4483,7 +4474,17 @@ fn a_corrupt_book_is_not_declared() {
         // Its own level does not list it.
         let mut w = s.w.clone();
         level(&mut w, d.open(), s.at(), s.id);
-        run(&mut w, s.args().price(d.p(-150)));
+        {
+            assert!(!w.raw(ALICE, &s.args().price(d.p(-150)).call()).reverted);
+        }
+        assert_eq!(w.fifo(M, d.open(), s.at()), s.others);
+        assert_eq!(w.fifo(M, d.open(), d.p(-150)), [s.id]);
+        let count = if d.open() == BUY {
+            storage::load_bid_count(&mut w.h, M, s.at()).unwrap()
+        } else {
+            storage::load_ask_count(&mut w.h, M, s.at()).unwrap()
+        };
+        assert_eq!(count, s.others.len() as u64);
         let unlist = |w: &mut World, u: Address, side: u8| {
             if side == SELL {
                 storage::save_sell_orders(&mut w.h, u, M, &Default::default()).unwrap();

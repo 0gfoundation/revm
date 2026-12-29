@@ -1240,18 +1240,17 @@ fn as_sub_account_batch_post_write_failure_reverts_whole_and_names_the_inner_sel
 }
 
 /// A zero-fill GTC whose rest is unaffordable is a ROUTINE user reject, and must stay one: the
-/// match walk enters the crossing level (its only queued id is stale, so nothing fills) and
-/// records a `SaveLevel`, but that write must not commit — otherwise the driver's write-counter
-/// witness sees movement and treats the reject as a post-write failure, reverting the WHOLE batch
-/// (abort-forward dropped the rest of it until T4). Third-party influenceable (anyone can leave a
-/// stale id at the victim's price), which is why it is pinned end-to-end.
+/// match walk enters the crossing level and records a `SaveLevel`, but that write must not commit —
+/// otherwise the driver's write-counter witness sees movement and treats the reject as a post-write
+/// failure, reverting the WHOLE batch (abort-forward dropped the rest of it until T4). The vehicle
+/// is a planted fault, a level whose only id has no record, which the walk skips.
 #[test]
 fn zero_fill_rest_reject_is_a_reject_not_a_whole_revert() {
     let _guard = lock_tripwire_counter();
     let mut ctx = make_ctx();
     setup(&mut ctx);
-    let stale = place(&mut ctx, BOB, 1, PRICE, QTY, 0, 0);
-    storage::delete_order(&mut ctx, &stale).unwrap();
+    let gone = place(&mut ctx, BOB, 1, PRICE, QTY, 0, 0);
+    storage::delete_order(&mut ctx, &gone).unwrap();
     let _ = JournalTr::take_logs(ctx.journal_mut());
     let base = nonce(&mut ctx, ALICE);
     let (trips_before, _) = crate::call::last_perp_write_then_revert();
@@ -1260,7 +1259,7 @@ fn zero_fill_rest_reject_is_a_reject_not_a_whole_revert() {
         &mut ctx,
         ALICE,
         &[
-            // Crosses the stale level, fills nothing, then wants 11 USDC of margin for the rest
+            // Crosses that level, fills nothing, then wants 11 USDC of margin for the rest
             // out of a 10 USDC wallet.
             gtc(0, PRICE, QTY * 11),
             gtc(0, PRICE - TICK, QTY), // must still be attempted

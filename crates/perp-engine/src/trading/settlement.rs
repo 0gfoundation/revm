@@ -1181,7 +1181,8 @@ pub(super) enum MatchEvent {
     },
     /// Writes a level blob: its FIFO `queue` (ids) AND the post-walk LIVE `count` (Obs-1 merge —
     /// count lives in the level blob, so one event, not a separate SaveCount). `count == 0` deletes
-    /// the level.
+    /// the level. The walk writes nothing, so no removal can come between its read of the level and
+    /// this write.
     SaveLevel {
         is_bid: bool,
         price: u64,
@@ -2274,8 +2275,8 @@ pub(super) fn settle_maker_fill_registry<H: PerpHost>(
 /// money moves — the order held no escrow; removing it from `Bid`/`Ask` is the whole effect.
 ///
 /// ⚠️ Never call `execute_order_cancellation` / `remove_from_book_during_match` from the walk
-/// instead: both WRITE immediately (breaking the zero-write walk), and both decrement the level's
-/// live count a second time on top of the walk's own `level_removed`.
+/// instead: both WRITE immediately (breaking the zero-write walk), and both take the order out of
+/// its level a second time on top of the walk's own rewrite (`SaveLevel`).
 pub(super) fn cancel_maker_in_match<H: PerpHost>(
     context: &mut H,
     reg: &mut MatchRegistry,
@@ -3817,6 +3818,9 @@ fn taker_margin_is_covered<H: PerpHost>(
 /// So the orders with the best queue priority (nearest the touch, then earliest) survive longest.
 /// If the account is still short after all orders are exhausted the loop exits
 /// silently; the caller is responsible for the final sufficiency check.
+///
+/// They leave the book after the loop, all of one price in one step, because a step costs a pass
+/// over its level and one price can hold all 200. Nothing in the loop reads the book.
 fn cancel_same_side_orders_until_wallet_covers<H: PerpHost>(
     context: &mut H,
     user: Address,
@@ -3826,6 +3830,7 @@ fn cancel_same_side_orders_until_wallet_covers<H: PerpHost>(
     gate: FillsGate,
     market: &crate::types::Market,
 ) -> Result<(), PerpError> {
+    let mut cancelled: Vec<(u64, [u8; 32])> = Vec::new();
     while !taker_margin_is_covered(context, user, required_margin, gate)? {
         let order_id = match side {
             Side::Buy => storage::load_buy_orders_ref(context, user, market_id)?
@@ -3855,8 +3860,6 @@ fn cancel_same_side_orders_until_wallet_covers<H: PerpHost>(
             )));
         }
 
-        // Runs mid-matching (taker margin-cover): the BBO cache lags the book.
-        remove_from_book_during_match(context, market_id, side, order.price, &order_id)?;
         finish_order_cancellation(
             context,
             user,
@@ -3866,8 +3869,14 @@ fn cancel_same_side_orders_until_wallet_covers<H: PerpHost>(
             market,
             crate::types::CancelReason::TakerMarginCover,
         )?;
+        cancelled.push((order.price, order_id));
     }
 
+    for level in cancelled.chunk_by(|a, b| a.0 == b.0) {
+        // The loop took the last to arrive first; the level lists them the other way round.
+        let ids: Vec<[u8; 32]> = level.iter().rev().map(|(_, id)| *id).collect();
+        remove_from_book_during_match(context, market_id, side, level[0].0, &ids)?;
+    }
     Ok(())
 }
 

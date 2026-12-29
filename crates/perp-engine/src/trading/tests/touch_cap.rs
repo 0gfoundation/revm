@@ -2,9 +2,10 @@
 //! (`q1_spec.md` §7), with every expected value derived by hand from the book each test builds.
 //!
 //! What counts as a touch: every LIVE maker order the walk loads — filled, STP-cancelled or STP-
-//! stopped at, or cancelled by the maker K9 / frozen-account guard. Stale lazy-queue ids do not
-//! count. At the 65th live maker a submitted GTC / FOK is REJECTED write-clean; an IOC / market
-//! order fills up to the cap and expires the rest (`OrderExpired`, reason 0).
+//! stopped at, or cancelled by the maker K9 / frozen-account guard. An id without a live record (a
+//! corrupt level) does not count. At the 65th live maker a submitted GTC / FOK is REJECTED
+//! write-clean; an IOC / market order fills up to the cap and expires the rest (`OrderExpired`,
+//! reason 0).
 //!
 //! Every call goes through the full shell (`run_perp_dex_call`), so the undo backstop's strict test
 //! check (a panic on any write-then-revert) is in the loop; every reject is also asserted
@@ -801,24 +802,31 @@ fn t6_the_cap_trips_before_stp_sees_an_own_order_at_position_65() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════════════════════
-// T7 stale ids are free
+// T7 ids without a record are free
 // ═════════════════════════════════════════════════════════════════════════════════════════════
 
-/// T7: 100 asks on one level, the first 50 cancelled — their ids stay in the lazy FIFO (count 50,
-/// 100 ids). A GTC of 50 loads 100 ids but touches only the 50 live ones, so it is not refused (it
-/// would be, at 100 > 64, if stale ids counted): full fill, touches 50, and the 50 stale ids are
-/// swept with the level.
+/// T7: 100 asks on one level, the first 50 cancelled: they leave its FIFO, and a GTC of 50 touches
+/// the other 50. The same with a planted fault, 50 ids without a record in front: the walk skips
+/// them, and they do not count (it would refuse at 100 > 64 if they did).
 #[test]
-fn t7_stale_ids_do_not_count() {
+fn t7_only_live_orders_count() {
     for d in DIRS {
-        for shell in [false, true] {
+        for (shell, corrupt) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut ctx = fresh();
             let ids = seed(&mut ctx, d, Layout::OneLevel, &[BOB; 100]);
             for id in &ids[..50] {
                 ok(&mut ctx, BOB, &cancelOrderCall { orderId: (*id).into(), marketId: MARKET_ID }
                     .abi_encode());
             }
-            assert_eq!(level(&mut ctx, d.maker(), d.lvl(0)), (ids.clone(), 50), "lazy FIFO");
+            assert_eq!(level(&mut ctx, d.maker(), d.lvl(0)), (ids[50..].to_vec(), 50));
+            if corrupt {
+                let save = if d.maker() == SELL {
+                    storage::save_ask_level
+                } else {
+                    storage::save_bid_level
+                };
+                save(&mut ctx, MARKET_ID, d.lvl(0), 50, &ids).unwrap();
+            }
             if shell {
                 let (_, logs) = ok(&mut ctx, CAROL, &limit(d.taker(), d.through(), 50, GTC, 0));
                 assert_eq!(fills(&logs), one_each(&ids[50..]), "{d:?}");
@@ -829,7 +837,7 @@ fn t7_stale_ids_do_not_count() {
                 assert_eq!((p.filled, touches, p.touch_capped), (50, 50, false), "{d:?}");
             }
             assert!(maker_book(&mut ctx, d).is_empty(), "{d:?}");
-            assert_eq!(level(&mut ctx, d.maker(), d.lvl(0)), (vec![], 0), "stale ids swept");
+            assert_eq!(level(&mut ctx, d.maker(), d.lvl(0)), (vec![], 0), "the level is gone");
         }
     }
 }

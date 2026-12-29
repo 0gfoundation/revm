@@ -30,11 +30,11 @@
 //!   every market before it trades: the margin shape the harness's existing scenarios have.
 //! * `isolated_random_m2` — `isolated_random` on market 2 alone, the shape the harness's
 //!   single-market runs (`MARKET_ID` = 2) model end to end.
-//! * `cross_scenes` — deterministic scenes a random trace reaches rarely or never: a lazily-deleted
-//!   id in a level's FIFO under a checkpoint; a CROSSED loser ADL-ed against an under-water CROSSED
-//!   winner (the fund covering it), with the loser's capped fee and the winner's negative-wallet
-//!   clearance in one call — in both address orders; a CROSSED maker refused on a cleared wallet;
-//!   a maker refused at its leverage tier.
+//! * `cross_scenes` — deterministic scenes a random trace reaches rarely or never: a cancelled
+//!   order's id gone from its level under a checkpoint; a CROSSED loser ADL-ed against an under-water
+//!   CROSSED winner (the fund covering it), with the loser's capped fee and the winner's
+//!   negative-wallet clearance in one call — in both address orders; a CROSSED maker refused on a
+//!   cleared wallet; a maker refused at its leverage tier.
 //! * `cross_episodes` — the episode's own decisions: a stale leg left open (Q10) and the flag that
 //!   stays, -2023, a flagged maker's reduce-only fill (R1) ending the flag, an isolated liquidation
 //!   next to a cross wallet, and three legs closed in one call in the documented order.
@@ -3033,8 +3033,8 @@ pub(super) fn fixture_export_isolated_random_m2() {
 /// Deterministic scenes the harness review asked for, each one a shape a random trace reaches by
 /// luck or not at all:
 ///
-/// * a lazily-deleted id in a level's FIFO (an owner cancel of an order that is not first in its
-///   queue), seen by a checkpoint's `getBookLevel` while its `getOrder` reverts;
+/// * an owner's cancel of an order that is not first in its queue: a checkpoint's `getBookLevel`
+///   no longer lists it, and its `getOrder` reverts;
 /// * a CROSSED loser ADL-ed at its bankruptcy price against a CROSSED winner that is already under
 ///   water (fallback tier: the fund covers its fill down to its `E`), in the same call as the
 ///   loser's capped clearance fee and the winner's negative-wallet clearance (Q8) — once with the
@@ -3063,7 +3063,7 @@ mod cross_scenes {
     const M20: u64 = 20;
     const M23: u64 = 23;
     /// The widest band (±50%, v44 V2a), one 20x tier: the winners' second legs, the cash-less
-    /// maker, the stale id.
+    /// maker, the cancelled id.
     const M21: u64 = 21;
     /// The widest band, 20x below $5k and 5x above: the tier refusal.
     const M22: u64 = 22;
@@ -3231,8 +3231,8 @@ mod cross_scenes {
         }
         r.checkpoint("setup: roles, markets, money in, every trader CROSSED at 20x");
 
-        // ── A lazily-deleted id: the second of two orders at one price, cancelled by its owner,
-        //    stays in the level's FIFO (only the live count drops) until a walk sweeps it ──
+        // ── The second of two orders at one price, cancelled by its owner: its id leaves the
+        //    level's FIFO with it ──
         r.next_block(T0 + 3);
         r.ok(LP, &limit(M21, SELL, px(500), 1, 0));
         let first = last_id(r);
@@ -3241,11 +3241,11 @@ mod cross_scenes {
         r.ok(LP, &cancelOrderCall { orderId: second.into(), marketId: M21 }.abi_encode());
         let level = r.view(&getBookLevelCall { marketId: M21, side: SELL, price: px(500) });
         let ids: Vec<Id> = level.iter().map(|x| x.0).collect();
-        assert_eq!(ids, vec![first, second], "the cancelled id stays in the FIFO");
+        assert_eq!(ids, vec![first], "the cancelled id leaves the FIFO");
         let get = getOrderCall { orderId: second.into(), marketId: M21 }.abi_encode();
         let (reverted, _) = r.probe(|h| static_call(h, &get));
-        assert!(reverted, "getOrder of the stale id reverts");
-        r.checkpoint("a stale id in the M21 ask level at $500");
+        assert!(reverted, "getOrder of the cancelled id reverts");
+        r.checkpoint("one order in the M21 ask level at $500, a second one cancelled");
 
         adl_scene(r, M20, L1, W1, T0 + 15);
         r.checkpoint("ADL of L1 against the under-water W1 (loser's address below)");
@@ -3294,9 +3294,9 @@ pub(super) fn fixture_export_cross_scenes() {
     emit(
         &r,
         "cross_scenes",
-        "Deterministic scenes on four markets (ids 20-23, 0 / 2 decimals, $100 marks): a stale \
-         id in a level's FIFO (an owner cancel of the second order at a price) under a \
-         checkpoint; twice, a CROSSED loser ADL-ed at its band-clamped bankruptcy price against \
+        "Deterministic scenes on four markets (ids 20-23, 0 / 2 decimals, $100 marks): an \
+         owner's cancel of the second order at a price, whose id leaves the level's FIFO, under \
+         a checkpoint; twice, a CROSSED loser ADL-ed at its band-clamped bankruptcy price against \
          an under-water CROSSED winner (fallback tier, the fund covering the fill), with the \
          loser's clearance fee half its last dollar and the winner's negative wallet \
          cleared (Q8) in the same call - first with the loser's address below the winner's, \

@@ -22,6 +22,8 @@
 //! under the version it was added under, or rebuilt, when the formula changes. The admin blob
 //! (`admn`) never changes: the node's genesis writes it.
 
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{perp_err, PerpError};
@@ -160,14 +162,17 @@ pub fn unpack_order_ids(buf: &[u8]) -> Result<Vec<[u8; 32]>, PerpError> {
 
 /// A price level's FIFO + its live-order count, in ONE blob (count folded in — they are written
 /// together on rest/match, so this halves the per-level keys in the delta/commitment and lets the
-/// match walk read ids + count in one probe). `count` = LIVE (Open/PartiallyFilled) orders; `ids`
-/// = the FIFO (live + lazily-swept stale). Packed raw as `count(8 BE) ++ id0(32) ++ id1(32) ...`
-/// (no msgpack, P4/#20 compactness). `count == 0` means the level is EMPTY → packs to an empty buf
-/// (the delete convention); stale `ids` are discarded on empty.
+/// match walk read ids + count in one probe). `ids` = the FIFO: exactly the LIVE
+/// (Open/PartiallyFilled) orders of the level, each once, in time priority; `count` = their number.
+/// Packed raw as `count(8 BE) ++ id0(32) ++ id1(32) ...` (no msgpack, P4/#20 compactness).
+/// `count == 0` means the level is EMPTY → packs to an empty buf (the delete convention).
+///
+/// A deque, because a level can list thousands of orders and what leaves it one by one leaves mostly
+/// at the front (the out-of-band expiry, `cancelMarketOrders`): only the shorter side moves.
 #[derive(Clone, Debug, Default)]
 pub struct LevelBlob {
     pub count: u64,
-    pub ids: Vec<[u8; 32]>,
+    pub ids: VecDeque<[u8; 32]>,
 }
 
 /// Packs a [`LevelBlob`]: empty when the level is empty (count 0) → delete; else count prefix + ids.
@@ -195,7 +200,7 @@ pub fn unpack_level(buf: &[u8]) -> Result<LevelBlob, PerpError> {
         return Err(perp_err("corrupt level blob (short)"));
     }
     let count = u64::from_be_bytes(buf[..8].try_into().unwrap());
-    let ids = unpack_order_ids(&buf[8..])?;
+    let ids = unpack_order_ids(&buf[8..])?.into();
     Ok(LevelBlob { count, ids })
 }
 

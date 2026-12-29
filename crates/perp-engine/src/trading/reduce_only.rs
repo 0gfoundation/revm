@@ -334,6 +334,10 @@ pub fn admit<H: PerpHost>(
 /// reduce-only orders than that — each re-reading a side list of at most `MAX_OPEN_ORDERS_PER_MARKET`
 /// (200) entries. The quadratic shape is deliberate at that size: it keeps the decision in one pure
 /// function ([`next_eviction`]) that the admission gates replay.
+///
+/// The evicted orders leave the book after the loop, which does not read it: all of one price in one
+/// step, because a step costs a pass over the level, everybody's orders included, and the pass runs
+/// for every maker of a match.
 pub fn restore<H: PerpHost>(
     context: &mut H,
     user: Address,
@@ -342,17 +346,18 @@ pub fn restore<H: PerpHost>(
     reason: crate::types::CancelReason,
 ) -> Result<(), PerpError> {
     let market_id = market.market_id;
+    let mut evicted: Vec<(u64, [u8; 32])> = Vec::new();
     loop {
         let entries = load_side_entries(context, user, market_id, side)?;
         // Fast exit, and the reason this is affordable on the fill path: no reduce-only entry on
         // this side means nothing to check. One scan of a list the caller already had warm.
         if !entries.iter().any(|e| e.reduce_only) {
-            return Ok(());
+            break;
         }
 
         let pos = storage::load_position_ref(context, user, market_id)?;
         let Some(eviction) = next_eviction(&pos, &entries, side) else {
-            return Ok(());
+            break;
         };
         // A side that is no longer the closing side is reported as such whatever the caller's
         // trigger was: "the position flipped or went flat" is the true cause, and it is sufficient
@@ -370,16 +375,18 @@ pub fn restore<H: PerpHost>(
                 "reduce-only eviction: entry has no order record",
             )
         })?;
-        crate::trading::execute_order_cancellation(
-            context,
-            user,
-            market_id,
-            victim,
-            order,
-            market,
-            reason,
+        crate::trading::finish_order_cancellation(
+            context, user, market_id, victim, &order, market, reason,
         )?;
+        evicted.push((order.price, victim));
     }
+
+    // Farthest price first and, at one price, in the order of the level's FIFO (`next_eviction`).
+    for level in evicted.chunk_by(|a, b| a.0 == b.0) {
+        let ids: Vec<[u8; 32]> = level.iter().map(|(_, id)| *id).collect();
+        crate::trading::remove_from_book_after_cancel(context, market_id, side, level[0].0, &ids)?;
+    }
+    Ok(())
 }
 
 /// The order [`restore`] evicts next from one side — see [`next_eviction`].

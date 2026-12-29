@@ -9,8 +9,9 @@ use super::*;
 ///
 /// Every cancel of a single order runs through here, so the invariant "these steps always happen
 /// together" is enforced in one place. It needs a live BBO cache
-/// ([`remove_from_book_after_cancel`]). The taker's margin cover inside a match has none, and takes
-/// its orders out of the book itself ([`remove_from_book_during_match`]).
+/// ([`remove_from_book_after_cancel`]). The two passes that can cancel several orders of one price,
+/// the taker's margin cover and the reduce-only eviction, take them out of the book together, after
+/// the other steps ([`finish_order_cancellation`]).
 ///
 /// `reason` is the attribution stamped on the `OrderCancelled` log. It is a required argument, not
 /// a default, precisely because the callers are USER cancels and protocol kills and the event used
@@ -24,7 +25,8 @@ pub(crate) fn execute_order_cancellation<H: PerpHost>(
     market: &crate::types::Market,
     reason: CancelReason,
 ) -> Result<(), PerpError> {
-    remove_from_book_after_cancel(context, market_id, order.side, order.price, &order_id)?;
+    let ids = core::slice::from_ref(&order_id);
+    remove_from_book_after_cancel(context, market_id, order.side, order.price, ids)?;
     finish_order_cancellation(context, user, market_id, order_id, &order, market, reason)
 }
 
@@ -40,11 +42,10 @@ pub(super) fn finish_order_cancellation<H: PerpHost>(
     reason: CancelReason,
 ) -> Result<(), PerpError> {
     release_open_order_margin(context, user, market_id, order.side, &order_id, market)?;
-    // delete-on-terminal: the cancelled/expired order is removed from the map. Its id may linger in
-    // the level FIFO (lazy-queue) until a match walk sweeps it; the book removal already decremented
-    // the level's live count. The Cancelled/Expired distinction (previously only the saved status;
-    // the event has always been OrderCancelled) is dropped with the record — history is disposable,
-    // and `reason` below now carries the part of it a client actually needs.
+    // delete-on-terminal: the cancelled/expired order is removed from the map. The
+    // Cancelled/Expired distinction (previously only the saved status; the event has always been
+    // OrderCancelled) is dropped with the record — history is disposable, and `reason` below now
+    // carries the part of it a client actually needs.
     storage::delete_order(context, &order_id)?;
     context.log(Log {
         address: PERP_DEX_ADDRESS,
@@ -62,59 +63,36 @@ pub(super) fn finish_order_cancellation<H: PerpHost>(
     resolve_attached(context, user, &order_id, order, cleared)
 }
 
-/// Detach `order_id` from its price level: drop it from the level's FIFO queue and,
-/// if that empties the level, remove the price from the side's price list. Updates
-/// the level queue + price list but does NOT touch the best_bid/best_ask cache.
-///
-/// Returns `(level_emptied, old_best)` where `old_best` is the side's cached best
-/// captured BEFORE any mutation (so callers can decide how to refresh it).
-fn detach_order_from_level<H: PerpHost>(
+/// Takes the orders `order_ids` out of their price level, in one step ([`storage::remove_level_ids`])
+/// and, if that empties the level, the price out of the side's price list. Returns whether it did.
+/// Does NOT touch the best_bid/best_ask cache.
+pub(crate) fn detach_from_level<H: PerpHost>(
     context: &mut H,
     market_id: u64,
     side: Side,
     price: u64,
-    _order_id: &[u8; 32],
-) -> Result<(bool, u64), PerpError> {
-    // lazy-queue: `order_id` is intentionally NOT removed from the FIFO queue — that O(depth) scan
-    // is replaced by an O(1) decrement of the level's LIVE count. The stale id is swept when the
-    // next match walk reaches it (load_order → None → skip). When the count hits 0 the level is
-    // logically empty: drop the price from the index and clear the (now all-stale) queue in one
-    // shot, so single-order-per-level churn (count 1→0 each cancel) never accumulates stale ids.
-    // This leans on the order's record being deleted: a caller that keeps it (`modifyOrder`) takes
-    // the id out first (`storage::remove_level_id`).
-    let (old_best, emptied) = match side {
-        Side::Buy => {
-            let old_best = storage::load_best_bid(context, market_id)?;
-            // decr_level_count clears the FIFO ids when the count hits 0 (blob → delete); we only
-            // need to drop the price from the index.
-            let emptied = storage::decr_level_count(context, market_id, Side::Buy, price, 1)? == 0;
-            if emptied {
-                storage::remove_bid_price(context, market_id, price)?;
-            }
-            (old_best, emptied)
+    order_ids: &[[u8; 32]],
+) -> Result<bool, PerpError> {
+    let emptied = storage::remove_level_ids(context, market_id, side, price, order_ids)? == 0;
+    if emptied {
+        match side {
+            Side::Buy => storage::remove_bid_price(context, market_id, price)?,
+            Side::Sell => storage::remove_ask_price(context, market_id, price)?,
         }
-        Side::Sell => {
-            let old_best = storage::load_best_ask(context, market_id)?;
-            let emptied = storage::decr_level_count(context, market_id, Side::Sell, price, 1)? == 0;
-            if emptied {
-                storage::remove_ask_price(context, market_id, price)?;
-            }
-            (old_best, emptied)
-        }
-    };
-    Ok((emptied, old_best))
+    }
+    Ok(emptied)
 }
 
-/// Recompute the side's best from its (already-mutated) price list and, if it moved
-/// off `old_best`, record a mid-price sample. Shared by both removal entry points.
+/// Recompute the side's best from its (already-mutated) price list and, if it moved, record a
+/// mid-price sample. Shared by both removal entry points.
 fn refresh_best_and_sample<H: PerpHost>(
     context: &mut H,
     market_id: u64,
     side: Side,
-    old_best: u64,
 ) -> Result<(), PerpError> {
     match side {
         Side::Buy => {
+            let old_best = storage::load_best_bid(context, market_id)?;
             let best_bid = storage::refresh_best_bid(context, market_id)?;
             if best_bid != old_best {
                 let best_ask = storage::load_best_ask(context, market_id)?;
@@ -124,6 +102,7 @@ fn refresh_best_and_sample<H: PerpHost>(
             }
         }
         Side::Sell => {
+            let old_best = storage::load_best_ask(context, market_id)?;
             let best_ask = storage::refresh_best_ask(context, market_id)?;
             if best_ask != old_best {
                 let best_bid = storage::load_best_bid(context, market_id)?;
@@ -136,8 +115,9 @@ fn refresh_best_and_sample<H: PerpHost>(
     Ok(())
 }
 
-/// Remove an order from the book on the **explicit cancel path**, where the
-/// best_bid/best_ask cache is live (no matching ran earlier in this call).
+/// Remove the orders `order_ids` of one price from the book on the **explicit cancel path**, where
+/// the best_bid/best_ask cache is live (no matching ran earlier in this call, or it has been
+/// flushed).
 ///
 /// The best only moves when the TOP level empties, which — with a current cache —
 /// is provable from `price` vs the cached best, so an interior removal skips the
@@ -153,53 +133,53 @@ pub(crate) fn remove_from_book_after_cancel<H: PerpHost>(
     market_id: u64,
     side: Side,
     price: u64,
-    order_id: &[u8; 32],
+    order_ids: &[[u8; 32]],
 ) -> Result<(), PerpError> {
-    let (emptied, old_best) = detach_order_from_level(context, market_id, side, price, order_id)?;
-    if !emptied {
+    if !detach_from_level(context, market_id, side, price, order_ids)? {
         return Ok(());
     }
     let top_emptied = match side {
         Side::Buy => {
-            if price > old_best {
+            let best_bid = storage::load_best_bid(context, market_id)?;
+            if price > best_bid {
                 return Err(perp_invariant_err(format!(
-                    "cancel: bid level {price} above cached best_bid {old_best} \
+                    "cancel: bid level {price} above cached best_bid {best_bid} \
                      (stale BBO cache on the cancel path?)"
                 )));
             }
-            price == old_best
+            price == best_bid
         }
         Side::Sell => {
-            if old_best == 0 || price < old_best {
+            let best_ask = storage::load_best_ask(context, market_id)?;
+            if best_ask == 0 || price < best_ask {
                 return Err(perp_invariant_err(format!(
-                    "cancel: ask level {price} below cached best_ask {old_best} \
+                    "cancel: ask level {price} below cached best_ask {best_ask} \
                      (stale BBO cache on the cancel path?)"
                 )));
             }
-            price == old_best
+            price == best_ask
         }
     };
     if top_emptied {
-        refresh_best_and_sample(context, market_id, side, old_best)?;
+        refresh_best_and_sample(context, market_id, side)?;
     }
     Ok(())
 }
 
-/// Remove an order from the book on the **mid-matching auto-cancel path** (maker
-/// deficit / taker margin-cover inside match_order's sweep), where the
-/// best_bid/best_ask cache is deliberately stale — match_order defers its single
-/// refresh to after the sweep. The price-vs-cache test is untrustworthy here, so
-/// always recompute the best from the price list to keep the cached value correct.
+/// Remove the orders `order_ids` of one price from the book on the **mid-matching auto-cancel
+/// path** (the taker's margin cover), where the best_bid/best_ask cache is deliberately stale —
+/// match_order defers its single refresh to after the sweep. The price-vs-cache test is
+/// untrustworthy here, so always recompute the best from the price list to keep the cached value
+/// correct.
 pub(super) fn remove_from_book_during_match<H: PerpHost>(
     context: &mut H,
     market_id: u64,
     side: Side,
     price: u64,
-    order_id: &[u8; 32],
+    order_ids: &[[u8; 32]],
 ) -> Result<(), PerpError> {
-    let (emptied, old_best) = detach_order_from_level(context, market_id, side, price, order_id)?;
-    if emptied {
-        refresh_best_and_sample(context, market_id, side, old_best)?;
+    if detach_from_level(context, market_id, side, price, order_ids)? {
+        refresh_best_and_sample(context, market_id, side)?;
     }
     Ok(())
 }

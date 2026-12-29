@@ -44,10 +44,10 @@
 //!   writes in that epoch record nothing;
 //! * every write that names its exact edit records the INVERSE of that edit, never a copy of the
 //!   value: the three big collections — order lists (≤ 200 entries), price indexes (up to ~20k
-//!   levels) and level FIFOs (thousands of ids: insert at `i` ↔ remove at `i`, previous count +
-//!   FIFO length, a taken id and its place) — and the order path's field writes on small structs
-//!   (the nonce, the resting-order aggregates, the position totals, one cross leg: the previous
-//!   values of exactly the fields the mutator can reach), which therefore mutate in place.
+//!   levels) and level FIFOs (thousands of ids): insert at `i` ↔ remove at `i` — and the order
+//!   path's field writes on small structs (the nonce, the resting-order aggregates, the position
+//!   totals, one cross leg: the previous values of exactly the fields the mutator can reach), which
+//!   therefore mutate in place.
 //!
 //! Why the dedup is exact: a savepoint opens a new epoch, so every record of the current epoch sits
 //! at or after the position of every open savepoint; rolling back to the innermost one undoes them
@@ -62,6 +62,7 @@ use context_interface::journaled_state::{PerpBlob, PerpDelta, PerpDeltaEntry, Pe
 use core::hash::Hash;
 use primitives::{hash_map::Entry, Address, HashMap, HashSet, B256};
 use std::boxed::Box;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::vec::Vec;
 
@@ -309,6 +310,15 @@ impl PrevSlot {
             PrevSlot::CrossLegs(u, _) => StoreSlot::CrossLegs(*u),
         }
     }
+
+    /// The record of the `side` level at (`market_id`, `price`).
+    #[inline]
+    fn level(side: Side, market_id: u64, price: u64, prev: Option<Slot<LevelBlob>>) -> Self {
+        match side {
+            Side::Buy => PrevSlot::BidLevel(market_id, price, prev),
+            Side::Sell => PrevSlot::AskLevel(market_id, price, prev),
+        }
+    }
 }
 
 /// The edit a price-index op made, inverted on rollback.
@@ -330,6 +340,17 @@ enum ListOp {
     Removed { idx: usize, entry: OrderEntry },
     /// The list was marked but not edited (a failed locate): only the dirty entry is restored.
     Touched,
+}
+
+/// The edit of a level FIFO, inverted on rollback.
+#[derive(Clone, Debug)]
+enum LevelOp {
+    /// An order came to rest: its id is the last one.
+    Pushed,
+    /// One order left: `id` was at `at`.
+    Took { at: usize, id: [u8; 32] },
+    /// Several left ([`take_ids`]): the ids the level listed, each with its place, front first.
+    TookSeveral(Vec<(usize, [u8; 32])>),
 }
 
 /// An `i128` held as two `u64` halves, so an undo record carrying one stays 8-byte aligned (an
@@ -408,8 +429,7 @@ enum Undo {
     Leg { prev_dirty: Option<u64>, user: Address, market: u64, prev: Option<LegPrev> },
     /// Inverse of a price-index op.
     Prices { prev_dirty: Option<u64>, side: Side, market: u64, prev_shape: Shape, op: PriceOp },
-    /// Inverse of a level op: the previous live count and FIFO length, and the ids an emptying
-    /// decrement took out (`None` = the FIFO was only appended to, so truncating restores it).
+    /// Inverse of a level op, with the previous live count.
     Level {
         prev_dirty: Option<u64>,
         side: Side,
@@ -417,17 +437,7 @@ enum Undo {
         price: u64,
         prev_shape: Shape,
         prev_count: u64,
-        prev_len: usize,
-        cleared: Option<Vec<[u8; 32]>>,
-    },
-    /// Inverse of [`TypedPerpStore::level_take`]: `id` was at `at` in a live level's FIFO.
-    LevelTake {
-        prev_dirty: Option<u64>,
-        side: Side,
-        market: u64,
-        price: u64,
-        at: usize,
-        id: [u8; 32],
+        op: LevelOp,
     },
     /// Inverse of an order-list op on a live main-store list.
     List { prev_dirty: Option<u64>, side: Side, user: Address, market: u64, op: ListOp },
@@ -565,6 +575,49 @@ pub fn sorted_remove(v: &mut Vec<u64>, x: u64) -> bool {
             true
         }
         Err(_) => false,
+    }
+}
+
+// ── Several ids of a level's FIFO ────────────────────────────────────────────────
+// One pass over a list of thousands of ids, however many go. In place: a copy of the list in the
+// undo record would live as long as the transaction, once per edit.
+
+/// Takes `leaving` out of `ids`, the rest keep their order. Returns those that were listed, each
+/// with its place, front first. Quickest when `leaving` is in the order of the FIFO, as an account's
+/// own list of its orders gives it.
+fn take_ids(ids: &mut VecDeque<[u8; 32]>, leaving: &[[u8; 32]]) -> Vec<(usize, [u8; 32])> {
+    let list = ids.make_contiguous();
+    let mut taken = Vec::with_capacity(leaving.len());
+    let mut from = 0;
+    for id in leaving {
+        let find = |part: &[[u8; 32]]| part.iter().position(|listed| listed == id);
+        if let Some(at) = find(&list[from..]).map(|at| from + at).or_else(|| find(&list[..from])) {
+            taken.push((at, *id));
+            from = at + 1;
+        }
+    }
+    // In order already, unless `leaving` was not.
+    taken.sort_unstable();
+    taken.dedup();
+    let mut len = taken.first().map_or(list.len(), |first| first.0);
+    for (k, (at, _)) in taken.iter().enumerate() {
+        let next = taken.get(k + 1).map_or(list.len(), |next| next.0);
+        list.copy_within(at + 1..next, len);
+        len += next - at - 1;
+    }
+    ids.truncate(len);
+    taken
+}
+
+/// Inverse of [`take_ids`].
+fn put_ids_back(ids: &mut VecDeque<[u8; 32]>, taken: &[(usize, [u8; 32])]) {
+    let mut end = ids.len();
+    ids.resize(end + taken.len(), [0; 32]);
+    let list = ids.make_contiguous();
+    for (k, (at, id)) in taken.iter().enumerate().rev() {
+        list.copy_within(at - k..end, at + 1);
+        list[*at] = *id;
+        end = at - k;
     }
 }
 
@@ -1570,10 +1623,10 @@ impl TypedPerpStore {
 
     // ── per-(market, price) level FIFO blobs (bidl / askl), RAW pack_level codec ──
     // NOTE: LevelBlob is NOT msgpack — take_delta serializes it via `pack_level`, where
-    // `count == 0` packs to EMPTY bytes = the delete convention. So a level is emptied by setting
-    // count=0 (ids cleared), NOT by a None tombstone; the slot stays `Some(LevelBlob{count:0})` and
-    // the delete manifests only in the delta bytes (byte-identical to the old ser_level path).
-    // A cold-absent level (fill None) reads as an empty default blob, same as `unpack_level("")`.
+    // `count == 0` packs to EMPTY bytes = the delete convention. So a level is empty as a tombstone
+    // (its last order left, `level_remove`) and as a blob with count 0 (a match walk consumed it,
+    // `set_*_level`) alike. A tombstone or cold-absent level (fill None) reads as an empty default
+    // blob, same as `unpack_level("")`.
 
     /// Resident level blob (`None` = not resident this block → cold path).
     #[inline]
@@ -1652,13 +1705,10 @@ impl TypedPerpStore {
     }
 
     // ── Level ops (op-specific mutators) ────────────────────────────────────────
-    // A level FIFO (thousands of ids at a deep level) is edited ONLY through these two ops (or
-    // replaced whole by `set_*_level`): each names its exact edit, so the undo log records the
-    // inverse (`Undo::Level`: previous count + FIFO length, and the ids an emptying decrement took
-    // out) instead of a snapshot of the ids. Both are one UNCONDITIONAL write: the key is marked
-    // (+1 write), a tombstone / cold-absent slot materializes as the empty default blob, and a
-    // shared blob is lifted (copy-on-write). The caller has made the level resident first (cold
-    // fill).
+    // A level lists exactly its live orders, so an order that comes to rest and one that leaves each
+    // move the id list and the live count TOGETHER, in one of these two ops. (The match walk replaces
+    // the levels it passed whole, `set_*_level`.) Each is one UNCONDITIONAL write: the key is marked
+    // (+1 write), and a shared blob is lifted (copy-on-write).
 
     /// The `side` level-blob sub-map.
     #[inline]
@@ -1669,26 +1719,21 @@ impl TypedPerpStore {
         }
     }
 
-    /// Runs `edit` on the `side` level blob at (`market_id`, `price`) — marked dirty and
-    /// materialized — and records the inverse. `edit` gets whether the op is being recorded and
-    /// returns the ids it took out of the FIFO, if any (see [`Self::level_decr`]).
+    /// Rests `order_id` at the `side` level (`market_id`, `price`): pushes it onto the FIFO and
+    /// bumps the live count, in one write. The caller has made the level resident first (cold fill);
+    /// a tombstone / cold-absent slot materializes as the empty default blob.
     #[inline]
-    fn level_op<R>(
-        &mut self,
-        side: Side,
-        market_id: u64,
-        price: u64,
-        edit: impl FnOnce(&mut LevelBlob, bool) -> (R, Option<Vec<[u8; 32]>>),
-    ) -> R {
+    pub fn level_push(&mut self, side: Side, market_id: u64, price: u64, order_id: [u8; 32]) {
         let rec = self.log.touch(StoreSlot::level(side, market_id, price), false);
         let map = match side {
             Side::Buy => &mut self.bid_levels,
             Side::Sell => &mut self.ask_levels,
         };
         let (prev_shape, slot) = resident_entry(map, (market_id, price));
-        let (prev_count, prev_len) = slot.as_deref().map_or((0, 0), |b| (b.count, b.ids.len()));
-        let blob = Arc::make_mut(slot.get_or_insert_with(|| Arc::new(LevelBlob::default())));
-        let (r, cleared) = edit(blob, rec.is_some());
+        let level = Arc::make_mut(slot.get_or_insert_with(|| Arc::new(LevelBlob::default())));
+        let prev_count = level.count;
+        level.ids.push_back(order_id);
+        level.count += 1;
         if let Some(prev_dirty) = rec {
             self.log.undo.push(Undo::Level {
                 prev_dirty,
@@ -1697,78 +1742,76 @@ impl TypedPerpStore {
                 price,
                 prev_shape,
                 prev_count,
-                prev_len,
-                cleared,
+                op: LevelOp::Pushed,
             });
         }
-        r
     }
 
-    /// Rests `order_id` at the `side` level (`market_id`, `price`): pushes it onto the FIFO and
-    /// bumps the live count, in one write.
+    /// Takes the orders `order_ids` out of the `side` level (`market_id`, `price`): their ids leave
+    /// the FIFO, the others keep their order, and the live count goes down by as many, in one write.
+    /// Returns the new count; `None`, with nothing written, when the level is not resident.
+    ///
+    /// The count goes down for an id the level does not list as well (saturating at 0): that is a
+    /// fault of the level, and the order must be able to leave it all the same.
+    ///
+    /// * The count falls to 0: the level is EMPTY, a tombstone from here on (the delete). Nothing is
+    ///   searched, and the old blob moves into the record.
+    /// * One order: a search and a removal in place. The record holds the id and its place.
+    /// * Several: the same in one pass for all of them ([`take_ids`]).
     #[inline]
-    pub fn level_push(&mut self, side: Side, market_id: u64, price: u64, order_id: [u8; 32]) {
-        self.level_op(side, market_id, price, |b, _| {
-            b.ids.push(order_id);
-            b.count += 1;
-            ((), None)
-        })
-    }
-
-    /// Lowers the `side` level's live count by `n` (saturating at 0) and returns the new count. At
-    /// 0 the level is EMPTY: its FIFO ids are cleared so the blob packs to empty bytes (the delete).
-    /// A recorded op MOVES the ids into its undo record instead of dropping them (same resulting
-    /// blob), so a rollback puts the exact FIFO back.
-    #[inline]
-    pub fn level_decr(&mut self, side: Side, market_id: u64, price: u64, n: u64) -> u64 {
-        self.level_op(side, market_id, price, |b, recorded| {
-            b.count = b.count.saturating_sub(n);
-            let cleared = if b.count != 0 {
-                None
-            } else if recorded {
-                Some(core::mem::take(&mut b.ids))
-            } else {
-                b.ids.clear();
-                None
-            };
-            (b.count, cleared)
-        })
-    }
-
-    /// Takes `order_id` out of the `side` level's FIFO, in place; the other ids keep their order,
-    /// and the live count is the caller's to lower ([`Self::level_decr`]). O(depth). `false`, with
-    /// nothing written, when the level is not live-resident or does not list the id.
-    #[inline]
-    pub fn level_take(
+    pub fn level_remove(
         &mut self,
         side: Side,
         market_id: u64,
         price: u64,
-        order_id: &[u8; 32],
-    ) -> bool {
+        order_ids: &[[u8; 32]],
+    ) -> Option<u64> {
+        let key = StoreSlot::level(side, market_id, price);
         let map = match side {
             Side::Buy => &mut self.bid_levels,
             Side::Sell => &mut self.ask_levels,
         };
-        let Some(Some(blob)) = map.get_mut(&(market_id, price)) else {
-            return false;
-        };
-        let Some(at) = blob.ids.iter().position(|id| id == order_id) else {
-            return false;
-        };
-        let rec = self.log.touch(StoreSlot::level(side, market_id, price), false);
-        let id = Arc::make_mut(blob).ids.remove(at);
-        if let Some(prev_dirty) = rec {
-            self.log.undo.push(Undo::LevelTake {
-                prev_dirty,
-                side,
-                market: market_id,
-                price,
-                at,
-                id,
-            });
+        let slot = map.get_mut(&(market_id, price))?;
+        let prev_count = slot.as_ref().map_or(0, |level| level.count);
+        let count = prev_count.saturating_sub(order_ids.len() as u64);
+
+        match slot {
+            Some(level) if count != 0 => {
+                let rec = self.log.touch(key, false);
+                let level = Arc::make_mut(level);
+                level.count = count;
+                let op = match order_ids {
+                    [id] => match level.ids.iter().position(|listed| listed == id) {
+                        Some(at) => {
+                            level.ids.remove(at);
+                            LevelOp::Took { at, id: *id }
+                        }
+                        None => LevelOp::TookSeveral(Vec::new()),
+                    },
+                    _ => LevelOp::TookSeveral(take_ids(&mut level.ids, order_ids)),
+                };
+                if let Some(prev_dirty) = rec {
+                    self.log.undo.push(Undo::Level {
+                        prev_dirty,
+                        side,
+                        market: market_id,
+                        price,
+                        prev_shape: Shape::Live,
+                        prev_count,
+                        op,
+                    });
+                }
+            }
+            _ => {
+                let rec = self.log.touch(key, true);
+                let prev = slot.take();
+                if let Some(prev_dirty) = rec {
+                    let prev = PrevSlot::level(side, market_id, price, Some(prev));
+                    self.log.undo.push(Undo::Snap { prev_dirty, prev });
+                }
+            }
         }
-        true
+        Some(count)
     }
 
     // ── per-user market index (umkt), sorted Vec<u64> ───────────────────────
@@ -2504,16 +2547,7 @@ impl TypedPerpStore {
                 }
                 self.log.restore_dirty(StoreSlot::prices(side, market), prev_dirty);
             }
-            Undo::Level {
-                prev_dirty,
-                side,
-                market,
-                price,
-                prev_shape,
-                prev_count,
-                prev_len,
-                cleared,
-            } => {
+            Undo::Level { prev_dirty, side, market, price, prev_shape, prev_count, op } => {
                 let map = self.levels_map(side);
                 match prev_shape {
                     Shape::Absent => {
@@ -2523,21 +2557,18 @@ impl TypedPerpStore {
                         map.insert((market, price), None);
                     }
                     Shape::Live => {
-                        if let Some(Some(b)) = map.get_mut(&(market, price)) {
-                            let b = Arc::make_mut(b);
-                            match cleared {
-                                Some(ids) => b.ids = ids,
-                                None => b.ids.truncate(prev_len),
+                        if let Some(Some(level)) = map.get_mut(&(market, price)) {
+                            let level = Arc::make_mut(level);
+                            level.count = prev_count;
+                            match op {
+                                LevelOp::Pushed => {
+                                    level.ids.pop_back();
+                                }
+                                LevelOp::Took { at, id } => level.ids.insert(at, id),
+                                LevelOp::TookSeveral(taken) => put_ids_back(&mut level.ids, &taken),
                             }
-                            b.count = prev_count;
                         }
                     }
-                }
-                self.log.restore_dirty(StoreSlot::level(side, market, price), prev_dirty);
-            }
-            Undo::LevelTake { prev_dirty, side, market, price, at, id } => {
-                if let Some(Some(b)) = self.levels_map(side).get_mut(&(market, price)) {
-                    Arc::make_mut(b).ids.insert(at, id);
                 }
                 self.log.restore_dirty(StoreSlot::level(side, market, price), prev_dirty);
             }
@@ -3169,20 +3200,20 @@ mod tests {
         assert!(delta.contains(&(keys::ask_prices_key(1), encode(&Vec::<u64>::new()).unwrap())));
     }
 
-    /// One write per level op; a decr keeps the lazy queue's ids until the count reaches 0, which
-    /// clears the FIFO so the blob packs to the delete.
+    /// One write per level op. The count and the id list move together, and a level whose last order
+    /// leaves packs to the delete.
     #[test]
     fn level_ops_are_one_write_each_and_an_empty_level_is_a_delete() {
         let mut s = TypedPerpStore::default();
         s.fill_ask_level(1, 100, None);
         s.level_push(Side::Sell, 1, 100, [1; 32]);
         s.level_push(Side::Sell, 1, 100, [2; 32]);
-        let b = s.ask_level(1, 100).unwrap();
-        assert_eq!((b.count, b.ids.len()), (2, 2));
-        assert_eq!(s.level_decr(Side::Sell, 1, 100, 1), 1);
-        assert_eq!(s.ask_level(1, 100).unwrap().ids.len(), 2, "lazy queue: ids stay");
-        assert_eq!(s.level_decr(Side::Sell, 1, 100, 5), 0, "saturates at 0");
-        assert!(s.ask_level(1, 100).unwrap().ids.is_empty(), "an empty level drops its FIFO");
+        let level = |s: &TypedPerpStore| s.ask_level(1, 100).map(|l| (l.count, l.ids.len()));
+        assert_eq!(level(&s), Some((2, 2)));
+        assert_eq!(s.level_remove(Side::Sell, 1, 100, &[[1; 32]]), Some(1));
+        assert_eq!(s.ask_level(1, 100).unwrap().ids, [[2; 32]]);
+        assert_eq!(s.level_remove(Side::Sell, 1, 100, &[[2; 32]]), Some(0));
+        assert_eq!(level(&s), None, "a tombstone");
         assert_eq!(writes(&s), 4);
         assert_eq!(s.take_delta().unwrap(), vec![(keys::ask_level_key(1, 100), Vec::new())]);
         // A never-resident bid level materializes the default blob.

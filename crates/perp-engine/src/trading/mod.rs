@@ -33,8 +33,7 @@ pub(crate) use settlement::post_flush_fault;
 pub(crate) const MAX_LIQUIDATION_MAKER_ACCOUNTS: usize = 128;
 
 /// Q1: maximum LIVE resting maker orders one non-liquidation taker walk may touch — filled, STP
-/// cancelled or stopped at, or cancelled by the maker K9 / frozen-account guard. Stale lazy-queue ids
-/// are not counted (see `match_order`).
+/// cancelled or stopped at, or cancelled by the maker K9 / frozen-account guard. (See `match_order`.)
 ///
 /// `placeOrder` gas is flat (`PLACE_ORDER_GAS`), so without this one call could walk the whole book
 /// — every maker a distinct account to load, settle and flush. At the cap a FOK, or a GTC that is

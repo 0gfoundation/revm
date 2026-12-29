@@ -238,8 +238,7 @@ pub(super) fn fixture(alice_long: i64) -> TestCtx {
 /// balance exactly what it was before she rested; the levels count only the others' orders, the
 /// emptied prices are gone, the bests are the others', every conditional index and the trailing
 /// structure hold only KEEPER's — and the book still matches: a taker sweeping the bids fills
-/// MAKER's and KEEPER's orders in FIFO order, stepping over her stale ids, and one lifting 9_800
-/// fills KEEPER's ask.
+/// MAKER's and KEEPER's orders in FIFO order, and one lifting 9_800 fills KEEPER's ask.
 #[test]
 fn only_the_callers_orders_of_every_kind_are_cancelled_and_the_book_stays_exact() {
     let mut ctx = fixture(100);
@@ -325,10 +324,15 @@ fn only_the_callers_orders_of_every_kind_are_cancelled_and_the_book_stays_exact(
     assert_eq!(open_algo_orders(&mut ctx, KEEPER), vec![k_stop, k_active, k_pending]);
     assert_eq!(open_orders(&mut ctx, KEEPER), vec![keeper_bid, keeper_ask]);
 
-    // The book still matches, FIFO, over her stale ids.
-    let makers_6 = storage::load_bid_level(&mut ctx, MARKET_ID, BID).unwrap();
+    // The book still matches, FIFO.
+    assert_eq!(
+        storage::load_bid_level(&mut ctx, MARKET_ID, 9_400).unwrap(),
+        [maker_9400, keeper_bid],
+        "her bid stood between them"
+    );
+    let mut want = storage::load_bid_level(&mut ctx, MARKET_ID, BID).unwrap();
+    assert_eq!(want.len(), 6);
     let filled = take_book(&mut ctx, WHALE, SELL, 9_400, 8);
-    let mut want = makers_6[makers_6.len() - 6..].to_vec();
     want.extend([maker_9400, keeper_bid]);
     assert_eq!(filled, want, "MAKER's six at $95, then MAKER's and KEEPER's at $94");
     assert_eq!(take_book(&mut ctx, WHALE, BUY, 9_800, 1), vec![keeper_ask]);
@@ -375,9 +379,9 @@ fn send(h: &mut InMemoryHost, caller: Address, input: &[u8]) -> (crate::PerpOutp
 ///
 /// Both cached bests live in the one market-hot blob, so the untouched side's best (Q38 item 3:
 /// refreshed only if that side had entries) shows in the write COUNT, not in the key set: exactly
-/// 9 — the 2 records deleted, the level's live count lowered twice, its price removed, the emptied
+/// 8 — the 2 records deleted, the level both leave in one step, its price removed, the emptied
 /// list, the touched side's best, the zeroed aggregates and her market index (she holds nothing
-/// there any more). A refresh of the other side would make it 10.
+/// there any more). A refresh of the other side would make it 9.
 #[test]
 fn a_one_sided_book_writes_no_empty_list_for_the_other_side() {
     for side in [BUY, SELL] {
@@ -403,7 +407,7 @@ fn a_one_sided_book_writes_no_empty_list_for_the_other_side() {
         let (out, writes) = send(&mut h, ALICE, &input);
         let r = cancelAllOrdersCall::abi_decode_returns(&out.bytes).unwrap();
         assert_eq!((r.cancelledOrders, r.cancelledAlgoOrders), (2, 0));
-        assert_eq!(writes, 9, "side {side}: a write past the touched side's");
+        assert_eq!(writes, 8, "side {side}: a write past the touched side's");
         let delta = h.clone().end_block();
         let (touched, other) = if side == BUY {
             (user_buy_orders_key(ALICE, MARKET_ID), user_sell_orders_key(ALICE, MARKET_ID))

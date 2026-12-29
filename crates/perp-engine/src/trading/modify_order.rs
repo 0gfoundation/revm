@@ -16,15 +16,12 @@
 //! The order is taken out of its level, its owner's list and the side totals; then the ordinary
 //! placement ([`place_order_core`], [`PlacementOrigin::Modified`]) runs for the part it has not
 //! filled. So the margin and the slots it held are free for itself, and every rule of a placement
-//! holds without a second copy of it. Two things are its own:
-//!
-//! * **The id leaves the old level's FIFO at once** (`storage::remove_level_id`). A cancel leaves it
-//!   there, dead because the record is gone; this record lives on.
-//! * **A refusal comes after writes.** The placement refuses before ITS first write, but the order
-//!   has been taken out by then. The call shell rolls the whole call back, as every failed one, so
-//!   the order is exactly as it was, its place in the queue included. The shell also counts what
-//!   it rolls back, because elsewhere that means a path refused too late; so these writes, and
-//!   only these, are declared to it ([`take_out_and_place`]).
+//! holds without a second copy of it. One thing is its own: **a refusal comes after writes.** The
+//! placement refuses before ITS first write, but the order has been taken out by then. The call
+//! shell rolls the whole call back, as every failed one, so the order is exactly as it was, its
+//! place in the queue included. The shell also counts what it rolls back, because elsewhere that
+//! means a path refused too late; so these writes, and only these, are declared to it
+//! ([`take_out_and_place`]).
 
 use super::*;
 use crate::interface::IPerpDex::{modifyOrderCall, modifyOrderSignedCall};
@@ -436,9 +433,8 @@ fn take_out_and_place<H: PerpHost>(
     placed.map(|_| ())
 }
 
-/// Takes a live order out of its level, its owner's list and the side totals, like a cancel, but
-/// for good: its id leaves the FIFO too. Its record stays, for the placement to overwrite or
-/// delete; until then nothing leads to it.
+/// Takes a live order out of its level, its owner's list and the side totals, like a cancel. Its
+/// record stays, for the placement to overwrite or delete; until then nothing leads to it.
 fn take_out_of_book<H: PerpHost>(
     context: &mut H,
     account: Address,
@@ -447,8 +443,8 @@ fn take_out_of_book<H: PerpHost>(
     market: &Market,
 ) -> Result<(), PerpError> {
     let (market_id, side, price) = (order.market_id, order.side, order.price);
-    storage::remove_level_id(context, market_id, side, price, order_id)?;
     // No matching ran in this call, so the BBO cache is live.
-    remove_from_book_after_cancel(context, market_id, side, price, order_id)?;
+    let ids = core::slice::from_ref(order_id);
+    remove_from_book_after_cancel(context, market_id, side, price, ids)?;
     release_open_order_margin(context, account, market_id, side, order_id, market)
 }

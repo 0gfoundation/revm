@@ -140,7 +140,13 @@ pub(super) const EXPIRY_SKIPS_PER_SIDE: u32 = 4;
 /// Removal goes through the single door, `execute_order_cancellation`, so book removal + entry
 /// removal + aggregate update stay together, and the aggregates shrink by each entry's FROZEN
 /// `assuming_price` via `release_open_order_margin` — never by the limit price. Each expired order
-/// costs one checkpoint (T4) on top of its writes; a stale or terminal id costs none.
+/// costs one checkpoint (T4) on top of its writes.
+///
+/// Per-order cost does not grow with the depth of its level: the orders leave it at the front, behind
+/// at most [`EXPIRY_SKIPS_PER_SIDE`] that stay, and `storage::LevelBlob::ids` is a deque, where a
+/// removal near an end moves only what lies before it. Measured, 64 expiries out of a level of
+/// 10,000: 87 us, and 655 us if the rest of the list moved each time. So the orders of a level need
+/// not leave it together, which would put the level's own writes outside every item.
 ///
 /// Per-order cost is O(1) writes, NOT O(k) blob rewrites, so expiring k orders of one user is not
 /// O(k²): `storage::remove_order_entry` edits the resident `VecDeque` IN PLACE and
@@ -176,13 +182,11 @@ pub(super) fn run_out_of_band_expiry_sweep<H: PerpHost>(
         // 10_000 levels walks and allocates all 10_000 on EVERY update, forever, to remove 64.
         //
         // ⚠️ This is only EXACT — never under-using the budget — because a price in the index
-        // always has at least one LIVE order: `detach_order_from_level` reports `emptied` and
-        // `remove_from_book_after_cancel` drops the price on that signal, so a level whose live
-        // count reached 0 is gone from the index entirely (its stale ids go with the blob,
-        // `decr_level_count` at storage.rs:2251). Each collected level therefore expires >= 1
-        // order and consumes >= 1 budget, so `budget` levels is a true upper bound on how many can
-        // be useful. If that invariant were ever relaxed — a price left in the index with zero live
-        // orders — this `take` would start leaving budget unspent on a stale-heavy prefix.
+        // always has at least one LIVE order: the removal that takes the last one out of a level
+        // drops the price too (`trading::detach_from_level`). Each collected level therefore expires
+        // >= 1 order and consumes >= 1 budget, so `budget` levels is a true upper bound on how many
+        // can be useful. If that invariant were ever relaxed — a price left in the index with zero
+        // live orders — this `take` would start leaving budget unspent on a prefix of such levels.
         //
         // T4: a level may instead end in a SKIP (its emptying order faulted, and stays), which
         // costs a unit of the side's skip cap, not of the budget — so a collected level consumes
@@ -240,13 +244,10 @@ pub(super) fn run_out_of_band_expiry_sweep<H: PerpHost>(
 /// Expire the live orders at ONE out-of-band price level, in FIFO order, until `budget` or the side's
 /// `skips_left` runs out.
 ///
-/// Stale ids (lazy-queue leftovers whose order record is already deleted, or terminal) cost one
-/// order-map probe and **do not consume budget**. That is deliberate: charging them would let a
-/// level thick with stale ids burn the whole budget without removing anything, and the next update
-/// would re-scan the same prefix forever — the sweep would stop converging. Charging only real
-/// expiries makes every unit of budget permanent progress. The scan itself is the same sweep the
-/// match walk already performs over these queues, and it is paid at most once per level: draining
-/// the level takes its live count to 0, which deletes the blob and its stale ids with it.
+/// A level lists exactly its live orders. An id whose record is missing or terminal is an engine
+/// fault; it is skipped and **does not consume budget**, so that a corrupt level cannot burn the
+/// whole budget on every update without removing anything. Draining the level's live orders takes
+/// its count to 0, which deletes the blob and such ids with it.
 ///
 /// Each live order is one ITEM (T4, see [`run_out_of_band_expiry_sweep`]): its record load and its
 /// cancellation are the item, the cancellation under its own checkpoint. A faulted item is rolled
@@ -261,24 +262,14 @@ fn expire_level<H: PerpHost>(
     budget: &mut u32,
     skips_left: &mut u32,
 ) -> Result<(), PerpError> {
-    // Snapshot the FIFO ids: each removal below mutates this level's blob.
-    //
-    // ⚠️ NOT bounded by `budget`, deliberately — unlike the price-prefix collects in the caller.
-    // Stale and terminal ids are skipped WITHOUT consuming budget (see the doc above), so the
-    // number of ids this loop must walk to spend one unit of budget is unbounded by the budget
-    // itself. Truncating here to `budget` would silently stop at the first `budget` ids and leave a
-    // level whose front is all stale permanently un-drained — the exact non-convergence the
-    // free-stale-skip rule exists to prevent.
-    let ids: Vec<[u8; 32]> = match side {
-        Side::Buy => storage::load_bid_level_arc(context, market_id, price)?
-            .ids
-            .clone(),
-        Side::Sell => storage::load_ask_level_arc(context, market_id, price)?
-            .ids
-            .clone(),
+    // A snapshot of the FIFO: each removal below takes its id out of the level under the walk. (The
+    // first one copies the list, because the snapshot holds it.)
+    let level = match side {
+        Side::Buy => storage::load_bid_level_arc(context, market_id, price)?,
+        Side::Sell => storage::load_ask_level_arc(context, market_id, price)?,
     };
 
-    for order_id in ids {
+    for &order_id in &level.ids {
         if *budget == 0 || *skips_left == 0 {
             return Ok(());
         }
@@ -286,7 +277,7 @@ fn expire_level<H: PerpHost>(
         // THIS order's skip, not the tick's. The load is write-free, so nothing needs rolling back.
         let order = match storage::load_order(context, &order_id) {
             Ok(Some(order)) => order,
-            Ok(None) => continue, // stale id, already gone
+            Ok(None) => continue, // an engine fault: an id without a record
             Err(PerpError::Reject(reason)) => {
                 // The owner is unknown: the record is what names it.
                 skip_expiry(context, Address::ZERO, market_id, order_id, &reason, skips_left);
@@ -298,7 +289,7 @@ fn expire_level<H: PerpHost>(
             order.status,
             OrderStatus::Open | OrderStatus::PartiallyFilled
         ) {
-            continue; // terminal but not yet swept
+            continue; // an engine fault: a terminal order is listed
         }
         let user = Address::from(order.owner);
         // ── THE ITEM's writes, under its own checkpoint ──

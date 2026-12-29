@@ -4,11 +4,10 @@ use super::*;
 
 /// Write back one level the match walk is DONE with — the single place a walked level is closed.
 ///
-/// `count_new` is the level's post-walk LIVE count (`count_old - level_removed`). Zero means the
-/// level is logically empty — any ids still in `new_queue` are stale — so the price leaves the index
-/// (`RemovePrice`, recorded in `removed` so the post-walk best recompute skips it, and `cleared`
-/// set) and the blob is deleted (`SaveLevel` with count 0, which also drops the stale ids).
-/// Otherwise the surviving FIFO is saved with its count.
+/// `count_new` is the level's post-walk LIVE count (`count_old - level_removed`), the length of
+/// `new_queue`. Zero means the level is empty: the price leaves the index (`RemovePrice`, recorded
+/// in `removed` so the post-walk best recompute skips it, and `cleared` set) and the blob is deleted
+/// (`SaveLevel` with count 0). Otherwise the surviving FIFO is saved with its count.
 ///
 /// The walk closes a level from more than one place (the taker ran out of quantity mid-level, or it
 /// consumed every live maker here), and each used to carry its own copy of this block. They must
@@ -131,11 +130,9 @@ pub(super) fn match_order<H: PerpHost>(
     // an STP cancel or stop, a K9 / frozen-maker cancel. Each one costs a maker load and usually a
     // distinct account's settle, which is what the flat placement gas does not otherwise bound.
     //
-    // A STALE id (an order already cancelled or filled and deleted, left in the lazy FIFO) is NOT
-    // counted. It is not a resting order: its cost was paid in advance by the cancel that left it,
-    // the first walk that passes it sweeps it (so total stale loads ≤ total cancels), one costs a
-    // single empty read, and counting them would refuse or clamp ordinary orders over garbage their
-    // owner cannot see.
+    // It bounds the ids a walk reads as well: a level lists exactly its live orders. An id whose
+    // record is missing or not live is an engine fault. The walk skips it, uncounted, and drops it
+    // when it saves the level, so a corrupt level cannot block the market.
     //
     // The check sits right after the live-order load, BEFORE STP, the liquidation account cap and
     // the maker settle, so the maker that trips it is left exactly as it was. It can only trip
@@ -180,17 +177,14 @@ pub(super) fn match_order<H: PerpHost>(
                 let mut new_queue: Vec<[u8; 32]> = Vec::new();
                 // Live makers that LEAVE this level during the walk (fully filled / K9-rejected /
                 // cancelled by self-trade prevention).
-                // The post-walk live count is `count_old - level_removed`; stale ids the walk sweeps
-                // (already gone from the book) are NOT counted here — they were decremented when
-                // they left. See `finalize_level_count` below.
+                // The post-walk live count is `count_old - level_removed`.
                 let mut level_removed = 0u64;
                 let mut qi = 0;
 
                 while qi < queue.len() {
                     if remaining == 0 {
-                        // Live orders may remain in the untouched tail — keep it verbatim (any stale
-                        // ids ride along and are swept on the next walk).
-                        new_queue.extend(queue[qi..].iter().copied());
+                        // Live orders may remain in the untouched tail — keep it verbatim.
+                        new_queue.extend(queue.range(qi..));
                         close_level(
                             &mut registry,
                             false,
@@ -214,9 +208,8 @@ pub(super) fn match_order<H: PerpHost>(
                         {
                             o
                         }
-                        // lazy-queue sweep: a cancelled/filled maker was deleted (delete-on-terminal)
-                        // but its id lingers in the FIFO — drop it (not re-queued), no count change
-                        // (it was decremented when it left the book).
+                        // An engine fault: a listed id without a live record. Drop it (not
+                        // re-queued) and go on, with no count change.
                         _ => continue,
                     };
                     // ── Q1 touch cap (see `touches` above) ─────────────────────────────────────
@@ -229,7 +222,7 @@ pub(super) fn match_order<H: PerpHost>(
                                 TouchTrip::Clamp => {
                                     // Keep THIS maker and the untouched tail, FIFO intact, and
                                     // close the level like the `remaining == 0` stop does.
-                                    new_queue.extend(queue[qi - 1..].iter().copied());
+                                    new_queue.extend(queue.range(qi - 1..));
                                     close_level(
                                         &mut registry,
                                         false,
@@ -290,7 +283,7 @@ pub(super) fn match_order<H: PerpHost>(
                             }
                             // EXPIRE_TAKER / EXPIRE_BOTH: stop the walk here. The untouched tail
                             // stays verbatim, and the level is closed like any other.
-                            new_queue.extend(queue[qi..].iter().copied());
+                            new_queue.extend(queue.range(qi..));
                             let count_new = count_old.saturating_sub(level_removed);
                             debug_assert!(
                                 mode.expires_maker() || count_new > 0,
@@ -320,7 +313,7 @@ pub(super) fn match_order<H: PerpHost>(
                         && !registry.can_touch_user(maker_addr, MAX_LIQUIDATION_MAKER_ACCOUNTS)
                     {
                         new_queue.push(maker_id);
-                        new_queue.extend(queue[qi..].iter().copied());
+                        new_queue.extend(queue.range(qi..));
                         let count_new = count_old.saturating_sub(level_removed);
                         registry.defer_maker_level(false, ask_price, new_queue, count_new)?;
                         break 'outer;
@@ -539,7 +532,7 @@ pub(super) fn match_order<H: PerpHost>(
 
                 while qi < queue.len() {
                     if remaining == 0 {
-                        new_queue.extend(queue[qi..].iter().copied());
+                        new_queue.extend(queue.range(qi..));
                         close_level(
                             &mut registry,
                             true,
@@ -563,7 +556,7 @@ pub(super) fn match_order<H: PerpHost>(
                         {
                             o
                         }
-                        // lazy-queue sweep (see the Buy mirror): stale id → drop, no count change.
+                        // An engine fault (see the Buy mirror): drop it, no count change.
                         _ => continue,
                     };
                     // Q1 touch cap — see the Buy mirror.
@@ -572,7 +565,7 @@ pub(super) fn match_order<H: PerpHost>(
                             match cap.on_trip {
                                 TouchTrip::Reject(msg) => return Err(perp_err(msg)),
                                 TouchTrip::Clamp => {
-                                    new_queue.extend(queue[qi - 1..].iter().copied());
+                                    new_queue.extend(queue.range(qi - 1..));
                                     close_level(
                                         &mut registry,
                                         true,
@@ -620,7 +613,7 @@ pub(super) fn match_order<H: PerpHost>(
                             } else {
                                 new_queue.push(maker_id);
                             }
-                            new_queue.extend(queue[qi..].iter().copied());
+                            new_queue.extend(queue.range(qi..));
                             let count_new = count_old.saturating_sub(level_removed);
                             debug_assert!(
                                 mode.expires_maker() || count_new > 0,
@@ -643,7 +636,7 @@ pub(super) fn match_order<H: PerpHost>(
                         && !registry.can_touch_user(maker_addr, MAX_LIQUIDATION_MAKER_ACCOUNTS)
                     {
                         new_queue.push(maker_id);
-                        new_queue.extend(queue[qi..].iter().copied());
+                        new_queue.extend(queue.range(qi..));
                         let count_new = count_old.saturating_sub(level_removed);
                         registry.defer_maker_level(true, bid_price, new_queue, count_new)?;
                         break 'outer;

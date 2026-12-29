@@ -6810,9 +6810,9 @@ mod basis_clamp;
 mod cancel_all;
 
 /// v44 V5b: the market-wide cancel — the roles, HALTED only, the 256 budget and the far → near
-/// walk, stale ids free, every conditional kind with reason 13, the one-write level drain, the
-/// summary event and `done`, the basis reset the first push after the resume sees, and corrupt
-/// state reverting with `[INVARIANT]`.
+/// walk, ids without a record free, every conditional kind with reason 13, the one-write level
+/// drain, the summary event and `done`, the basis reset the first push after the resume sees, and
+/// corrupt state reverting with `[INVARIANT]`.
 #[cfg(test)]
 mod market_cancel;
 

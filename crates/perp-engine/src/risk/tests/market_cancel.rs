@@ -2,7 +2,7 @@
 //! V5b; owner decisions 2026-12-13 「5.都做吧」 and Q41 「1. 同意」).
 //!
 //! `cancelMarketOrders(marketId)`: the admin, or the guardian, cancels every order of a HALTED
-//! market — at most 256 LIVE removals per call, stale ids free, no stored cursor — walking asks far
+//! market — at most 256 LIVE removals per call, dead entries free, no stored cursor — walking asks far
 //! → near, bids far → near, the fixed trigger index (up, then down) and the trailing structure
 //! (SELL, then BUY), every order with reason 13. A call that cancelled anything emits one
 //! `MarketOrdersCancelled`; the call that ends `done` resets the price2 basis. Corrupt state is
@@ -276,16 +276,12 @@ fn more_than_256_orders_drain_far_to_near_in_capped_calls() {
     }
 }
 
-/// **A call that stops mid-level trims that level's FIFO, so no call re-reads the ids the calls
-/// before it cancelled** (review GAS-1). Three accounts rest 200 single-lot bids each at 9_500: one
-/// level of 600, FIFO by account. The ordinary cancel only lowers a level's live count and leaves
-/// the id in its FIFO (lazy queue), so without the trim call `k` would re-probe the `(k − 1) · 256`
-/// ids the calls before it cancelled — the last call here 512 dead records before its 88 live
-/// ones. A call reads the records of its snapshot of the FIFO from the front, so the FIFO each call
-/// leaves is what the next one reads: here exactly the live ids, in order, under the same live
-/// count — 344 after the first call, 88 after the second — and the third drains the level.
+/// **No call re-reads the ids the calls before it cancelled** (review GAS-1). Three accounts rest
+/// 200 single-lot bids each at 9_500: one level of 600, FIFO by account. A call that stops mid-level
+/// leaves exactly the live ids there, in order, under their count — 344 after the first call, 88
+/// after the second — so the next one starts at a live order, and the third drains the level.
 #[test]
-fn a_call_that_stops_mid_level_trims_that_levels_fifo() {
+fn a_call_that_stops_mid_level_leaves_the_next_order_in_front() {
     let mut ctx = world(10);
     let mut ids = Vec::new();
     for i in 0..3 {
@@ -306,10 +302,10 @@ fn a_call_that_stops_mid_level_trims_that_levels_fifo() {
     assert_eq!(got, (256, 0, false));
     let cancelled: Vec<[u8; 32]> = book_cancels(&logs).into_iter().map(|(_, id)| id).collect();
     assert_eq!(cancelled, ids[..256].to_vec());
-    assert_eq!(level(&mut ctx), (ids[256..].to_vec(), 344), "trimmed to the live ids");
+    assert_eq!(level(&mut ctx), (ids[256..].to_vec(), 344), "the live ids");
     let (got, _, _) = cancel_market(&mut ctx, GUARDIAN);
     assert_eq!(got, (256, 0, false));
-    assert_eq!(level(&mut ctx), (ids[512..].to_vec(), 88), "trimmed again");
+    assert_eq!(level(&mut ctx), (ids[512..].to_vec(), 88), "and again");
     let (got, _, logs) = cancel_market(&mut ctx, GUARDIAN);
     assert_eq!(got, (88, 0, true));
     assert_eq!(summaries(&logs), vec![(MARKET_ID, 88, 0, true, GUARDIAN)]);
@@ -317,23 +313,19 @@ fn a_call_that_stops_mid_level_trims_that_levels_fifo() {
     assert!(book_is_empty(&mut ctx));
 }
 
-// ── §7.2 V5b item 4: stale ids are free ──────────────────────────────────────────────────────
+// ── §7.2 V5b item 4: ids without a record are free ───────────────────────────────────────────
 
-/// **Stale ids cost nothing** (Q42): MAKER's 40 cancelled bids leave 40 stale ids AHEAD of
-/// KEEPER's live one in the 9_500 FIFO, and a trigger level holds an id with no record. With
-/// exactly 256 live orders (KEEPER's bid and 255 asks), ONE call cancels all of them, drops the
-/// stale entries on the way, and ends `done`.
+/// **An id without a record costs nothing** (Q42), and does not keep the market from draining: a
+/// planted fault lists 40 of them ahead of KEEPER's live bid in the 9_500 FIFO, and a trigger level
+/// holds one. With exactly 256 live orders (KEEPER's bid and 255 asks), ONE call cancels all of
+/// them, drops those entries on the way, and ends `done`.
 #[test]
-fn stale_ids_are_free() {
+fn ids_without_a_record_are_free() {
     let mut ctx = world(10);
-    let makers: Vec<[u8; 32]> = (0..40).map(|_| rest(&mut ctx, MAKER, BUY, BID, 1)).collect();
     let keeper = rest(&mut ctx, KEEPER, BUY, BID, 1);
-    for id in makers {
-        let input = cancelOrderCall { orderId: id.into(), marketId: MARKET_ID }.abi_encode();
-        ok(&mut ctx, MAKER, &input);
-    }
-    assert_eq!(storage::load_bid_level(&mut ctx, MARKET_ID, BID).unwrap().len(), 41);
-    assert_eq!(storage::load_bid_count(&mut ctx, MARKET_ID, BID).unwrap(), 1);
+    let mut listed: Vec<[u8; 32]> = (0..40u8).map(|k| [0xd0 ^ k; 32]).collect();
+    listed.push(keeper);
+    storage::save_bid_level(&mut ctx, MARKET_ID, BID, 1, &listed).unwrap();
     storage::algo_index_insert(&mut ctx, MARKET_ID, false, 9_000, [0xee; 32]).unwrap();
     for i in 0..5 {
         let u = user(i);
@@ -345,7 +337,7 @@ fn stale_ids_are_free() {
     halt(&mut ctx);
 
     let (got, _, logs) = cancel_market(&mut ctx, GUARDIAN);
-    assert_eq!(got, (256, 0, true), "the stale ids took none of the 256");
+    assert_eq!(got, (256, 0, true), "they took none of the 256");
     assert_eq!(book_cancels(&logs).last(), Some(&(KEEPER, keeper)));
     assert_eq!(summaries(&logs), vec![(MARKET_ID, 256, 0, true, GUARDIAN)]);
     assert!(book_is_empty(&mut ctx));

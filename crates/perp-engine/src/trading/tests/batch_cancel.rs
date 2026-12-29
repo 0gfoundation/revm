@@ -294,8 +294,8 @@ fn every_genuine_cancel_reject_is_write_clean() {
 
 // ── 3. a post-write item failure reverts the whole call (T4) ───────────
 
-/// Real post-write error: an order whose price level is absent from the book. `decr_level_count`
-/// WRITES the (materialised, count-0) level, and only then does the sell-side stale-BBO guard in
+/// Real post-write error: an order whose price level is absent from the book. The removal WRITES the
+/// (empty) level all the same, and only then does the sell-side stale-BBO guard in
 /// `remove_from_book_after_cancel` raise `[INVARIANT]` because the cached best_ask is 0. A batch
 /// item opens no savepoint, so the failure cannot be confined to the item: the WHOLE call reverts
 /// (owner decision 4) — the item before it (`good`, cancelled) is undone too, the item after it

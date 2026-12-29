@@ -18,7 +18,7 @@ pub(super) fn check_fok_feasibility<H: PerpHost>(
     market: &crate::types::Market,
     // Q1: the walk's touch cap. A FOK that needs more live makers than `cap.limit` rejects here,
     // before the walk, with the cap's own message. Counted exactly like the walk counts: LIVE
-    // orders only, stale lazy-queue ids are free.
+    // orders only (an id without a live record, an engine fault, is skipped).
     cap: TouchCap,
     // Set to the live makers this pre-check walked when it rejects at the cap, so a batch is
     // charged for them (see `match_order`'s `touches`). Untouched otherwise: a FOK that passes is

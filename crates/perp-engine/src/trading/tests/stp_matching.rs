@@ -166,7 +166,7 @@ fn level(ctx: &mut TestCtx, taker: Side, price: u64) -> (Vec<[u8; 32]>, u64) {
         Side::Buy => storage::load_ask_level_arc(ctx, MARKET_ID, price).unwrap(),
         Side::Sell => storage::load_bid_level_arc(ctx, MARKET_ID, price).unwrap(),
     };
-    (blob.ids.clone(), blob.count)
+    (blob.ids.iter().copied().collect(), blob.count)
 }
 
 /// The price index of the side `taker` walks (`true`) or of its own side (`false`).

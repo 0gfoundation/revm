@@ -4967,8 +4967,8 @@ fn rejected_rest_in_book_margin_emits_no_logs() {
 /// A zero-fill GTC whose rest is unaffordable must reject WRITE-CLEAN, even when the match walk
 /// entered a level (and therefore recorded writes).
 ///
-/// The walk pushes a `SaveLevel` for every level it enters — here the crossing ask level survives
-/// the walk with its live count intact because its only queued id is stale (lazy-queue sweep), so
+/// The walk pushes a `SaveLevel` for every level it enters — here a planted fault: the crossing ask
+/// level survives the walk with its live count intact because its only id has no record, so
 /// nothing fills. Those writes used to be committed by `registry.flush` and only afterwards did
 /// `rest_in_book` raise the perfectly ordinary margin reject: under commit-only they LEAKED (the
 /// frame revert did not roll perp state back then), inside a batch they faked an abort-forward
@@ -4979,9 +4979,9 @@ fn zero_fill_rest_margin_reject_is_write_clean() {
     let mut ctx = make_ctx();
     setup(&mut ctx);
     // A resting ask at PRICE whose order RECORD is then removed: the level keeps its live count and
-    // its FIFO id, so a crossing taker enters the level, sweeps the stale id and fills nothing.
-    let stale = place(&mut ctx, BOB, 1, PRICE, QTY, 0, 0);
-    storage::delete_order(&mut ctx, &stale).unwrap();
+    // its FIFO id, so a crossing taker enters the level, skips the id and fills nothing.
+    let gone = place(&mut ctx, BOB, 1, PRICE, QTY, 0, 0);
+    storage::delete_order(&mut ctx, &gone).unwrap();
     take_event_names(&mut ctx);
     let writes_before = JournalTr::perp_write_count(ctx.journal_mut());
 
@@ -5186,11 +5186,10 @@ fn cancel_resting_order_frees_the_requirement_and_clears_book() {
 }
 
 #[test]
-fn lazy_queue_sweeps_cancelled_maker_on_match() {
-    // Two asks at the same price. Cancelling the first DELETES its record but leaves the id in the
-    // level FIFO (lazy-queue) — only the live count drops to 1. A buy taker then walks the level,
-    // skips the stale id (load_order → None), fills the survivor, and empties the level. Exercises
-    // the None→skip sweep + per-level count end-to-end.
+fn a_cancelled_maker_leaves_its_level_and_the_next_one_fills() {
+    // Two asks at the same price. Cancelling the first deletes its record and takes its id out of
+    // the level's FIFO, the live count with it. A buy taker then fills the survivor and empties the
+    // level.
     let mut ctx = make_ctx();
     setup(&mut ctx);
 
@@ -5202,7 +5201,7 @@ fn lazy_queue_sweeps_cancelled_maker_on_match() {
         "both live"
     );
 
-    // Cancel the first: deleted from the map, count → 1, id lingers in the FIFO (lazy).
+    // Cancel the first: deleted from the map, count → 1, its id gone from the FIFO.
     run_cancel_order(
         &cancelOrderCall {
             orderId: ask1.into(),
@@ -5217,14 +5216,12 @@ fn lazy_queue_sweeps_cancelled_maker_on_match() {
     assert_eq!(
         storage::load_ask_count(&mut ctx, MARKET_ID, PRICE).unwrap(),
         1,
-        "count decremented in O(1)"
+        "count decremented"
     );
     assert_eq!(
-        storage::load_ask_level(&mut ctx, MARKET_ID, PRICE)
-            .unwrap()
-            .len(),
-        2,
-        "stale id still in the FIFO (lazy-queue, not eagerly removed)"
+        storage::load_ask_level(&mut ctx, MARKET_ID, PRICE).unwrap(),
+        vec![ask2],
+        "only the live order is listed"
     );
     assert_eq!(
         storage::load_ask_prices(&mut ctx, MARKET_ID).unwrap(),
@@ -5232,14 +5229,14 @@ fn lazy_queue_sweeps_cancelled_maker_on_match() {
         "level still present (count > 0)"
     );
 
-    // Buy taker for QTY: sweeps the stale ask1 (skip) and fills the live ask2 → level empties.
+    // Buy taker for QTY: fills the live ask2 → level empties.
     let taker = place(&mut ctx, ALICE, 0, PRICE, QTY, 0, 0);
     assert_terminal(&mut ctx, taker); // fully filled
     assert_terminal(&mut ctx, ask2); // filled maker deleted
     assert_eq!(
         pos(&mut ctx, ALICE).amount,
         QTY as i64,
-        "taker opened exactly QTY (stale maker contributed nothing)"
+        "taker opened exactly QTY (the cancelled maker contributed nothing)"
     );
     assert_eq!(
         storage::load_ask_count(&mut ctx, MARKET_ID, PRICE).unwrap(),
@@ -5385,7 +5382,7 @@ fn remove_from_book_after_cancel_rejects_bid_above_cached_best() {
         MARKET_ID,
         crate::types::Side::Buy,
         PRICE,
-        &id,
+        &[id],
     )
     .unwrap_err();
     assert!(

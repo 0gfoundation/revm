@@ -105,6 +105,21 @@ fn level(tags: &[u8]) -> LevelBlob {
     LevelBlob { count: tags.len() as u64, ids: tags.iter().map(|t| [*t; 32]).collect() }
 }
 
+/// The count and the tags of the ids of the `side` level at `P`; `None` = a tombstone or no entry.
+fn fifo(s: &TypedPerpStore, side: Side) -> Option<(u64, Vec<u8>)> {
+    let level = match side {
+        Side::Buy => s.bid_level(M, P),
+        Side::Sell => s.ask_level(M, P),
+    };
+    level.map(|l| (l.count, l.ids.iter().map(|id| id[0]).collect()))
+}
+
+/// The orders `tags` leave the `side` level at `P`.
+fn leave(s: &mut TypedPerpStore, side: Side, tags: &[u8]) -> Option<u64> {
+    let ids: Vec<[u8; 32]> = tags.iter().map(|t| [*t; 32]).collect();
+    s.level_remove(side, M, P, &ids)
+}
+
 /// An `i128` whose two halves both move with `x`, past `i64` for every `x != 500`: an undo
 /// record that drops or truncates either half of a [`Wide`] restores a wrong value.
 fn wide(x: u64) -> i128 {
@@ -511,26 +526,31 @@ fn ops() -> Vec<Op> {
         ("set_bid_level", |s| s.set_bid_level(M, P, level(&[4, 5, 6]))),
         ("set_ask_level", |s| s.set_ask_level(M, P, LevelBlob::default())),
         ("level_push", |s| s.level_push(Side::Buy, M, P, [9; 32])),
-        ("level_take_first", |s| {
-            s.level_take(Side::Buy, M, P, &[1; 32]);
+        ("level_remove_first", |s| {
+            leave(s, Side::Buy, &[1]);
         }),
-        ("level_take_last", |s| {
-            s.level_take(Side::Buy, M, P, &[2; 32]);
+        ("level_remove_last", |s| {
+            leave(s, Side::Buy, &[2]);
         }),
-        ("level_take_unlisted", |s| {
-            s.level_take(Side::Sell, M, P, &[77; 32]);
+        ("level_remove_only", |s| {
+            leave(s, Side::Sell, &[3]);
         }),
-        ("level_take_then_push", |s| {
+        ("level_remove_unlisted", |s| {
+            leave(s, Side::Buy, &[77]);
+        }),
+        ("level_remove_all", |s| {
+            leave(s, Side::Buy, &[1, 2]);
+        }),
+        ("level_remove_several", |s| {
+            for tag in [5, 6, 7] {
+                s.level_push(Side::Buy, M, P, [tag; 32]);
+            }
+            leave(s, Side::Buy, &[1, 5, 7]);
+        }),
+        ("level_remove_then_push", |s| {
             // An order that moves within its level: out of the middle, then to the back.
-            s.level_take(Side::Buy, M, P, &[1; 32]);
-            s.level_decr(Side::Buy, M, P, 1);
+            leave(s, Side::Buy, &[1]);
             s.level_push(Side::Buy, M, P, [1; 32]);
-        }),
-        ("level_decr_partial", |s| {
-            s.level_decr(Side::Buy, M, P, 1);
-        }),
-        ("level_decr_to_zero", |s| {
-            s.level_decr(Side::Sell, M, P, 5);
         }),
         ("set_user_markets", |s| s.set_user_markets(u(), vec![1, 2])),
         ("remove_user_markets", |s| s.remove_user_markets(u())),
@@ -779,7 +799,8 @@ fn snapshots_and_inverse_ops_on_one_key_in_one_epoch() {
     s.prices_insert(Side::Buy, M, 2);
     s.level_push(Side::Buy, M, P, [8; 32]);
     s.set_bid_level(M, P, level(&[7]));
-    s.level_decr(Side::Buy, M, P, 1);
+    s.level_push(Side::Buy, M, P, [6; 32]);
+    leave(&mut s, Side::Buy, &[7]);
     s.rollback_to(pos);
     assert_eq!(state(&s), before);
 }
@@ -1074,75 +1095,275 @@ fn an_unchanged_price_insert_records_and_counts_nothing() {
     assert_eq!(s.bid_prices(M).hit().unwrap(), &vec![90, 100]);
 }
 
+/// A push onto a tombstone (cold-absent fill) materializes a blob; a rollback restores the
+/// tombstone, not an empty blob.
 #[test]
-fn an_emptying_level_decr_gives_its_fifo_back() {
-    let mut s = world(Start::LiveDirty);
-    let pos = s.savepoint();
-    assert_eq!(s.level_decr(Side::Buy, M, P, 7), 0);
-    assert!(s.bid_level(M, P).unwrap().ids.is_empty(), "the empty level packs to the delete");
-    let d = delta(&s);
-    assert!(d.iter().find(|(k, _)| *k == keys::bid_level_key(M, P)).unwrap().1.is_empty());
-    s.rollback_to(pos);
-    let b = s.bid_level(M, P).unwrap();
-    assert_eq!((b.count, b.ids.clone()), (2, vec![[1; 32], [2; 32]]));
-
-    // A push onto a tombstone (cold-absent fill) materializes a blob; rollback restores the
-    // tombstone, not an empty blob.
+fn a_push_onto_a_tombstone_rolls_back_to_the_tombstone() {
     let mut s = world(Start::TombCold);
     let pos = s.savepoint();
     s.level_push(Side::Sell, M, P, [4; 32]);
-    assert_eq!(s.ask_level(M, P).unwrap().count, 1);
+    assert_eq!(fifo(&s, Side::Sell), Some((1, vec![4])));
     s.rollback_to(pos);
     assert!(matches!(s.ask_levels.get(&(M, P)), Some(None)), "resident tombstone again");
     assert!(!s.ask_level_resident(M, 101));
 }
 
+/// One order that leaves, from each place: its id goes in place and the count with it, in one
+/// write, and the one record holds the id and its place.
 #[test]
-fn a_taken_id_goes_back_to_its_place() {
-    let ids = |s: &TypedPerpStore| s.bid_level(M, P).unwrap().ids.clone();
-    let mut s = TypedPerpStore::default();
-    s.fill_bid_level(M, P, Some(Arc::new(level(&[1, 2, 3, 4]))));
-    let before = (state(&s), delta(&s));
-    let blob = Arc::as_ptr(&s.bid_level_arc(M, P).unwrap());
-    let pos = s.savepoint();
-    assert!(s.level_take(Side::Buy, M, P, &[2; 32]));
-    let b = s.bid_level(M, P).unwrap();
-    assert_eq!((b.count, b.ids.clone()), (4, vec![[1; 32], [3; 32], [4; 32]]), "the count stays");
-    assert_eq!((writes(&s), s.dirty_len(), s.undo_len()), (1, 1, pos + 1), "one write, one record");
-    assert_eq!(Arc::as_ptr(&s.bid_level_arc(M, P).unwrap()), blob, "in place: nothing is copied");
-    match &s.log.undo[pos] {
-        Undo::LevelTake { at: 1, id, prev_dirty: None, .. } if *id == [2; 32] => {}
-        other => panic!("unexpected record {other:?}"),
+fn an_order_that_leaves_goes_back_to_its_place() {
+    for (tag, place, left) in [(1, 0, [2, 3, 4]), (3, 2, [1, 2, 4]), (4, 3, [1, 2, 3])] {
+        let mut s = TypedPerpStore::default();
+        s.fill_bid_level(M, P, Some(Arc::new(level(&[1, 2, 3, 4]))));
+        let before = (state(&s), delta(&s));
+        let blob = Arc::as_ptr(&s.bid_level_arc(M, P).unwrap());
+
+        let pos = s.savepoint();
+        assert_eq!(leave(&mut s, Side::Buy, &[tag]), Some(3));
+        assert_eq!(fifo(&s, Side::Buy), Some((3, left.to_vec())));
+        assert_eq!(
+            (writes(&s), s.dirty_len(), s.undo_len()),
+            (1, 1, pos + 1),
+            "one write, one key, one record"
+        );
+        assert_eq!(Arc::as_ptr(&s.bid_level_arc(M, P).unwrap()), blob, "nothing is copied");
+        match &s.log.undo[pos] {
+            Undo::Level { op: LevelOp::Took { at, id }, prev_count: 4, prev_dirty: None, .. }
+                if (*at, *id) == (place, [tag; 32]) => {}
+            other => panic!("unexpected record {other:?}"),
+        }
+
+        // To the back of the same level, as an order that changes its total goes.
+        s.level_push(Side::Buy, M, P, [tag; 32]);
+        assert_eq!(fifo(&s, Side::Buy).unwrap().1, [&left[..], &[tag][..]].concat());
+        s.rollback_to(pos);
+        assert_eq!((state(&s), delta(&s)), before);
+        assert_eq!(fifo(&s, Side::Buy), Some((4, vec![1, 2, 3, 4])));
+    }
+}
+
+/// The last orders of a level leave: it is a tombstone, whose bytes are the delete, and the old
+/// blob waits in the record — the same allocation, although a reader shares it.
+#[test]
+fn a_level_whose_last_order_leaves_is_deleted() {
+    for (tags, rec) in [(&[1u8][..], 1), (&[1, 2, 3], 3)] {
+        for start_dirty in [false, true] {
+            let mut s = TypedPerpStore::default();
+            if start_dirty {
+                s.set_ask_level(M, P, level(tags));
+                s.release_tx();
+            } else {
+                s.fill_ask_level(M, P, Some(Arc::new(level(tags))));
+            }
+            let before = (state(&s), delta(&s));
+            let reader = s.ask_level_arc(M, P).unwrap();
+            let w = writes(&s);
+
+            let pos = s.savepoint();
+            assert_eq!(leave(&mut s, Side::Sell, tags), Some(0));
+            assert_eq!(fifo(&s, Side::Sell), None);
+            assert!(s.ask_level_resident(M, P), "a tombstone: reads do not fall through");
+            assert_eq!(delta(&s), [(keys::ask_level_key(M, P), Vec::new())], "the delete");
+            assert_eq!((writes(&s) - w, s.undo_len()), (1, pos + 1));
+            s.level_push(Side::Sell, M, P, [9; 32]);
+            assert_eq!(fifo(&s, Side::Sell), Some((1, vec![9])));
+            assert_eq!(s.undo_len(), pos + 1, "that record covers the epoch's later writes");
+
+            s.rollback_to(pos);
+            assert_eq!((state(&s), delta(&s)), before);
+            assert!(Arc::ptr_eq(&s.ask_level_arc(M, P).unwrap(), &reader), "moved, not copied");
+            assert_eq!(reader.count, rec);
+        }
+    }
+}
+
+/// Several orders leave in one write with one record, wherever they stand and in whatever order
+/// they are named; the rest keep theirs. In place: the record holds the ids and their places.
+#[test]
+fn orders_that_leave_together_come_back_together() {
+    for (leaving, left, places) in [
+        (&[1u8, 2][..], &[3u8, 4, 5, 6][..], &[0usize, 1][..]),
+        (&[3, 4, 5], &[1, 2, 6], &[2, 3, 4]),
+        (&[5, 6], &[1, 2, 3, 4], &[4, 5]),
+        (&[1, 3, 6], &[2, 4, 5], &[0, 2, 5]),
+        (&[2, 3, 4, 5, 6], &[1], &[1, 2, 3, 4, 5]),
+        // Not in the order of the FIFO.
+        (&[6, 1], &[2, 3, 4, 5], &[0, 5]),
+        (&[2, 5, 4], &[1, 3, 6], &[1, 3, 4]),
+        (&[6, 5, 4, 3, 2], &[1], &[1, 2, 3, 4, 5]),
+    ] {
+        for turned in [false, true] {
+            // `turned`: the front of the deque is not where its buffer begins.
+            let mut blob = level(&[1, 2, 3, 4, 5, 6]);
+            if turned {
+                blob.ids = [[0; 32]; 6].into();
+                for t in 1..=6 {
+                    blob.ids.pop_front();
+                    blob.ids.push_back([t; 32]);
+                }
+            }
+            let mut s = TypedPerpStore::default();
+            s.fill_bid_level(M, P, Some(Arc::new(blob)));
+            let before = (state(&s), delta(&s));
+            let ptr = Arc::as_ptr(&s.bid_level_arc(M, P).unwrap());
+
+            let pos = s.savepoint();
+            let count = left.len() as u64;
+            assert_eq!(leave(&mut s, Side::Buy, leaving), Some(count), "{leaving:?}");
+            assert_eq!(fifo(&s, Side::Buy), Some((count, left.to_vec())), "{leaving:?}");
+            assert_eq!((writes(&s), s.dirty_len(), s.undo_len()), (1, 1, pos + 1));
+            assert_eq!(Arc::as_ptr(&s.bid_level_arc(M, P).unwrap()), ptr, "nothing is copied");
+            match &s.log.undo[pos] {
+                Undo::Level { op: LevelOp::TookSeveral(taken), prev_count: 6, .. } => {
+                    assert_eq!(taken.iter().map(|t| t.0).collect::<Vec<_>>(), places);
+                }
+                other => panic!("unexpected record {other:?}"),
+            }
+            s.rollback_to(pos);
+            assert_eq!((state(&s), delta(&s)), before, "{leaving:?}");
+        }
+    }
+}
+
+/// An id the level does not list lowers the count all the same, and the listed ones go. The count
+/// stops at 0.
+#[test]
+fn an_unlisted_id_only_lowers_the_count() {
+    for (leaving, left) in [
+        (&[77u8][..], Some((3u64, vec![1u8, 2, 3, 4]))),
+        (&[2, 77], Some((2, vec![1, 3, 4]))),
+        (&[77, 2], Some((2, vec![1, 3, 4]))),
+        (&[2, 2], Some((2, vec![1, 3, 4]))),
+        (&[77, 78, 79], Some((1, vec![1, 2, 3, 4]))),
+        (&[77, 78, 79, 80], None),
+        (&[1, 2, 3, 4, 5, 6], None),
+    ] {
+        let mut s = TypedPerpStore::default();
+        s.fill_bid_level(M, P, Some(Arc::new(level(&[1, 2, 3, 4]))));
+        let before = (state(&s), delta(&s));
+        let pos = s.savepoint();
+        let count = left.as_ref().map_or(0, |l| l.0);
+        assert_eq!(leave(&mut s, Side::Buy, leaving), Some(count), "{leaving:?}");
+        assert_eq!(fifo(&s, Side::Buy), left, "{leaving:?}");
+        assert_eq!((writes(&s), s.undo_len()), (1, pos + 1), "{leaving:?}");
+        s.rollback_to(pos);
+        assert_eq!((state(&s), delta(&s)), before, "{leaving:?}");
     }
 
-    // An id that is not listed, or a level that is not live: `false`, and nothing is booked.
-    let now = (state(&s), writes(&s), s.undo_len());
-    assert!(!s.level_take(Side::Buy, M, P, &[2; 32]), "taken already");
-    assert!(!s.level_take(Side::Sell, M, P, &[1; 32]), "never resident");
-    s.fill_ask_level(M, P, None);
-    assert!(!s.level_take(Side::Sell, M, P, &[1; 32]), "cold-absent");
-    assert_eq!((writes(&s), s.undo_len()), (now.1, now.2));
-    assert_eq!(ids(&s), [[1; 32], [3; 32], [4; 32]]);
-
-    // Back to the end of the same level, as an order that changes its total does.
-    s.level_decr(Side::Buy, M, P, 1);
-    s.level_push(Side::Buy, M, P, [2; 32]);
-    assert_eq!(ids(&s), [[1; 32], [3; 32], [4; 32], [2; 32]]);
-    s.rollback_to(pos);
-    s.ask_levels.clear(); // the fill above stays resident; it is no part of `before`
-    assert_eq!((state(&s), delta(&s)), before);
-    assert_eq!(ids(&s), [[1; 32], [2; 32], [3; 32], [4; 32]]);
-
-    // The only order of a level: the emptying decrement clears an already empty FIFO.
+    // A level that is gone: still one write, of the delete.
     let mut s = TypedPerpStore::default();
-    s.fill_bid_level(M, P, Some(Arc::new(level(&[1]))));
-    let before = (state(&s), delta(&s));
+    s.fill_ask_level(M, P, None);
+    let before = state(&s);
     let pos = s.savepoint();
-    assert!(s.level_take(Side::Buy, M, P, &[1; 32]));
-    assert_eq!(s.level_decr(Side::Buy, M, P, 1), 0);
-    assert!(delta(&s)[0].1.is_empty(), "the level packs to the delete");
+    assert_eq!(leave(&mut s, Side::Sell, &[1]), Some(0));
+    assert_eq!((writes(&s), s.undo_len()), (1, pos + 1));
+    assert_eq!(delta(&s), [(keys::ask_level_key(M, P), Vec::new())]);
     s.rollback_to(pos);
-    assert_eq!((state(&s), delta(&s)), before);
+    assert_eq!(state(&s), before);
+
+    // A level that is not resident: nothing is written, the caller fills it first.
+    assert_eq!(leave(&mut s, Side::Buy, &[1]), None);
+    assert_eq!(leave(&mut s, Side::Buy, &[1, 2]), None);
+    assert_eq!((state(&s), writes(&s)), (before, 1));
+}
+
+/// Nested savepoints, with a reader holding the blob at every step: each rollback restores the exact
+/// level, and no reader's copy moves.
+#[test]
+fn a_level_under_readers_comes_back_at_every_savepoint() {
+    let mut s = world(Start::LiveCold);
+    let states = |s: &TypedPerpStore| (state(s), delta(s));
+    let mut held: Vec<(Arc<LevelBlob>, Vec<u8>)> = Vec::new();
+    let hold = |s: &TypedPerpStore, held: &mut Vec<_>| {
+        if let Some(l) = s.bid_level_arc(M, P) {
+            let bytes = lvl(&l);
+            held.push((l, bytes));
+        }
+    };
+    let steps: [fn(&mut TypedPerpStore); 7] = [
+        |s| s.level_push(Side::Buy, M, P, [3; 32]),
+        |s| s.level_push(Side::Buy, M, P, [4; 32]),
+        |s| assert_eq!(leave(s, Side::Buy, &[2]), Some(3)),
+        |s| s.level_push(Side::Buy, M, P, [5; 32]),
+        |s| assert_eq!(leave(s, Side::Buy, &[1, 4]), Some(2)),
+        |s| assert_eq!(leave(s, Side::Buy, &[3]), Some(1)),
+        |s| assert_eq!(leave(s, Side::Buy, &[5]), Some(0)),
+    ];
+    let mut points = Vec::new();
+    for step in steps {
+        points.push((states(&s), s.savepoint()));
+        hold(&s, &mut held);
+        step(&mut s);
+    }
+    for (want, pos) in points.into_iter().rev() {
+        hold(&s, &mut held);
+        s.rollback_to(pos);
+        assert_eq!(states(&s), want);
+    }
+    for (level, bytes) in held {
+        assert_eq!(lvl(&level), bytes);
+    }
+}
+
+/// The two level ops against a plain list, over a FIFO that turns over many times (its front moves
+/// through the whole buffer), with rollbacks to random points.
+#[test]
+fn random_level_ops_match_a_plain_list() {
+    let mut rng = Rng(0x5EED_1E7E);
+    let mut s = TypedPerpStore::default();
+    s.fill_bid_level(M, P, None);
+    let mut list: Vec<[u8; 32]> = Vec::new();
+    let mut stack: Vec<(usize, Vec<[u8; 32]>)> = Vec::new();
+    let mut next = 0u64;
+    let (mut single, mut several, mut emptied, mut undone) = (0, 0, 0, 0);
+    for step in 0..60_000 {
+        match rng.below(16) {
+            0 if stack.len() < 6 => stack.push((s.savepoint(), list.clone())),
+            1 => {
+                stack.pop();
+            }
+            2 => {
+                if let Some((pos, was)) = stack.pop() {
+                    s.rollback_to(pos);
+                    list = was;
+                    undone += 1;
+                }
+            }
+            3 if stack.is_empty() => s.release_tx(),
+            4..=9 if list.len() < 60 => {
+                next += 1;
+                let mut id = [0; 32];
+                id[24..].copy_from_slice(&next.to_be_bytes());
+                s.level_push(Side::Buy, M, P, id);
+                list.push(id);
+            }
+            _ if list.is_empty() => {}
+            10..=13 => {
+                let id = list.remove(rng.below(list.len() as u64) as usize);
+                assert_eq!(s.level_remove(Side::Buy, M, P, &[id]), Some(list.len() as u64));
+                single += 1;
+            }
+            _ => {
+                let every = rng.below(12) + 1;
+                let leaving: Vec<_> =
+                    list.iter().copied().filter(|_| rng.below(every) == 0).collect();
+                if leaving.is_empty() {
+                    continue;
+                }
+                list.retain(|id| !leaving.contains(id));
+                assert_eq!(s.level_remove(Side::Buy, M, P, &leaving), Some(list.len() as u64));
+                several += usize::from(leaving.len() > 1);
+                emptied += usize::from(list.is_empty());
+            }
+        }
+        let level = s.bid_level(M, P);
+        assert_eq!(level.map_or(0, |l| l.count), list.len() as u64, "step {step}");
+        assert!(level.map_or(list.is_empty(), |l| l.ids == list), "step {step}");
+    }
+    assert!(
+        single > 10_000 && several > 2_000 && emptied > 500 && undone > 1_000,
+        "coverage: {single} single, {several} several, {emptied} emptied, {undone} rollbacks"
+    );
 }
 
 #[test]
@@ -1374,9 +1595,10 @@ fn the_write_count_is_never_decremented_and_per_op_counts_are_unchanged() {
     s.prices_insert(Side::Buy, M, 101); // +1
     s.prices_remove(Side::Buy, M, 7); // +1 (absent)
     s.level_push(Side::Buy, M, P, [1; 32]); // +1
-    s.level_take(Side::Buy, M, P, &[2; 32]); // +1
-    s.level_take(Side::Buy, M, P, &[2; 32]); // +0 (not listed any more)
-    s.level_decr(Side::Buy, M, P, 9); // +1
+    leave(&mut s, Side::Buy, &[2]); // +1
+    leave(&mut s, Side::Buy, &[2]); // +1 (not listed any more: the count goes down)
+    leave(&mut s, Side::Sell, &[3]); // +1 (the last one)
+    s.level_remove(Side::Buy, M, 99, &[[2; 32]]); // +0 (not resident)
     s.orders_remove(Side::Buy, u(), M, &|_| Err::<usize, ()>(())); // +1
     s.mark_account_touched(u(), AccountUpdateReason::Deposit); // +0 (not a storage write)
     s.account_set_nonce(u(), 4); // +1 (covered, still a write)
@@ -1385,9 +1607,9 @@ fn the_write_count_is_never_decremented_and_per_op_counts_are_unchanged() {
     s.account_totals_mut(u()); // +1
     s.cross_legs_set(u(), M, None); // +1
     s.position_set_sides(u(), 9, sides(1)); // +0 (not resident)
-    assert_eq!(writes(&s), 13);
+    assert_eq!(writes(&s), 14);
     s.rollback_to(pos);
-    assert_eq!(writes(&s), 13, "a rollback never decrements the count");
+    assert_eq!(writes(&s), 14, "a rollback never decrements the count");
 }
 
 #[test]
@@ -1633,7 +1855,14 @@ fn random_op(rng: &mut Rng, s: &mut TypedPerpStore, cold: &Cold) {
         }
         21 => {
             fill(s, StoreSlot::level(side, m, p));
-            s.level_decr(side, m, p, x % 3);
+            // Several at once, all of the level's among them; some that may not be listed.
+            let ids: Vec<[u8; 32]> = (0..x % 4).map(|k| [(x / 4 + k) as u8; 32]).collect();
+            let all = match side {
+                Side::Buy => s.bid_level(m, p),
+                Side::Sell => s.ask_level(m, p),
+            }
+            .map(|l| l.ids.iter().copied().collect::<Vec<_>>());
+            s.level_remove(side, m, p, &all.filter(|_| x.is_multiple_of(3)).unwrap_or(ids));
         }
         22 => {
             if x.is_multiple_of(2) {
@@ -1733,7 +1962,7 @@ fn random_op(rng: &mut Rng, s: &mut TypedPerpStore, cold: &Cold) {
             // An id of the level, wherever it is; sometimes one that may not be listed.
             let ids = blob.map(|b| b.ids.clone()).unwrap_or_default();
             let id = ids.get(x as usize % (ids.len() + 1)).copied().unwrap_or([x as u8; 32]);
-            s.level_take(side, m, p, &id);
+            s.level_remove(side, m, p, &[id]);
         }
         _ => {
             // A burst on one entity: dedup inside one epoch.

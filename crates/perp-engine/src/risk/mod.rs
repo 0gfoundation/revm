@@ -124,6 +124,45 @@ fn clear_attached<H: PerpHost>(
     }
 }
 
+/// Takes `entries`, one side of `user`'s resting orders in stored order, out of the book: the levels
+/// and the prices that empty, the records, and the events. The entry list itself is the caller's to
+/// empty, the cached best its to refresh.
+///
+/// All orders at one price leave their level in one step: a step costs a pass over the level, which
+/// lists everybody's orders, and one account can have 200 of them there.
+fn cancel_resting_side<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market_id: u64,
+    side: Side,
+    entries: &std::collections::VecDeque<crate::types::OrderEntry>,
+    reason: CancelReason,
+) -> Result<(), PerpError> {
+    // The list is sorted by price and, at one price, by arrival, as the level lists them.
+    let entries: Vec<&crate::types::OrderEntry> = entries.iter().collect();
+    for level in entries.chunk_by(|a, b| a.price == b.price) {
+        let ids: Vec<[u8; 32]> = level.iter().map(|entry| entry.order_id).collect();
+        crate::trading::detach_from_level(context, market_id, side, level[0].price, &ids)?;
+        for entry in level {
+            // delete-on-terminal: drop the order record (was: save Cancelled).
+            storage::delete_order(context, &entry.order_id)?;
+            context.log(Log {
+                address: PERP_DEX_ADDRESS,
+                data: IPerpDex::OrderCancelled {
+                    user,
+                    orderId: FixedBytes(entry.order_id),
+                    marketId: market_id,
+                    // See [`cancel_all_orders_for_market`]'s `reason` doc.
+                    reason: reason as u8,
+                }
+                .to_log_data(),
+            });
+            clear_attached(context, user, market_id, entry);
+        }
+    }
+    Ok(())
+}
+
 /// Cancel every open order for `user` in `market`: its resting BOOK orders on both sides and ALL
 /// its untriggered conditional (algo) orders — fixed stop-loss / take-profit, closePosition,
 /// pending, active and re-armed trailing stops. Returns `(book orders, algo orders)` cancelled.
@@ -157,62 +196,13 @@ pub(crate) fn cancel_all_orders_for_market<H: PerpHost>(
         if bids_touched { storage::load_best_bid(context, market_id)? } else { 0 };
     let old_best_ask =
         if asks_touched { storage::load_best_ask(context, market_id)? } else { 0 };
-    let mut book: u32 = 0;
-
-    // --- Buy orders ---
-    for entry in buy_entries.iter() {
-        // delete-on-terminal: drop the order record (was: save Cancelled).
-        storage::delete_order(context, &entry.order_id)?;
-        // lazy-queue: decrement the level's live count and leave the id for the next match walk to
-        // sweep (other users' orders may share this price). decr_level_count clears the FIFO on
-        // reaching 0 (blob → delete); we only drop the price from the index.
-        let empty = storage::decr_level_count(context, market_id, Side::Buy, entry.price, 1)? == 0;
-        if empty {
-            storage::remove_bid_price(context, market_id, entry.price)?;
-        }
-
-        context.log(Log {
-            address: PERP_DEX_ADDRESS,
-            data: IPerpDex::OrderCancelled {
-                user,
-                orderId: FixedBytes(entry.order_id),
-                marketId: market_id,
-                // See this function's `reason` doc.
-                reason: reason as u8,
-            }
-            .to_log_data(),
-        });
-        clear_attached(context, user, market_id, entry);
-        book += 1;
-    }
+    let book = (buy_entries.len() + sell_entries.len()) as u32;
     if bids_touched {
+        cancel_resting_side(context, user, market_id, Side::Buy, &buy_entries, reason)?;
         storage::save_buy_orders(context, user, market_id, &std::collections::VecDeque::new())?;
     }
-
-    // --- Sell orders ---
-    for entry in sell_entries.iter() {
-        // delete-on-terminal + lazy-queue (see the buy loop above).
-        storage::delete_order(context, &entry.order_id)?;
-        let empty = storage::decr_level_count(context, market_id, Side::Sell, entry.price, 1)? == 0;
-        if empty {
-            storage::remove_ask_price(context, market_id, entry.price)?;
-        }
-
-        context.log(Log {
-            address: PERP_DEX_ADDRESS,
-            data: IPerpDex::OrderCancelled {
-                user,
-                orderId: FixedBytes(entry.order_id),
-                marketId: market_id,
-                // See this function's `reason` doc.
-                reason: reason as u8,
-            }
-            .to_log_data(),
-        });
-        clear_attached(context, user, market_id, entry);
-        book += 1;
-    }
     if asks_touched {
+        cancel_resting_side(context, user, market_id, Side::Sell, &sell_entries, reason)?;
         storage::save_sell_orders(context, user, market_id, &std::collections::VecDeque::new())?;
     }
 

@@ -2876,10 +2876,10 @@ fn algo_price_slot(prices: &[u64], trigger_up: bool, price: u64) -> Result<usize
 }
 
 // A trigger level is stored RAW, `id0(32) ++ id1(32) ++ …`, in placement order — the book level's
-// layout without its live count (every id here is live). The edits below work on the packed bytes in
-// place, as the position registry's do: a level has no size limit, and one edit of a 10,000-id
-// msgpack list costs milliseconds. A level left without ids is the empty blob, which deletes the
-// key: trigger prices follow the market, so rows left behind would pile up for ever.
+// layout without its count. The edits below work on the packed bytes in place, as the position
+// registry's do: a level has no size limit, and one edit of a 10,000-id msgpack list costs
+// milliseconds. A level left without ids is the empty blob, which deletes the key: trigger prices
+// follow the market, so rows left behind would pile up for ever.
 
 fn algo_level_key(market_id: u64, trigger_up: bool, trigger_price: u64) -> B256 {
     if trigger_up {
@@ -3225,8 +3225,8 @@ pub fn save_ask_prices<H: PerpHost>(
 }
 
 // (Removed the key-based `mutate_level` — superseded by the typed store's op-specific level edits,
-// `TypedPerpStore::{level_push, level_take, level_decr}`; the RAW-codec level path no longer flows
-// through the type-erased overlay.)
+// `TypedPerpStore::{level_push, level_remove}`; the RAW-codec level path no longer flows through the
+// type-erased overlay.)
 
 // ── Order book: FIFO queue at a price level ───────────────────────────────────
 
@@ -3300,8 +3300,7 @@ fn ask_level_blob<H: PerpHost>(
 }
 
 /// Makes the `side` level at (`market_id`, `price`) resident in the typed store (cold-fill on the
-/// block's first touch) — the precondition of the level ops (`level_push` / `level_take` /
-/// `level_decr`).
+/// block's first touch) — what the store's `level_push` needs, and its `level_remove` asks for.
 fn ensure_level_resident<H: PerpHost>(
     context: &mut H,
     side: Side,
@@ -3333,7 +3332,7 @@ pub fn load_bid_level<H: PerpHost>(
     market_id: u64,
     price: u64,
 ) -> Result<Vec<[u8; 32]>, PerpError> {
-    Ok(bid_level_blob(context, market_id, price)?.ids.clone())
+    Ok(bid_level_blob(context, market_id, price)?.ids.iter().copied().collect())
 }
 
 /// Zero-copy bid level read (点1): `Arc<LevelBlob>` (ids + count).
@@ -3358,7 +3357,7 @@ pub fn save_bid_level<H: PerpHost>(
         price,
         LevelBlob {
             count,
-            ids: ids.to_vec(),
+            ids: ids.to_vec().into(),
         },
     );
     crate::fault::after_write()
@@ -3370,7 +3369,7 @@ pub fn load_ask_level<H: PerpHost>(
     market_id: u64,
     price: u64,
 ) -> Result<Vec<[u8; 32]>, PerpError> {
-    Ok(ask_level_blob(context, market_id, price)?.ids.clone())
+    Ok(ask_level_blob(context, market_id, price)?.ids.iter().copied().collect())
 }
 
 /// Zero-copy ask level read (点1): `Arc<LevelBlob>` (ids + count).
@@ -3395,7 +3394,7 @@ pub fn save_ask_level<H: PerpHost>(
         price,
         LevelBlob {
             count,
-            ids: ids.to_vec(),
+            ids: ids.to_vec().into(),
         },
     );
     crate::fault::after_write()
@@ -3477,15 +3476,12 @@ pub fn push_ask_order<H: PerpHost>(
     crate::fault::after_write()
 }
 
-// ── Per-level live-order count (lazy-queue) ────────────────────────────────────
-// The count of LIVE (Open/PartiallyFilled) orders at a level, stored IN the level blob next to the
-// FIFO ids (Obs-1 merge: one key, not two). lazy-queue leaves cancelled/filled ids in the FIFO
-// (swept by the next match walk), so `ids.len()` no longer tracks liveness — `count` is the
-// authoritative "is the level empty?" signal. Maintained by: rest (push +1), cancel (decr −1),
-// cancel-all (decr −live), and the match walk (`SaveLevel` carries the post-walk survivor count).
-// An order `modifyOrder` moves is the exception: it lives on, so its id leaves the FIFO at once
-// ([`remove_level_id`]).
-// count == 0 → the whole level blob is deleted (stale ids discarded).
+// ── Per-level live-order count ─────────────────────────────────────────────────
+// A level's FIFO lists exactly its live (Open/PartiallyFilled) orders, each once, in time priority,
+// and the count stored IN the level blob next to them (Obs-1 merge: one key, not two) is their
+// number. Both move together, in one write: rest (push, +1), every removal ([`remove_level_ids`])
+// and the match walk (`SaveLevel` carries the survivors and their number).
+// count == 0 → the whole level blob is deleted.
 
 pub fn load_bid_count<H: PerpHost>(
     context: &mut H,
@@ -3503,43 +3499,29 @@ pub fn load_ask_count<H: PerpHost>(
     Ok(ask_level_blob(context, market_id, price)?.count)
 }
 
-/// Takes the live order `order_id` out of its level's FIFO; the count stays, for the caller to
-/// lower ([`decr_level_count`]).
+/// Takes the orders `order_ids`, at least one, out of the book level they rest at: their ids leave
+/// the FIFO and the live count goes down, in one write. Returns the new count. On reaching 0 the
+/// level is EMPTY and its blob is deleted; the caller still removes the price from the index.
 ///
-/// A cancel leaves the id behind, dead because the order's record is gone. An order that goes on
-/// living (`modifyOrder`) must not leave it: the id would find the record again, and with it a place
-/// the order has given up. So an id is in at most one FIFO, at most once. O(depth), and in place
-/// like the other level ops: dead ids can make a level long, and an undo record that held a copy of
-/// it would live until the end of the transaction.
-pub fn remove_level_id<H: PerpHost>(
+/// The one way an order leaves a level outside a match walk. It costs one pass over the level,
+/// however many orders leave, so orders of one level that go together are given together, in the
+/// order they came to rest. No record of any order is read.
+///
+/// An id the level does not list is an engine fault, but no reason to refuse: its owner must be able
+/// to cancel. The count goes down for it, and the ids that are listed go.
+pub fn remove_level_ids<H: PerpHost>(
     context: &mut H,
     market_id: u64,
     side: Side,
     price: u64,
-    order_id: &[u8; 32],
-) -> Result<(), PerpError> {
-    ensure_level_resident(context, side, market_id, price)?;
-    if !typed_store_mut(context).level_take(side, market_id, price, order_id) {
-        return Err(perp_invariant_err(format!(
-            "the {side:?} level {price} of market {market_id} does not list its live order 0x{}",
-            primitives::hex::encode(order_id)
-        )));
-    }
-    crate::fault::after_write()
-}
-
-/// Decrement a side's level count by `n` (orders removed: cancel / bulk-cancel). Returns the new
-/// count. On reaching 0 the level is EMPTY → the FIFO ids are cleared so the blob packs to empty
-/// (delete); the caller still removes the price from the index. Saturates at 0.
-pub fn decr_level_count<H: PerpHost>(
-    context: &mut H,
-    market_id: u64,
-    side: Side,
-    price: u64,
-    n: u64,
+    order_ids: &[[u8; 32]],
 ) -> Result<u64, PerpError> {
-    ensure_level_resident(context, side, market_id, price)?;
-    let count = typed_store_mut(context).level_decr(side, market_id, price, n);
+    let Some(count) = typed_store_mut(context).level_remove(side, market_id, price, order_ids)
+    else {
+        // The level's first touch in this block.
+        ensure_level_resident(context, side, market_id, price)?;
+        return remove_level_ids(context, market_id, side, price, order_ids);
+    };
     crate::fault::after_write()?;
     Ok(count)
 }

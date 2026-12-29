@@ -209,8 +209,8 @@ fn brk_signed_ioc_clamps_with_the_direct_event_shape() {
     }
 }
 
-/// Cancel-replace churn at one level: 60 cancelled-then-replaced makers leave 60 stale ids among
-/// 65 live ones. The stale ids are free; the live count alone decides.
+/// Cancel-replace churn at one level: 60 of 65 makers cancelled and replaced leave 65 orders, the
+/// replacements at the back. The live orders alone decide.
 #[test]
 fn brk_cancel_replace_churn_at_one_level() {
     for d in DIRS {
