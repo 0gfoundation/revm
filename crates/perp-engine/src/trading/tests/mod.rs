@@ -5994,6 +5994,12 @@ mod attached_tpsl;
 #[cfg(test)]
 mod modify_order;
 
+/// `modifyOrder` again, written from the specification: every refusal of a placement against a copy
+/// that never saw it, a differential check of every move against cancel-and-place, and seeded random
+/// runs against a book rebuilt from the events alone.
+#[cfg(test)]
+mod modify_order_spec;
+
 /// The same feature, written independently from the specification rather than from this
 /// implementation or [`attached_tpsl`]: refusals, every end of an entry, the quantity rule, the caps,
 /// one-cancels-the-other, the position's end, and seeded random runs against a model.
