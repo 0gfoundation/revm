@@ -7,40 +7,44 @@ use super::*;
 /// TP/SL then has them resolved (v47, [`resolve_attached`]): its owner's position must be the saved
 /// one here, and no `AccountBalanceChanged` / `PositionChanged` pair may be open.
 ///
-/// Both the explicit user-initiated cancel path and the auto-cancel-for-margin
-/// path in settlement use this function so the invariant "these steps always
-/// happen together" is enforced in one place.
-///
-/// `remove` is the book-removal step to run first — the caller passes the variant
-/// matching its BBO-cache freshness: [`remove_from_book_after_cancel`] from the
-/// explicit cancel path (cache live → may skip the BBO refresh), or
-/// [`remove_from_book_during_match`] from the settlement auto-cancel paths (cache
-/// stale mid-matching → must always refresh).
+/// Every cancel of a single order runs through here, so the invariant "these steps always happen
+/// together" is enforced in one place. It needs a live BBO cache
+/// ([`remove_from_book_after_cancel`]). The taker's margin cover inside a match has none, and takes
+/// its orders out of the book itself ([`remove_from_book_during_match`]).
 ///
 /// `reason` is the attribution stamped on the `OrderCancelled` log. It is a required argument, not
-/// a default, precisely because the two existing callers here are a USER cancel and a mid-match
-/// protocol kill and the event used to be indistinguishable between them.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_order_cancellation<H: PerpHost, F>(
+/// a default, precisely because the callers are USER cancels and protocol kills and the event used
+/// to be indistinguishable between them.
+pub(crate) fn execute_order_cancellation<H: PerpHost>(
     context: &mut H,
     user: Address,
     market_id: u64,
     order_id: [u8; 32],
     order: Order,
     market: &crate::types::Market,
-    remove: F,
     reason: CancelReason,
-) -> Result<(), PerpError>
-where
-    F: FnOnce(&mut H, u64, Side, u64, &[u8; 32]) -> Result<(), PerpError>,
-{
-    remove(context, market_id, order.side, order.price, &order_id)?;
+) -> Result<(), PerpError> {
+    remove_from_book_after_cancel(context, market_id, order.side, order.price, &order_id)?;
+    finish_order_cancellation(context, user, market_id, order_id, &order, market, reason)
+}
+
+/// All of [`execute_order_cancellation`] but the first step: `order` leaves its owner's side of the
+/// books, not its price level.
+pub(super) fn finish_order_cancellation<H: PerpHost>(
+    context: &mut H,
+    user: Address,
+    market_id: u64,
+    order_id: [u8; 32],
+    order: &Order,
+    market: &crate::types::Market,
+    reason: CancelReason,
+) -> Result<(), PerpError> {
     release_open_order_margin(context, user, market_id, order.side, &order_id, market)?;
     // delete-on-terminal: the cancelled/expired order is removed from the map. Its id may linger in
-    // the level FIFO (lazy-queue) until a match walk sweeps it; `remove` already decremented the
-    // level's live count. The Cancelled/Expired distinction (previously only the saved status; the
-    // event has always been OrderCancelled) is dropped with the record — history is disposable, and
-    // `reason` below now carries the part of it a client actually needs.
+    // the level FIFO (lazy-queue) until a match walk sweeps it; the book removal already decremented
+    // the level's live count. The Cancelled/Expired distinction (previously only the saved status;
+    // the event has always been OrderCancelled) is dropped with the record — history is disposable,
+    // and `reason` below now carries the part of it a client actually needs.
     storage::delete_order(context, &order_id)?;
     context.log(Log {
         address: PERP_DEX_ADDRESS,
@@ -55,7 +59,7 @@ where
     // An entry with TP/SL ends here: its legs are created for what it opened (v47). A no-op for
     // every other order.
     let cleared = reason == CancelReason::MarketCancel;
-    resolve_attached(context, user, &order_id, &order, cleared)
+    resolve_attached(context, user, &order_id, order, cleared)
 }
 
 /// Detach `order_id` from its price level: drop it from the level's FIFO queue and,

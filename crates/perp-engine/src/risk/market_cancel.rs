@@ -158,6 +158,7 @@ fn drain_book<H: PerpHost>(
                 return Ok(false);
             }
             let owner = Address::from(order.owner);
+            // No matching ran in this call: the BBO cache is live.
             crate::trading::execute_order_cancellation(
                 context,
                 owner,
@@ -165,8 +166,6 @@ fn drain_book<H: PerpHost>(
                 *id,
                 order,
                 market,
-                // No matching ran in this call: the BBO cache is live.
-                crate::trading::remove_from_book_after_cancel,
                 CancelReason::MarketCancel,
             )?;
             walk.budget -= 1;

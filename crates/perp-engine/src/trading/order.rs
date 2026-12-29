@@ -1732,6 +1732,7 @@ pub(super) fn cancel_order_core<H: PerpHost>(
 ) -> Result<Bytes, PerpError> {
     let (order, market) = check_cancellable(context, account, &order_id)?;
     let market_id = order.market_id;
+    // Explicit cancel: no matching ran in this call, so the BBO cache is live.
     execute_order_cancellation(
         context,
         account,
@@ -1739,8 +1740,6 @@ pub(super) fn cancel_order_core<H: PerpHost>(
         order_id,
         order,
         &market,
-        // Explicit cancel: no matching ran in this call, so the BBO cache is live.
-        remove_from_book_after_cancel,
         CancelReason::User,
     )?;
     Ok(Bytes::new())

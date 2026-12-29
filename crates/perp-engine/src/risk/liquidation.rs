@@ -1415,9 +1415,9 @@ fn saturate_u16(n: u32) -> u16 {
 /// banded on the same mark, so it cannot reduce what the close absorbs or flip a book-absorbed
 /// close into an insurance-fund or ADL one. What it does change is the BBO — and running first is
 /// what makes that safe: nothing has touched the book yet in this call, so the `best_bid`/`best_ask`
-/// cache is provably live, which is the documented precondition of the cheap
-/// [`crate::trading::remove_from_book_after_cancel`] variant. Running after the sweep would hand it
-/// a cache rewritten by an arbitrary number of matches and mid-match auto-cancels.
+/// cache is provably live, which is the documented precondition of
+/// [`crate::trading::remove_from_book_after_cancel`]. Running after the sweep would hand it a cache
+/// rewritten by an arbitrary number of matches and mid-match auto-cancels.
 ///
 /// That holds identically on the drain path, which is why the drain can reuse this wholesale: a
 /// drain transaction has touched nothing either. It holds in a price batch too: a market's band GC

@@ -215,6 +215,7 @@ fn end_order<H: PerpHost>(
     if (order.attached.tp, order.attached.sl) != (before.tp, before.sl) {
         log_tpsl_changed(context, account, order.market_id, order_id, &order.attached);
     }
+    // No matching ran in this call, so the BBO cache is live.
     execute_order_cancellation(
         context,
         account,
@@ -222,8 +223,6 @@ fn end_order<H: PerpHost>(
         *order_id,
         order,
         market,
-        // No matching ran in this call, so the BBO cache is live.
-        remove_from_book_after_cancel,
         CancelReason::User,
     )
 }

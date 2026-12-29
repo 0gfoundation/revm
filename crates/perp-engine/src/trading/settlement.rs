@@ -2,7 +2,7 @@ use alloy_primitives::IntoLogData;
 use crate::host::PerpHost;
 use primitives::{Address, Log};
 
-use super::execute_order_cancellation;
+use super::{finish_order_cancellation, remove_from_book_during_match};
 use crate::{
         errors::{perp_err, perp_invariant_err, perp_overflow},
     interface::IPerpDex,
@@ -3855,15 +3855,15 @@ fn cancel_same_side_orders_until_wallet_covers<H: PerpHost>(
             )));
         }
 
-        execute_order_cancellation(
+        // Runs mid-matching (taker margin-cover): the BBO cache lags the book.
+        remove_from_book_during_match(context, market_id, side, order.price, &order_id)?;
+        finish_order_cancellation(
             context,
             user,
             market_id,
             order_id,
-            order,
+            &order,
             market,
-            // Runs mid-matching (taker margin-cover): the BBO cache lags the book.
-            super::remove_from_book_during_match,
             crate::types::CancelReason::TakerMarginCover,
         )?;
     }

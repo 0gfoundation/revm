@@ -377,7 +377,6 @@ pub fn restore<H: PerpHost>(
             victim,
             order,
             market,
-            crate::trading::remove_from_book_after_cancel,
             reason,
         )?;
     }

@@ -101,9 +101,9 @@ pub(super) const EXPIRY_SKIPS_PER_SIDE: u32 = 4;
 /// this function a cache that had just been rewritten by an arbitrary number of matches and
 /// mid-match auto-cancels.
 ///
-/// That variant choice earns something beyond correctness: its invariant check ("a removal beyond
-/// the cached best is impossible") is a live assertion of this function's entire scoping claim. We
-/// only ever drain the front of a side, so each emptied level's price EQUALS the cached best; if a
+/// That precondition earns something beyond correctness: its invariant check ("a removal beyond the
+/// cached best is impossible") is a live assertion of this function's entire scoping claim. We only
+/// ever drain the front of a side, so each emptied level's price EQUALS the cached best; if a
 /// scoping bug ever made it remove an interior level, the guard fires instead of silently corrupting
 /// the BBO cache.
 ///
@@ -311,6 +311,10 @@ fn expire_level<H: PerpHost>(
         {
             Err(perp_err(crate::fault::FAULT_REASON))
         } else {
+            // Nothing in this call has matched yet (this runs before the liquidation sweep), so the
+            // BBO cache is live — and its "no removal beyond the cached best" invariant doubles as
+            // an assertion that we only ever drain the front of a side. See the doc comment above.
+            // (A skipped item's revert restores the cache with everything else.)
             crate::trading::execute_order_cancellation(
                 context,
                 user,
@@ -318,11 +322,6 @@ fn expire_level<H: PerpHost>(
                 order_id,
                 order,
                 market,
-                // Nothing in this call has matched yet (this runs before the liquidation sweep), so
-                // the BBO cache is live — and its "no removal beyond the cached best" invariant
-                // doubles as an assertion that we only ever drain the front of a side. See the doc
-                // comment above. (A skipped item's revert restores the cache with everything else.)
-                crate::trading::remove_from_book_after_cancel,
                 CancelReason::PriceBandExpiry,
             )
         };
