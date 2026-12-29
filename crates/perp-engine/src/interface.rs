@@ -13,7 +13,8 @@ sol! {
         //     bytes; EOA-direct only, spent by submission, key scope as `placeOrderSigned`).
         //     `getOrderTpsl(orderId)` reads an open entry's triggers and the ids its legs will
         //     have. Gas 600_000 for both placements, 5_000 for the view. The direct one is allowed
-        //     through `asSubAccount`. Not for batch or modify items, which carry no TP/SL.
+        //     through `asSubAccount`. Not for the items of a batch or of `modifyOrders`, which
+        //     carry no TP/SL.
         //   * Life. While the entry is open, filled in part or not, its TP/SL are data on it and no
         //     conditional order exists. When it ends (filled, cancelled, expired), the engine
         //     creates one reduce-only TAKE_PROFIT_MARKET and / or STOP_MARKET conditional — a LEG —
@@ -31,10 +32,11 @@ sol! {
         //     position now cancels them at once, within a per-match limit (`placeAlgoOrder`). Until
         //     v46 a closePosition order and a trailing stop stayed listed, dead, until their
         //     trigger. A fixed-quantity conditional still outlives the position.
-        //   * Events. `OrderTpslAttached` directly after the entry's `OrderPlaced`;
-        //     `OrderTpslResolved(quantity, outcome)`, exactly one per `OrderTpslAttached`, in the
-        //     call that ends the entry — which can be another user's; `AlgoOrderReduced`. A leg's
-        //     creation is the usual `AlgoOrderPlaced`, with `clientAlgoId` 0.
+        //   * Events. `OrderTpslAttached` directly after the entry's `OrderPlaced`, and again when
+        //     `modifyOrder` changes them (below); `OrderTpslResolved(quantity, outcome)`, exactly
+        //     one after the last `OrderTpslAttached`, in the call that ends the entry — which can be
+        //     another user's — or takes its TP/SL off; `AlgoOrderReduced`. A leg's creation is the
+        //     usual `AlgoOrderPlaced`, with `clientAlgoId` 0.
         //   * Reasons (`AlgoOrderCancelled` only). 14 is new: the other leg of the pair filled. 11
         //     now usually appears with no `AlgoOrderTriggered` before it, for any conditional whose
         //     position ended, also inside another user's transaction.
@@ -1181,8 +1183,9 @@ sol! {
         /// solvency guarantee; fee schedules are expected to be designed so it rarely binds.
         ///
         /// A new MAKER rate applies to orders that START RESTING afterwards: a resting order keeps
-        /// the maker rate it snapshotted, until it fills out or is cancelled. A new TAKER rate
-        /// applies from the next match.
+        /// the maker rate it snapshotted, until it fills out, is cancelled, or `modifyOrder` moves
+        /// it (v47: it then takes the rate of that moment; a change of its TP/SL alone keeps the
+        /// old one). A new TAKER rate applies from the next match.
         ///
         /// Sub-accounts inherit their master's rates: setting a MASTER's rates also writes them to
         /// every one of its sub-accounts (one `UserFeeRatesUpdated` per account written, master
@@ -1206,9 +1209,9 @@ sol! {
         /// accepts is `−R`. Admin only; `R ≤ 10_000` (1%). Default 0 = rebates disabled.
         ///
         /// Lowering `R` does NOT touch rates already set below `−R`, nor the rate an already
-        /// resting order snapshotted, nor the rate a sub-account created later inherits from its
-        /// master: those keep earning their rebate. Solvency does not rest on
-        /// `R` — every fill's rebate is capped at that fill's share of the taker fee.
+        /// resting order snapshotted (until `modifyOrder` moves it), nor the rate a sub-account
+        /// created later inherits from its master: those keep earning their rebate. Solvency does
+        /// not rest on `R` — every fill's rebate is capped at that fill's share of the taker fee.
         function setMaxMakerRebate(uint64 maxMakerRebatePpm) external;
         /// The current maker-rebate bound `R`, in ppm.
         function getMaxMakerRebate() external view returns (uint64 maxMakerRebatePpm);
@@ -1219,8 +1222,8 @@ sol! {
         /// rates — provisioning calls this right after `addMarket`), and `updateMarket` keeps them.
         /// Takes effect like `setUserFeeRates`: the taker rate from the next match, the maker rate
         /// for orders that START RESTING afterwards (a resting order keeps the rate it
-        /// snapshotted). Emits `MarketFeeRatesUpdated` on every success, the rates unchanged
-        /// included.
+        /// snapshotted, until `modifyOrder` moves it). Emits `MarketFeeRatesUpdated` on every
+        /// success, the rates unchanged included.
         /// Reverts, nothing written, in this order: `setMarketFeeRates: invalid calldata`,
         /// `not authorised: admin not initialised` / `not authorised: caller is not admin or market
         /// manager`, `setMarketFeeRates: taker fee exceeds 5000 ppm (0.5%)`, `setMarketFeeRates:
@@ -1233,9 +1236,9 @@ sol! {
         /// (6 decimals: 10_000_000 = 10 USDC). Admin or market manager. `0` = no minimum; at most
         /// 100_000_000_000 (100_000 USDC — a typo guard). A new market starts at 10 USDC
         /// (`addMarket`), and `updateMarket` and the oracle keep it. Applies only to orders
-        /// SUBMITTED afterwards: resting orders and armed conditionals are never re-checked (see
-        /// `placeOrder` for the rule). Emits `MarketMinNotionalUpdated` on every success, the
-        /// value unchanged included.
+        /// SUBMITTED afterwards: resting orders and armed conditionals are not re-checked, except
+        /// an order that `modifyOrder` moves (v47), on its new total (see `placeOrder` for the
+        /// rule). Emits `MarketMinNotionalUpdated` on every success, the value unchanged included.
         /// Reverts, nothing written, in this order: `setMarketMinNotional: invalid calldata`,
         /// `not authorised: admin not initialised` / `not authorised: caller is not admin or market
         /// manager`, `setMarketMinNotional: minNotional exceeds 100000 USDC`,
@@ -2359,6 +2362,11 @@ sol! {
         /// A market order always reports `tif = 1` (IOC) in `OrderPlaced`, whichever of the two
         /// accepted bytes was sent.
         ///
+        /// PLACEMENT ENTRYPOINT, in the rules below: `placeOrder`, `placeOrderWithTpsl`, their signed
+        /// forms, the items of a batch, the new orders of `modifyOrders(+Signed)`, and an order that
+        /// `modifyOrder(+Signed)` moves (v47; the slots it held are free for itself). The direct
+        /// ones also through `asSubAccount`.
+        ///
         /// Open-order cap: a user may hold at most `MAX_OPEN_ORDERS_PER_MARKET` (200) open orders
         /// per market — resting orders on BOTH sides plus untriggered conditional orders (Binance's
         /// `MAX_NUM_ORDERS`). An order that can rest (GTC, PostOnly) is refused at the cap with
@@ -2384,7 +2392,7 @@ sol! {
         ///            A MARKET, IOC or FOK order has no place in that queue — it fills before
         ///            everything resting — so it is bounded by |position| alone, and the resting
         ///            reduce-only orders it leaves over-committed are evicted after the fill
-        ///            (farthest from the touch first; at one price, the earliest placed). That
+        ///            (farthest from the touch first; at one price, the first to arrive there). That
         ///            makes a reduce-only MARKET order with `|position| ≤ quantity ≤ maxQuantity`
         ///            the ONE-SHOT CLOSE: it is accepted and truncated to |position| (floored to
         ///            `stepSize`) — Binance's own recipe; there is no separate close selector.
@@ -2396,12 +2404,12 @@ sol! {
         ///            remainder would rest as the 11th is refused whole and write-clean — its fills
         ///            do not happen either — with `placeOrder: too many reduce-only orders (at most
         ///            10 resting per market); cancel one first` (batch reason 255), on every
-        ///            placement entrypoint (`placeOrder`, `placeOrderSigned`, batch items, and
-        ///            through `asSubAccount`, where the count is the sub-account's own). The count
-        ///            is taken before the order matches. An order that never rests is never
-        ///            refused: IOC, FOK, market, a GTC that fills completely, a GTC whose remainder
-        ///            expires (self-trade prevention, the maker-touch cap). Nothing already open is
-        ///            cancelled by it, and a triggered conditional is never refused by it.
+        ///            placement entrypoint (through `asSubAccount` the count is the sub-account's
+        ///            own). The count is taken before the order matches. An order that never rests
+        ///            is never refused: IOC, FOK, market, a GTC that fills completely, a GTC whose
+        ///            remainder expires (self-trade prevention, the maker-touch cap). Nothing
+        ///            already open is cancelled by it, and a triggered conditional is never refused
+        ///            by it.
         ///     bits 3:2  self-trade-prevention mode, an ENUM (not two independent bits):
         ///                 00 EXPIRE_MAKER (the default — `flags = 0` means this)
         ///                 01 EXPIRE_TAKER
@@ -2464,8 +2472,7 @@ sol! {
         /// like any other.
         ///
         /// Trading status ("Emergency stop"), from the market's EFFECTIVE status, before any write
-        /// and on every placement entrypoint (`placeOrder`, `placeOrderSigned` — after its
-        /// signature is spent — batch items, and through `asSubAccount`):
+        /// and on every placement entrypoint (on a signed one after its signature is spent):
         ///   * halted: every order is refused, the reduce-only one included — `placeOrder: market
         ///     halted` (batch reason 17);
         ///   * reduce-only: an order WITHOUT the reduce-only flag (bit 0) is refused —
@@ -2479,18 +2486,19 @@ sol! {
         /// ⚠️ v44 (V4) Minimum notional: an order WITHOUT the reduce-only flag (bit 0) worth less
         /// than the market's minimum (`getMarketMinNotional`; 10 USDC on a new market, `0` = none)
         /// is refused `placeOrder: notional below minimum` (batch reason 37), before any write, on
-        /// every placement entrypoint (on `placeOrderSigned` after its signature is spent). The
-        /// order is valued on its WHOLE submitted quantity at the LESS aggressive of its limit and
-        /// the current mark — a buy at `min(price, mark)`, a sell at `max(price, mark)`, a MARKET
-        /// order at the mark (its `price` is ignored) — capped at `maxPrice`, rounded down, and
-        /// passes at exactly the minimum. So the verdict of a market order or a crossing limit
-        /// depends on the mark when the order executes. A reduce-only order is exempt, and so is
-        /// every fired conditional (stop / take-profit / closePosition / trailing — all placed
-        /// reduce-only); a plain order that would only close is NOT, so a client closing dust sets
-        /// the flag. Checked once: a remainder left after a partial fill, and a resting order, are
-        /// never re-checked, and a change of the minimum touches neither. It is the last validation
-        /// step: an order also below `minQuantity` reports that (reason 21), and a too-small order
-        /// from an account in liquidation reports this (37), not `-2023` (35).
+        /// every placement entrypoint (on a signed one after its signature is spent). The order is
+        /// valued on its WHOLE submitted quantity at the LESS aggressive of its limit and the
+        /// current mark — a buy at `min(price, mark)`, a sell at `max(price, mark)`, a MARKET order
+        /// at the mark (its `price` is ignored) — capped at `maxPrice`, rounded down, and passes at
+        /// exactly the minimum. So the verdict of a market order or a crossing limit depends on the
+        /// mark when the order executes. A reduce-only order is exempt, and so is every fired
+        /// conditional (stop / take-profit / closePosition / trailing — all placed reduce-only); a
+        /// plain order that would only close is NOT, so a client closing dust sets the flag.
+        /// Checked once: a remainder left after a partial fill, and a resting order, are not
+        /// re-checked, and a change of the minimum touches neither; `modifyOrder` (v47) checks an
+        /// order it moves again, on its new total. It is the last validation step: an order also
+        /// below `minQuantity` reports that (reason 21), and a too-small order from an account in
+        /// liquidation reports this (37), not `-2023` (35).
         ///
         /// Margin refusals. ISOLATED: `placeOrder: insufficient perp wallet for margin` (batch
         /// reason 29) and `placeOrder: open would breach maintenance margin` (K9, 30).
@@ -2535,10 +2543,8 @@ sol! {
         ///
         /// ⚠️ v46 (C) — the stale-price guard (`getPriceStaleness`): a market's price is STALE
         /// when its oracle never pushed, or the block is more than `STALE_PRICE_INTERVALS` (5) ×
-        /// `priceUpdateInterval` past its mark's window. Every placement path (this, the signed and
-        /// batch forms, `placeOrderWithTpsl(+Signed)`, `modifyOrders(+Signed)`,
-        /// `modifyOrder(+Signed)` when it moves the order, `asSubAccount`) refuses an order WITHOUT
-        /// the reduce-only flag:
+        /// `priceUpdateInterval` past its mark's window. Every placement entrypoint refuses an order
+        /// WITHOUT the reduce-only flag:
         ///   * `placeOrder: market price is stale; only reduce-only orders are accepted` (batch
         ///     reason 38): on a stale market. After the market status (17 / 36) and the side /
         ///     orderType / tif / pair checks, before the size, price and minimum-notional ones;
@@ -2877,11 +2883,15 @@ sol! {
         /// order can be moved on a reduce-only market, with a stale price and in liquidation, and
         /// any other cannot, not even to a smaller total. `minQuantity`, `stepSize` and the minimum
         /// notional are judged on the TOTAL. It takes the maker fee rate and the Assuming Price of
-        /// the moment, as a new order would. Two outcomes a new order would accept are refused,
-        /// because they would lose or shrink the order:
+        /// the moment, as a new order would. The margin it held counts as free; if the available
+        /// balance is short even so, a smaller total or a cheaper price is refused as well
+        /// (`cancelOrder` always works). Two outcomes a new order would accept are refused, because
+        /// they would lose or shrink the order:
         ///   * `modifyOrder: reduce-only capacity is smaller than the order`: a reduce-only order
-        ///     that would be truncated below both what it asks for and what it had left. (Truncated
-        ///     to more than it had left, it is accepted: `OrderModified.quantity` has the total);
+        ///     that would be truncated below both what it asks for and what it had left. Truncated
+        ///     to no less than it had left, it is accepted, and `OrderModified.quantity` has the
+        ///     total. ⚠️ That can be the total it had: asked to grow at its own price where there is
+        ///     no room, it only goes to the back of its level;
         ///   * `modifyOrder: the order would meet your own order`: self-trade prevention would end
         ///     it (EXPIRE_TAKER, EXPIRE_BOTH) with nothing filled in this call.
         ///
@@ -2907,8 +2917,9 @@ sol! {
         /// event. (iii) `OrderModified`; the TP/SL event, if they changed; the match, with this
         /// order as the taker; then `OrderRested` if something rests, or `OrderExpired`. The TP/SL
         /// event is `OrderTpslAttached` with the resulting pair, or `OrderTpslResolved` outcome 4
-        /// when both were removed. The book's mid is sampled for the basis window (price2) once,
-        /// after the call. No nonce is used. Gas: a flat 680_000. Allowed through `asSubAccount`.
+        /// when both were removed. The book's mid is sampled for the basis window (price2) at most
+        /// once per call: from the book the call leaves, if it moved a best quote. No nonce is
+        /// used. Gas: a flat 680_000. Allowed through `asSubAccount`.
         function modifyOrder(
             bytes32 orderId, uint64 price, uint64 totalQuantity, uint8 tpslMode, uint64 tpTriggerPrice, uint64 slTriggerPrice
         ) external;
@@ -3732,11 +3743,11 @@ sol! {
         /// pending / activated / re-armed trailing) — at most 256 per call, for an emergency or
         /// ahead of a settlement. Admin, or the guardian when one is set (the market manager may
         /// not). Only while the market's EFFECTIVE status is halted (its own halt or the global
-        /// one): nothing can be placed then, so the drain converges. (v47: an owner's own cancel of a
-        /// part-filled entry with TP/SL still creates its legs, at most two per entry and only once.
-        /// A repeated call clears them too, and after `done` no entry is left to create one.) The
-        /// operator sequence is halt → `cancelMarketOrders` until `done` → resume / reduce-only /
-        /// settle.
+        /// one): nothing can be placed then, so the drain converges. (v47: an owner's own cancel of
+        /// a part-filled entry with TP/SL, or a `modifyOrder` to a total already filled, still
+        /// creates its legs, at most two per entry and only once. A repeated call clears them too,
+        /// and after `done` no entry is left to create one.) The operator sequence is halt →
+        /// `cancelMarketOrders` until `done` → resume / reduce-only / settle.
         ///
         /// Each call walks from the far end with no stored cursor: asks from the highest level,
         /// then bids from the lowest (FIFO within a level), then the conditional index (the
@@ -4052,11 +4063,11 @@ sol! {
         /// the slot, so a refused signature must not stay replayable): `placeOrder: api key not
         /// permitted for this market` (batch place reason 39), `cancelOrder: api key not permitted
         /// for this market` (batch cancel reason 5; a target that is unknown, another account's or
-        /// an untriggered conditional keeps its own text), `<sel>: api key not permitted for this
-        /// market` for the others, and `<sel>: api key lacks the transfer permission` for the two
-        /// transfers. A key re-registered with fewer markets cannot cancel the orders and
-        /// conditionals it left in the dropped ones, and those conditionals still fire: the wallet
-        /// cancels them.
+        /// an untriggered conditional keeps its own text), `modifyOrder: api key not permitted for
+        /// this market` for `modifyOrderSigned`, `<sel>: api key not permitted for this market` for
+        /// the others, and `<sel>: api key lacks the transfer permission` for the two transfers. A
+        /// key re-registered with fewer markets cannot cancel the orders and conditionals it left
+        /// in the dropped ones, and those conditionals still fire: the wallet cancels them.
         /// Checks, all before any write, in this order: the `marketIds` length against the
         /// calldata BEFORE decoding (a length word the calldata cannot hold, or a non-canonical
         /// offset: `registerApiKeyWithPermissions: invalid calldata`; a well-formed length over 30:
@@ -4799,7 +4810,11 @@ sol! {
         ///   0 `Armed` — the legs exist: one `AlgoOrderPlaced` per trigger follows, the take-profit
         ///     first, each for `quantity`;
         ///   1 `NotFilled` — nothing of the entry had filled;
-        ///   2 `NothingOpen` — it filled, but nothing it opened is still open;
+        ///   2 `NothingOpen` — it filled, but these TP/SL have nothing to protect: its fills closed
+        ///     an opposite position, the position they opened has ended, or they came before the
+        ///     order carried any TP/SL (`modifyOrder` can add them later, and again after both were
+        ///     removed). ⚠️ In the last case that position can be OPEN, and nothing of this order
+        ///     protects it: use `placeAlgoOrder`;
         ///   3 `Cleared` — it was removed by `cancelAllOrders(+Signed)`, the cancel-all of a
         ///     liquidation or of ADL, or `cancelMarketOrders`, which remove the conditional orders
         ///     too, whatever had filled. Read it here, not from the cancel reason: an entry of an
@@ -4964,15 +4979,18 @@ sol! {
         // * `execute_limit_order`'s `TimeInForce::Gtc` branch, ONLY when self-trade prevention
         //   stopped the walk (EXPIRE_TAKER / EXPIRE_BOTH) — reason 9 — or when the maker-touch cap
         //   stopped the walk of a FIRED conditional's GTC child — reason 0 (its conditional is
-        //   re-armed, see `placeAlgoOrder`). Either way the remainder does not rest. A SUBMITTED
-        //   GTC never gets here on the cap: it is refused whole.
+        //   re-armed, see `placeAlgoOrder`). Either way the remainder does not rest. A GTC that is
+        //   SUBMITTED, or that `modifyOrder` moves (v47), never gets here on the cap: it is refused
+        //   whole.
         //
         // NOT emitted for:
         // * FOK — `ensure_fok_filled` returns `Err` on any remainder, so the whole order reverts and
         //   there is no partially-filled FOK to report a remainder for. (STP never applies to FOK.)
         // * GTC / PostOnly otherwise — a remainder RESTS (`OrderRested`), and if the rest is
         //   refused `raise_rest_refusal` reverts the whole order. Neither reaches an expiry. (A
-        //   submitted GTC over the touch cap is refused whole too.)
+        //   submitted or moved GTC over the touch cap is refused whole too.)
+        // * An order that `modifyOrder` moves (v47) when self-trade prevention stops it with nothing
+        //   filled in that call: the call is refused and the order stays where it was.
         // * A FULLY FILLED order of any kind — no remainder, and its terminal state is already
         //   unambiguous from `z == q`.
         // * A resting order killed by the protocol (out-of-band sweep, liquidation, maker-cover,
