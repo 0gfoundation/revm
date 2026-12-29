@@ -2967,11 +2967,9 @@ sol! {
         /// Query the FIFO order-id queue at one price level.
         /// side: 0 = Buy reads the bid level; 1 = Sell reads the ask level.
         ///
-        /// The queue is LAZY: cancelling an order that is not first at its price only drops the
-        /// level's live count, and its id stays here until a match walk sweeps it (or the level
-        /// empties) — while the order record itself is already deleted, so `getOrder` on such an
-        /// id REVERTS ("order not found"). A consumer rebuilding the book skips those ids. An order
-        /// that `modifyOrder` moves leaves no id behind, so an id whose order is live rests here.
+        /// It lists exactly the orders resting there, each once, in time priority. An order that
+        /// ends or moves (`modifyOrder`) leaves it in the same step. (Before v47 the id of a
+        /// cancelled order could stay here for a while.)
         function getBookLevel(uint64 marketId, uint8 side, uint64 price) external view returns (
             bytes32[] orderIds
         );
@@ -3756,8 +3754,8 @@ sol! {
         /// would be — `OrderCancelled` / `AlgoOrderCancelled` with reason 13 (`MarketCancel`), the
         /// owner's open-order requirement released, no money moved and no `AccountBalanceChanged`
         /// (v47: an entry's TP/SL are dropped, `OrderTpslResolved` outcome 3, and no leg is
-        /// created) — and costs one of the 256; an id left behind by a filled or cancelled order
-        /// costs nothing. A call that cancelled at least one order emits one
+        /// created) — and costs one of the 256; an index entry whose order is gone costs nothing.
+        /// A call that cancelled at least one order emits one
         /// `MarketOrdersCancelled` with its counts and `done`.
         ///
         /// `done` is true when the market holds no order any more (both book sides, both trigger

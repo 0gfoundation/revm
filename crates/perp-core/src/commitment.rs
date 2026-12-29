@@ -15,8 +15,9 @@ use crate::fork::PerpFork;
 /// bump); bumped to 5 at the price-index switch from sorted `Vec<u64>` to `Vec<u64>`
 /// (catalog #22) — the serialized price-level bytes change (container + order); bumped to 6 at the
 /// order-lifecycle redesign (commit-only #23): delete-on-terminal removes filled/cancelled orders
-/// from the map, the new per-level live-order count + lazy FIFO change the level-key set, and the
-/// signed-order replay guard moved to the seen-signature namespace — all shift the net-delta bytes;
+/// from the map, the new per-level live-order count + a FIFO that may list ended orders (until 47,
+/// below) change the level-key set, and the signed-order replay guard moved to the seen-signature
+/// namespace — all shift the net-delta bytes;
 /// bumped to 7 grouping the five per-market hot scalars (mark price, best bid/ask, last traded,
 /// open interest) into one `MarketHot` blob — the delta keys + framing regroup (values identical);
 /// bumped to 8 folding the two per-user scalar keys (fee-rate bps, order nonce) into the account
@@ -911,12 +912,17 @@ use crate::fork::PerpFork;
 //     all of them, then the liquidations of all of them, each step of a market under its own
 //     checkpoint. No new key, no new layout, and the existing selectors keep their writes.
 //   * EXECUTION, on its own in the same round (`docs/perpdex-v47-modify-order-spec.md`): the new
-//     selectors `modifyOrder(+Signed)` change a resting order under its own id. Its id leaves the
-//     FIFO of the level it leaves, which a cancelled order's does not. No new key, no new layout,
-//     and the existing selectors keep their writes.
+//     selectors `modifyOrder(+Signed)` change a resting order under its own id. No new key, no new
+//     layout, and the existing selectors keep their writes.
+//   * EXECUTION, on its own in the same round (`docs/perpdex-v47-level-prune-spec.md`): an order
+//     that leaves the book takes its id out of its price level's FIFO (`bidl` / `askl`) in the same
+//     step, so a level lists exactly its live orders. (Since version 6 a cancel lowered only the
+//     count, and a match dropped the id when it got there.) The layout keeps `count`.
 //   WRITE SET of a chain that uses none of the new selectors, and where no position ends with a
 //   closePosition order or a trailing stop bound to it: the v46 keys and bytes, but for the
-//   trigger levels and price lists.
+//   trigger levels and price lists, and for the price levels that would list a cancelled order: its
+//   id is gone from their bytes, and a match that ends on a level's last live order always goes on to
+//   write the next level it crosses back as it was (a cancelled id behind that order used to stop it).
 // The goldens hold no entry with TP/SL, and no match of theirs ends a position with a conditional
 // order bound to it. The isolated one has one armed conditional, so it was re-pinned for its level
 // within 46 and for its price list within 47; besides, this byte alone moves both. BusinessSnapshot

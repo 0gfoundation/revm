@@ -583,7 +583,9 @@ pub(crate) fn selectors_map() -> &'static HashMap<[u8; 4], (u64, bool)> {
         // 80_000 = 16_020_000 through `batchCancelOrders` — same caller, same removals, about 80×
         // less per removal. The justification is the STP precedent (the `updateIndexPrice` note
         // below): every removed order already paid at least `PLACE_ORDER_GAS` (200_000) to rest,
-        // more than its cancel costs. An empty call is ≤ 3 reads. A per-order price would make the
+        // more than its cancel costs. An order that leaves its price level costs a pass over the
+        // level, which lists everybody's orders; the call makes one per price, however many of the
+        // caller's orders rest there. An empty call is ≤ 3 reads. A per-order price would make the
         // emergency "cancel everything" button the most expensive way to reduce risk.
         m.insert(cancelAllOrdersCall::SELECTOR, (200_000, false));
         // Batch place / cancel: floor only — see the doc comment on SELECTORS.
