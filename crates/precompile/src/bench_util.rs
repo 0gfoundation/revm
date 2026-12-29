@@ -202,13 +202,9 @@ pub fn bid_prices_len(ctx: &mut BenchCtx) -> usize {
     storage::load_bid_prices_ref(ctx, MARKET_ID).unwrap().len()
 }
 
-/// Live-order count at an ask level (Sim C: distinguishes live from stale-but-queued ids).
+/// Live orders at an ask level (Sim C), which is also the length of its FIFO.
 pub fn ask_count(ctx: &mut BenchCtx, price: u64) -> u64 {
     storage::load_ask_count(ctx, MARKET_ID, price).unwrap()
-}
-/// Total ids (live + stale) queued at an ask level (Sim C: the FIFO length the walk traverses).
-pub fn ask_queue_len(ctx: &mut BenchCtx, price: u64) -> usize {
-    storage::load_ask_level_arc(ctx, MARKET_ID, price).unwrap().ids.len()
 }
 
 // ── Codec passthrough (Sim B cold path) ─────────────────────────────────────────────────────
@@ -289,35 +285,13 @@ pub fn build_sparse_book(ctx: &mut BenchCtx, levels: u64) -> (Address, u64) {
     (churn_user, churn_price)
 }
 
-/// **Sim C level.** Build ONE ask level at `price` whose FIFO holds `stale` cancelled-but-queued
-/// tombstone ids FIRST, then `live` fillable makers — all via the REAL place/cancel path.
-///
-/// Build ORDER matters: we place the `stale` sells, then the `live` sells, THEN cancel the stale
-/// ones. That keeps the level's live `count` at `live > 0` throughout the cancellations, so it
-/// never hits 0 — the lazy-queue only clears the FIFO when `count` reaches 0, so this is exactly
-/// how stale ids ACCUMULATE in front of live orders in reality (a persistently-quoted deep level
-/// that is heavily churned). The taker then walks the FIFO front-to-back: it must SKIP all `stale`
-/// tombstones (`load_order` → None → continue) before it reaches the `live` makers.
-/// No bids exist, so the sells rest as makers. Setup is not timed (criterion `iter_batched`).
-pub fn build_stale_ask_level(ctx: &mut BenchCtx, price: u64, stale: u64, live: u64) {
-    // 1) Place the soon-to-be-stale sells (front of FIFO), keeping their ids + owners to cancel.
-    let mut stale_ids: Vec<(Address, [u8; 32])> = Vec::with_capacity(stale as usize);
-    for i in 0..stale {
-        let u = user_addr(1_000_000 + i);
-        fund(ctx, u, WALLET);
-        let oid = place(ctx, u, SELL, price, QTY, LIMIT, POST_ONLY);
-        stale_ids.push((u, oid));
-    }
-    // 2) Place the live makers AFTER them (so cancelling the stale ones can't drop count to 0).
+/// **Sim C level.** Build ONE ask level at `price` of `live` fillable makers, one account each. No
+/// bids exist, so the sells rest as makers. Setup is not timed (criterion `iter_batched`).
+pub fn build_ask_level(ctx: &mut BenchCtx, price: u64, live: u64) {
     for i in 0..live {
         let u = user_addr(2_000_000 + i);
         fund(ctx, u, WALLET);
         place(ctx, u, SELL, price, QTY, LIMIT, POST_ONLY);
-    }
-    // 3) Cancel the stale sells: lazy O(1) — count-- (never below `live`), order deleted, id
-    //    LINGERS in the FIFO as a tombstone the match walk will skip.
-    for (u, oid) in stale_ids {
-        cancel(ctx, u, oid);
     }
 }
 
