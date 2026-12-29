@@ -3225,8 +3225,8 @@ pub fn save_ask_prices<H: PerpHost>(
 }
 
 // (Removed the key-based `mutate_level` — superseded by the typed store's op-specific level edits,
-// `TypedPerpStore::{level_push, level_decr}`; the RAW-codec level path no longer flows through the
-// type-erased overlay.)
+// `TypedPerpStore::{level_push, level_take, level_decr}`; the RAW-codec level path no longer flows
+// through the type-erased overlay.)
 
 // ── Order book: FIFO queue at a price level ───────────────────────────────────
 
@@ -3300,7 +3300,8 @@ fn ask_level_blob<H: PerpHost>(
 }
 
 /// Makes the `side` level at (`market_id`, `price`) resident in the typed store (cold-fill on the
-/// block's first touch) — the precondition of the level ops (`level_push` / `level_decr`).
+/// block's first touch) — the precondition of the level ops (`level_push` / `level_take` /
+/// `level_decr`).
 fn ensure_level_resident<H: PerpHost>(
     context: &mut H,
     side: Side,
@@ -3507,7 +3508,9 @@ pub fn load_ask_count<H: PerpHost>(
 ///
 /// A cancel leaves the id behind, dead because the order's record is gone. An order that goes on
 /// living (`modifyOrder`) must not leave it: the id would find the record again, and with it a place
-/// the order has given up. So an id is in at most one FIFO, at most once. O(depth).
+/// the order has given up. So an id is in at most one FIFO, at most once. O(depth), and in place
+/// like the other level ops: dead ids can make a level long, and an undo record that held a copy of
+/// it would live until the end of the transaction.
 pub fn remove_level_id<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -3515,22 +3518,14 @@ pub fn remove_level_id<H: PerpHost>(
     price: u64,
     order_id: &[u8; 32],
 ) -> Result<(), PerpError> {
-    let level = match side {
-        Side::Buy => bid_level_blob(context, market_id, price)?,
-        Side::Sell => ask_level_blob(context, market_id, price)?,
-    };
-    let mut ids = level.ids.clone();
-    let Some(at) = ids.iter().position(|id| id == order_id) else {
+    ensure_level_resident(context, side, market_id, price)?;
+    if !typed_store_mut(context).level_take(side, market_id, price, order_id) {
         return Err(perp_invariant_err(format!(
             "the {side:?} level {price} of market {market_id} does not list its live order 0x{}",
             primitives::hex::encode(order_id)
         )));
-    };
-    ids.remove(at);
-    match side {
-        Side::Buy => save_bid_level(context, market_id, price, level.count, &ids),
-        Side::Sell => save_ask_level(context, market_id, price, level.count, &ids),
     }
+    crate::fault::after_write()
 }
 
 /// Decrement a side's level count by `n` (orders removed: cancel / bulk-cancel). Returns the new

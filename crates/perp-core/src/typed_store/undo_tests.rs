@@ -511,6 +511,21 @@ fn ops() -> Vec<Op> {
         ("set_bid_level", |s| s.set_bid_level(M, P, level(&[4, 5, 6]))),
         ("set_ask_level", |s| s.set_ask_level(M, P, LevelBlob::default())),
         ("level_push", |s| s.level_push(Side::Buy, M, P, [9; 32])),
+        ("level_take_first", |s| {
+            s.level_take(Side::Buy, M, P, &[1; 32]);
+        }),
+        ("level_take_last", |s| {
+            s.level_take(Side::Buy, M, P, &[2; 32]);
+        }),
+        ("level_take_unlisted", |s| {
+            s.level_take(Side::Sell, M, P, &[77; 32]);
+        }),
+        ("level_take_then_push", |s| {
+            // An order that moves within its level: out of the middle, then to the back.
+            s.level_take(Side::Buy, M, P, &[1; 32]);
+            s.level_decr(Side::Buy, M, P, 1);
+            s.level_push(Side::Buy, M, P, [1; 32]);
+        }),
         ("level_decr_partial", |s| {
             s.level_decr(Side::Buy, M, P, 1);
         }),
@@ -1083,6 +1098,54 @@ fn an_emptying_level_decr_gives_its_fifo_back() {
 }
 
 #[test]
+fn a_taken_id_goes_back_to_its_place() {
+    let ids = |s: &TypedPerpStore| s.bid_level(M, P).unwrap().ids.clone();
+    let mut s = TypedPerpStore::default();
+    s.fill_bid_level(M, P, Some(Arc::new(level(&[1, 2, 3, 4]))));
+    let before = (state(&s), delta(&s));
+    let blob = Arc::as_ptr(&s.bid_level_arc(M, P).unwrap());
+    let pos = s.savepoint();
+    assert!(s.level_take(Side::Buy, M, P, &[2; 32]));
+    let b = s.bid_level(M, P).unwrap();
+    assert_eq!((b.count, b.ids.clone()), (4, vec![[1; 32], [3; 32], [4; 32]]), "the count stays");
+    assert_eq!((writes(&s), s.dirty_len(), s.undo_len()), (1, 1, pos + 1), "one write, one record");
+    assert_eq!(Arc::as_ptr(&s.bid_level_arc(M, P).unwrap()), blob, "in place: nothing is copied");
+    match &s.log.undo[pos] {
+        Undo::LevelTake { at: 1, id, prev_dirty: None, .. } if *id == [2; 32] => {}
+        other => panic!("unexpected record {other:?}"),
+    }
+
+    // An id that is not listed, or a level that is not live: `false`, and nothing is booked.
+    let now = (state(&s), writes(&s), s.undo_len());
+    assert!(!s.level_take(Side::Buy, M, P, &[2; 32]), "taken already");
+    assert!(!s.level_take(Side::Sell, M, P, &[1; 32]), "never resident");
+    s.fill_ask_level(M, P, None);
+    assert!(!s.level_take(Side::Sell, M, P, &[1; 32]), "cold-absent");
+    assert_eq!((writes(&s), s.undo_len()), (now.1, now.2));
+    assert_eq!(ids(&s), [[1; 32], [3; 32], [4; 32]]);
+
+    // Back to the end of the same level, as an order that changes its total does.
+    s.level_decr(Side::Buy, M, P, 1);
+    s.level_push(Side::Buy, M, P, [2; 32]);
+    assert_eq!(ids(&s), [[1; 32], [3; 32], [4; 32], [2; 32]]);
+    s.rollback_to(pos);
+    s.ask_levels.clear(); // the fill above stays resident; it is no part of `before`
+    assert_eq!((state(&s), delta(&s)), before);
+    assert_eq!(ids(&s), [[1; 32], [2; 32], [3; 32], [4; 32]]);
+
+    // The only order of a level: the emptying decrement clears an already empty FIFO.
+    let mut s = TypedPerpStore::default();
+    s.fill_bid_level(M, P, Some(Arc::new(level(&[1]))));
+    let before = (state(&s), delta(&s));
+    let pos = s.savepoint();
+    assert!(s.level_take(Side::Buy, M, P, &[1; 32]));
+    assert_eq!(s.level_decr(Side::Buy, M, P, 1), 0);
+    assert!(delta(&s)[0].1.is_empty(), "the level packs to the delete");
+    s.rollback_to(pos);
+    assert_eq!((state(&s), delta(&s)), before);
+}
+
+#[test]
 fn a_failed_locate_is_recorded_as_a_touch() {
     let mut s = world(Start::LiveCold);
     let pos = s.savepoint();
@@ -1311,6 +1374,8 @@ fn the_write_count_is_never_decremented_and_per_op_counts_are_unchanged() {
     s.prices_insert(Side::Buy, M, 101); // +1
     s.prices_remove(Side::Buy, M, 7); // +1 (absent)
     s.level_push(Side::Buy, M, P, [1; 32]); // +1
+    s.level_take(Side::Buy, M, P, &[2; 32]); // +1
+    s.level_take(Side::Buy, M, P, &[2; 32]); // +0 (not listed any more)
     s.level_decr(Side::Buy, M, P, 9); // +1
     s.orders_remove(Side::Buy, u(), M, &|_| Err::<usize, ()>(())); // +1
     s.mark_account_touched(u(), AccountUpdateReason::Deposit); // +0 (not a storage write)
@@ -1320,9 +1385,9 @@ fn the_write_count_is_never_decremented_and_per_op_counts_are_unchanged() {
     s.account_totals_mut(u()); // +1
     s.cross_legs_set(u(), M, None); // +1
     s.position_set_sides(u(), 9, sides(1)); // +0 (not resident)
-    assert_eq!(writes(&s), 12);
+    assert_eq!(writes(&s), 13);
     s.rollback_to(pos);
-    assert_eq!(writes(&s), 12, "a rollback never decrements the count");
+    assert_eq!(writes(&s), 13, "a rollback never decrements the count");
 }
 
 #[test]
@@ -1658,6 +1723,17 @@ fn random_op(rng: &mut Rng, s: &mut TypedPerpStore, cold: &Cold) {
             if let Some(h) = s.market_hot_mut(m) {
                 h.set_open_interest(u128::from(x));
             }
+        }
+        34 => {
+            fill(s, StoreSlot::level(side, m, p));
+            let blob = match side {
+                Side::Buy => s.bid_level_arc(m, p),
+                Side::Sell => s.ask_level_arc(m, p),
+            };
+            // An id of the level, wherever it is; sometimes one that may not be listed.
+            let ids = blob.map(|b| b.ids.clone()).unwrap_or_default();
+            let id = ids.get(x as usize % (ids.len() + 1)).copied().unwrap_or([x as u8; 32]);
+            s.level_take(side, m, p, &id);
         }
         _ => {
             // A burst on one entity: dedup inside one epoch.

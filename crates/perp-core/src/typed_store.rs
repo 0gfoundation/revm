@@ -45,9 +45,9 @@
 //! * every write that names its exact edit records the INVERSE of that edit, never a copy of the
 //!   value: the three big collections — order lists (≤ 200 entries), price indexes (up to ~20k
 //!   levels) and level FIFOs (thousands of ids: insert at `i` ↔ remove at `i`, previous count +
-//!   FIFO length) — and the order path's field writes on small structs (the nonce, the
-//!   resting-order aggregates, the position totals, one cross leg: the previous values of exactly
-//!   the fields the mutator can reach), which therefore mutate in place.
+//!   FIFO length, a taken id and its place) — and the order path's field writes on small structs
+//!   (the nonce, the resting-order aggregates, the position totals, one cross leg: the previous
+//!   values of exactly the fields the mutator can reach), which therefore mutate in place.
 //!
 //! Why the dedup is exact: a savepoint opens a new epoch, so every record of the current epoch sits
 //! at or after the position of every open savepoint; rolling back to the innermost one undoes them
@@ -419,6 +419,15 @@ enum Undo {
         prev_count: u64,
         prev_len: usize,
         cleared: Option<Vec<[u8; 32]>>,
+    },
+    /// Inverse of [`TypedPerpStore::level_take`]: `id` was at `at` in a live level's FIFO.
+    LevelTake {
+        prev_dirty: Option<u64>,
+        side: Side,
+        market: u64,
+        price: u64,
+        at: usize,
+        id: [u8; 32],
     },
     /// Inverse of an order-list op on a live main-store list.
     List { prev_dirty: Option<u64>, side: Side, user: Address, market: u64, op: ListOp },
@@ -1726,6 +1735,42 @@ impl TypedPerpStore {
         })
     }
 
+    /// Takes `order_id` out of the `side` level's FIFO, in place; the other ids keep their order,
+    /// and the live count is the caller's to lower ([`Self::level_decr`]). O(depth). `false`, with
+    /// nothing written, when the level is not live-resident or does not list the id.
+    #[inline]
+    pub fn level_take(
+        &mut self,
+        side: Side,
+        market_id: u64,
+        price: u64,
+        order_id: &[u8; 32],
+    ) -> bool {
+        let map = match side {
+            Side::Buy => &mut self.bid_levels,
+            Side::Sell => &mut self.ask_levels,
+        };
+        let Some(Some(blob)) = map.get_mut(&(market_id, price)) else {
+            return false;
+        };
+        let Some(at) = blob.ids.iter().position(|id| id == order_id) else {
+            return false;
+        };
+        let rec = self.log.touch(StoreSlot::level(side, market_id, price), false);
+        let id = Arc::make_mut(blob).ids.remove(at);
+        if let Some(prev_dirty) = rec {
+            self.log.undo.push(Undo::LevelTake {
+                prev_dirty,
+                side,
+                market: market_id,
+                price,
+                at,
+                id,
+            });
+        }
+        true
+    }
+
     // ── per-user market index (umkt), sorted Vec<u64> ───────────────────────
     // Membership set of the markets a user is active in (non-zero position OR at least one
     // resting order). Same shape as the per-market price indexes (`Vec<u64>`, msgpack): kept
@@ -2487,6 +2532,12 @@ impl TypedPerpStore {
                             b.count = prev_count;
                         }
                     }
+                }
+                self.log.restore_dirty(StoreSlot::level(side, market, price), prev_dirty);
+            }
+            Undo::LevelTake { prev_dirty, side, market, price, at, id } => {
+                if let Some(Some(b)) = self.levels_map(side).get_mut(&(market, price)) {
+                    Arc::make_mut(b).ids.insert(at, id);
                 }
                 self.log.restore_dirty(StoreSlot::level(side, market, price), prev_dirty);
             }
