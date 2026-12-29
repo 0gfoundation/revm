@@ -294,9 +294,9 @@ fn every_genuine_cancel_reject_is_write_clean() {
 
 // ── 3. a post-write item failure reverts the whole call (T4) ───────────
 
-/// Real post-write error: an order whose price level is absent from the book. The removal WRITES the
-/// (empty) level all the same, and only then does the sell-side stale-BBO guard in
-/// `remove_from_book_after_cancel` raise `[INVARIANT]` because the cached best_ask is 0. A batch
+/// Real post-write error: an order that neither its price level nor its owner's list holds. The
+/// missing level is no reason to refuse (the removal WRITES the empty level all the same); the missing
+/// entry then raises `[INVARIANT]` in `release_open_order_margin`. A batch
 /// item opens no savepoint, so the failure cannot be confined to the item: the WHOLE call reverts
 /// (owner decision 4) — the item before it (`good`, cancelled) is undone too, the item after it
 /// never runs, no log survives, and the block's perp delta is exactly what it was. The revert
@@ -309,7 +309,6 @@ fn batch_cancel_reverts_whole_on_a_post_write_invariant() {
     let _planted = storage::level_check::allow_faults();
     let mut ctx = make_ctx();
     setup(&mut ctx);
-    // Bids only, so best_ask stays 0.
     let good = place(&mut ctx, ALICE, 0, PRICE, QTY, 0, 0);
     let untouched = place(&mut ctx, ALICE, 0, PRICE - TICK, QTY, 0, 0);
     let orphan = [0x44u8; 32];
@@ -336,7 +335,7 @@ fn batch_cancel_reverts_whole_on_a_post_write_invariant() {
     assert!(out.reverted, "a post-write item failure must revert the whole call");
     let reason = revert_reason(&out);
     assert!(
-        reason.starts_with("[INVARIANT] batch item 1: cancel: ask level"),
+        reason.starts_with("[INVARIANT] batch item 1: sell entry for order"),
         "the reason names the item, [INVARIANT] first: {reason}"
     );
     assert_eq!(out.gas_used, BASE_BATCH_GAS + ids.len() as u64 * CANCEL_ORDER_GAS);

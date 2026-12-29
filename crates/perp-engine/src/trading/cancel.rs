@@ -64,8 +64,9 @@ pub(super) fn finish_order_cancellation<H: PerpHost>(
 }
 
 /// Takes the orders `order_ids` out of their price level, in one step ([`storage::remove_level_ids`])
-/// and, if that empties the level, the price out of the side's price list. Returns whether it did.
-/// Does NOT touch the best_bid/best_ask cache.
+/// and, if that empties the level, the price out of the side's price list. Returns whether the list
+/// lost it. (Not if the level was gone before: an engine fault, but no reason to refuse the owner a
+/// cancel.) Does NOT touch the best_bid/best_ask cache.
 pub(crate) fn detach_from_level<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -73,14 +74,13 @@ pub(crate) fn detach_from_level<H: PerpHost>(
     price: u64,
     order_ids: &[[u8; 32]],
 ) -> Result<bool, PerpError> {
-    let emptied = storage::remove_level_ids(context, market_id, side, price, order_ids)? == 0;
-    if emptied {
-        match side {
-            Side::Buy => storage::remove_bid_price(context, market_id, price)?,
-            Side::Sell => storage::remove_ask_price(context, market_id, price)?,
-        }
+    if storage::remove_level_ids(context, market_id, side, price, order_ids)? != 0 {
+        return Ok(false);
     }
-    Ok(emptied)
+    match side {
+        Side::Buy => storage::remove_bid_price(context, market_id, price),
+        Side::Sell => storage::remove_ask_price(context, market_id, price),
+    }
 }
 
 /// Recompute the side's best from its (already-mutated) price list and, if it moved, record a

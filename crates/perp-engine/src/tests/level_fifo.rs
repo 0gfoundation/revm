@@ -914,6 +914,37 @@ fn an_id_without_a_record_goes_with_the_next_match() {
     }
 }
 
+/// An order whose level is gone altogether can still leave: there is nothing to take it out of, and
+/// the best price, which is worse than the order's, is right.
+#[test]
+fn an_order_without_a_level_can_leave() {
+    let _planted = allow_faults();
+    for (side, price, other) in [(BUY, 9_900, 9_800), (SELL, 10_100, 10_200)] {
+        let mut w = World::new();
+        let rest = order(side, price, 1, GTC, 0);
+        let (a, b) = (w.place(ACTOR, &rest), w.place(ACTOR, &rest));
+        // Two live orders and a count of one: the first to leave takes the level along.
+        w.plant(side, price, 1, &[a, b]);
+        w.ok(user(ACTOR), &cancel(a));
+        assert_eq!((w.fifo(side, price), w.count(side, price)), (vec![], 0));
+        for worse in [false, true] {
+            let mut w = w.clone();
+            let mut left = Book::new();
+            if worse {
+                left.insert((side, other), vec![w.place(KEEPER, &order(side, other, 1, GTC, 0))]);
+            }
+            for (input, moved) in [(cancel(b), None), (modify(b, other, 1), Some(b))] {
+                let (mut w, mut left) = (w.clone(), left.clone());
+                w.ok(user(ACTOR), &input);
+                if let Some(id) = moved {
+                    left.entry((side, other)).or_default().push(id);
+                }
+                assert_eq!(w.book(), left, "side {side}");
+            }
+        }
+    }
+}
+
 // ── Random books ──────────────────────────────────────────────────────────────
 
 /// SplitMix64.

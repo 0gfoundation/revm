@@ -3427,28 +3427,31 @@ pub fn insert_ask_price<H: PerpHost>(
     crate::fault::after_write()
 }
 
-/// Remove `price` from the active bid price set (call when level becomes empty). O(log n).
-/// An unconditional write (marked even when the price is absent), like the old load → remove → save.
+/// Remove `price` from the active bid price set (call when level becomes empty). O(log n). Returns
+/// whether it was there. An unconditional write (marked even when the price is absent), like the old
+/// load → remove → save.
 pub fn remove_bid_price<H: PerpHost>(
     context: &mut H,
     market_id: u64,
     price: u64,
-) -> Result<(), PerpError> {
+) -> Result<bool, PerpError> {
     ensure_bid_prices_resident(context, market_id)?;
-    typed_store_mut(context).prices_remove(Side::Buy, market_id, price);
-    crate::fault::after_write()
+    let was_present = typed_store_mut(context).prices_remove(Side::Buy, market_id, price);
+    crate::fault::after_write()?;
+    Ok(was_present)
 }
 
 /// Remove `price` from the active ask price set (call when level becomes empty). O(log n).
-/// An unconditional write, see [`remove_bid_price`].
+/// See [`remove_bid_price`].
 pub fn remove_ask_price<H: PerpHost>(
     context: &mut H,
     market_id: u64,
     price: u64,
-) -> Result<(), PerpError> {
+) -> Result<bool, PerpError> {
     ensure_ask_prices_resident(context, market_id)?;
-    typed_store_mut(context).prices_remove(Side::Sell, market_id, price);
-    crate::fault::after_write()
+    let was_present = typed_store_mut(context).prices_remove(Side::Sell, market_id, price);
+    crate::fault::after_write()?;
+    Ok(was_present)
 }
 
 /// Rest an order at a bid level: push its id to the FIFO AND bump the live count, in ONE in-place
