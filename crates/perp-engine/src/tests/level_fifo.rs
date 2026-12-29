@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use alloy_sol_types::{SolCall, SolEvent};
 use ed25519_dalek::{Signer, SigningKey};
+use perp_core::keys::{ask_level_key, bid_level_key};
 use primitives::{address, Address, FixedBytes, Log, U256};
 
 use crate::{
@@ -407,6 +408,30 @@ fn cancelled_orders_leave_nothing_behind() {
             assert_eq!(makers(&sent.logs).len(), if by_fills { 64 } else { 0 });
         }
         assert_eq!(w.book(), Book::from([((SELL, price), vec![last])]));
+    }
+}
+
+/// A match that ends with the last order of a level ends there: the next level it crosses is not
+/// written, whatever stands in it.
+#[test]
+fn a_match_that_ends_with_a_level_leaves_the_next_alone() {
+    for (side, taker, near, next) in [(SELL, BUY, 10_100, 10_110), (BUY, SELL, 9_900, 9_890)] {
+        let mut w = World::new();
+        w.keep(side, near, 3);
+        w.keep(side, next, 5);
+        w.h.end_block();
+        for (quantity, writes_next) in [(3, false), (4, true), (2, false)] {
+            let mut w = w.clone();
+            w.ok(user(OTHER), &order(taker, next, quantity, IOC, 0));
+            assert_eq!(w.fifo(side, next).len() as u64, 8 - quantity.max(3));
+            let written: BTreeSet<_> = w.h.end_block().into_iter().map(|(k, _)| k).collect();
+            let key = |price| match side {
+                BUY => bid_level_key(M, price),
+                _ => ask_level_key(M, price),
+            };
+            assert!(written.contains(&key(near)));
+            assert_eq!(written.contains(&key(next)), writes_next, "side {side}, {quantity}");
+        }
     }
 }
 

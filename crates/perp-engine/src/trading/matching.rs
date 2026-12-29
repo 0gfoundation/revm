@@ -443,6 +443,11 @@ pub(super) fn match_order<H: PerpHost>(
                     &mut removed_asks,
                     &mut ask_levels_cleared,
                 );
+                if remaining == 0 {
+                    // The last maker here filled the taker up. The next level would be copied and
+                    // written back as it is.
+                    break;
+                }
             }
             if ask_levels_cleared {
                 // New best ask from the walk's own knowledge: the price-index snapshot minus the
@@ -711,6 +716,9 @@ pub(super) fn match_order<H: PerpHost>(
                     &mut removed_bids,
                     &mut bid_levels_cleared,
                 );
+                if remaining == 0 {
+                    break;
+                }
             }
             if bid_levels_cleared {
                 // New best bid = max non-removed price in the snapshot (mirrors refresh_best_bid

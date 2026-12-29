@@ -917,12 +917,13 @@ use crate::fork::PerpFork;
 //   * EXECUTION, on its own in the same round (`docs/perpdex-v47-level-prune-spec.md`): an order
 //     that leaves the book takes its id out of its price level's FIFO (`bidl` / `askl`) in the same
 //     step, so a level lists exactly its live orders. (Since version 6 a cancel lowered only the
-//     count, and a match dropped the id when it got there.) The layout keeps `count`.
+//     count, and a match dropped the id when it got there.) The layout keeps `count`. And a match
+//     that ends with the last order of a level writes no other level (it used to write the next one
+//     it crosses back as it was).
 //   WRITE SET of a chain that uses none of the new selectors, and where no position ends with a
 //   closePosition order or a trailing stop bound to it: the v46 keys and bytes, but for the
-//   trigger levels and price lists, and for the price levels that would list a cancelled order: its
-//   id is gone from their bytes, and a match that ends on a level's last live order always goes on to
-//   write the next level it crosses back as it was (a cancelled id behind that order used to stop it).
+//   trigger levels and price lists, and for the price levels: the id of a cancelled order is gone
+//   from their bytes, and a match writes only the levels it takes orders from or stops in.
 // The goldens hold no entry with TP/SL, and no match of theirs ends a position with a conditional
 // order bound to it. The isolated one has one armed conditional, so it was re-pinned for its level
 // within 46 and for its price list within 47; besides, this byte alone moves both. BusinessSnapshot
