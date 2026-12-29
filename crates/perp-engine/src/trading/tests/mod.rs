@@ -5997,6 +5997,12 @@ mod modify_order;
 #[cfg(test)]
 mod modify_order_spec;
 
+/// v47: a price level lists exactly its live orders, from the specification alone: random runs
+/// against a model of the arrival order, every set of orders of a level, rollback, levels that break
+/// the rule.
+#[cfg(test)]
+mod level_ids_spec;
+
 /// The same feature, written independently from the specification rather than from this
 /// implementation or [`attached_tpsl`]: refusals, every end of an entry, the quantity rule, the caps,
 /// one-cancels-the-other, the position's end, and seeded random runs against a model.
