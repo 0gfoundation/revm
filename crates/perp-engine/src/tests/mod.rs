@@ -42,6 +42,11 @@ mod fork_cross;
 #[cfg(test)]
 mod fixture_export;
 
+/// v47: a price level lists exactly its live orders. Every path that takes an order out of the book,
+/// its rollback and faults, and a level that breaks the rule.
+#[cfg(test)]
+mod level_fifo;
+
 /// The tx-framed perf harness behind the T3 undo-log A/B gate (`perf_tx_*`): every call framed
 /// like the revm handler runs it (checkpoint, call, commit/revert, `commit_tx`), block boundaries
 /// over a committed store.
