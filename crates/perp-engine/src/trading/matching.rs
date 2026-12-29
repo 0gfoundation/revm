@@ -4,10 +4,10 @@ use super::*;
 
 /// Write back one level the match walk is DONE with — the single place a walked level is closed.
 ///
-/// `count_new` is the level's post-walk LIVE count (`count_old - level_removed`), the length of
-/// `new_queue`. Zero means the level is empty: the price leaves the index (`RemovePrice`, recorded
-/// in `removed` so the post-walk best recompute skips it, and `cleared` set) and the blob is deleted
-/// (`SaveLevel` with count 0). Otherwise the surviving FIFO is saved with its count.
+/// `new_queue` is what the walk leaves there. Empty: the price leaves the index (`RemovePrice`,
+/// recorded in `removed` so the post-walk best recompute skips it, and `cleared` set) and the blob is
+/// deleted. Its length is saved as the level's live count, whatever the count was before: a level
+/// that counted an id without a record is in order again.
 ///
 /// The walk closes a level from more than one place (the taker ran out of quantity mid-level, or it
 /// consumed every live maker here), and each used to carry its own copy of this block. They must
@@ -18,28 +18,15 @@ fn close_level(
     is_bid: bool,
     price: u64,
     new_queue: Vec<[u8; 32]>,
-    count_new: u64,
     removed: &mut Vec<u64>,
     cleared: &mut bool,
 ) {
-    if count_new == 0 {
+    if new_queue.is_empty() {
         registry.push_event(settlement::MatchEvent::RemovePrice { is_bid, price });
         removed.push(price);
         *cleared = true;
-        registry.push_event(settlement::MatchEvent::SaveLevel {
-            is_bid,
-            price,
-            queue: Vec::new(),
-            count: 0,
-        });
-    } else {
-        registry.push_event(settlement::MatchEvent::SaveLevel {
-            is_bid,
-            price,
-            queue: new_queue,
-            count: count_new,
-        });
     }
+    registry.push_event(settlement::MatchEvent::SaveLevel { is_bid, price, queue: new_queue });
 }
 
 /// Core matching loop. Performs **zero storage writes** and returns the decided-but-unwritten
@@ -131,8 +118,8 @@ pub(super) fn match_order<H: PerpHost>(
     // distinct account's settle, which is what the flat placement gas does not otherwise bound.
     //
     // It bounds the ids a walk reads as well: a level lists exactly its live orders. An id whose
-    // record is missing or not live is an engine fault. The walk skips it, uncounted, and drops it
-    // when it saves the level, so a corrupt level cannot block the market.
+    // record is missing or not live is an engine fault. The walk skips it, uncounted, and it is gone
+    // from the level when the walk saves that, so it cannot stand in the way of the next taker.
     //
     // The check sits right after the live-order load, BEFORE STP, the liquidation account cap and
     // the maker settle, so the maker that trips it is left exactly as it was. It can only trip
@@ -170,15 +157,11 @@ pub(super) fn match_order<H: PerpHost>(
                 if ask_price as u128 > mark_upper {
                     break;
                 }
-                // ONE probe gets both the FIFO ids and the live count (Obs-1 merge).
-                let blob = storage::load_ask_level_arc(context, market_id, ask_price)?;
-                let count_old = blob.count;
-                let queue = &blob.ids;
+                let level = storage::load_ask_level_arc(context, market_id, ask_price)?;
+                let queue = &level.ids;
+                // The ids that stay: not those of the makers that LEAVE the level during the walk
+                // (fully filled / K9-rejected / cancelled by self-trade prevention).
                 let mut new_queue: Vec<[u8; 32]> = Vec::new();
-                // Live makers that LEAVE this level during the walk (fully filled / K9-rejected /
-                // cancelled by self-trade prevention).
-                // The post-walk live count is `count_old - level_removed`.
-                let mut level_removed = 0u64;
                 let mut qi = 0;
 
                 while qi < queue.len() {
@@ -190,7 +173,6 @@ pub(super) fn match_order<H: PerpHost>(
                             false,
                             ask_price,
                             new_queue,
-                            count_old.saturating_sub(level_removed),
                             &mut removed_asks,
                             &mut ask_levels_cleared,
                         );
@@ -209,7 +191,7 @@ pub(super) fn match_order<H: PerpHost>(
                             o
                         }
                         // An engine fault: a listed id without a live record. Drop it (not
-                        // re-queued) and go on, with no count change.
+                        // re-queued) and go on.
                         _ => continue,
                     };
                     // ── Q1 touch cap (see `touches` above) ─────────────────────────────────────
@@ -228,7 +210,6 @@ pub(super) fn match_order<H: PerpHost>(
                                         false,
                                         ask_price,
                                         new_queue,
-                                        count_old.saturating_sub(level_removed),
                                         &mut removed_asks,
                                         &mut ask_levels_cleared,
                                     );
@@ -271,8 +252,6 @@ pub(super) fn match_order<H: PerpHost>(
                                     stp_cancels <= crate::trading::algo::MAX_OPEN_ORDERS_PER_MARKET,
                                     "STP cancelled more own orders than the open-order cap admits"
                                 );
-                                // A live maker left the level, exactly as on the K9 path.
-                                level_removed += 1;
                                 if !mode.expires_taker() {
                                     // EXPIRE_MAKER: keep walking, deeper if need be.
                                     continue;
@@ -284,17 +263,11 @@ pub(super) fn match_order<H: PerpHost>(
                             // EXPIRE_TAKER / EXPIRE_BOTH: stop the walk here. The untouched tail
                             // stays verbatim, and the level is closed like any other.
                             new_queue.extend(queue.range(qi..));
-                            let count_new = count_old.saturating_sub(level_removed);
-                            debug_assert!(
-                                mode.expires_maker() || count_new > 0,
-                                "an own maker left live must keep its level alive"
-                            );
                             close_level(
                                 &mut registry,
                                 false,
                                 ask_price,
                                 new_queue,
-                                count_new,
                                 &mut removed_asks,
                                 &mut ask_levels_cleared,
                             );
@@ -314,8 +287,7 @@ pub(super) fn match_order<H: PerpHost>(
                     {
                         new_queue.push(maker_id);
                         new_queue.extend(queue.range(qi..));
-                        let count_new = count_old.saturating_sub(level_removed);
-                        registry.defer_maker_level(false, ask_price, new_queue, count_new)?;
+                        registry.defer_maker_level(false, ask_price, new_queue);
                         break 'outer;
                     }
                     // This fill's notional and its share of the taker's ONE fee, priced BEFORE the
@@ -379,10 +351,7 @@ pub(super) fn match_order<H: PerpHost>(
                                     market,
                                     reason,
                                 )?;
-                                // A live maker left the level (cancelled): count it. Dropped from the
-                                // queue (not re-queued); if it was the last live order the count hits 0
-                                // and the level is removed below.
-                                level_removed += 1;
+                                // It has left the level (not re-queued).
                                 continue;
                             }
                         };
@@ -442,17 +411,14 @@ pub(super) fn match_order<H: PerpHost>(
                     } else {
                         OrderStatus::PartiallyFilled
                     };
-                    // delete-on-terminal: a fully-filled maker leaves the map (and the level, via
-                    // level_removed); a partial fill stays and is re-queued below.
+                    // delete-on-terminal: a fully-filled maker leaves the map and the level; a partial
+                    // fill stays and is re-queued below.
                     registry.maker_order_filled(
                         &maker_id,
                         &maker_order,
                         fill_qty,
                         maker_closed_qty,
                     );
-                    if maker_order.status == OrderStatus::Filled {
-                        level_removed += 1;
-                    }
 
                     // Accumulate into the hoisted taker order (saved once after the loop).
                     taker_order.filled += fill_qty;
@@ -468,13 +434,12 @@ pub(super) fn match_order<H: PerpHost>(
                     }
                 }
 
-                // Normal level end (taker still had capacity → consumed every live maker here).
+                // Level end: the walk has passed every maker here.
                 close_level(
                     &mut registry,
                     false,
                     ask_price,
                     new_queue,
-                    count_old.saturating_sub(level_removed),
                     &mut removed_asks,
                     &mut ask_levels_cleared,
                 );
@@ -521,13 +486,10 @@ pub(super) fn match_order<H: PerpHost>(
                 if (bid_price as u128) < mark_lower {
                     break;
                 }
-                // ONE probe gets both the FIFO ids and the live count (Obs-1 merge).
-                let blob = storage::load_bid_level_arc(context, market_id, bid_price)?;
-                let count_old = blob.count;
-                let queue = &blob.ids;
-                let mut new_queue: Vec<[u8; 32]> = Vec::new();
+                let level = storage::load_bid_level_arc(context, market_id, bid_price)?;
+                let queue = &level.ids;
                 // See the mirror on the Buy side.
-                let mut level_removed = 0u64;
+                let mut new_queue: Vec<[u8; 32]> = Vec::new();
                 let mut qi = 0;
 
                 while qi < queue.len() {
@@ -538,7 +500,6 @@ pub(super) fn match_order<H: PerpHost>(
                             true,
                             bid_price,
                             new_queue,
-                            count_old.saturating_sub(level_removed),
                             &mut removed_bids,
                             &mut bid_levels_cleared,
                         );
@@ -556,7 +517,7 @@ pub(super) fn match_order<H: PerpHost>(
                         {
                             o
                         }
-                        // An engine fault (see the Buy mirror): drop it, no count change.
+                        // An engine fault (see the Buy mirror): drop it.
                         _ => continue,
                     };
                     // Q1 touch cap — see the Buy mirror.
@@ -571,7 +532,6 @@ pub(super) fn match_order<H: PerpHost>(
                                         true,
                                         bid_price,
                                         new_queue,
-                                        count_old.saturating_sub(level_removed),
                                         &mut removed_bids,
                                         &mut bid_levels_cleared,
                                     );
@@ -606,7 +566,6 @@ pub(super) fn match_order<H: PerpHost>(
                                     stp_cancels <= crate::trading::algo::MAX_OPEN_ORDERS_PER_MARKET,
                                     "STP cancelled more own orders than the open-order cap admits"
                                 );
-                                level_removed += 1;
                                 if !mode.expires_taker() {
                                     continue;
                                 }
@@ -614,17 +573,11 @@ pub(super) fn match_order<H: PerpHost>(
                                 new_queue.push(maker_id);
                             }
                             new_queue.extend(queue.range(qi..));
-                            let count_new = count_old.saturating_sub(level_removed);
-                            debug_assert!(
-                                mode.expires_maker() || count_new > 0,
-                                "an own maker left live must keep its level alive"
-                            );
                             close_level(
                                 &mut registry,
                                 true,
                                 bid_price,
                                 new_queue,
-                                count_new,
                                 &mut removed_bids,
                                 &mut bid_levels_cleared,
                             );
@@ -637,8 +590,7 @@ pub(super) fn match_order<H: PerpHost>(
                     {
                         new_queue.push(maker_id);
                         new_queue.extend(queue.range(qi..));
-                        let count_new = count_old.saturating_sub(level_removed);
-                        registry.defer_maker_level(true, bid_price, new_queue, count_new)?;
+                        registry.defer_maker_level(true, bid_price, new_queue);
                         break 'outer;
                     }
                     // Priced before the maker settles, and the `?` is unreachable — see the Buy
@@ -683,8 +635,6 @@ pub(super) fn match_order<H: PerpHost>(
                                     market,
                                     reason,
                                 )?;
-                                // A live maker left the level (see the Buy mirror): count it.
-                                level_removed += 1;
                                 continue;
                             }
                         };
@@ -739,9 +689,6 @@ pub(super) fn match_order<H: PerpHost>(
                         fill_qty,
                         maker_closed_qty,
                     );
-                    if maker_order.status == OrderStatus::Filled {
-                        level_removed += 1;
-                    }
 
                     taker_order.filled += fill_qty;
                     taker_order.status = if taker_order.filled >= taker_order.quantity {
@@ -761,7 +708,6 @@ pub(super) fn match_order<H: PerpHost>(
                     true,
                     bid_price,
                     new_queue,
-                    count_old.saturating_sub(level_removed),
                     &mut removed_bids,
                     &mut bid_levels_cleared,
                 );

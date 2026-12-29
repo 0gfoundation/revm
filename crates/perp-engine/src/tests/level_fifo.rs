@@ -850,46 +850,68 @@ fn a_planted_fault_is_noticed() {
     planted(3, &[a, b, b]).ok(user(ACTOR), &cancel(a));
 }
 
-/// An id without a live record costs a walk nothing and blocks nobody: the match, the FOK check,
-/// the expiry and `cancelMarketOrders` skip it, and it is gone when the level is.
+/// An id without a live record is skipped by the match, the FOK check and the expiry, and a match that
+/// passes it drops it and counts what is left. The count can include such ids, which is what a lost
+/// record leaves, or not. `cancelMarketOrders` refuses a market with a level that still counts one
+/// when its live orders are gone.
 #[test]
-fn an_id_without_a_record_blocks_nobody() {
+fn an_id_without_a_record_goes_with_the_next_match() {
     let _planted = allow_faults();
+    let _lock = crate::trading::tests::lock_tripwire_counter();
     let price = 10_100;
     let mut w = World::new();
     w.keep(SELL, price, 3);
     let live = w.fifo(SELL, price);
     let ghost = |k: u8| [k; 32];
-    let listed = [ghost(1), live[0], ghost(2), ghost(3), live[1], live[2], ghost(4)];
-    w.plant(SELL, price, 3, &listed);
-    let empty = |w: &mut World| {
-        assert_eq!((w.fifo(SELL, price), w.count(SELL, price)), (vec![], 0));
-        assert!(storage::load_ask_prices(&mut w.h, M).unwrap().is_empty());
+    let ids = [ghost(1), live[0], ghost(2), ghost(3), live[1], live[2], ghost(4)];
+    let level = |w: &mut World| (w.fifo(SELL, price), w.count(SELL, price));
+    let take = |w: &mut World, quantity, tif| {
+        makers(&w.ok(user(OTHER), &order(BUY, price, quantity, tif, 0)).logs)
     };
-
-    for tif in [IOC, FOK] {
+    let gone = |w: &mut World| {
+        assert_eq!(level(w), (vec![], 0));
+        assert!(storage::load_ask_prices(&mut w.h, M).unwrap().is_empty());
+        assert_eq!(storage::load_best_ask(&mut w.h, M).unwrap(), 0);
+    };
+    for counted in [false, true] {
         let mut w = w.clone();
-        let sent = w.ok(user(OTHER), &order(BUY, price, 3, tif, 0));
-        assert_eq!(makers(&sent.logs), live);
-        empty(&mut w);
+        w.plant(SELL, price, if counted { 7 } else { 3 }, &ids);
+
+        let mut all = w.clone();
+        assert_eq!(take(&mut all, 4, IOC), live);
+        gone(&mut all);
+        // One that stops inside the level drops what it passed; the next one takes the rest along.
+        for (quantity, tif, left) in [(1, IOC, 2..), (3, IOC, 6..), (3, FOK, 6..)] {
+            let mut w = w.clone();
+            assert_eq!(take(&mut w, quantity, tif), live[..quantity as usize]);
+            assert_eq!(level(&mut w), (ids[left.clone()].to_vec(), ids[left].len() as u64));
+            take(&mut w, 4, IOC);
+            gone(&mut w);
+        }
+
+        let mut expired = w.clone();
+        expired.mark(14_000);
+        let sent = expired.ok(user(OTHER), &drainDeferredWorkCall { marketId: M }.abi_encode());
+        assert_eq!(cancelled(&sent.logs).iter().map(|c| c.0).collect::<Vec<_>>(), live);
+        if counted {
+            assert_eq!(level(&mut expired), ([1, 2, 3, 4].map(ghost).to_vec(), 4));
+            expired.mark(MARK);
+            assert!(take(&mut expired, 1, IOC).is_empty());
+        }
+        gone(&mut expired);
+
+        w.halt(true);
+        let _reverts = crate::call::allow_backstop();
+        let sent = w.send(ADMIN, &cancel_market());
+        assert_eq!(sent.out.reverted, counted);
+        if counted {
+            assert!(super::test_vault::reason(&sent.out).contains("keeps a live count"));
+            assert_eq!(level(&mut w), (ids.to_vec(), 7));
+        } else {
+            assert_eq!(cancelled(&sent.logs).iter().map(|c| c.0).collect::<Vec<_>>(), live);
+            gone(&mut w);
+        }
     }
-    // A walk that stops inside the level drops what it passed.
-    let mut stopped = w.clone();
-    stopped.ok(user(OTHER), &order(BUY, price, 1, IOC, 0));
-    assert_eq!(stopped.fifo(SELL, price), listed[2..]);
-    assert_eq!(stopped.count(SELL, price), 2);
-
-    let mut expired = w.clone();
-    expired.mark(14_000);
-    let drain = drainDeferredWorkCall { marketId: M }.abi_encode();
-    let sent = expired.ok(user(OTHER), &drain);
-    assert_eq!(cancelled(&sent.logs).iter().map(|c| c.0).collect::<Vec<_>>(), live);
-    empty(&mut expired);
-
-    w.halt(true);
-    let sent = w.ok(ADMIN, &cancel_market());
-    assert_eq!(cancelled(&sent.logs).iter().map(|c| c.0).collect::<Vec<_>>(), live);
-    empty(&mut w);
 }
 
 // ── Random books ──────────────────────────────────────────────────────────────

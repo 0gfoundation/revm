@@ -246,8 +246,8 @@ pub(super) fn run_out_of_band_expiry_sweep<H: PerpHost>(
 ///
 /// A level lists exactly its live orders. An id whose record is missing or terminal is an engine
 /// fault; it is skipped and **does not consume budget**, so that a corrupt level cannot burn the
-/// whole budget on every update without removing anything. Draining the level's live orders takes
-/// its count to 0, which deletes the blob and such ids with it.
+/// whole budget on every update without removing anything. If the level counts it, it stays, and the
+/// price with it, until a match passes it (`trading::match_order` drops it).
 ///
 /// Each live order is one ITEM (T4, see [`run_out_of_band_expiry_sweep`]): its record load and its
 /// cancellation are the item, the cancellation under its own checkpoint. A faulted item is rolled

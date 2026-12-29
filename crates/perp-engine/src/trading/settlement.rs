@@ -1179,15 +1179,13 @@ pub(super) enum MatchEvent {
         /// `settle_maker_fill_registry`, not apportioned.
         maker_realized_pnl: i64,
     },
-    /// Writes a level blob: its FIFO `queue` (ids) AND the post-walk LIVE `count` (Obs-1 merge —
-    /// count lives in the level blob, so one event, not a separate SaveCount). `count == 0` deletes
-    /// the level. The walk writes nothing, so no removal can come between its read of the level and
-    /// this write.
+    /// Writes a level blob: the FIFO the walk leaves, and its length as the live count. An empty one
+    /// deletes the level. The walk writes nothing, so no removal can come between its read of the
+    /// level and this write.
     SaveLevel {
         is_bid: bool,
         price: u64,
         queue: Vec<[u8; 32]>,
-        count: u64,
     },
     RemovePrice {
         is_bid: bool,
@@ -1488,23 +1486,11 @@ impl MatchRegistry {
         is_bid: bool,
         price: u64,
         queue: Vec<[u8; 32]>,
-        count: u64,
-    ) -> Result<(), PerpError> {
+    ) {
         // The ONLY two call sites are the maker-cap breaks in `match_order`, so this is exactly
         // "the cap stopped the walk" and not a general deferral.
         self.maker_cap_deferred = true;
-        if count == 0 {
-            return Err(perp_invariant_err(
-                "liquidation maker cap reached with zero live level count",
-            ));
-        }
-        self.push_event(MatchEvent::SaveLevel {
-            is_bid,
-            price,
-            queue,
-            count,
-        });
-        Ok(())
+        self.push_event(MatchEvent::SaveLevel { is_bid, price, queue });
     }
 
     /// First touch loads pos/account/both lists and settles funding: computed in memory NOW (the
@@ -1786,12 +1772,8 @@ impl MatchRegistry {
                         .to_log_data(),
                     });
                 }
-                MatchEvent::SaveLevel {
-                    is_bid,
-                    price,
-                    queue,
-                    count,
-                } => {
+                MatchEvent::SaveLevel { is_bid, price, queue } => {
+                    let count = queue.len() as u64;
                     if is_bid {
                         storage::save_bid_level(context, market_id, price, count, &queue)?;
                     } else {

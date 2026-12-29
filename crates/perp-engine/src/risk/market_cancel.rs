@@ -18,8 +18,9 @@
 //!
 //! Every LIVE removal costs one unit of the budget and takes the order out of the index it was found
 //! in, so the next call starts at a live one. An index entry without a live record costs nothing (in
-//! a book FIFO it is an engine fault, and goes with its level). The price indexes list only live
-//! levels (the band-GC invariant), so each call re-finds the remaining work from the far end.
+//! a book FIFO it is an engine fault, and the count it leaves behind one of the errors below). The
+//! price indexes list only live levels (the band-GC invariant), so each call re-finds the remaining
+//! work from the far end.
 //! Anything that would break that — a book id whose record is not resting there (Q49), a fixed-index
 //! entry naming another trigger (Q46), a trailing head the structure cannot reach (Q48), a level
 //! whose live count outlives its ids, a listed trigger price with no id behind it — is `[INVARIANT]`,
@@ -107,12 +108,13 @@ pub fn run_cancel_market_orders<H: PerpHost>(
 /// always holds.
 ///
 /// Each level's id list is snapshotted first, because every cancel takes its id out of the level. An
-/// id whose record is missing or terminal is an engine fault, skipped for free (as the matcher and
-/// the band GC do), even once the budget is spent: a corrupt level must not block the drain. A live
-/// one goes through the ordinary cancel (`execute_order_cancellation`: level, price index, best, the
-/// owner's entry and aggregates, the record, `OrderCancelled(13)`), for which the BBO cache is live:
-/// no matching ran in this call. Returns `false` at the first live id the spent budget cannot pay
-/// for, which the level then lists first.
+/// id whose record is missing or terminal is an engine fault. It is skipped for free (as the matcher
+/// and the band GC do), even once the budget is spent; if the level counts it, the level outlives its
+/// live orders and the call fails (Q45). A live one goes through the ordinary cancel
+/// (`execute_order_cancellation`: level, price index, best, the owner's entry and aggregates, the
+/// record, `OrderCancelled(13)`), for which the BBO cache is live: no matching ran in this call.
+/// Returns `false` at the first live id the spent budget cannot pay for, which is then the first live
+/// one of its level.
 fn drain_book<H: PerpHost>(
     context: &mut H,
     market_id: u64,

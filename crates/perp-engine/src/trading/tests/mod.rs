@@ -4967,9 +4967,9 @@ fn rejected_rest_in_book_margin_emits_no_logs() {
 /// A zero-fill GTC whose rest is unaffordable must reject WRITE-CLEAN, even when the match walk
 /// entered a level (and therefore recorded writes).
 ///
-/// The walk pushes a `SaveLevel` for every level it enters — here a planted fault: the crossing ask
-/// level survives the walk with its live count intact because its only id has no record, so
-/// nothing fills. Those writes used to be committed by `registry.flush` and only afterwards did
+/// The walk pushes a `SaveLevel` for every level it enters — here a planted fault: the only id of the
+/// crossing ask level has no record, so nothing fills and the walk drops the level. Those writes used
+/// to be committed by `registry.flush` and only afterwards did
 /// `rest_in_book` raise the perfectly ordinary margin reject: under commit-only they LEAKED (the
 /// frame revert did not roll perp state back then), inside a batch they faked an abort-forward
 /// `Aborted` (and since T4 would revert the whole batch). The rest is now validated in
@@ -4978,8 +4978,8 @@ fn rejected_rest_in_book_margin_emits_no_logs() {
 fn zero_fill_rest_margin_reject_is_write_clean() {
     let mut ctx = make_ctx();
     setup(&mut ctx);
-    // A resting ask at PRICE whose order RECORD is then removed: the level keeps its live count and
-    // its FIFO id, so a crossing taker enters the level, skips the id and fills nothing.
+    // A resting ask at PRICE whose order RECORD is then removed: the level keeps its FIFO id, so a
+    // crossing taker enters the level, skips the id and fills nothing.
     let gone = place(&mut ctx, BOB, 1, PRICE, QTY, 0, 0);
     storage::delete_order(&mut ctx, &gone).unwrap();
     take_event_names(&mut ctx);

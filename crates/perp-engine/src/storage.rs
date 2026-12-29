@@ -3480,7 +3480,7 @@ pub fn push_ask_order<H: PerpHost>(
 // A level's FIFO lists exactly its live (Open/PartiallyFilled) orders, each once, in time priority,
 // and the count stored IN the level blob next to them (Obs-1 merge: one key, not two) is their
 // number. Both move together, in one write: rest (push, +1), every removal ([`remove_level_ids`])
-// and the match walk (`SaveLevel` carries the survivors and their number).
+// and the match walk (`SaveLevel` carries what stays, and counts it).
 // count == 0 → the whole level blob is deleted.
 
 pub fn load_bid_count<H: PerpHost>(
