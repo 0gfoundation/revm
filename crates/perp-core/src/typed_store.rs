@@ -578,20 +578,38 @@ pub fn sorted_remove(v: &mut Vec<u64>, x: u64) -> bool {
     }
 }
 
-// ── Several ids of a level's FIFO ────────────────────────────────────────────────
-// One pass over a list of thousands of ids, however many go. In place: a copy of the list in the
-// undo record would live as long as the transaction, once per edit.
+// ── The ids of a level's FIFO ────────────────────────────────────────────────────
+
+/// Where `id` stands in `ids`, which can be thousands. Ids are hashes, so their first 8 bytes tell
+/// them apart. Eight ids are compared at a time, without a branch for each, which is several times
+/// faster than one whole id after the other.
+fn find_id(ids: &[[u8; 32]], id: &[u8; 32]) -> Option<usize> {
+    let head = |id: &[u8; 32]| u64::from_ne_bytes(*id.first_chunk().unwrap());
+    let want = head(id);
+    let (eights, rest) = ids.as_chunks::<8>();
+    for (k, eight) in eights.iter().enumerate() {
+        if eight.iter().fold(false, |hit, listed| hit | (head(listed) == want)) {
+            if let Some(at) = eight.iter().position(|listed| listed == id) {
+                return Some(8 * k + at);
+            }
+        }
+    }
+    rest.iter().position(|listed| listed == id).map(|at| 8 * eights.len() + at)
+}
+
+// Several at once: what stays moves once, however many go. In place: a copy of the list in the undo
+// record would live as long as the transaction, once per edit.
 
 /// Takes `leaving` out of `ids`, the rest keep their order. Returns those that were listed, each
-/// with its place, front first. Quickest when `leaving` is in the order of the FIFO, as an account's
-/// own list of its orders gives it.
+/// with its place, front first. One pass when `leaving` is in the order of the FIFO, as an account's
+/// own list of its orders gives it; else up to one pass for each.
 fn take_ids(ids: &mut VecDeque<[u8; 32]>, leaving: &[[u8; 32]]) -> Vec<(usize, [u8; 32])> {
     let list = ids.make_contiguous();
     let mut taken = Vec::with_capacity(leaving.len());
     let mut from = 0;
     for id in leaving {
-        let find = |part: &[[u8; 32]]| part.iter().position(|listed| listed == id);
-        if let Some(at) = find(&list[from..]).map(|at| from + at).or_else(|| find(&list[..from])) {
+        let behind = find_id(&list[from..], id).map(|at| from + at);
+        if let Some(at) = behind.or_else(|| find_id(&list[..from], id)) {
             taken.push((at, *id));
             from = at + 1;
         }
@@ -1757,7 +1775,7 @@ impl TypedPerpStore {
     /// * The count falls to 0: the level is EMPTY, a tombstone from here on (the delete). Nothing is
     ///   searched, and the old blob moves into the record.
     /// * One order: a search and a removal in place. The record holds the id and its place.
-    /// * Several: the same in one pass for all of them ([`take_ids`]).
+    /// * Several: the same for all of them at once ([`take_ids`]).
     #[inline]
     pub fn level_remove(
         &mut self,
@@ -1781,13 +1799,17 @@ impl TypedPerpStore {
                 let level = Arc::make_mut(level);
                 level.count = count;
                 let op = match order_ids {
-                    [id] => match level.ids.iter().position(|listed| listed == id) {
-                        Some(at) => {
-                            level.ids.remove(at);
-                            LevelOp::Took { at, id: *id }
+                    [id] => {
+                        let (front, back) = level.ids.as_slices();
+                        let behind = || find_id(back, id).map(|at| front.len() + at);
+                        match find_id(front, id).or_else(behind) {
+                            Some(at) => {
+                                level.ids.remove(at);
+                                LevelOp::Took { at, id: *id }
+                            }
+                            None => LevelOp::TookSeveral(Vec::new()),
                         }
-                        None => LevelOp::TookSeveral(Vec::new()),
-                    },
+                    }
                     _ => LevelOp::TookSeveral(take_ids(&mut level.ids, order_ids)),
                 };
                 if let Some(prev_dirty) = rec {
@@ -3225,6 +3247,28 @@ mod tests {
         let delta = s.take_delta().unwrap();
         assert_eq!(delta.len(), 2);
         assert!(delta.contains(&(keys::ask_prices_key(1), encode(&Vec::<u64>::new()).unwrap())));
+    }
+
+    /// An id is found at its first place in a list of any length, among ids that begin alike, and
+    /// not when only its beginning is there.
+    #[test]
+    fn an_id_is_found_whole() {
+        let id = |k: u8| {
+            let mut id = [k % 3; 32]; // three beginnings
+            id[31] = k;
+            id
+        };
+        for n in 0..40 {
+            let ids: Vec<[u8; 32]> = (0..n).map(id).collect();
+            for k in 0..n {
+                assert_eq!(find_id(&ids, &id(k)), Some(usize::from(k)), "{k} of {n}");
+            }
+            for missing in [n, 40, 41, 42] {
+                assert_eq!(find_id(&ids, &id(missing)), None, "{missing} of {n}");
+            }
+            let twice = [&ids[..], &ids[..]].concat();
+            assert_eq!(find_id(&twice, &id(0)), (n > 0).then_some(0));
+        }
     }
 
     /// One write per level op. The count and the id list move together, and a level whose last order
