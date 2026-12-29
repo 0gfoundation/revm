@@ -317,7 +317,8 @@ pub(super) struct ModifiedRow {
 impl MovedOrder {
     /// Reduce-only admission accepted `accepted` of the `rest` this order wants to place. Room for
     /// less than the order wanted is as good as for a new one, as long as it keeps what it had
-    /// left.
+    /// left. (So an order that already has all the room there is may ask for more: it gets what it
+    /// had, at the back of the queue.)
     pub(super) fn refuse_if_cut(&self, rest: u64, accepted: u64) -> Result<(), PerpError> {
         let unfilled = self.order.quantity - self.order.filled;
         if accepted < rest.min(unfilled) {

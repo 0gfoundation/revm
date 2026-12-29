@@ -188,7 +188,8 @@ pub(crate) struct TouchBudget {
 }
 
 impl TouchBudget {
-    /// One ordinary placement (`placeOrder`, `placeOrderSigned`, a fired conditional).
+    /// One ordinary placement (`placeOrder`, `placeOrderSigned`, an order `modifyOrder` moves, a
+    /// fired conditional).
     pub(crate) const SINGLE: Self = Self {
         limit: MAX_TAKER_MAKER_TOUCHES,
         reject_msg: TOUCH_CAP_REJECT,
@@ -670,11 +671,11 @@ pub(crate) const IN_LIQUIDATION_REJECT: &str =
 /// (`resting::rest_in_book`). An order of it that neither fills nor rests changes nothing and
 /// expires as usual.
 ///
-/// The ONE rule every placement entrypoint applies: `placeOrder`, `placeOrderSigned` and both
-/// batch selectors through [`place_order_core`] (a fired conditional reaches that too, always
-/// reduce-only), and `placeAlgoOrder` / `placeAlgoOrderSigned` — conditional and trailing alike —
-/// through `algo::place_core`. A cancel is never refused: it only lightens what the liquidation
-/// has to unwind.
+/// The ONE rule every placement entrypoint applies: `placeOrder`, `placeOrderSigned`, both batch
+/// selectors and an order that `modifyOrder` moves through [`place_order_core`] (a fired
+/// conditional reaches that too, always reduce-only), and `placeAlgoOrder` / `placeAlgoOrderSigned`
+/// — conditional and trailing alike — through `algo::place_core`. A cancel is never refused: it
+/// only lightens what the liquidation has to unwind.
 ///
 /// A reducing order costs nothing here. Any other loads the account (`_ref`, cache-fill: every
 /// placement path reads it again for the fee rates). Pre-write; on a signed entrypoint after the
@@ -753,10 +754,10 @@ pub(crate) const MARKET_REDUCE_ONLY_REJECT: &str =
 ///   places it reduce-only by construction), so a reduce-only market still converts its stops;
 /// * halted — nothing ([`MARKET_HALTED_REJECT`]), the flag included.
 ///
-/// The ONE rule every ordinary placement applies — `placeOrder`, `placeOrderSigned` and both batch
-/// selectors through [`place_order_core`]'s validation. Orders already resting are not touched
-/// here: they stay in the book under either status (spec §4 — under reduce-only they keep
-/// matching). Pure (no read), pre-write.
+/// The ONE rule every ordinary placement applies — `placeOrder`, `placeOrderSigned`, both batch
+/// selectors and an order that `modifyOrder` moves, through [`place_order_core`]'s validation.
+/// Orders already resting are not touched here: they stay in the book under either status (spec §4
+/// — under reduce-only they keep matching). Pure (no read), pre-write.
 fn refuse_by_trading_status(
     status: crate::types::TradingStatus,
     reduce_only: bool,
@@ -854,7 +855,8 @@ fn validate_place_order<H: PerpHost>(
     // exempt by its FLAG (Q28), the same test as `min_quantity` above — so every fired conditional
     // (placed reduce-only) passes, and a plain order that would merely close dust does not. Checked
     // ONCE, on the whole submitted quantity (Q29): neither a GTC remainder after a partial fill nor
-    // a resting maker is ever re-checked, which keeps the matching path untouched.
+    // a resting maker is re-checked, which keeps the matching path untouched. (An order that
+    // `modifyOrder` moves is placed again, so it comes here with its new total.)
     //
     // Being last fixes two orders, both pinned by tests: an order below both `minQuantity` and
     // this reports reason 21; a too-small non-reduce-only order from an account in liquidation
@@ -929,7 +931,7 @@ fn min_notional_reference_price(
 ///
 /// An order with TP/SL carries its `OrderTpslAttached` here too, logged directly after the
 /// `OrderPlaced`: a refused order logs neither. A modified order is not placed anew: its
-/// `OrderModified` stands in for both ([`Self::modified`]).
+/// `OrderModified`, and the TP/SL event if they changed, take their place ([`Self::modified`]).
 pub(super) struct PendingOrderPlaced {
     pub(super) user: Address,
     pub(super) market_id: u64,

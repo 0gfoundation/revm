@@ -24,10 +24,11 @@
 //! An entry usually ends inside somebody else's call — a taker's order, a batch, a stop fired in an
 //! oracle tick, a liquidation — and always behind the write barrier. A refusal there would revert
 //! that call, or spend that stop, for a stranger's order. So everything refusable is decided when
-//! the entry is PLACED ([`check_triggers`]), the open-order caps included: every attached trigger
-//! counts as a conditional order from then on (`storage::reserved_tpsl_legs`), and arming only
-//! trades reserved ones for live ones. A halted market, a trigger the mark already satisfies and a
-//! market config changed since are all accepted; the next sweep fires what is due.
+//! the triggers are put on the entry, by the placement or by `modifyOrder` ([`check_triggers`],
+//! [`check_triggers_at_end`]), the open-order caps included: every attached trigger counts as a
+//! conditional order from then on (`storage::reserved_tpsl_legs`), and arming only trades reserved
+//! ones for live ones. A halted market, a trigger the mark already satisfies and a market config
+//! changed since are all accepted; the next sweep fires what is due.
 
 use super::*;
 use crate::storage::AlgoIndexSlot;

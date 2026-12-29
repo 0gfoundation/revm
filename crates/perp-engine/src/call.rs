@@ -922,10 +922,11 @@ pub fn run_perp_dex_call<H: PerpHost>(
     //
     // Every failed call is rolled back to here, whatever it wrote — perp state on both tiers
     // (sticky writes re-applied, so a rejected signed call keeps its signature burned), logs, and
-    // the EVM journal's warm marks. validate-then-apply stays the rule for business rejects — a
-    // reject still decides before it writes — and this is what guarantees that an overflow or any
-    // other unexpected error fails only its own transaction and never leaves a partial perp write
-    // set behind.
+    // the EVM journal's warm marks. validate-then-apply stays the rule for business rejects: a
+    // reject still decides before it writes, except the refused placement of a `modifyOrder`, which
+    // relies on this rollback and declares its writes (`storage::declare_rollback`). And this is
+    // what guarantees that an overflow or any other unexpected error fails only its own transaction
+    // and never leaves a partial perp write set behind.
     //
     // Below it, a SYSTEM transaction's sweeps catch a faulted ITEM themselves (T4,
     // `crate::sweep_skip`): the item's own checkpoint rolls it back and the loop skips it, so one

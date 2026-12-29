@@ -476,7 +476,8 @@ pub fn run_get_mark_price<H: PerpHost>(
 /// so a market never pays a rebate), then the market. A load-modify-save of the `Market` blob —
 /// the only key written. Takes effect like `setUserFeeRates` (Q6): the taker rate from the next
 /// match, the maker rate for orders that start resting afterwards (resting ones keep their
-/// snapshot). Emits `MarketFeeRatesUpdated` on every success, the rates unchanged included (Q8).
+/// snapshot, until `modifyOrder` moves them). Emits `MarketFeeRatesUpdated` on every success, the
+/// rates unchanged included (Q8).
 pub fn run_set_market_fee_rates<H: PerpHost>(
     input_bytes: &[u8],
     caller: Address,
@@ -544,8 +545,9 @@ pub fn run_get_market_fee_rates<H: PerpHost>(
 /// bound (`minNotional ≤ MAX_MIN_NOTIONAL`, 100_000 USDC — a typo guard, e.g. a value entered in
 /// 18 decimals), then the market. A load-modify-save of the `Market` blob — the only key written.
 /// Applies only to orders submitted afterwards (Q32): the check runs once, at placement, so resting
-/// orders and armed conditionals are untouched. Emits `MarketMinNotionalUpdated` on every success,
-/// the value unchanged included, as `setMarketFeeRates` does.
+/// orders and armed conditionals are untouched (an order that `modifyOrder` moves is placed again,
+/// and judged on its new total). Emits `MarketMinNotionalUpdated` on every success, the value
+/// unchanged included, as `setMarketFeeRates` does.
 pub fn run_set_market_min_notional<H: PerpHost>(
     input_bytes: &[u8],
     caller: Address,

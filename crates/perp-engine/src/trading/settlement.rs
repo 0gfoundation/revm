@@ -3811,7 +3811,7 @@ fn taker_margin_is_covered<H: PerpHost>(
 }
 
 /// Cancels same-side open orders one at a time from the BACK of the owner's price-sorted list —
-/// the farthest from the touch first and, at one price, the last placed first — until the
+/// the farthest from the touch first and, at one price, the last to arrive there first — until the
 /// AVAILABLE balance covers `required_margin`, or no orders remain.
 ///
 /// So the orders with the best queue priority (nearest the touch, then earliest) survive longest.

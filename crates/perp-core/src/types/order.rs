@@ -431,12 +431,13 @@ pub enum ExpiryReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CancelReason {
-    /// The owner asked: `cancelOrder` / `cancelOrderSigned` / `batchCancelOrders`, and v44's
-    /// `cancelAllOrders` / `cancelAllOrdersSigned` (book and conditional orders alike).
+    /// The owner asked: `cancelOrder` / `cancelOrderSigned` / `batchCancelOrders`, v44's
+    /// `cancelAllOrders` / `cancelAllOrdersSigned` (book and conditional orders alike), and v47's
+    /// `modifyOrder` / `modifyOrderSigned` to a total not above what has filled.
     User = 0,
     /// Mid-match cover: the taker's own same-side resting orders are cancelled from the back of
-    /// their price-sorted list — farthest from the touch first and, at one price, the last placed
-    /// first — until the fills just taken are affordable
+    /// their price-sorted list — farthest from the touch first and, at one price, the last to
+    /// arrive there first — until the fills just taken are affordable
     /// (`cancel_same_side_orders_until_wallet_covers` in the engine's `trading/settlement.rs`).
     TakerMarginCover = 1,
     /// A maker fill was rejected as opening-into-insolvency (K9), so the maker order it came from is
@@ -469,8 +470,8 @@ pub enum CancelReason {
     /// order could only ever increase exposure. Sufficient on its own — it does not matter whether
     /// `|position|` still covers the quantity.
     ReduceOnlyWouldOpen = 6,
-    /// A NORMAL same-side order was placed AHEAD of this one (nearer the touch, so it fills first)
-    /// and would consume the position before this order could reduce it.
+    /// A NORMAL same-side order was placed, or moved by `modifyOrder`, AHEAD of this one (nearer the
+    /// touch, so it fills first) and would consume the position before this order could reduce it.
     ReduceOnlyOvertaken = 7,
     /// The owner was picked as an ADL counterparty, and an ADL'd account's open orders are
     /// cancelled (Binance parity). DISTINCT from `Liquidation` on purpose: this owner was not
@@ -733,8 +734,9 @@ pub enum TpslOutcome {
     Armed = 0,
     /// Nothing of the entry had filled.
     NotFilled = 1,
-    /// It filled, but nothing it opened is still open: the fills only closed an opposite position,
-    /// or the position they opened has ended since.
+    /// It filled, but these TP/SL have nothing to protect: the fills only closed an opposite
+    /// position, the position they opened has ended since, or they came before the entry carried any
+    /// TP/SL (`modifyOrder`; [`AttachedTpsl::opened`]). In the last case that position may be open.
     NothingOpen = 2,
     /// The entry was removed by something that removes the account's conditional orders in the
     /// market as well (the cancel-all of a user, a liquidation or ADL, `cancelMarketOrders`),
@@ -804,7 +806,7 @@ pub struct OrderEntry {
     /// order rests.
     #[serde(default, rename = "MFP")]
     pub maker_fee_ppm: i64,
-    /// The order's **Assuming Price**, FROZEN at the instant it was placed — the price this entry's
+    /// The order's **Assuming Price**, FROZEN at the instant it came to rest — the price this entry's
     /// contribution to its side's margin aggregate (`Bid`/`Ask`) is valued at for as long as it
     /// rests. ONE rule covers both sides:
     ///

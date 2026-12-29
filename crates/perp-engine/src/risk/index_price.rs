@@ -1188,9 +1188,10 @@ pub(crate) fn record_mid_price_sample_for_best_quote_change<H: PerpHost>(
     best_bid: u64,
     best_ask: u64,
 ) -> Result<(), PerpError> {
-    // v46 B (spec Q33): inside a `modifyOrders(+Signed)` the change is only NOTED; the call
-    // records one sample per market from its final book ([`record_deferred_mid_samples`]), so the
-    // transient book between its cancels and its new orders never reaches the basis window.
+    // v46 B (spec Q33): inside a `modifyOrders(+Signed)`, or while `modifyOrder(+Signed)` moves an
+    // order (v47), the change is only NOTED; the call records one sample per market from its final
+    // book ([`record_deferred_mid_samples`]), so the transient book between a cancel and a new
+    // order, or without the moved one, never reaches the basis window.
     if storage::defer_mid_sample(context, market_id) {
         return Ok(());
     }

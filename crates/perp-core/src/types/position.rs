@@ -113,9 +113,10 @@ pub struct PerpPosition {
     // **These two ARE Binance's `bidNotional` / `askNotional`, outright.** ONE rule covers both
     // sides — `Σ calc_value(entry.assuming_price, entry.amount)` — because the per-order Assuming
     // Price already carries the side asymmetry: a BUY's is its own limit price (no markup), a SELL's
-    // is `max(max(⌈last × 1.0015⌉, mark), limit)` resolved AT PLACEMENT. There is no second basis
-    // and no read-time re-pricing pass; a resting order's contribution never moves again except by
-    // being partially filled (which shrinks `amount`, and the term with it). Measured: R12,
+    // is `max(max(⌈last × 1.0015⌉, mark), limit)` resolved WHEN IT COMES TO REST. There is no second
+    // basis and no read-time re-pricing pass; a resting order's contribution never moves again
+    // except by being partially filled (which shrinks `amount`, and the term with it), and an order
+    // that `modifyOrder` moves comes to rest anew, as a new entry. Measured: R12,
     // `misc/binance-flip-and-admission.md` §3.13 — see `OrderEntry::assuming_price`.
     //
     // Both are proven equal to the resting-order fold after every transition by
@@ -853,8 +854,9 @@ pub struct Market {
     /// Checked ONCE, at the end of placement validation, on a new order's whole submitted quantity
     /// valued at the LESS aggressive of its limit and the mark (a market order at the mark), capped
     /// at `max_price`. A reduce-only order is exempt, and so is every fired conditional (placed
-    /// reduce-only). Neither a remainder nor a resting order is ever re-checked, so changing the
-    /// minimum affects only orders submitted afterwards. A `u64`, the type of `calc_value`'s output.
+    /// reduce-only). Neither a remainder nor a resting order is re-checked, so changing the minimum
+    /// affects only orders submitted afterwards, and one `modifyOrder` moves, on its new total. A
+    /// `u64`, the type of `calc_value`'s output.
     #[serde(default, rename = "mn")]
     pub min_notional: u64,
     /// `mw` — the WINDOW of this market's mark: a MIRROR of

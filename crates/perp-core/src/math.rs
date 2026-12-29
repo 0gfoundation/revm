@@ -886,8 +886,8 @@ pub fn max_notional_for_leverage(tiers: &MarginTiers, leverage: u64) -> u64 {
 //
 // with `N` the SIGNED position notional at MARK, `L` the position leverage, and `Bid`/`Ask` the
 // per-side resting-order aggregates priced at each order's **Assuming Price** — the limit price for
-// a BUY, `max(Last × 1.0015, Mark, limit)` for a SELL, in both cases FROZEN when the order was
-// placed (see [`crate::types::OrderEntry::assuming_price`]). The two branches are the exposure left
+// a BUY, `max(Last × 1.0015, Mark, limit)` for a SELL, in both cases FROZEN when the order came to
+// rest (see [`crate::types::OrderEntry::assuming_price`]). The two branches are the exposure left
 // if every buy fills and if every sell fills.
 //
 // ⚠️ `N` is the only LIVE input: `Bid`/`Ask` are frozen per order, but `N` is recomputed from the

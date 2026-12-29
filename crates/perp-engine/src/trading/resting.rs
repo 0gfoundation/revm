@@ -706,7 +706,7 @@ pub(super) fn rest_in_book<H: PerpHost>(
     // price's entries keep their arrival order (FIFO). Two consumers read that order — the
     // reduce-only eviction takes the earliest of equally far orders
     // (`reduce_only::next_eviction`), and the taker cover loop cancels from the list's BACK, the
-    // latest placed at the farthest price
+    // latest to arrive at the farthest price
     // (`settlement::cancel_same_side_orders_until_wallet_covers`).
     match side {
         Side::Buy => {

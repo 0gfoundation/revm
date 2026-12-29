@@ -478,10 +478,11 @@ pub fn restore_both_sides<H: PerpHost>(
 /// # Where it is enforced
 ///
 /// * a SUBMITTED reduce-only order (`placeOrder`, `placeOrderSigned`, a batch item, any of them via
-///   `asSubAccount`) — at the moment its remainder would REST (after the match is decided, before it
-///   is written), so an order that fills completely, an IOC / FOK / market order, and a GTC whose
-///   remainder expires (touch cap, STP) are never refused. Refused write-clean with
-///   [`REDUCE_ONLY_CAP_REJECT`] when `slots >= 10`;
+///   `asSubAccount`), or one that `modifyOrder` moves, which has given up its own slot by then — at
+///   the moment its remainder would REST (after the match is decided, before it is written), so an
+///   order that fills completely, an IOC / FOK / market order, and a GTC whose remainder expires
+///   (touch cap, STP) are never refused. Refused write-clean with [`REDUCE_ONLY_CAP_REJECT`] when
+///   `slots >= 10`;
 /// * `placeAlgoOrder` / `placeAlgoOrderSigned` of a limit conditional with GTC / PostOnly tif —
 ///   [`ALGO_REDUCE_ONLY_CAP_REJECT`] when `slots >= 10`;
 /// * a TRIGGERED child is never refused (a stop that does nothing is worse than a slow one): it

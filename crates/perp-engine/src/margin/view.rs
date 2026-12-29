@@ -31,7 +31,7 @@
 //!
 //! # `Bid` and `Ask` are FROZEN per order; `N` is not
 //!
-//! Each resting order's contribution is fixed when it is placed, at its **Assuming Price** — its
+//! Each resting order's contribution is fixed when it comes to rest, at its **Assuming Price** — its
 //! limit price for a buy, `max(max(⌈lastTraded × 1.0015⌉, mark), limit)` for a sell — and never
 //! re-resolved (`types::OrderEntry::assuming_price`; MEASURED, R12,
 //! `misc/binance-flip-and-admission.md` §3.13). So both aggregates are read O(1) off the position

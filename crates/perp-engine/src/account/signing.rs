@@ -246,8 +246,8 @@ pub(crate) const CANCEL_KEY_MARKET_REJECT: &str =
 
 /// **The key's market scope** (v46 D, spec Q56–Q57): refuses with `<sel>: api key not permitted
 /// for this market` unless `market_id` is in `key`'s whitelist (an empty whitelist admits every
-/// market). `sel` is `placeOrder` / `cancelOrder` on the order paths (one text per path, mapped by
-/// the batch table), the selector's own name elsewhere.
+/// market). `sel` is `placeOrder` / `cancelOrder` / `modifyOrder` on the order paths (one text per
+/// path; the batch table maps the first two), the selector's own name elsewhere.
 ///
 /// ⚠️ Called AFTER the signature burn, always (TS-3b): the scope is stored state that
 /// re-registering the same `keyId` can WIDEN, so a refused signature left unspent could be relayed
