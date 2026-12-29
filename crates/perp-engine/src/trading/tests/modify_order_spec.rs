@@ -4475,6 +4475,7 @@ fn a_corrupt_book_is_not_declared() {
         let mut w = s.w.clone();
         level(&mut w, d.open(), s.at(), s.id);
         {
+            let _planted = storage::level_check::allow_faults();
             assert!(!w.raw(ALICE, &s.args().price(d.p(-150)).call()).reverted);
         }
         assert_eq!(w.fifo(M, d.open(), s.at()), s.others);

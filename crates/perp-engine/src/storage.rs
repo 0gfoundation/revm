@@ -3508,7 +3508,8 @@ pub fn load_ask_count<H: PerpHost>(
 /// order they came to rest. No record of any order is read.
 ///
 /// An id the level does not list is an engine fault, but no reason to refuse: its owner must be able
-/// to cancel. The count goes down for it, and the ids that are listed go.
+/// to cancel. The count goes down for it, and the ids that are listed go. (A test of this crate stops
+/// there: `level_check`.)
 pub fn remove_level_ids<H: PerpHost>(
     context: &mut H,
     market_id: u64,
@@ -3516,6 +3517,8 @@ pub fn remove_level_ids<H: PerpHost>(
     price: u64,
     order_ids: &[[u8; 32]],
 ) -> Result<u64, PerpError> {
+    #[cfg(test)]
+    level_check::expect_listed(typed_store_mut(context), side, market_id, price, order_ids);
     let Some(count) = typed_store_mut(context).level_remove(side, market_id, price, order_ids)
     else {
         // The level's first touch in this block.
@@ -4187,6 +4190,9 @@ pub fn save_pending_if_withdrawal<H: PerpHost>(
 // failpoint hook-coverage scan reads `seen_log.rs` too).
 
 pub(crate) mod seen_log;
+
+#[cfg(test)]
+pub(crate) mod level_check;
 
 pub use seen_log::{
     gc_seen_buckets, is_signature_seen, last_perp_seen_log_corrupt_page, mark_signature_seen,

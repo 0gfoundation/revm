@@ -2462,6 +2462,33 @@ impl TypedPerpStore {
         out
     }
 
+    /// What the undo records from `pos` on say was written to the book: each level, and each order
+    /// record with the order it held before. A key can come more than once.
+    ///
+    /// Tests only, like [`Self::resident_disagreements`]: the engine's tests check with it that a
+    /// call left the levels it touched and their orders in agreement.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn book_writes_since(
+        &self,
+        pos: usize,
+    ) -> (Vec<(Side, u64, u64)>, Vec<([u8; 32], Option<Arc<Order>>)>) {
+        let (mut levels, mut orders) = (Vec::new(), Vec::new());
+        for r in &self.log.undo[pos..] {
+            match r {
+                Undo::Level { side, market, price, .. } => levels.push((*side, *market, *price)),
+                Undo::Snap { prev, .. } => match prev {
+                    PrevSlot::BidLevel(m, p, _) => levels.push((Side::Buy, *m, *p)),
+                    PrevSlot::AskLevel(m, p, _) => levels.push((Side::Sell, *m, *p)),
+                    PrevSlot::Order(id, prev) => orders.push((*id, prev.clone().flatten())),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        (levels, orders)
+    }
+
     /// Applies one undo record (rollback only).
     #[cold]
     fn apply(&mut self, r: Undo) {

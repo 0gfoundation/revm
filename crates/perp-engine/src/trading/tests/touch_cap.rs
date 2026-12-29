@@ -810,6 +810,7 @@ fn t6_the_cap_trips_before_stp_sees_an_own_order_at_position_65() {
 /// them, and they do not count (it would refuse at 100 > 64 if they did).
 #[test]
 fn t7_only_live_orders_count() {
+    let _planted = storage::level_check::allow_faults();
     for d in DIRS {
         for (shell, corrupt) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut ctx = fresh();

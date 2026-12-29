@@ -946,6 +946,8 @@ pub fn run_perp_dex_call<H: PerpHost>(
     // This has to be here and not at a tx/block boundary: the set lives in the live typed store,
     // which the journal keeps for the whole BLOCK.
     crate::storage::begin_perp_call(context);
+    #[cfg(test)]
+    let undo_start = context.live().undo_len();
 
     // Dispatch — note: no `?` here; errors are caught below and converted to
     // clean REVERT output so ethers.js can read `e.reason`.
@@ -981,6 +983,8 @@ pub fn run_perp_dex_call<H: PerpHost>(
 
     match result {
         Ok(bytes) => {
+            #[cfg(test)]
+            crate::storage::level_check::check_call(context, undo_start);
             context.checkpoint_commit();
             // The snapshots are FREE — the call is charged only `charged_gas` (the flat per-selector
             // cost, or `BASE_BATCH_GAS + N * unit` for a batch selector, or the inner charge +

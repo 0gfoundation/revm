@@ -321,6 +321,7 @@ fn a_call_that_stops_mid_level_leaves_the_next_order_in_front() {
 /// them, drops those entries on the way, and ends `done`.
 #[test]
 fn ids_without_a_record_are_free() {
+    let _planted = storage::level_check::allow_faults();
     let mut ctx = world(10);
     let keeper = rest(&mut ctx, KEEPER, BUY, BID, 1);
     let mut listed: Vec<[u8; 32]> = (0..40u8).map(|k| [0xd0 ^ k; 32]).collect();

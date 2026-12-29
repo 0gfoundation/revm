@@ -306,6 +306,7 @@ fn every_genuine_cancel_reject_is_write_clean() {
 fn batch_cancel_reverts_whole_on_a_post_write_invariant() {
     use crate::host::PerpHost as _;
     let _guard = lock_tripwire_counter();
+    let _planted = storage::level_check::allow_faults();
     let mut ctx = make_ctx();
     setup(&mut ctx);
     // Bids only, so best_ask stays 0.
