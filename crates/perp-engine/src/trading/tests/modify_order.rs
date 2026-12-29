@@ -763,6 +763,25 @@ fn what_the_order_held_is_free_for_itself() {
     w.modify(last, to(AT - 50, 3).sl(SL - 20));
 }
 
+/// No more than what it held is free: with the available balance negative, less of the order, or the
+/// order at a cheaper price, is refused as a new one would be. A cancel is not, nor is a total small
+/// enough to bring the balance back.
+#[test]
+fn a_short_balance_refuses_a_smaller_order_too() {
+    let mut w = World::new();
+    w.place(BOB, &plain(BUY, MARK, 100, GTC, 0));
+    w.ok(ALICE, &plain(SELL, 0, 100, IOC, 0));
+    let id = w.place(ALICE, &plain(BUY, AT, 295, GTC, 0));
+    storage::save_mark_price(&mut w.h, MARKET_ID, 9_200).unwrap();
+    w.h.commit_tx();
+    let short = "placeOrder: insufficient perp wallet for margin";
+    w.refused(&to(AT, 290).input(id), short);
+    w.refused(&to(AT - 50, 295).input(id), short);
+    assert_eq!(w.clone().modify(id, to(AT, 280))[0], "a modified 0/280 @ 9900");
+    let cancel = cancelOrderCall { orderId: id.into(), marketId: MARKET_ID };
+    assert_eq!(w.ok(ALICE, &cancel.abi_encode()), ["a cancelled (0)"]);
+}
+
 /// The caps where an order ends with a trigger more: the place it gives up is free for the leg, and
 /// the conditional cap can still refuse it, before anything is written.
 #[test]
@@ -891,6 +910,18 @@ fn removed_tpsl_forget_what_the_order_opened() {
         w.ok(DAVE, &plain(SELL, 0, 6, IOC, 0));
         assert_eq!((w.amount(ALICE), w.legs(ALICE)), (10, vec![(TP, 6), (SL, 6)]));
     }
+}
+
+/// What the order filled before it carried TP/SL is not theirs: it ends as "nothing open" (2) with
+/// that position open, and no leg.
+#[test]
+fn late_tpsl_do_not_cover_an_earlier_fill() {
+    let (mut w, id) =
+        scene(Scene { filled: true, tpsl: false, queued: false, tif: GTC, flags: 0 });
+    assert_eq!(w.modify(id, to(AT, 10).tp(TP).sl(SL)), ["a attached 10500/9000"]);
+    let cancel = cancelOrderCall { orderId: id.into(), marketId: MARKET_ID };
+    assert_eq!(w.ok(ALICE, &cancel.abi_encode()), ["a cancelled (0)", "a resolved 0 (2)"]);
+    assert_eq!((w.amount(ALICE), w.legs(ALICE)), (4, vec![]));
 }
 
 /// A move that crosses: the order is the taker of its call and may fill, rest or expire; its fills
