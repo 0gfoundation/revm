@@ -95,12 +95,23 @@
 //! * `rearm` — v46: a liquidation quarantined by `engine_faults`' vehicle, listed by
 //!   `getLiquidationQuarantine`, re-armed by the admin (`rearmLiquidation`, after its refusals),
 //!   and liquidated by the next tick.
+//! * `modify_order` — v47 (`fixture_export/v47_scenes/modify_order.rs`): `modifyOrder(+Signed)`,
+//!   moving an order, changing its total and its TP/SL, ending it, refused with the order in its
+//!   place, for a sub-account, and on the child of a fired limit stop.
 //!
 //! Every checkpoint also reads `getAccountMargin` over no market (the STORED wallet, which
 //! `AccountBalanceChanged` carries) and over each market an actor holds a position in (that leg's
 //! unsettled cross funding on top) — what a harness seeding mid-trace starts from. Per market it
 //! also reads v44's `getPriceBand` (the stored and effective band, which `getMarket` does not
 //! carry) and `getMarketMinNotional`.
+//!
+//! New with the v47 scenes, in their files only (the schema string and every older file stay as
+//! they were): their checkpoints end with further reads (`Recorder::record_v47_reads`),
+//! `getOrderTpsl` of every order placed on the book so far, live or ended, and of every live
+//! conditional, and `getBookLevel` at the old and the new price of each `modifyOrder` since the
+//! checkpoint before, empty levels included. `summary.eventDetail` splits `OrderTpslResolved` by
+//! `outcome` and `IndexPriceStepSkipped` by `stage`. (Some of them send a getter as a call of its
+//! own, as `v46_round` and `rearm` do: its return data stands in the stream between two calls.)
 //!
 //! # Regenerate
 //!
@@ -416,6 +427,43 @@ struct Recorder {
     /// blocks may share a timestamp, as 0G seals several a second. Every other scenario keeps the
     /// strict guard, so a clock that stalls by accident in one of them still fails loudly.
     same_second: bool,
+    /// What a v47 scene's checkpoints read on top ([`Recorder::record_v47_reads`]). `None` for
+    /// every scenario before v47: their files keep their bytes.
+    v47: Option<V47Reads>,
+}
+
+/// The book orders of a scenario and the levels `modifyOrder` changed, followed from the logs of
+/// its calls: what the checkpoints of the v47 scenes read besides [`snapshot_reads`]'s common
+/// list.
+#[derive(Default)]
+struct V47Reads {
+    /// Every order placed on the book so far, live or ended, in the order of its first
+    /// `OrderPlaced` (a fired conditional's child included: one that is re-armed places another
+    /// under the same id), with the `(market, side, price)` it was last placed or moved at.
+    orders: Vec<(Id, (u64, u8, u64))>,
+    /// The levels an `OrderModified` took an order from or put it at since the last checkpoint: old
+    /// price, then new price.
+    moved: Vec<(u64, u8, u64)>,
+}
+
+impl V47Reads {
+    fn follow(&mut self, log: &Log) {
+        let (topics, data) = (log.data.topics(), &log.data.data);
+        if topics[0] == I::OrderPlaced::SIGNATURE_HASH {
+            let e = I::OrderPlaced::decode_raw_log(topics, data).unwrap();
+            let level = (e.marketId, e.side, e.price);
+            match self.orders.iter_mut().find(|(id, _)| *id == e.orderId.0) {
+                Some((_, known)) => *known = level,
+                None => self.orders.push((e.orderId.0, level)),
+            }
+        } else if topics[0] == I::OrderModified::SIGNATURE_HASH {
+            let e = I::OrderModified::decode_raw_log(topics, data).unwrap();
+            let known = self.orders.iter_mut().find(|(id, _)| *id == e.orderId.0);
+            let (_, level) = known.expect("a modified order was placed before");
+            let old = std::mem::replace(level, (e.marketId, level.1, e.price));
+            self.moved.extend([old, (e.marketId, old.1, e.price)]);
+        }
+    }
 }
 
 impl Recorder {
@@ -438,7 +486,17 @@ impl Recorder {
             last_ret: Vec::new(),
             faults: false,
             same_second: false,
+            v47: None,
         }
+    }
+
+    /// Adds the v47 reads to this scenario's checkpoints: `getOrderTpsl` of every order it has
+    /// placed on the book and of every live conditional, and `getBookLevel` at both prices of each
+    /// `modifyOrder` since the checkpoint before (an emptied level too, which the common reads
+    /// leave out). Before the first call.
+    fn record_v47_reads(&mut self) {
+        assert!(self.calls.is_empty(), "the orders are followed from block 1 on");
+        self.v47 = Some(V47Reads::default());
     }
 
     /// Opts this scenario into same-second blocks: [`Recorder::next_block`] and [`check_shape`]
@@ -570,6 +628,9 @@ impl Recorder {
         for l in &logs {
             assert_eq!(l.address, PERP_DEX_ADDRESS, "a log from another address");
             let _ = event_name(l.data.topics().first().expect("an anonymous log"));
+            if let Some(v47) = &mut self.v47 {
+                v47.follow(l);
+            }
         }
         let indexed: Vec<(u32, Log)> = logs
             .iter()
@@ -682,7 +743,12 @@ impl Recorder {
         let actors: Vec<Address> = self.actors.iter().map(|(a, _)| *a).collect();
         let markets = self.markets.clone();
         let writes = self.h.perp_write_count();
-        let reads = self.probe(|h| snapshot_reads(h, &actors, &markets));
+        let mut v47 = self.v47.take();
+        let reads = self.probe(|h| snapshot_reads(h, &actors, &markets, v47.as_ref()));
+        if let Some(v47) = &mut v47 {
+            v47.moved.clear();
+        }
+        self.v47 = v47;
         assert_eq!(self.h.perp_write_count(), writes, "a checkpoint read wrote");
         let after_block = self.blocks.last().map(|b| b.number).unwrap_or(0);
         self.checkpoints.push(Checkpoint {
@@ -701,9 +767,16 @@ fn static_call(h: &mut InMemoryHost, input: &[u8]) -> (bool, Vec<u8>) {
 }
 
 /// The reads of one checkpoint, in a fixed order: globals, per market (with the whole book and
-/// every order on it), per actor, per actor and market (with every open conditional).
-fn snapshot_reads(h: &mut InMemoryHost, actors: &[Address], markets: &[u64]) -> Vec<ReadRec> {
+/// every order on it), per actor, per actor and market (with every open conditional), and, for a
+/// v47 scene, what [`Recorder::record_v47_reads`] adds.
+fn snapshot_reads(
+    h: &mut InMemoryHost,
+    actors: &[Address],
+    markets: &[u64],
+    v47: Option<&V47Reads>,
+) -> Vec<ReadRec> {
     let mut out = Vec::new();
+    let mut conditionals = Vec::new();
     fn perp<C: SolCall>(
         h: &mut InMemoryHost,
         out: &mut Vec<ReadRec>,
@@ -797,7 +870,25 @@ fn snapshot_reads(h: &mut InMemoryHost, actors: &[Address], markets: &[u64]) -> 
                 .unwrap_or_default();
             for id in algos {
                 perp(h, &mut out, getAlgoOrderCall { algoId: id }, &[hex(id.as_slice())]);
+                conditionals.push(id.0);
             }
+        }
+    }
+    if let Some(v47) = v47 {
+        for &(m, side, price) in &v47.moved {
+            let level = getBookLevelCall { marketId: m, side, price };
+            let input = level.abi_encode();
+            // A level that still holds an order was read with the book.
+            if out.iter().all(|r| r.input != input) {
+                perp(h, &mut out, level, &[num(m), side.to_string(), num(price)]);
+            }
+        }
+        // A re-armed conditional is live and has had a child on the book: read once.
+        let mut ids: Vec<Id> = v47.orders.iter().map(|(id, _)| *id).collect();
+        conditionals.retain(|id| !ids.contains(id));
+        ids.append(&mut conditionals);
+        for id in ids {
+            perp(h, &mut out, I::getOrderTpslCall { orderId: id.into() }, &[hex(&id)]);
         }
     }
     out
@@ -851,6 +942,14 @@ fn event_counts(calls: &[CallRec]) -> (BTreeMap<String, u64>, BTreeMap<String, u
                 "SweepItemSkipped" => {
                     let e = I::SweepItemSkipped::decode_raw_log(t, d).unwrap();
                     Some(format!("kind={}.quarantined={}", e.kind, e.quarantined))
+                }
+                "OrderTpslResolved" => {
+                    let e = I::OrderTpslResolved::decode_raw_log(t, d).unwrap();
+                    Some(format!("outcome={}", e.outcome))
+                }
+                "IndexPriceStepSkipped" => {
+                    let e = I::IndexPriceStepSkipped::decode_raw_log(t, d).unwrap();
+                    Some(format!("stage={}", e.stage))
                 }
                 _ => None,
             };
@@ -4559,6 +4658,14 @@ fn ok_calls(r: &Recorder, function: &str) -> usize {
         .count()
 }
 
+/// How many `function` calls of the recording were refused.
+fn refused_calls(r: &Recorder, function: &str) -> usize {
+    r.calls
+        .iter()
+        .filter(|c| !c.success && call_name(c.input[..4].try_into().unwrap()) == function)
+        .count()
+}
+
 #[test]
 #[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
             fixture_export -- --ignored"]
@@ -4815,6 +4922,76 @@ pub(super) fn fixture_export_rearm() {
          LiquidationRearmed and the view returns (false, false, []); a repeat is 'position not \
          quarantined'. The next tick liquidates A. These vehicles are not calls: nothing but \
          this text records them.",
+        None,
+    );
+}
+
+// ── (n) v47 scenes: modifyOrder, TP/SL on an entry, positions that end, the batch price update ──
+
+mod v47_scenes;
+
+/// The calls each v47 scene marks as KEY calls, which `tests::fault_sweep` sweeps whatever the
+/// stride.
+#[cfg(feature = "fault-inject")]
+pub(super) const V47_MODIFY_ORDER_KEY_CALLS: u64 = v47_scenes::modify_order::KEY_CALLS;
+
+#[test]
+#[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
+            fixture_export -- --ignored"]
+pub(super) fn fixture_export_modify_order() {
+    let r = v47_scenes::modify_order::scenario();
+    for (key, want) in [
+        ("OrderModified", 23),
+        ("OrderTpslAttached", 6),
+        ("OrderTpslResolved.outcome=0", 2),
+        ("OrderTpslResolved.outcome=4", 1),
+        ("OrderCancelled.reason=5", 1),
+        ("OrderCancelled.reason=7", 1),
+        ("OrderCancelled.reason=9", 1),
+        ("OrderExpired.reason=9", 1),
+        ("AlgoOrderTriggered", 1),
+    ] {
+        assert_eq!(count(&r, key), want, "modify_order: {key}");
+    }
+    for (function, want) in [("modifyOrder", 24), ("modifyOrderSigned", 2), ("asSubAccount", 2)] {
+        assert_eq!(ok_calls(&r, function), want, "modify_order: successful {function} calls");
+    }
+    assert_eq!(refused_calls(&r, "modifyOrder"), 21, "modify_order: refused modifyOrder calls");
+    emit(
+        &r,
+        "modify_order",
+        "v47, modifyOrder and modifyOrderSigned, on one market (id 100, 0 / 2 decimals, $100, a 5x \
+         tier, 200 / 500 ppm fees, no minimum notional). A's bid a1 (5 at $99, behind and in front \
+         of LP's) goes to $98.50 after six refusals that leave it in its place (order not found, \
+         not owner, nothing to change, a total of 0, tpslMode 4, a trigger without its bit), comes \
+         back to $99 last in the queue, and with 2 filled takes a total of 8 and then of 4 at the \
+         same price: it is last each time, and a taker of 4 fills the others first. A total of 2 \
+         with 3 filled ends it (OrderCancelled 0; its price, 0, is not looked at). a2 crosses: 2 \
+         filled and 3 rest at $101, then a total of 4 at $102 fills it whole, no terminal row. a3 \
+         pays the maker rate of its placement (200 ppm), then, once moved, the one set meanwhile \
+         (100 ppm); a4, a sell moved under the mark, rests at an assuming price of the mark. a5 \
+         carries TP 110 / SL 90: moved to $111 it is refused, its TP is changed to 112 in place \
+         (no OrderModified; the next taker fills it before the bid behind it), both are kept in a \
+         move, the SL becomes 91 in another, and with the market HALTED a change in place and a \
+         move are refused while a total equal to the 2 filled ends it. With a TP of 99 that is \
+         refused as well (under the mark of 100, although above the price); with an SL of 92 it \
+         logs OrderTpslAttached (112 / 92), OrderCancelled and the two legs at 112 and 92. a6 has \
+         both triggers removed (outcome 4) and is then cancelled. a7 (PostOnly) is refused at a \
+         crossing price and fills in its old place; a9 (EXPIRE_TAKER) is refused where it would \
+         meet A's own ask first, and ended by it (OrderExpired 1 + 3, reason 9) after a fill; a10 \
+         (the default mode) cancels that ask (9) and rests. C, long 10: its reduce-only c1 is \
+         refused 6 behind its other ask of 6, accepted with 4, cut from 20 to 10 in front of it, \
+         and evicted (7) when that ask moves in front. The band is then 4% for one call: A's a11 \
+         passes C's reduce-only ask at $95 by and fills C's other one, so the first is evicted \
+         (5). Relayed by T: B's (ISOLATED) signed modify that brings TP/SL, its resend a \
+         duplicate, one refused after the burn (not owner), one that fills b1 whole (its legs for \
+         all 3 it opened). s1, the order of A's sub-account, is refused to A and modified through \
+         asSubAccount; the signed form is not allowed there. The push to $97 fires C's limit stop: \
+         1 of 4 fills, the rest is moved twice under the conditional's id. After the push to $95, \
+         N (long 40 at 5x) is $39.94 short of margin: a total of 8 instead of 10, and a cheaper \
+         price, are refused, 7 is accepted. The checkpoint after a modify reads getBookLevel at \
+         the price it left and at the one it reached; where orders share a level, T also reads the \
+         queue by a call right after it.",
         None,
     );
 }

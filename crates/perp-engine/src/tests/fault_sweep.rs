@@ -1113,6 +1113,15 @@ mod fixtures {
         assert!(s.kept_burn > 0, "no signed call kept its burn through a rollback: {s:?}");
         assert!(s.absorbed.liquidation_skip > 0, "{s:?}");
     }
+    /// The v47 scenes: the stride plus their KEY calls. Here every kind of accepted `modifyOrder`,
+    /// direct, signed and through `asSubAccount`, and the fire of the limit stop.
+    #[test]
+    fn modify_order() {
+        let s = fixture("modify_order", fx::fixture_export_modify_order, fixture_stride());
+        assert_eq!(s.key_calls, fx::V47_MODIFY_ORDER_KEY_CALLS, "{s:?}");
+        assert!(s.kept_burn > 0, "no signed call kept its burn through a rollback: {s:?}");
+        assert!(s.absorbed.fire_skip > 0, "{s:?}");
+    }
     /// The stride, plus the scenario's KEY calls whatever the stride (amendment T3): the
     /// liquidation and trigger-fire ticks of same-second blocks, and the first signed call that
     /// collects the seen log's burst — so its sticky GC deletes, the liquidation skips and the fire
@@ -1197,6 +1206,11 @@ mod full {
     #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
     fn v46_round() {
         full("v46_round", fx::fixture_export_v46_round);
+    }
+    #[test]
+    #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+    fn modify_order() {
+        full("modify_order", fx::fixture_export_modify_order);
     }
     /// Every call of the same-second scenario: the seen log's sticky GC deletes, the liquidation
     /// and trigger sweeps of same-second blocks, all absorbed.
@@ -1328,6 +1342,11 @@ mod reads {
     fn fixtures_v46_round() {
         let s = fixture_reads("v46_round", fx::fixture_export_v46_round, fixture_stride());
         assert_eq!(s.key_calls, fx::V46_KEY_CALLS, "{s:?}");
+    }
+    #[test]
+    fn fixtures_modify_order() {
+        let s = fixture_reads("modify_order", fx::fixture_export_modify_order, fixture_stride());
+        assert_eq!(s.key_calls, fx::V47_MODIFY_ORDER_KEY_CALLS, "{s:?}");
     }
     /// The stride plus the scenario's key calls, as in `fixtures::same_second`.
     #[test]
@@ -1577,6 +1596,11 @@ mod reads {
         #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
         fn v46_round() {
             full("v46_round", fx::fixture_export_v46_round);
+        }
+        #[test]
+        #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+        fn modify_order() {
+            full("modify_order", fx::fixture_export_modify_order);
         }
         #[test]
         #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
