@@ -1161,6 +1161,15 @@ mod fixtures {
         assert_eq!(s.key_calls, fx::V47_ATTACHED_LEGS_KEY_CALLS, "{s:?}");
         assert!(s.absorbed.fire_skip > 0, "{s:?}");
     }
+    /// The rounds of `updateIndexPrices`: a write that fails outside an item skips the step of its
+    /// market, in every stage.
+    #[test]
+    fn batch_push() {
+        let s = fixture("batch_push", fx::fixture_export_batch_push, fixture_stride());
+        assert_eq!(s.key_calls, fx::V47_BATCH_PUSH_KEY_CALLS, "{s:?}");
+        assert!(s.absorbed.liquidation_skip > 0 && s.absorbed.fire_skip > 0, "{s:?}");
+        assert!(s.absorbed.step_skip.iter().all(|&n| n > 0), "{s:?}");
+    }
     /// The stride, plus the scenario's KEY calls whatever the stride (amendment T3): the
     /// liquidation and trigger-fire ticks of same-second blocks, and the first signed call that
     /// collects the seen log's burst — so its sticky GC deletes, the liquidation skips and the fire
@@ -1275,6 +1284,11 @@ mod full {
     #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
     fn attached_legs() {
         full("attached_legs", fx::fixture_export_attached_legs);
+    }
+    #[test]
+    #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+    fn batch_push() {
+        full("batch_push", fx::fixture_export_batch_push);
     }
     /// Every call of the same-second scenario: the seen log's sticky GC deletes, the liquidation
     /// and trigger sweeps of same-second blocks, all absorbed.
@@ -1438,6 +1452,11 @@ mod reads {
     fn fixtures_attached_legs() {
         let s = fixture_reads("attached_legs", fx::fixture_export_attached_legs, fixture_stride());
         assert_eq!(s.key_calls, fx::V47_ATTACHED_LEGS_KEY_CALLS, "{s:?}");
+    }
+    #[test]
+    fn fixtures_batch_push() {
+        let s = fixture_reads("batch_push", fx::fixture_export_batch_push, fixture_stride());
+        assert_eq!(s.key_calls, fx::V47_BATCH_PUSH_KEY_CALLS, "{s:?}");
     }
     /// The stride plus the scenario's key calls, as in `fixtures::same_second`.
     #[test]
@@ -1717,6 +1736,11 @@ mod reads {
         #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
         fn attached_legs() {
             full("attached_legs", fx::fixture_export_attached_legs);
+        }
+        #[test]
+        #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+        fn batch_push() {
+            full("batch_push", fx::fixture_export_batch_push);
         }
         #[test]
         #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]

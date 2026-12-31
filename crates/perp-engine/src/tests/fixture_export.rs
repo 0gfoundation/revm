@@ -112,6 +112,12 @@
 //!   legs are for, where the entry's fills, what it opened and what is open are not the same.
 //! * `attached_legs` — v47 (`fixture_export/v47_scenes/attached_legs.rs`): what one leg's fire does
 //!   to the other: cancelled (14, or 11 with the position), cut (`AlgoOrderReduced`) or left alone.
+//! * `batch_push` — v47 (`fixture_export/v47_scenes/batch_push.rs`): `updateIndexPrices` over six
+//!   markets, all prices before any stop and all stops before any liquidation; a hedged account, a
+//!   market left out, rounds with bad items, resends, refusals.
+//! * `batch_faults` — v47 (`fixture_export/v47_scenes/batch_faults.rs`): the same call with an
+//!   engine fault in each of its stages, from `engine_faults`' vehicles, and an account it
+//!   quarantines.
 //!
 //! Every checkpoint also reads `getAccountMargin` over no market (the STORED wallet, which
 //! `AccountBalanceChanged` carries) and over each market an actor holds a position in (that leg's
@@ -4945,7 +4951,7 @@ pub(super) fn fixture_export_rearm() {
 mod v47_scenes;
 
 /// The calls each v47 scene marks as KEY calls, which `tests::fault_sweep` sweeps whatever the
-/// stride.
+/// stride. (`batch_faults` is not swept: its vehicles are engine faults on purpose.)
 #[cfg(feature = "fault-inject")]
 pub(super) const V47_MODIFY_ORDER_KEY_CALLS: u64 = v47_scenes::modify_order::KEY_CALLS;
 #[cfg(feature = "fault-inject")]
@@ -4960,6 +4966,8 @@ pub(super) const V47_ATTACHED_QUANTITY_KEY_CALLS: u64 =
     v47_scenes::attached_quantity::KEY_CALLS;
 #[cfg(feature = "fault-inject")]
 pub(super) const V47_ATTACHED_LEGS_KEY_CALLS: u64 = v47_scenes::attached_legs::KEY_CALLS;
+#[cfg(feature = "fault-inject")]
+pub(super) const V47_BATCH_PUSH_KEY_CALLS: u64 = v47_scenes::batch_push::KEY_CALLS;
 
 #[test]
 #[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
@@ -5238,6 +5246,104 @@ pub(super) fn fixture_export_attached_legs() {
          4. B's second entry, an ask at $105 with a take-profit at $103, is accepted with the mark \
          at $98.50; T fills it, the leg is due when it is created and fires in the next push, and \
          the stop-loss ends with 14.",
+        None,
+    );
+}
+
+#[test]
+#[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
+            fixture_export -- --ignored"]
+pub(super) fn fixture_export_batch_push() {
+    let r = v47_scenes::batch_push::scenario();
+    for (key, want) in [
+        ("MarkPriceUpdated", 6 + 5 + 1 + 3 + 2 + 5 + 1 + 5 + 5),
+        ("IndexPriceStepSkipped.stage=0", 3),
+        ("FundingRateComputed", 2),
+        ("AlgoOrderTriggered", 3),
+        ("CrossLiquidationStarted", 3),
+        ("CrossLiquidationEnded", 3),
+        ("Liquidation.marginType=0", 6),
+        ("Liquidation.marginType=1", 1),
+        ("SweepBacklog", 1 + 2),
+    ] {
+        assert_eq!(count(&r, key), want, "batch_push: {key}");
+    }
+    for (function, want) in [("updateIndexPrices", 10), ("updateIndexPrice", 1)] {
+        assert_eq!(ok_calls(&r, function), want, "batch_push: successful {function} calls");
+    }
+    assert_eq!(refused_calls(&r, "updateIndexPrices"), 7, "batch_push: refused rounds");
+    emit(
+        &r,
+        "batch_push",
+        "v47, updateIndexPrices over six markets (ids 130 to 135, 0 / 2 decimals, $100, 5x tiers, \
+         no fees; 15 s windows, 30 s on M133; funding every 60 s on M132 and M133, interest 500). \
+         H (CROSSED) is long 10 on M130 and short 10 on M131, S (CROSSED) long 10 on both with a \
+         stop on M131, L (ISOLATED) long 5 on M130, K (CROSSED) long 10 on M132 and on M134, N \
+         (CROSSED) long 10 on M133 and on M134, T long 5 on M135 with a stop. One round takes M130 \
+         and M131 to $70: five MarkPriceUpdated (M133's window is not newer: no row), then S's \
+         stop on M131, then L's liquidation on M130. H is not touched and S keeps its M130 leg; on \
+         a copy of the chain, not in this file, the two prices in single pushes liquidate H, and \
+         the same round without the stop liquidates S. Seven refused rounds (not the oracle, 0 and \
+         17 markets, different lengths, descending, a duplicate, 61 s ahead) and one at an old \
+         window, a silent no-op. With M135 HALTED and M131 pushed alone first, a round of seven \
+         items: IndexPriceStepSkipped stage 0 for M130 (price 0), M132 (above maxPrice) and 999 \
+         (unknown), nothing for M131, marks for M133 and M134, and M135's frozen mark with its new \
+         index. The resend with other prices writes M130 and M132 only, the next one nothing. At + \
+         60 s M135 is open again and M134 is missing: both funding epochs end (FundingRateComputed \
+         after its market's MarkPriceUpdated), T's stop fires for 3 of 5 (maxQuantity is 3 there \
+         now), and K's episode, begun by M132 at $62, closes K's M134 leg at that market's old \
+         mark; the round ends with M135's SweepBacklog (work left). At + 75 s a round of M135 \
+         alone, HALTED again: its mark stays at 72.10, and the 2 that T's stop at $90 still has to \
+         sell are not sold. At + 90 s, open again, the stop fires for them, M134 is missing again \
+         and M133 falls to $61: N's M133 leg is closed, its M134 leg (a mark 60 s old, past 3 \
+         intervals) is not: SweepBacklog bit 5 for M133, N stays in liquidation, and a second row \
+         clears M135's. At + 165 s an order on M134 is refused (stale price); a round stamped + \
+         105 s with M134 in it and M131 at $110 runs H's episode in M130's sweep, which closes \
+         M130 and then M131, both at marks 60 s old that this call computed, then finishes N's on \
+         M134; the same order is accepted.",
+        None,
+    );
+}
+
+#[test]
+#[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
+            fixture_export -- --ignored"]
+pub(super) fn fixture_export_batch_faults() {
+    let r = v47_scenes::batch_faults::scenario();
+    for (key, want) in [
+        ("IndexPriceStepSkipped.stage=0", 1),
+        ("IndexPriceStepSkipped.stage=1", 1),
+        ("IndexPriceStepSkipped.stage=2", 1),
+        ("SweepItemSkipped.kind=1.quarantined=true", 1),
+        ("OrderCancelled.reason=3", 1),
+        ("OrderTpslResolved.outcome=0", 1),
+        ("LiquidationRearmed", 1),
+        ("Liquidation", 2),
+    ] {
+        assert_eq!(count(&r, key), want, "batch_faults: {key}");
+    }
+    assert_eq!(ok_calls(&r, "updateIndexPrices"), 5, "batch_faults: the rounds");
+    emit(
+        &r,
+        "batch_faults",
+        "v47, a round of updateIndexPrices with an engine fault in each stage, on four markets \
+         (ids 140 to 143, 0 / 2 decimals, $100, 5x tiers, no fees). A (CROSSED) is long 10 on M141 \
+         with a stop at $90 and long 11 on M143, 1 of them from an entry with TP/SL of which 3 \
+         still rest; B (ISOLATED) is long 5 on M142 with a stop for 2. Between two blocks three \
+         COMMITTED records are replaced by the byte 0xc1 and restored after the next block, as in \
+         engine_faults: M140's premium accumulator, M141's list of stop prices, M142's list of \
+         accounts. In that block a single push of M141 reverts whole ('corrupt trigger-price list \
+         blob'), and the round to $80 succeeds: IndexPriceStepSkipped stage 0 for M140 (no price), \
+         the marks of the other three, stage 1 for M141 (A's stop does not run), B's stop on M142 \
+         and stage 2 for M142 (B, under its maintenance, is not looked at), and on M143 A's \
+         episode, which meets M141's list, is rolled back and quarantines A (SweepItemSkipped kind \
+         1). M141 still takes an order that opens. Then, with the records restored: the same round \
+         again writes M140 alone; getLiquidationQuarantine(A) is (false, true, []); T's sale on \
+         M143 meets A's entry, which is cancelled with reason 3 and resolves with outcome 0 for \
+         the 1 at the end of T's match. The next round fires A's stop on M141 and liquidates B, \
+         and passes A over; rearmLiquidation(A, M143, 1) by the admin, and the round after it \
+         liquidates A, legs included (3). The vehicles are not calls: nothing but this text \
+         records them.",
         None,
     );
 }

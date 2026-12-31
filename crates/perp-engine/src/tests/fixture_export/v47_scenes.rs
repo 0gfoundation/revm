@@ -8,6 +8,8 @@
 //! * [`attached_tpsl`] — `placeOrderWithTpsl(+Signed)`: what becomes of an entry's TP/SL;
 //! * [`attached_quantity`] — how much of a position the legs it leaves behind are for;
 //! * [`attached_legs`] — the legs it left behind: one cancels the other;
+//! * [`batch_push`] — `updateIndexPrices`: six markets in one call;
+//! * [`batch_faults`] — the same with an engine fault in each stage.
 //!
 //! What they share is here: calldata builders, the setup of a scene, and [`Scene`], which names
 //! every order and turns the logs of a call into short lines ([`Scene::trace`]), so that a scene
@@ -27,6 +29,8 @@ use crate::interface::IPerpDex::{
 pub(in crate::tests) mod attached_legs;
 pub(in crate::tests) mod attached_quantity;
 pub(in crate::tests) mod attached_tpsl;
+pub(in crate::tests) mod batch_faults;
+pub(in crate::tests) mod batch_push;
 pub(in crate::tests) mod modify_order;
 pub(in crate::tests) mod position_end;
 pub(in crate::tests) mod position_end_budget;
