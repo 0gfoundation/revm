@@ -5,6 +5,9 @@
 //! * [`modify_order`] — `modifyOrder(+Signed)`;
 //! * [`position_end`] — the conditionals that end with their position (reason 11);
 //! * [`position_end_budget`] — the same where one match has more of them than it may look at;
+//! * [`attached_tpsl`] — `placeOrderWithTpsl(+Signed)`: what becomes of an entry's TP/SL;
+//! * [`attached_quantity`] — how much of a position the legs it leaves behind are for;
+//! * [`attached_legs`] — the legs it left behind: one cancels the other;
 //!
 //! What they share is here: calldata builders, the setup of a scene, and [`Scene`], which names
 //! every order and turns the logs of a call into short lines ([`Scene::trace`]), so that a scene
@@ -21,6 +24,9 @@ use crate::interface::IPerpDex::{
     setMarketStatusCall, updateIndexPricesCall,
 };
 
+pub(in crate::tests) mod attached_legs;
+pub(in crate::tests) mod attached_quantity;
+pub(in crate::tests) mod attached_tpsl;
 pub(in crate::tests) mod modify_order;
 pub(in crate::tests) mod position_end;
 pub(in crate::tests) mod position_end_budget;

@@ -1138,6 +1138,29 @@ mod fixtures {
         let s = fixture("position_end_budget", export, fixture_stride());
         assert_eq!(s.key_calls, fx::V47_POSITION_END_BUDGET_KEY_CALLS, "{s:?}");
     }
+    /// Every way an entry's TP/SL end: in its owner's call, in a taker's, in a cancel-all, in the
+    /// clearing of a market and in a liquidation; and three flips.
+    #[test]
+    fn attached_tpsl() {
+        let s = fixture("attached_tpsl", fx::fixture_export_attached_tpsl, fixture_stride());
+        assert_eq!(s.key_calls, fx::V47_ATTACHED_TPSL_KEY_CALLS, "{s:?}");
+        assert!(s.kept_burn > 0, "no signed call kept its burn through a rollback: {s:?}");
+        assert!(s.absorbed.liquidation_skip > 0, "{s:?}");
+    }
+    /// The matches and cancels that count what an entry opened, and create legs for it.
+    #[test]
+    fn attached_quantity() {
+        let export = fx::fixture_export_attached_quantity;
+        let s = fixture("attached_quantity", export, fixture_stride());
+        assert_eq!(s.key_calls, fx::V47_ATTACHED_QUANTITY_KEY_CALLS, "{s:?}");
+    }
+    /// The fires of the legs, with the other leg cut or cancelled in the fire's own checkpoint.
+    #[test]
+    fn attached_legs() {
+        let s = fixture("attached_legs", fx::fixture_export_attached_legs, fixture_stride());
+        assert_eq!(s.key_calls, fx::V47_ATTACHED_LEGS_KEY_CALLS, "{s:?}");
+        assert!(s.absorbed.fire_skip > 0, "{s:?}");
+    }
     /// The stride, plus the scenario's KEY calls whatever the stride (amendment T3): the
     /// liquidation and trigger-fire ticks of same-second blocks, and the first signed call that
     /// collects the seen log's burst — so its sticky GC deletes, the liquidation skips and the fire
@@ -1237,6 +1260,21 @@ mod full {
     #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
     fn position_end_budget() {
         full("position_end_budget", fx::fixture_export_position_end_budget);
+    }
+    #[test]
+    #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+    fn attached_tpsl() {
+        full("attached_tpsl", fx::fixture_export_attached_tpsl);
+    }
+    #[test]
+    #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+    fn attached_quantity() {
+        full("attached_quantity", fx::fixture_export_attached_quantity);
+    }
+    #[test]
+    #[ignore = "full fault sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+    fn attached_legs() {
+        full("attached_legs", fx::fixture_export_attached_legs);
     }
     /// Every call of the same-second scenario: the seen log's sticky GC deletes, the liquidation
     /// and trigger sweeps of same-second blocks, all absorbed.
@@ -1384,6 +1422,22 @@ mod reads {
         let export = fx::fixture_export_position_end_budget;
         let s = fixture_reads("position_end_budget", export, fixture_stride());
         assert_eq!(s.key_calls, fx::V47_POSITION_END_BUDGET_KEY_CALLS, "{s:?}");
+    }
+    #[test]
+    fn fixtures_attached_tpsl() {
+        let s = fixture_reads("attached_tpsl", fx::fixture_export_attached_tpsl, fixture_stride());
+        assert_eq!(s.key_calls, fx::V47_ATTACHED_TPSL_KEY_CALLS, "{s:?}");
+    }
+    #[test]
+    fn fixtures_attached_quantity() {
+        let export = fx::fixture_export_attached_quantity;
+        let s = fixture_reads("attached_quantity", export, fixture_stride());
+        assert_eq!(s.key_calls, fx::V47_ATTACHED_QUANTITY_KEY_CALLS, "{s:?}");
+    }
+    #[test]
+    fn fixtures_attached_legs() {
+        let s = fixture_reads("attached_legs", fx::fixture_export_attached_legs, fixture_stride());
+        assert_eq!(s.key_calls, fx::V47_ATTACHED_LEGS_KEY_CALLS, "{s:?}");
     }
     /// The stride plus the scenario's key calls, as in `fixtures::same_second`.
     #[test]
@@ -1648,6 +1702,21 @@ mod reads {
         #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
         fn position_end_budget() {
             full("position_end_budget", fx::fixture_export_position_end_budget);
+        }
+        #[test]
+        #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+        fn attached_tpsl() {
+            full("attached_tpsl", fx::fixture_export_attached_tpsl);
+        }
+        #[test]
+        #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+        fn attached_quantity() {
+            full("attached_quantity", fx::fixture_export_attached_quantity);
+        }
+        #[test]
+        #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]
+        fn attached_legs() {
+            full("attached_legs", fx::fixture_export_attached_legs);
         }
         #[test]
         #[ignore = "full read sweep: PERP_FAULT_SWEEP_FULL=1, release"]

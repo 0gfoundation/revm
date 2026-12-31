@@ -105,6 +105,13 @@
 //! * `position_end_budget` — v47 (`fixture_export/v47_scenes/position_end_budget.rs`): one match
 //!   that ends six positions with 130 conditionals and may look at 128 of them, and one that ends
 //!   four with 128.
+//! * `attached_tpsl` — v47 (`fixture_export/v47_scenes/attached_tpsl.rs`):
+//!   `placeOrderWithTpsl(+Signed)`, its refusals, and every outcome of `OrderTpslResolved`: legs
+//!   for what the entry opened, or none.
+//! * `attached_quantity` — v47 (`fixture_export/v47_scenes/attached_quantity.rs`): how much those
+//!   legs are for, where the entry's fills, what it opened and what is open are not the same.
+//! * `attached_legs` — v47 (`fixture_export/v47_scenes/attached_legs.rs`): what one leg's fire does
+//!   to the other: cancelled (14, or 11 with the position), cut (`AlgoOrderReduced`) or left alone.
 //!
 //! Every checkpoint also reads `getAccountMargin` over no market (the STORED wallet, which
 //! `AccountBalanceChanged` carries) and over each market an actor holds a position in (that leg's
@@ -4946,6 +4953,13 @@ pub(super) const V47_POSITION_END_KEY_CALLS: u64 = v47_scenes::position_end::KEY
 #[cfg(feature = "fault-inject")]
 pub(super) const V47_POSITION_END_BUDGET_KEY_CALLS: u64 =
     v47_scenes::position_end_budget::KEY_CALLS;
+#[cfg(feature = "fault-inject")]
+pub(super) const V47_ATTACHED_TPSL_KEY_CALLS: u64 = v47_scenes::attached_tpsl::KEY_CALLS;
+#[cfg(feature = "fault-inject")]
+pub(super) const V47_ATTACHED_QUANTITY_KEY_CALLS: u64 =
+    v47_scenes::attached_quantity::KEY_CALLS;
+#[cfg(feature = "fault-inject")]
+pub(super) const V47_ATTACHED_LEGS_KEY_CALLS: u64 = v47_scenes::attached_legs::KEY_CALLS;
 
 #[test]
 #[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
@@ -5080,6 +5094,150 @@ pub(super) fn fixture_export_position_end_budget() {
          match ends its old stop (reason 11, no AlgoOrderTriggered). The push to $79 fires K's old \
          stop (AlgoOrderTriggered, then reason 11, nothing placed), the push to $112 reaches the \
          trailing stop's activation price (reason 11 alone); K keeps its 1.",
+        None,
+    );
+}
+
+#[test]
+#[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
+            fixture_export -- --ignored"]
+pub(super) fn fixture_export_attached_tpsl() {
+    let r = v47_scenes::attached_tpsl::scenario();
+    for (key, want) in [
+        ("OrderTpslAttached", 33 + 4),
+        ("OrderTpslResolved.outcome=0", 10),
+        ("OrderTpslResolved.outcome=1", 1),
+        ("OrderTpslResolved.outcome=2", 3),
+        ("OrderTpslResolved.outcome=3", 2 + 18 + 1),
+        ("OrderTpslResolved.outcome=4", 1),
+        ("OrderCancelled.reason=2", 1),
+        ("OrderCancelled.reason=9", 1),
+        ("AlgoOrderPlaced", 18),
+        ("AlgoOrderCancelled.reason=11", 8),
+        ("Liquidation.marginType=1", 1),
+    ] {
+        assert_eq!(count(&r, key), want, "attached_tpsl: {key}");
+    }
+    for (function, want) in [
+        ("placeOrderWithTpsl", 32),
+        ("placeOrderWithTpslSigned", 1),
+        ("modifyOrder", 5),
+    ] {
+        assert_eq!(ok_calls(&r, function), want, "attached_tpsl: successful {function} calls");
+    }
+    for (function, want) in [("placeOrderWithTpsl", 12), ("placeOrderWithTpslSigned", 4)] {
+        assert_eq!(refused_calls(&r, function), want, "attached_tpsl: refused {function} calls");
+    }
+    assert_eq!(refused_calls(&r, "modifyOrder"), 1, "attached_tpsl: one trigger too many");
+    emit(
+        &r,
+        "attached_tpsl",
+        "v47, placeOrderWithTpsl and placeOrderWithTpslSigned, on one market (id 120, 0 / 2 \
+         decimals, $100, a tick of 5 cents, a 5x tier, no market fees, no minimum notional). A's \
+         bid a1 (10 at $99, TP 110, SL 90) rests after ten refusals (no trigger, reduce-only, \
+         tick, maxPrice, the side of each trigger; each call also has the mistakes that are judged \
+         after its own). T fills 4: getOrderTpsl still returns the pair, and no conditional \
+         exists. T fills 6: OrderTpslResolved (0, quantity 10) and the two AlgoOrderPlaced are in \
+         T's call. a2 (TP only) is cancelled unfilled (outcome 1); a3 (SL only) is cancelled with \
+         2 of 5 filled and arms 2; a4, a market order, and a5, an IOC that fills 2 of 5, arm in \
+         their own calls (a5 is EXPIRE_TAKER, and so are its legs: flags 5). Outcome 2, three \
+         times: a6 sells into A's own long; a7 had filled 2 before modifyOrder gave it TP/SL; the \
+         3 that a9 had filled belong to a position that a10 has closed (its legs end with reason \
+         11, a9 goes on until it is cancelled). a8 fills 2, loses its TP/SL (outcome 4), gets \
+         others and fills 1: legs for 1. A's sale a13 meets A's a12, 4 of 10 filled: \
+         OrderCancelled 9 in the walk, OrderTpslResolved at the end of the match. a15, a FOK for \
+         20 over a long of 7, buys 10 from A's own ask and 10 from LP: legs for the 10 it added. \
+         cancelAllOrders with a16 filled 2 of 6 and a17, a plain bid that modifyOrder gave a TP: \
+         outcome 3 for both and no legs, the four older legs cancelled (0). B's signed ask relayed \
+         by T: its resend is a duplicate, another slTriggerPrice under the same signature is \
+         refused, and one with a TP on the wrong side is refused after the burn. F, G and H flip \
+         from 10 short to 2 long, ISOLATED at 1x with a 1% taker fee of 12 USDC: F, with a plain \
+         bid in the book, keeps 198 of margin (v45's split); G, whose bid carries a stop-loss, and \
+         H, whose flipping IOC carries a take-profit itself, 188 (the new margin pays it all), and \
+         H's leg is for the 2 it opened. C rests 15 entries with two triggers and one with one, \
+         next to a stop: 32 conditionals, of which one exists; two more entries, another stop and \
+         a trigger for C's plain bid (modifyOrder) are refused, a new trigger for an entry that \
+         has two is not. A's a18 has filled 1 of 3. The admin halts the market and cancels all of \
+         it: reason 13, outcome 3, a18 included. D (ISOLATED, 5x) is long 1 from d1; at a mark of \
+         $84 T's sale meets d1, a fill would put D under its maintenance, and d1 is cancelled with \
+         reason 2 and resolves for the 1 at the end of T's match. At $78 D is liquidated: d2 is \
+         cancelled (3) with outcome 3, d1's legs with reason 3.",
+        None,
+    );
+}
+
+#[test]
+#[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
+            fixture_export -- --ignored"]
+pub(super) fn fixture_export_attached_quantity() {
+    let r = v47_scenes::attached_quantity::scenario();
+    for (key, want) in [
+        ("OrderTpslAttached", 5),
+        ("OrderTpslResolved.outcome=0", 4),
+        ("OrderTpslResolved.outcome=2", 1),
+        ("AlgoOrderPlaced", 8),
+        ("AlgoOrderCancelled.reason=11", 6),
+        ("OrderModified", 1),
+    ] {
+        assert_eq!(count(&r, key), want, "attached_quantity: {key}");
+    }
+    assert_eq!(ok_calls(&r, "placeOrderWithTpsl"), 5, "attached_quantity: the entries");
+    emit(
+        &r,
+        "attached_quantity",
+        "v47, how much the legs of an entry with TP/SL are for: what the entry opened in the \
+         position that is open when it ends, at most that position. One market (id 122, 0 / 2 \
+         decimals, $100, a 5x tier, no fees). A's bid a1 (6 at $99) fills 3 when it is placed, \
+         rests, and fills 1 more; A sells 1 with another order and cancels a1 with 4 of 6 filled: \
+         OrderTpslResolved (0, quantity 3). a3 (9 at $98) fills 2, A closes that position, buys 4 \
+         with another order, a3 fills 3 more and is moved to $97; cancelled with 5 of 9 filled and \
+         A long 7: quantity 3. T buys A's ask a6 (10 at $101): A goes from 7 long to 3 short, the \
+         legs of a3 end with reason 11, and then a6 resolves for 3. a7 (8 at $98) buys 5, of which \
+         3 close that short (a6's legs end, 11); A buys 4 more and cancels a7: quantity 2. B, \
+         short 5, asks for 15 at $101 with TP/SL (b2) and buys 10 of it with a FOK: its position \
+         is what it was, and b2, cancelled with 10 of 15 filled, resolves with outcome 2.",
+        None,
+    );
+}
+
+#[test]
+#[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
+            fixture_export -- --ignored"]
+pub(super) fn fixture_export_attached_legs() {
+    let r = v47_scenes::attached_legs::scenario();
+    for (key, want) in [
+        ("OrderTpslResolved.outcome=0", 8),
+        ("AlgoOrderPlaced", 16),
+        ("AlgoOrderTriggered", 10),
+        ("AlgoOrderReduced", 3),
+        ("AlgoOrderCancelled.reason=11", 1),
+        ("AlgoOrderCancelled.reason=14", 3),
+        ("AlgoOrderCancelled.reason=0", 1),
+        ("OrderExpired.reason=0", 4),
+        ("SweepBacklog", 2),
+    ] {
+        assert_eq!(count(&r, key), want, "attached_legs: {key}");
+    }
+    emit(
+        &r,
+        "attached_legs",
+        "v47, the legs of entries with TP/SL (placeOrderWithTpsl) after they exist, on one market \
+         (id 121, 0 / 2 decimals, $100, a 5x tier, no fees). The push to $110 fires A's \
+         take-profit, which closes all of its 10: the stop-loss ends in that match \
+         (AlgoOrderCancelled 11); and the stop-loss of B, a short, which closes the 10 it is for \
+         and leaves 5 others: the take-profit ends after it (14). At $90 C's stop-loss meets bids \
+         for 4 of its 10: OrderExpired 4 + 6, it is spent, and AlgoOrderReduced cuts the \
+         take-profit to 6. With maxQuantity lowered to 6 the push to $88 fires D's stop-loss for 6 \
+         of 10; it is re-armed for 4 with no event of its own (getAlgoOrder), the take-profit is \
+         cut to 4 (AlgoOrderReduced), SweepBacklog says that work is left, and drainDeferredWork \
+         fires the 4: reason 14, D's 2 other contracts stay. A enters again (10, TP 94, SL 80) and \
+         sells 7 by hand: at a mark of $94.50 the take-profit sells 2 of the 3 left, and the \
+         stop-loss is cut to 8 with 1 contract open. C cancels the take-profit of its second pair \
+         (0); the stop-loss stays. At $80 there are 4 bids for three stop-losses: A's closes its \
+         1, C's fills 3 of 4 and has no other leg, D's fills nothing and leaves its take-profit at \
+         4. B's second entry, an ask at $105 with a take-profit at $103, is accepted with the mark \
+         at $98.50; T fills it, the leg is due when it is created and fires in the next push, and \
+         the stop-loss ends with 14.",
         None,
     );
 }
