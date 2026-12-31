@@ -3,6 +3,8 @@
 //! deterministic fixtures for perpdex-perf's replay harness, one module per topic:
 //!
 //! * [`modify_order`] — `modifyOrder(+Signed)`;
+//! * [`position_end`] — the conditionals that end with their position (reason 11);
+//! * [`position_end_budget`] — the same where one match has more of them than it may look at;
 //!
 //! What they share is here: calldata builders, the setup of a scene, and [`Scene`], which names
 //! every order and turns the logs of a call into short lines ([`Scene::trace`]), so that a scene
@@ -20,6 +22,8 @@ use crate::interface::IPerpDex::{
 };
 
 pub(in crate::tests) mod modify_order;
+pub(in crate::tests) mod position_end;
+pub(in crate::tests) mod position_end_budget;
 
 const CHAIN_ID: u64 = 1;
 const ADMIN: Address = address!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");

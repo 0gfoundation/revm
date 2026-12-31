@@ -98,6 +98,13 @@
 //! * `modify_order` — v47 (`fixture_export/v47_scenes/modify_order.rs`): `modifyOrder(+Signed)`,
 //!   moving an order, changing its total and its TP/SL, ending it, refused with the order in its
 //!   place, for a sub-account, and on the child of a fired limit stop.
+//! * `position_end` — v47 (`fixture_export/v47_scenes/position_end.rs`): the `closePosition` orders
+//!   and trailing stops that end with their position (reason 11) when its owner closes or flips it,
+//!   when a stranger's call fills its owner's resting order and when another conditional closes it;
+//!   what a liquidation does instead; and what stays.
+//! * `position_end_budget` — v47 (`fixture_export/v47_scenes/position_end_budget.rs`): one match
+//!   that ends six positions with 130 conditionals and may look at 128 of them, and one that ends
+//!   four with 128.
 //!
 //! Every checkpoint also reads `getAccountMargin` over no market (the STORED wallet, which
 //! `AccountBalanceChanged` carries) and over each market an actor holds a position in (that leg's
@@ -4934,6 +4941,11 @@ mod v47_scenes;
 /// stride.
 #[cfg(feature = "fault-inject")]
 pub(super) const V47_MODIFY_ORDER_KEY_CALLS: u64 = v47_scenes::modify_order::KEY_CALLS;
+#[cfg(feature = "fault-inject")]
+pub(super) const V47_POSITION_END_KEY_CALLS: u64 = v47_scenes::position_end::KEY_CALLS;
+#[cfg(feature = "fault-inject")]
+pub(super) const V47_POSITION_END_BUDGET_KEY_CALLS: u64 =
+    v47_scenes::position_end_budget::KEY_CALLS;
 
 #[test]
 #[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
@@ -4992,6 +5004,82 @@ pub(super) fn fixture_export_modify_order() {
          price, are refused, 7 is accepted. The checkpoint after a modify reads getBookLevel at \
          the price it left and at the one it reached; where orders share a level, T also reads the \
          queue by a call right after it.",
+        None,
+    );
+}
+
+#[test]
+#[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
+            fixture_export -- --ignored"]
+pub(super) fn fixture_export_position_end() {
+    let r = v47_scenes::position_end::scenario();
+    for (key, want) in [
+        ("AlgoOrderCancelled.reason=11", 4 + 3 + 3 + 2),
+        ("AlgoOrderCancelled.reason=3", 3 + 2),
+        ("AlgoOrderCancelled.reason=6", 1),
+        ("AlgoOrderTriggered", 3),
+        ("Liquidation.marginType=1", 1),
+        ("Liquidation.marginType=0", 1),
+        ("SweepBacklog", 2),
+    ] {
+        assert_eq!(count(&r, key), want, "position_end: {key}");
+    }
+    assert_eq!(ok_calls(&r, "placeAlgoOrder"), 22, "position_end: the conditionals");
+    emit(
+        &r,
+        "position_end",
+        "v47, the conditional orders that end with their position, on two markets (ids 110 / 111, \
+         0 / 2 decimals, $100, 5x tiers, no fees). On M110 A (long 10) holds a closePosition stop \
+         and take-profit, an activated and a waiting trailing stop and a reduce-only stop of 4, \
+         and on M111 a closePosition stop; B (short 10) a closePosition stop, two trailing stops \
+         and a reduce-only take-profit; C (long 10) two trailing stops, a closePosition stop and a \
+         reduce-only take-profit; D (long 5, ISOLATED 5x) two take-profits and a waiting trailing \
+         stop there and a take-profit on M111, E (long 5, CROSSED 5x) a take-profit on each. A \
+         sells its 10, B buys 15: AlgoOrderCancelled 11, with no AlgoOrderTriggered, for \
+         everything bound to the position, in the order of the owner's list; the fixed-quantity \
+         ones and M111's stay. With maxQuantity lowered to 4, a push to $98.90 fires C's activated \
+         trailing stop for 4 of 10 and re-arms it as a fixed stop for 6 at $99 (SweepBacklog; it \
+         is now the last of C's list); T then buys C's resting ask of 6, and C's three bound ones \
+         end in T's call. A is long 3 again with a closePosition stop at $89 and a waiting \
+         trailing stop. The push to $87 (mark 87.20) fires A's old reduce-only stop at $90, whose \
+         match closes the 3 and ends the two (11): the one at $89 does not fire; B's reduce-only \
+         take-profit finds a long and is spent with reason 6; D is liquidated on M110, which \
+         cancels its three there with reason 3, the reduce-only one too, and leaves M111's; E's \
+         cross liquidation cancels its conditionals on both markets with reason 3.",
+        None,
+    );
+}
+
+#[test]
+#[ignore = "fixture exporter — PERP_FIXTURE_OUT=<dir> cargo test -p perp-engine --lib \
+            fixture_export -- --ignored"]
+pub(super) fn fixture_export_position_end_budget() {
+    let r = v47_scenes::position_end_budget::scenario();
+    for (key, want) in [
+        ("AlgoOrderPlaced", 130 + 5),
+        ("AlgoOrderCancelled.reason=11", 4 + 5 + 3),
+        ("AlgoOrderTriggered", 1),
+        ("AlgoOrderActivated", 0),
+    ] {
+        assert_eq!(count(&r, key), want, "position_end_budget: {key}");
+    }
+    emit(
+        &r,
+        "position_end_budget",
+        "v47, a match that ends more positions than it may look at the conditionals of, on one \
+         market (id 112, 0 / 2 decimals, $100, a 5x tier, no fees). T (short 5) and G, H (long 1 \
+         each) hold 32 stops each, J (long 1) 31: all for a fixed quantity but the last of each \
+         list, which is a closePosition stop. K (long 1) has a closePosition stop and a waiting \
+         trailing stop, L (long 1) one closePosition stop. T buys the five resting asks in one \
+         IOC: six positions end, and the match looks at 128 conditionals at most, the taker's \
+         first, then the makers' as it met them, a whole account at a time, the fixed ones counted \
+         like the others. AlgoOrderCancelled 11 for the closePosition stops of T, G, H and J; K's \
+         two do not fit into the 1 left and stay in getOpenAlgoOrders, and L's stays too, because \
+         the match stops at K. T, G, H and J do it once more with 32 conditionals each, J with two \
+         closePosition stops: 128 fit, all five end. K and L are long 1 again. L sells its 1: that \
+         match ends its old stop (reason 11, no AlgoOrderTriggered). The push to $79 fires K's old \
+         stop (AlgoOrderTriggered, then reason 11, nothing placed), the push to $112 reaches the \
+         trailing stop's activation price (reason 11 alone); K keeps its 1.",
         None,
     );
 }
